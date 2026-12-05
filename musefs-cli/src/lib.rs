@@ -88,8 +88,9 @@ pub struct MountArgs {
     #[arg(long, env = "MUSEFS_DB")]
     pub db: PathBuf,
     /// Path template, e.g. "$albumartist/$album/$title". Supports ${a|b}
-    /// fallback chains, [...] conditional sections ($[/$] for literal
-    /// brackets), and $!{field} path fields that keep '/' as separators.
+    /// fallback chains, ${field:02} zero-padding (e.g. track numbers),
+    /// [...] conditional sections ($[/$] for literal brackets), and
+    /// $!{field} path fields that keep '/' as separators.
     #[arg(
         long,
         env = "MUSEFS_TEMPLATE",

@@ -71,6 +71,20 @@ any tag key in the store works):
   `$title`, `$tracknumber`, `$date`, `$genre`).
 - `${albumartist|artist}` — **fallback chain**: the first present field wins,
   before the `--default-fallback` value (default `Unknown`) is used.
+- `${field:0<width>}` — **zero-pad**: left-pad the value's leading run of digits
+  with `0` up to `width`, so `${tracknumber:02}` turns `3` into `03` and
+  leaves `12` alone. It never truncates (`123` stays `123`) and leaves a value
+  with no leading digit untouched (`A1` stays `A1`). A track number stored as
+  `N/M` (common in M4A) has only its leading number padded: `3/12` becomes
+  `03_12`, the `/` being sanitized to `_` like any other field. The spec goes
+  after the *last* `:` in the braces and applies to whichever field of a
+  fallback chain wins (`${track|trackno:02}`); it also pads a per-field
+  `--fallback` value, but not `--default-fallback`. Only the braced form takes
+  a spec — `$tracknumber:02` is still `$tracknumber` followed by the text
+  `:02`. Widths go up to 255, and a malformed spec (`${title:2x}`) or a spec on
+  a `$!{…}` path field is rejected at mount time like any other template error.
+  A tag key that itself contains a colon is reached by ending the braces with an
+  empty spec: `${my:key:}`.
 - A missing field resolves in order: the field's value, then a **per-field
   fallback** from `--fallback FIELD=VALUE` (repeatable, e.g. `--fallback
   albumartist='Unknown Artist'`), then `--default-fallback`. Per-field
@@ -90,6 +104,11 @@ any tag key in the store works):
   separators (each segment sanitized; empty/`.`/`..` dropped). Lets an external
   tool precompute a whole relative path into one tag and mount it as
   `--template '$!{beets_path}'`.
+
+The padding width is fixed per mount, not per album: an album with more than 99
+tracks under `${tracknumber:02}` renders `99`, then `100`, which a plain
+lexicographic listing sorts between `10` and `11`. Use `:03` if your library
+has such albums and you sort that way; it pads every album to three digits.
 
 Anything else is literal. Name collisions get a deterministic `(2)`, `(3)`, …
 suffix. Every rendered component is capped at 255 bytes (NAME_MAX, truncated on

@@ -384,3 +384,240 @@ fn checked_render_path_field_all_segments_dropped_is_none() {
         None
     );
 }
+
+// ---- `${field:0<width>}` format specs ----
+
+/// Render `tmpl` over a single `tracknumber`-style field `n`.
+fn render_n(tmpl: &str, n: &str) -> String {
+    parse(tmpl).render(&fields(&[("n", n)]), &BTreeMap::new(), "Unknown", "flac")
+}
+
+#[test]
+fn zero_pad_pads_to_width() {
+    assert_eq!(render_n("${n:02}", "3"), "03.flac");
+    assert_eq!(render_n("${n:03}", "3"), "003.flac");
+    assert_eq!(render_n("${n:02}", "12"), "12.flac");
+}
+
+#[test]
+fn zero_pad_never_truncates() {
+    assert_eq!(render_n("${n:02}", "123"), "123.flac");
+    // Existing zeros count toward the width.
+    assert_eq!(render_n("${n:02}", "007"), "007.flac");
+    assert_eq!(render_n("${n:04}", "07"), "0007.flac");
+}
+
+#[test]
+fn zero_pad_pads_leading_integer_of_n_of_m_values() {
+    // The total is left alone; '/' is sanitized to '_' after formatting, as it
+    // is for an unformatted field.
+    assert_eq!(render_n("${n:02}", "3/12"), "03_12.flac");
+    assert_eq!(render_n("${n:02}", "10/12"), "10_12.flac");
+}
+
+#[test]
+fn zero_pad_leaves_values_without_a_leading_digit_alone() {
+    assert_eq!(render_n("${n:02}", "A1"), "A1.flac");
+    assert_eq!(render_n("${n:02}", " 3"), " 3.flac");
+    assert_eq!(render_n("${n:02}", "\u{663}"), "\u{663}.flac"); // non-ASCII digit
+}
+
+#[test]
+fn zero_pad_zero_width_is_a_no_op() {
+    assert_eq!(render_n("${n:00}", "3"), "3.flac");
+}
+
+#[test]
+fn zero_pad_spec_is_case_insensitive_on_the_field_name() {
+    assert_eq!(render_n("${N:02}", "3"), "03.flac");
+}
+
+#[test]
+fn zero_pad_applies_to_whichever_fallback_wins() {
+    let f = fields(&[("trackno", "4")]);
+    let t = parse("${n|trackno:02}");
+    assert_eq!(t.render(&f, &BTreeMap::new(), "Unknown", "flac"), "04.flac");
+    let f = fields(&[("n", "5"), ("trackno", "4")]);
+    assert_eq!(t.render(&f, &BTreeMap::new(), "Unknown", "flac"), "05.flac");
+}
+
+#[test]
+fn zero_pad_applies_to_per_field_fallback_but_not_default_fallback() {
+    let t = parse("${n:02}");
+    // A per-field --fallback is a real value for that field: formatted.
+    let fb = owned(&[("n", "7")]);
+    assert_eq!(
+        t.render(&BTreeMap::new(), &fb, "Unknown", "flac"),
+        "07.flac"
+    );
+    // The global default stands in for "no value" and is emitted verbatim.
+    assert_eq!(
+        t.render(&BTreeMap::new(), &BTreeMap::new(), "5", "flac"),
+        "5.flac"
+    );
+}
+
+#[test]
+fn zero_pad_works_inside_sections_and_drives_suppression_by_presence() {
+    let t = parse("[${n:02} - ]$title");
+    let present = fields(&[("n", "3"), ("title", "Song")]);
+    assert_eq!(
+        t.render(&present, &BTreeMap::new(), "Unknown", "flac"),
+        "03 - Song.flac"
+    );
+    let absent = fields(&[("title", "Song")]);
+    assert_eq!(
+        t.render(&absent, &BTreeMap::new(), "Unknown", "flac"),
+        "Song.flac"
+    );
+}
+
+#[test]
+fn zero_pad_output_is_still_sanitized() {
+    // A value carrying a separator or control byte after its digits stays one
+    // safe component.
+    assert_eq!(render_n("${n:03}", "1/2\u{01}3"), "001_2_3.flac");
+}
+
+#[test]
+fn checked_render_formats_resolved_fields() {
+    let f = fields(&[("n", "3"), ("title", "Song")]);
+    assert_eq!(
+        parse("${n:02} - $title").render_checked(&f, &BTreeMap::new(), "flac"),
+        Some("03 - Song.flac".to_string())
+    );
+    assert_eq!(
+        parse("${n:02} - $title").render_checked(
+            &fields(&[("title", "Song")]),
+            &BTreeMap::new(),
+            "flac"
+        ),
+        None
+    );
+}
+
+#[test]
+fn unbraced_field_followed_by_colon_stays_literal() {
+    // Only the braced form takes a spec; `$n:02` is `$n` then the text ":02".
+    assert_eq!(render_n("$n:02", "3"), "3:02.flac");
+}
+
+#[test]
+fn empty_spec_means_no_formatting() {
+    assert_eq!(render_n("${n:}", "3"), "3.flac");
+}
+
+#[test]
+fn trailing_colon_escapes_a_tag_key_containing_a_colon() {
+    let f = fields(&[("a:b", "val")]);
+    let path = parse("${a:b:}").render(&f, &BTreeMap::new(), "Unknown", "flac");
+    assert_eq!(path, "val.flac");
+    // Without the trailing colon, `b` is read as a (malformed) spec.
+    assert!(matches!(
+        Template::parse("${a:b}"),
+        Err(TemplateError::InvalidFormatSpec { spec }) if spec == "b"
+    ));
+}
+
+#[test]
+fn malformed_specs_are_rejected() {
+    for bad in [
+        "2", "0", "0N", "02x", "-2", "+2", " 2", "02 ", ">02", "x", "02|n", "2.0", "0.2",
+    ] {
+        let t = format!("${{n:{bad}}}");
+        assert!(
+            matches!(
+                Template::parse(&t),
+                Err(TemplateError::InvalidFormatSpec { .. })
+            ),
+            "{t} should be an invalid format spec"
+        );
+    }
+}
+
+#[test]
+fn format_width_is_capped() {
+    assert!(Template::parse("${n:0255}").is_ok());
+    assert!(matches!(
+        Template::parse("${n:0256}"),
+        Err(TemplateError::FormatWidthTooLarge { limit: 255, .. })
+    ));
+    // Overflowing usize must be a clean error, not a panic or huge allocation.
+    assert!(matches!(
+        Template::parse("${n:099999999999999999999999999999}"),
+        Err(TemplateError::FormatWidthTooLarge { .. })
+    ));
+}
+
+#[test]
+fn path_fields_reject_a_format_spec_but_accept_the_empty_one() {
+    assert!(matches!(
+        Template::parse("$!{p:02}"),
+        Err(TemplateError::FormatSpecOnPathField)
+    ));
+    let f = fields(&[("p", "a/b")]);
+    assert_eq!(
+        parse("$!{p:}").render(&f, &BTreeMap::new(), "Unknown", "flac"),
+        "a/b.flac"
+    );
+}
+
+#[test]
+fn referenced_fields_are_the_bare_names_without_the_spec() {
+    // The key-filtered tag load fetches exactly these; a leaked ":02" would
+    // make it miss the field entirely.
+    let t = parse("${tracknumber:02} - ${title|name:03}/$!{beets_path:}");
+    let got: Vec<String> = t.referenced_fields().into_iter().collect();
+    assert_eq!(got, ["beets_path", "name", "title", "tracknumber"]);
+}
+
+proptest! {
+    // The spec is the only thing that changes a braced field's output, and an
+    // empty spec changes nothing: `${p:}` always renders as `${p}`.
+    #[test]
+    fn empty_spec_is_identical_to_no_spec(value in ".{0,64}") {
+        let f = fields(&[("p", value.as_str())]);
+        let plain = parse("a/${p}/b").render(&f, &BTreeMap::new(), "Unknown", "flac");
+        let empty = parse("a/${p:}/b").render(&f, &BTreeMap::new(), "Unknown", "flac");
+        prop_assert_eq!(plain, empty);
+    }
+
+    // Zero-padding only ever prepends '0's to the unformatted rendering, never
+    // alters or drops anything else, and only when the value starts with a digit.
+    #[test]
+    fn zero_pad_only_prepends_zeros(value in ".{0,64}", width in 0usize..=255) {
+        let f = fields(&[("p", value.as_str())]);
+        let plain = parse("${p}").render(&f, &BTreeMap::new(), "Unknown", "flac");
+        let padded = parse(&format!("${{p:0{width}}}"))
+            .render(&f, &BTreeMap::new(), "Unknown", "flac");
+        let prefix_len = padded.len().checked_sub(plain.len());
+        prop_assert!(prefix_len.is_some(), "padding must not shorten the output");
+        let prefix_len = prefix_len.unwrap();
+        prop_assert!(padded.as_bytes()[..prefix_len].iter().all(|&b| b == b'0'));
+        prop_assert_eq!(&padded.as_bytes()[prefix_len..], plain.as_bytes());
+        if !value.starts_with(|c: char| c.is_ascii_digit()) {
+            prop_assert_eq!(padded, plain);
+        }
+    }
+
+    // A value that does start with digits ends up with a leading digit run of
+    // at least `width`.
+    #[test]
+    fn zero_pad_reaches_the_requested_width(n in 0u32..100_000, width in 0usize..=20) {
+        let digits = n.to_string();
+        let f = fields(&[("p", digits.as_str())]);
+        let padded = parse(&format!("${{p:0{width}}}"))
+            .render(&f, &BTreeMap::new(), "Unknown", "flac");
+        let body = padded.strip_suffix(".flac").expect("ext appended");
+        prop_assert_eq!(body.len(), n.to_string().len().max(width));
+    }
+
+    // Any spec text parses-or-rejects and never panics at render time.
+    #[test]
+    fn arbitrary_specs_parse_or_reject_without_panicking(spec in ".{0,16}", value in ".{0,32}") {
+        let f = fields(&[("p", value.as_str())]);
+        if let Ok(t) = Template::parse(&format!("${{p:{spec}}}")) {
+            let _ = t.render(&f, &BTreeMap::new(), "Unknown", "flac");
+        }
+    }
+}
