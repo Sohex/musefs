@@ -14,6 +14,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Path templates take an optional zero-pad spec: `${tracknumber:02}` renders
+  track `3` as `03`, so a folder sorts in track order. The spec is `0<width>`
+  (up to 255) after the last `:` in a braced field; it pads the leading digits
+  of the value and never truncates, so an `N/M` track number becomes `03_12`.
+  It applies to whichever field of a `${a|b:02}` fallback chain wins. Existing
+  templates are unaffected unless a braced field already contains a `:` — a
+  tag key with a colon is reached by ending the braces with an empty spec,
+  `${my:key:}`. A malformed spec, or a spec on a `$!{…}` path field, is
+  rejected when the template is parsed.
+
 - `readdirplus` is implemented, folding the per-entry `lookup` into the
   directory read: a client that stats what it lists — `ls -l`, every media
   scanner — spends one round trip on the directory instead of one more per
