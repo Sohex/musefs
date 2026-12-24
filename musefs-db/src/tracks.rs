@@ -540,10 +540,34 @@ impl Db<ReadWrite> {
 
     /// Delete a track row. Foreign keys cascade to its `tags` and `track_art`
     /// rows; the referenced `art` rows are left for `gc_orphan_art`.
+    ///
+    /// Test scaffolding, behind `test-support` (#710): a prune has looked at the
+    /// file since it read the row, and goes through [`Self::delete_track_as_read`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn delete_track(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Delete the row `track` was read from, and what cascades from it, unless it
+    /// has been pointed at another file or restamped since. Returns whether it went.
+    ///
+    /// Another scan can find a moved file and give this row its new path between
+    /// the read and the delete, and the row's curated tags with it.
+    pub fn delete_track_as_read(&self, track: &Track) -> Result<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM tracks WHERE id = ?1 AND backing_path = ?2
+                AND backing_size = ?3 AND backing_mtime_ns = ?4 AND backing_ctime_ns = ?5",
+            params![
+                track.id,
+                crate::models::path_to_col(&track.backing_path),
+                track.backing_size,
+                track.backing_mtime_ns,
+                track.backing_ctime_ns
+            ],
+        )?;
+        Ok(deleted > 0)
     }
 
     /// All tracks whose stored fingerprint equals `fp` (rows with NULL

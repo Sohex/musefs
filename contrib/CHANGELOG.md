@@ -166,6 +166,16 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   too; it now deletes by id and path. A Lidarr album or artist delete reads which
   rows are its own and deletes them in one write transaction.
 
+- **beets: a sync claims only the tags it wrote.** The plugin remembers which keys
+  it has written, to delete them once beets drops them. It also remembered those of
+  a record the store had rejected, or had no track for, so a later sync could delete
+  a tag that came from the file.
+
+- **A dry run reports what the store would reject.** `sync_one` and `sync_files`
+  counted every record as synced under `dry_run=True` without the store seeing it.
+  They now write each record and roll it back. `beet musefs -n` needs the store to be
+  writable, as the sync does.
+
 - **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
   `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A
   file saved in Picard and then synced, or one a Lidarr upgrade replaced under

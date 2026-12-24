@@ -82,7 +82,9 @@ leave it to a deliberate act: `musefs revalidate --prune`, or `prune_missing` in
 a command the user runs for it.
 
 For a dry run, pass `dry_run=True` to `sync_files` and `conn.rollback()` instead
-of committing — `SyncStats` still reports what *would* change.
+of committing — `SyncStats` still reports what *would* change. Each record is
+written and undone, so one the store would reject is reported as rejected. The
+connection holds the write lock until that rollback.
 
 `run_scan` reads the scanner's three-state exit code and returns a `ScanResult`:
 `0` is a clean run, and `2` is a **partial success** — the batch completed and

@@ -55,6 +55,10 @@ class SyncStats:
         )
 
 
+class _DryRun(Exception):  # noqa: N818
+    """Undoes a dry run's writes, once the store has accepted them."""
+
+
 def sync_one(conn, record, stats, *, dry_run=False, merge=False):
     """Sync one ``Record`` into the DB, mutating ``stats``. Caller owns the
     transaction. With ``merge=False`` (the default) all plugin-owned text tags are
@@ -72,7 +76,11 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
     ``(record.key, message)`` to ``invalid`` rather than aborting the whole batch
     with an opaque commit-time ``IntegrityError`` (#420). A record whose art
     dedups onto a row holding other bytes is skipped the same way, since
-    ``ArtDigestMismatch`` is an ``IntegrityError`` (musefs #724)."""
+    ``ArtDigestMismatch`` is an ``IntegrityError`` (musefs #724).
+
+    ``dry_run`` writes the record and rolls it back, so the store judges it as it
+    would the real thing. That takes the write lock, which the caller's
+    transaction holds until it is rolled back."""
     track_id = track_id_for_path(conn, record.key)
     if track_id is None:
         stats.skipped += 1
@@ -86,32 +94,35 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
             kept.append(img)
     will_link_art = bool(kept)
 
-    if not dry_run:
-        try:
-            with _savepoint(conn, "musefs_sync_one"):
-                if merge:
-                    merge_tags(conn, track_id, record.pairs, record.delete_keys or [])
-                else:
-                    replace_tags(conn, track_id, record.pairs)
-                if will_link_art:
-                    arts = []
-                    for img in kept:
-                        # The image's own header states its dimensions where it
-                        # can; anything unreadable links them unset (#737).
-                        width, height = image_dimensions(img.data) or (None, None)
-                        arts.append((
-                            upsert_art(conn, img.data),
-                            img.picture_type,
-                            img.description,
-                            img.mime,
-                            width,
-                            height,
-                        ))
-                    replace_track_art(conn, track_id, arts)
-        except sqlite3.IntegrityError as err:
-            stats.skipped_invalid += 1
-            stats.invalid.append((record.key, str(err)))
-            return
+    try:
+        with _savepoint(conn, "musefs_sync_one"):
+            if merge:
+                merge_tags(conn, track_id, record.pairs, record.delete_keys or [])
+            else:
+                replace_tags(conn, track_id, record.pairs)
+            if will_link_art:
+                arts = []
+                for img in kept:
+                    # The image's own header states its dimensions where it
+                    # can; anything unreadable links them unset (#737).
+                    width, height = image_dimensions(img.data) or (None, None)
+                    arts.append((
+                        upsert_art(conn, img.data),
+                        img.picture_type,
+                        img.description,
+                        img.mime,
+                        width,
+                        height,
+                    ))
+                replace_track_art(conn, track_id, arts)
+            if dry_run:
+                raise _DryRun
+    except _DryRun:
+        pass  # the savepoint has undone it
+    except sqlite3.IntegrityError as err:
+        stats.skipped_invalid += 1
+        stats.invalid.append((record.key, str(err)))
+        return
 
     if will_link_art:
         stats.art_linked += 1

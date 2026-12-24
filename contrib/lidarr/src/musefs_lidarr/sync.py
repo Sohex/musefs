@@ -256,9 +256,31 @@ def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
     return count > 0 and any(len(ids) == count and present.issuperset(ids) for ids in lists)
 
 
+def managed_rows(config: SyncConfig) -> dict[int, bytes]:
+    """The rows this plugin has written, each with its path, for a sync to take
+    before it asks Lidarr anything; see ``prune_superseded``."""
+    if not os.path.exists(config.db_path):
+        return {}  # the first scan creates it
+    conn = connect(config.db_path)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            return {}  # nor has one made a store of it yet
+        check_schema_version(conn)
+        return dict(
+            conn.execute(
+                "SELECT id, backing_path FROM tracks JOIN tags ON track_id = id "
+                "WHERE key = ? AND value = ? AND value_blob IS NULL",
+                (MANAGED_KEY, MANAGED_VALUE),
+            )
+        )
+    finally:
+        conn.close()
+
+
 def prune_superseded(
     *,
     config: SyncConfig,
+    rows_before: dict[int, bytes],
     track_files: list[dict],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
@@ -278,6 +300,10 @@ def prune_superseded(
     The last part is what keeps a library tree that is not there from looking like
     an upgrade of everything: a link that cannot be followed resolves to a path
     with no row, which stands in for nothing. Files are never touched.
+
+    Only rows in ``rows_before`` go: those ``managed_rows`` found before the
+    payloads were fetched. Another sync may be running, and a row it writes after
+    that is for a file these payloads are too old to list.
     """
     keys_by_album = defaultdict(dict)
     for track_file in track_files:
@@ -297,6 +323,7 @@ def prune_superseded(
         conn.execute("BEGIN IMMEDIATE")
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
+        paths = dict(conn.execute("SELECT id, backing_path FROM tracks"))
         # Grouped up front: `--all` passes every album Lidarr has, and `tags` has no
         # index to look one album up by.
         rows_by_album = defaultdict(list)
@@ -304,7 +331,7 @@ def prune_superseded(
             "SELECT track_id, value FROM tags WHERE key IN (?, ?) AND value_blob IS NULL",
             ALBUM_KEYS,
         ):
-            if track_id in managed:
+            if track_id in managed and rows_before.get(track_id) == paths[track_id]:
                 rows_by_album[mbid].append(track_id)
         superseded = []
         for album_id, album in albums_by_id.items():
@@ -318,16 +345,12 @@ def prune_superseded(
             for track_id in rows_by_album[album.get("foreignAlbumId")]:
                 if track_id not in current and _all_replaced(conn, track_id, present):
                     superseded.append(track_id)
-        paths = [
-            conn.execute("SELECT backing_path FROM tracks WHERE id = ?", (track_id,)).fetchone()[0]
-            for track_id in superseded
-        ]
         deleted = delete_tracks(conn, superseded)
         conn.commit()
-        for raw in paths:
+        for track_id in superseded:
             # stderr, which escapes a path that is not valid UTF-8; stdout raises.
             warning_printer(
-                f"musefs-lidarr-sync: removed store row for {path_value(raw)}: "
+                f"musefs-lidarr-sync: removed store row for {path_value(paths[track_id])}: "
                 "Lidarr has another file for it now",
                 file=sys.stderr,
             )
@@ -498,6 +521,7 @@ def collect_all_payloads(*, client) -> EventPayloads:
 def sync_event_with_payloads(
     *,
     config: SyncConfig,
+    rows_before: dict[int, bytes],
     event: LidarrEvent,
     track_files: list[dict],
     tracks: list[dict],
@@ -520,6 +544,10 @@ def sync_event_with_payloads(
     )
     sync_rename_prune(config=config, previous_paths=event.previous_paths)
     prune_superseded(
-        config=config, track_files=track_files, tracks=tracks, albums_by_id=albums_by_id
+        config=config,
+        rows_before=rows_before,
+        track_files=track_files,
+        tracks=tracks,
+        albums_by_id=albums_by_id,
     )
     return stats

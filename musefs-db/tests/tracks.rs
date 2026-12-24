@@ -164,6 +164,29 @@ fn delete_track_cascades_tags_and_track_art() {
     assert!(db.get_art(art_id).unwrap().is_some());
 }
 
+/// Each column a scan moves when it repoints or restamps a row keeps the row.
+#[test]
+fn delete_track_as_read_spares_a_row_changed_since() {
+    let db = Db::open_in_memory().unwrap();
+    let id = db.upsert_track(&new_track("/m/a.flac")).unwrap();
+    let read = db.get_track(id).unwrap().unwrap();
+    let changes: [fn(&mut musefs_db::Track); 5] = [
+        |t| t.id += 1,
+        |t| t.backing_path = "/m/b.flac".into(),
+        |t| t.backing_size += 1,
+        |t| t.backing_mtime_ns += 1,
+        |t| t.backing_ctime_ns += 1,
+    ];
+    for change in changes {
+        let mut changed = read.clone();
+        change(&mut changed);
+        assert!(!db.delete_track_as_read(&changed).unwrap(), "{changed:?}");
+        assert!(db.get_track(id).unwrap().is_some());
+    }
+    assert!(db.delete_track_as_read(&read).unwrap());
+    assert!(db.get_track(id).unwrap().is_none());
+}
+
 #[test]
 fn upsert_conflict_updates_all_mutable_columns() {
     let db = Db::open_in_memory().unwrap();

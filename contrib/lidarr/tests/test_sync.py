@@ -28,6 +28,7 @@ from musefs_lidarr.sync import (
     collect_all_payloads,
     collect_event_payloads,
     config_from_env,
+    managed_rows,
     prune_deleted,
     prune_superseded,
     scan_if_enabled,
@@ -465,6 +466,7 @@ def test_sync_event_with_payloads_scans_then_syncs(
 
     stats = sync_event_with_payloads(
         config=config,
+        rows_before={},
         event=event,
         track_files=[sample_track_file],
         tracks=[sample_track],
@@ -913,12 +915,14 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
             return [{"id": 30, "albumId": 20, "artistId": 10, "path": str(link)}]
 
         def sync(self, name):
+            rows_before = managed_rows(self.config)
             path = self.add_row(name)
             link.unlink(missing_ok=True)
             link.symlink_to(path)
             files = self.files()
             sync_event_with_payloads(
                 config=self.config,
+                rows_before=rows_before,
                 event=LidarrEvent(
                     event_type=EventType.ALBUM_DOWNLOAD,
                     raw_type="AlbumDownload",
@@ -943,6 +947,7 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
         def prune(self, **kw):
             args = {
                 "config": self.config,
+                "rows_before": managed_rows(self.config),
                 "track_files": self.files(),
                 "tracks": self.tracks,
                 "albums_by_id": self.albums,
@@ -1105,3 +1110,45 @@ def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatc
         assert prune_deleted(config=upgrade.config, event=event) == 2
     assert blocked
     assert set(blocked) == {"database is locked"}
+
+
+def test_a_sync_with_old_payloads_keeps_a_row_written_since(upgrade):
+    """A long ``--all`` asks Lidarr, then an upgrade event runs start to finish. The
+    row it wrote is for a file the first sync's payloads do not have."""
+    old = upgrade.sync("old.flac")
+    rows_before = managed_rows(upgrade.config)
+    payloads = [{"id": 30, "albumId": 20, "artistId": 10, "path": str(old)}]
+    upgrade.add_row("new.flac")
+    upgrade.tag("new.flac", [*OLD_TAGS, MANAGED])
+
+    assert upgrade.prune(rows_before=rows_before, track_files=payloads) == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    # The payloads alone would have it go.
+    assert upgrade.prune(track_files=payloads) == 1
+
+
+def test_a_row_pointed_at_another_file_since_is_kept(upgrade):
+    upgrade.sync("new.flac")
+    old = upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    rows_before = managed_rows(upgrade.config)
+    conn = connect(upgrade.config.db_path)
+    try:
+        conn.execute(
+            "UPDATE tracks SET backing_path = ? WHERE backing_path = ?",
+            (path_param(f"{old}.moved"), path_param(str(old))),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert upgrade.prune(rows_before=rows_before) == 0
+
+
+@pytest.mark.parametrize("made", ["absent", "empty"])
+def test_managed_rows_before_the_first_scan(tmp_path, made):
+    path = tmp_path / "musefs.db"
+    if made == "empty":
+        path.touch()
+    config = SyncConfig(db_path=str(path), link_mode=LinkMode.SYMLINK)
+    assert managed_rows(config) == {}
+    assert path.exists() == (made == "empty")

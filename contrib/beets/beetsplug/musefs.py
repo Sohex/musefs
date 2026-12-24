@@ -14,7 +14,7 @@ from musefs_common import (
     check_schema_version,
     connect,
     run_scan,
-    sync_files,
+    sync_one,
 )
 
 from beetsplug import _core
@@ -261,12 +261,19 @@ class MusefsPlugin(BeetsPlugin):
                 restore_backing=restore_backing,
                 log=self._log,
             )
-            sync_files(conn, records, dry_run=dry_run, stats=stats, merge=True)
+            # Only a record that was written makes its keys ours to delete later. One
+            # the store rejected, or has no track for, leaves the file's own tags there.
+            written = []
+            for record, managed_write in zip(records, managed_writes):
+                before = stats.synced
+                sync_one(conn, record, stats, dry_run=dry_run, merge=True)
+                if stats.synced > before:
+                    written.append(managed_write)
             if dry_run:
                 conn.rollback()
             else:
                 conn.commit()
-                _core.persist_managed(managed_writes)
+                _core.persist_managed(written)
             return stats
         except SchemaMismatch as exc:
             conn.rollback()

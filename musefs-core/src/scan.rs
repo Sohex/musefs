@@ -3442,7 +3442,7 @@ fn revalidate_pass<M>(
             if let Err(e) = std::fs::metadata(&track.backing_path)
                 && e.kind() == std::io::ErrorKind::NotFound
             {
-                gone.push((track.id, track.backing_path));
+                gone.push(track);
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
@@ -3462,27 +3462,39 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        let mut prune = |id: i64, path: PathBuf, reason: PruneReason| -> Result<()> {
+        let mut prune = |track: musefs_db::Track, reason: PruneReason| -> Result<()> {
+            let path = &track.backing_path;
             if let Some(writer) = writer {
-                writer.delete_track(id)?;
+                if !writer.delete_track_as_read(&track)? {
+                    log::info!("kept {}: another scan updated it", path.display());
+                    return Ok(());
+                }
                 log::info!("pruned {}: {reason}", path.display());
             }
-            pruned.push(PrunedTrack { path, reason });
+            pruned.push(PrunedTrack {
+                path: track.backing_path,
+                reason,
+            });
             Ok(())
         };
         for Refused { path, stamp, why } in refused {
+            // The row before the file: a scan that has since stored a new file here
+            // then shows in one or the other.
+            let Some(track) = db.get_track_by_path(&path)? else {
+                continue;
+            };
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.
             let as_refused = std::fs::metadata(&path).is_ok_and(|meta| {
                 BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
             });
-            if as_refused && let Some(track) = db.get_track_by_path(&path)? {
-                prune(track.id, path, PruneReason::Unsupported(why))?;
+            if as_refused {
+                prune(track, PruneReason::Unsupported(why))?;
             }
         }
-        for (id, path) in gone {
-            prune(id, path, PruneReason::Gone)?;
+        for track in gone {
+            prune(track, PruneReason::Gone)?;
         }
         if let Some(writer) = writer {
             writer.gc_orphan_art()?;

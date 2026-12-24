@@ -508,6 +508,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`scan` no longer stores the Lidarr plugin's ownership marker** from a file
   copied out of a mount, which let the plugin delete that file's row (#829).
 
+- **`revalidate --prune` no longer deletes a track another scan has just moved.** A
+  scan that found the file at its new path between the prune's check and its delete
+  lost the track, and its tags with it.
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** A file named as a target now reads its own row, so a plugin syncing
   hundreds of files into a large store does not run into its time limit.

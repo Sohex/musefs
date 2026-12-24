@@ -989,6 +989,13 @@ see the [Release notes](release-notes.md).
   out of a mount carried it, so scanning the copy made its row look like the
   plugin's, and a Lidarr album delete removed it.
 
+- **`revalidate --prune` no longer deletes a track another scan has just moved.** It
+  collected the tracks whose file was gone and then deleted them by id. A scan
+  running at the same time that found the file at its new path had by then given
+  that track the new path, so the delete took a live track and its curated tags.
+  The delete (`Db::delete_track_as_read`) now also requires the path and stamp the
+  prune read.
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and
   the set of tracks with structural blocks (`revalidate`), so a run cost targets
