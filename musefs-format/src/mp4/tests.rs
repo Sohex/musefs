@@ -3328,3 +3328,36 @@ fn a_chunk_offset_table_longer_than_its_box_is_refused_at_scan() {
         );
     }
 }
+
+/// However the table is unusable, the file is refused under the one name that lets
+/// `revalidate --prune` remove a track stored for it.
+#[test]
+fn an_unreadable_chunk_offset_table_is_refused_by_name() {
+    let whole = mk_mp4(true, b"AUDIO", &[1, 2]);
+    let at = |kind: &[u8]| whole.windows(4).position(|w| w == kind).unwrap();
+    // A size past the end of the box around it, for each box down to the table.
+    for kind in [b"stbl", b"stco"] {
+        let mut bad = whole.clone();
+        bad[at(kind) - 4..at(kind)].copy_from_slice(&0xFFFF_u32.to_be_bytes());
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets),
+            "{}",
+            String::from_utf8_lossy(kind)
+        );
+    }
+    // A table that ends its track before its count.
+    let hdlr = bx(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0");
+    let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &[0; 4])));
+    let trak = bx(b"trak", &bx(b"mdia", &[hdlr, minf].concat()));
+    let short = [
+        bx(b"ftyp", b"M4A isom"),
+        bx(b"moov", &trak),
+        bx(b"mdat", b"X"),
+    ]
+    .concat();
+    assert_eq!(
+        read_structure(&short).err(),
+        Some(FormatError::Mp4ChunkOffsets)
+    );
+}

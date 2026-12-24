@@ -429,6 +429,8 @@ pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
 /// 4 bytes in an `stco`, 8 in a `co64`. The scan asks too, so that it refuses a file synthesis could
 /// not serve.
 pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
+    // A box on the way to the table that cannot be read leaves it as unusable.
+    let unusable = |_| FormatError::Mp4ChunkOffsets;
     let mut tables = Vec::new();
     for t in child_boxes(kept)?
         .into_iter()
@@ -436,15 +438,18 @@ pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usiz
     {
         let base = t.payload_start();
         let trak = t.payload(kept);
-        let (range, entry) = match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"])? {
-            Some(r) => (r, 4usize),
-            None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
-                Some(r) => (r, 8usize),
-                None => return Err(FormatError::Mp4ChunkOffsets),
-            },
-        };
+        let (range, entry) =
+            match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"]).map_err(unusable)? {
+                Some(r) => (r, 4usize),
+                None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])
+                    .map_err(unusable)?
+                {
+                    Some(r) => (r, 8usize),
+                    None => return Err(FormatError::Mp4ChunkOffsets),
+                },
+            };
         let (start, len) = range;
-        let count = read_u32_be(trak, start + 4)? as usize;
+        let count = read_u32_be(trak, start + 4).map_err(unusable)? as usize;
         let entries_len = count.saturating_mul(entry);
         if entries_len.saturating_add(8) > len {
             return Err(FormatError::Mp4ChunkOffsets);

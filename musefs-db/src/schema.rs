@@ -841,13 +841,20 @@ DROP TABLE art_hold_v4;
 -- a mount takes its watermark from whatever is there when it opens. Here, after
 -- every refill and before the changelog triggers come back, nothing inserts
 -- into it while it is gone. `track_changes_prune` is on the table, so it goes
--- with it and comes back with it; `seq` restarts at 1, which nothing depends on.
+-- with it and comes back with it. `seq` starts past every `content_version`, for
+-- `tracks_reused_id_ai` below. One within reach of the largest integer is no count
+-- of changes, and would leave no `seq` to allocate.
 DROP TABLE track_changes;
 CREATE TABLE track_changes (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id INTEGER NOT NULL,
     CHECK (typeof(track_id) = 'integer')
 );
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'track_changes', versions.top
+    FROM (SELECT max(content_version) AS top FROM tracks
+          WHERE content_version < 4611686018427387904) AS versions
+    WHERE versions.top > 0;
 CREATE TRIGGER track_changes_prune AFTER INSERT ON track_changes BEGIN
     DELETE FROM track_changes WHERE seq <= NEW.seq - 8192;
 END;
@@ -1086,16 +1093,16 @@ END;
 -- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
 -- would start `content_version` again at 0, and it can climb back to a value a
 -- mount has cached the old row under. Start it past any the id can have had: every
--- bump logs a change, so the sum grows faster than a version does. The count of
--- changes outlives the rows, which may all be gone. An insert has not yet moved
--- `sqlite_sequence` when this runs, so a new id is above it.
+-- bump logs a change, and the count of changes started past every version there
+-- was, so no version is above the count. That outlives the rows of the log, which
+-- may all be gone. An insert has not yet moved `sqlite_sequence` when this runs, so
+-- a new id is above it.
 CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
 WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
 BEGIN
     UPDATE tracks
-    SET content_version = CAST(strftime('%s','now') AS INTEGER)
-                        + coalesce((SELECT seq FROM sqlite_sequence
-                                    WHERE name = 'track_changes'), 0)
+    SET content_version = 1 + coalesce((SELECT seq FROM sqlite_sequence
+                                        WHERE name = 'track_changes'), 0)
     WHERE id = NEW.id;
 END;
 
@@ -5412,13 +5419,6 @@ mod track_id_immutability_tests {
         ))
         .unwrap();
         assert!(version(1) > last);
-        // Nor any ever logged.
-        conn.execute_batch(&format!(
-            "DELETE FROM tracks; DELETE FROM track_changes;
-             DELETE FROM sqlite_sequence WHERE name = 'track_changes'; INSERT {INSERT}"
-        ))
-        .unwrap();
-        assert!(version(1) > 0);
         conn.execute_batch(
             "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
              backing_size, backing_mtime_ns, updated_at) \
@@ -5533,6 +5533,11 @@ mod v4_changelog_ring_tests {
     /// A V3 store whose ring holds a real change and a row the V1 definition
     /// accepted but the refresh cannot read.
     fn migrated_from_a_v3_ring() -> Connection {
+        migrated_from_v3_at(0)
+    }
+
+    /// The same, its track at `content_version`.
+    fn migrated_from_v3_at(content_version: i64) -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         for (target, migration) in (1i64..).zip(super::MIGRATIONS).take(3) {
@@ -5546,6 +5551,8 @@ mod v4_changelog_ring_tests {
             [],
         )
         .unwrap();
+        conn.execute("UPDATE tracks SET content_version = ?1", [content_version])
+            .unwrap();
         conn.execute(
             "INSERT INTO track_changes (track_id) VALUES ('not an id')",
             [],
@@ -5562,6 +5569,35 @@ mod v4_changelog_ring_tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
+    }
+
+    /// The count of changes is what a reused id's version starts from, and it is new
+    /// while the versions are not.
+    #[test]
+    fn a_reused_id_starts_past_a_version_from_before_the_upgrade() {
+        const REPLACE: &str = "INSERT OR REPLACE INTO tracks (id, backing_path, format, \
+             audio_offset, audio_length, backing_size, backing_mtime_ns, updated_at) \
+             VALUES (1, CAST('/a' AS BLOB), 'flac', 0, 0, 0, 0, 0)";
+        let version = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT content_version FROM tracks", [], |r| r.get(0))
+                .unwrap()
+        };
+        for before in [0, 1, 5_000, (1 << 62) - 1] {
+            let conn = migrated_from_v3_at(before);
+            assert_eq!(version(&conn), before);
+            // Twice, since the first leaves a log behind.
+            for _ in 0..2 {
+                let last = version(&conn);
+                conn.execute(REPLACE, []).unwrap();
+                assert!(version(&conn) > last, "{} after {last}", version(&conn));
+            }
+        }
+        // One that is no count of changes must not use up the log's numbers.
+        for before in [1 << 62, i64::MAX] {
+            let conn = migrated_from_v3_at(before);
+            conn.execute(REPLACE, []).unwrap();
+            assert!(version(&conn) < 10);
+        }
     }
 
     /// Nothing is carried over: the ring is disposable, and the migration is

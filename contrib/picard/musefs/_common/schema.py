@@ -846,13 +846,20 @@ DROP TABLE art_hold_v4;
 -- a mount takes its watermark from whatever is there when it opens. Here, after
 -- every refill and before the changelog triggers come back, nothing inserts
 -- into it while it is gone. `track_changes_prune` is on the table, so it goes
--- with it and comes back with it; `seq` restarts at 1, which nothing depends on.
+-- with it and comes back with it. `seq` starts past every `content_version`, for
+-- `tracks_reused_id_ai` below. One within reach of the largest integer is no count
+-- of changes, and would leave no `seq` to allocate.
 DROP TABLE track_changes;
 CREATE TABLE track_changes (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id INTEGER NOT NULL,
     CHECK (typeof(track_id) = 'integer')
 );
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'track_changes', versions.top
+    FROM (SELECT max(content_version) AS top FROM tracks
+          WHERE content_version < 4611686018427387904) AS versions
+    WHERE versions.top > 0;
 CREATE TRIGGER track_changes_prune AFTER INSERT ON track_changes BEGIN
     DELETE FROM track_changes WHERE seq <= NEW.seq - 8192;
 END;
@@ -1091,16 +1098,16 @@ END;
 -- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
 -- would start `content_version` again at 0, and it can climb back to a value a
 -- mount has cached the old row under. Start it past any the id can have had: every
--- bump logs a change, so the sum grows faster than a version does. The count of
--- changes outlives the rows, which may all be gone. An insert has not yet moved
--- `sqlite_sequence` when this runs, so a new id is above it.
+-- bump logs a change, and the count of changes started past every version there
+-- was, so no version is above the count. That outlives the rows of the log, which
+-- may all be gone. An insert has not yet moved `sqlite_sequence` when this runs, so
+-- a new id is above it.
 CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
 WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
 BEGIN
     UPDATE tracks
-    SET content_version = CAST(strftime('%s','now') AS INTEGER)
-                        + coalesce((SELECT seq FROM sqlite_sequence
-                                    WHERE name = 'track_changes'), 0)
+    SET content_version = 1 + coalesce((SELECT seq FROM sqlite_sequence
+                                        WHERE name = 'track_changes'), 0)
     WHERE id = NEW.id;
 END;
 
