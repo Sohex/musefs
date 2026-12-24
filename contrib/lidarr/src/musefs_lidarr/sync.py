@@ -337,7 +337,7 @@ def prune_superseded(
         ):
             if track_id in managed and rows_before.get(track_id) == paths[track_id]:
                 rows_by_album[mbid].append(track_id)
-        superseded = []
+        superseded = set()  # one row can be found under two albums, or two ids
         for album_id, album in albums_by_id.items():
             keys = keys_by_album[album_id]
             rows = track_ids_for_paths(conn, list(keys.values()))
@@ -348,10 +348,10 @@ def prune_superseded(
                     present |= mbids_by_file[file_id]
             for track_id in rows_by_album[album.get("foreignAlbumId")]:
                 if track_id not in current and _all_replaced(conn, track_id, present):
-                    superseded.append(track_id)
+                    superseded.add(track_id)
         deleted = delete_tracks(conn, superseded)
         conn.commit()
-        for track_id in superseded:
+        for track_id in sorted(superseded):
             # stderr, which escapes a path that is not valid UTF-8; stdout raises.
             warning_printer(
                 f"musefs-lidarr-sync: removed store row for {path_value(paths[track_id])}: "
