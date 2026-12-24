@@ -133,6 +133,22 @@ fn a_later_info_list_replaces_the_keys_it_carries() {
     );
 }
 
+/// A blank value replaces the earlier one, as it does in ffmpeg, and is no value
+/// itself.
+#[test]
+fn a_blank_in_a_later_info_list_clears_the_key() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "One"), (b"IART", "Artist")]),
+        ),
+        (b"data", vec![0u8; 4]),
+        (b"LIST", info_payload(&[(b"INAM", "")])),
+    ]);
+    assert_eq!(read_tags(&wav), pairs(&[("artist", "Artist")]));
+}
+
 /// Each list is checked against the keys of the lists after it, not against their
 /// entries: pairing these two entry by entry takes minutes.
 #[test]

@@ -33,7 +33,10 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::{Mp3Bounds, id3v2_alloc_safe, parse_tag, pictures_of, read_binary_tags, tags_of};
+use super::{
+    Mp3Bounds, TextFrame, binary_frames, id3v2_alloc_safe, parse_tag, pictures_of, rows_of,
+    text_frames,
+};
 use crate::id3v2;
 use crate::input::{EmbeddedBinaryTag, EmbeddedPicture};
 
@@ -55,7 +58,7 @@ pub struct Mp3Metadata {
 /// cannot reach past its end. A tag neither holds whole is skipped.
 ///
 /// - A v2.2 or v2.3 tag, or a v2.4 tag with the update flag, overrides only its
-///   unique frames (see `Mp3Metadata::update_with`).
+///   unique frames (see `Merge::update_with`).
 /// - A v2.4 tag without the update flag replaces everything merged before it.
 /// - A tag that cannot be read replaces nothing: discarding tags that could be
 ///   read for one that cannot would lose metadata the file does carry. One the
@@ -67,17 +70,32 @@ pub struct Mp3Metadata {
 /// The first tag readable starts the merge either way.
 pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bounds) -> Mp3Metadata {
     let tail_start = file_len.saturating_sub(tail.len() as u64);
-    let mut merged = Mp3Metadata::default();
+    let mut merged = Merge::default();
     for extent in &bounds.id3v2_tags {
         let Some(tag) = within(front, 0, extent).or_else(|| within(tail, tail_start, extent))
         else {
             continue;
         };
-        if let Some(contents) = TagContents::read(tag) {
-            merged.fold(tag, contents);
+        if !id3v2_alloc_safe(tag) {
+            continue;
+        }
+        let parsed = parse_tag(tag);
+        let (binary_tags, mut text) = binary_frames(tag);
+        text.extend(parsed.iter().flat_map(text_frames));
+        let contents = Merge {
+            text,
+            pictures: parsed.iter().flat_map(pictures_of).collect(),
+            binary_tags,
+        };
+        // A tag that did not decode lacks its text and pictures: what is merged so
+        // far must outlive it.
+        if updates_earlier(tag) || parsed.is_none() {
+            merged.update_with(contents, tag[3]);
+        } else {
+            merged = contents;
         }
     }
-    merged
+    merged.into_metadata()
 }
 
 /// Merge the run of ID3v2 tags at the front of `data`, which another container
@@ -87,25 +105,25 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
 /// `tags`: a FLAC takes neither from an ID3 tag. A tag that cannot be read is
 /// therefore skipped whole.
 pub fn read_leading_text(data: &[u8]) -> Mp3Metadata {
-    let mut merged = Mp3Metadata::default();
+    let mut merged = Merge::default();
     for extent in super::prepended_extents(data) {
         let Some(tag) = within(data, 0, &extent) else {
             continue;
         };
         if let Some(parsed) = parse_tag(tag) {
-            let contents = TagContents {
-                metadata: Mp3Metadata {
-                    tags: tags_of(&parsed),
-                    pictures: pictures_of(&parsed),
-                    binary_tags: Vec::new(),
-                },
-                rated_by_popm: false,
-                decoded: true,
+            let contents = Merge {
+                text: text_frames(&parsed),
+                pictures: pictures_of(&parsed),
+                binary_tags: Vec::new(),
             };
-            merged.fold(tag, contents);
+            if updates_earlier(tag) {
+                merged.update_with(contents, tag[3]);
+            } else {
+                merged = contents;
+            }
         }
     }
-    merged
+    merged.into_metadata()
 }
 
 /// Does `tag` update the tags found before it, rather than discard them? A v2.2
@@ -123,49 +141,22 @@ fn within<'a>(buf: &'a [u8], start: u64, extent: &Range<u64>) -> Option<&'a [u8]
     buf.get(from..to)
 }
 
-/// One tag's metadata, with what merging it depends on.
-struct TagContents {
-    metadata: Mp3Metadata,
-    /// Whether `rating` came from a `POPM`, which carries the play count too.
-    rated_by_popm: bool,
-    /// Whether every frame decoded. `metadata` lacks the text and pictures of a
-    /// tag that did not.
-    decoded: bool,
+/// One tag's contents, or several merged. Text stays in frames until the end: a
+/// frame replaces its own kind, while two kinds may give rows of one key (a `POPM`
+/// and a `TXXX` can both be `rating`) and a blank frame gives none.
+#[derive(Default)]
+struct Merge {
+    text: Vec<TextFrame>,
+    pictures: Vec<EmbeddedPicture>,
+    binary_tags: Vec<EmbeddedBinaryTag>,
 }
 
-impl TagContents {
-    /// Read `tag`, or `None` when the allocation guard refuses to let it be
-    /// parsed.
-    fn read(tag: &[u8]) -> Option<Self> {
-        if !id3v2_alloc_safe(tag) {
-            return None;
-        }
-        // Promoted values first: see `read_tags` on the order of a shared key.
-        let (binary_tags, mut tags) = read_binary_tags(tag);
-        let rated_by_popm = tags.iter().any(|(k, _)| k == "rating");
-        let parsed = parse_tag(tag);
-        tags.extend(parsed.iter().flat_map(tags_of));
-        Some(Self {
-            metadata: Mp3Metadata {
-                tags,
-                pictures: parsed.iter().flat_map(pictures_of).collect(),
-                binary_tags,
-            },
-            rated_by_popm,
-            decoded: parsed.is_some(),
-        })
-    }
-}
-
-impl Mp3Metadata {
-    /// Take `contents`, read from `tag`, the next tag in file order: as an update
-    /// of what is merged so far, or in its place, as `tag`'s version decides. One
-    /// that did not decode never takes its place.
-    fn fold(&mut self, tag: &[u8], contents: TagContents) {
-        if updates_earlier(tag) || !contents.decoded {
-            self.update_with(contents, tag[3]);
-        } else {
-            *self = contents.metadata;
+impl Merge {
+    fn into_metadata(self) -> Mp3Metadata {
+        Mp3Metadata {
+            tags: rows_of(self.text),
+            pictures: self.pictures,
+            binary_tags: self.binary_tags,
         }
     }
 
@@ -175,33 +166,19 @@ impl Mp3Metadata {
     /// which v2.3 and v2.4 state alike for all but the binary frames
     /// [`unique_by`] singles out, at the grain the store keeps:
     ///
-    /// - text, `TXXX`, `COMM` and `USLT` frames by store key, compared
-    ///   case-insensitively as the store compares keys: one text frame "of its
-    ///   kind", one `TXXX` "with the same description", one `COMM`/`USLT` "with
-    ///   the same language and content descriptor";
-    /// - a `POPM` by both keys it promotes to, `rating` and `playcount`; a `TXXX`
-    ///   rating says nothing of the play count and leaves it;
+    /// - a text frame by its id, one "of its kind"; a `TXXX`, `COMM` or `USLT` by
+    ///   store key too, compared case-insensitively: one `TXXX` "with the same
+    ///   description", one `COMM`/`USLT` "with the same language and content
+    ///   descriptor". A blank frame overrides as any other does;
+    /// - a `POPM` whole, rating and play count, and a MusicBrainz `UFID`;
     /// - an `APIC` by description, "only one with the same content descriptor";
     /// - binary frames by key and [`unique_by`].
     ///
     /// Everything `later` does not override stays.
-    fn update_with(&mut self, later: TagContents, version: u8) {
-        let TagContents {
-            metadata: later,
-            rated_by_popm,
-            ..
-        } = later;
-        let mut replaced: HashSet<String> = later
-            .tags
-            .iter()
-            .map(|(k, _)| k.to_ascii_lowercase())
-            .collect();
-        if rated_by_popm {
-            replaced.insert("playcount".to_string());
-        }
-        self.tags
-            .retain(|(k, _)| !replaced.contains(&k.to_ascii_lowercase()));
-        self.tags.extend(later.tags);
+    fn update_with(&mut self, later: Self, version: u8) {
+        let replaced: HashSet<&(String, String)> = later.text.iter().map(|f| &f.identity).collect();
+        self.text.retain(|f| !replaced.contains(&f.identity));
+        self.text.extend(later.text);
 
         let replaced: HashSet<&str> = later
             .pictures
@@ -724,7 +701,7 @@ mod tests {
         let update = tag(&[(b"PRIV", b"o\0data".to_vec())], true);
         assert!(id3v2_alloc_safe(&update));
         // The frames behind the extended header are the ones walked and ingested.
-        let (opaque, _) = read_binary_tags(&update);
+        let (opaque, _) = binary_frames(&update);
         let got: Vec<(&str, &[u8])> = opaque
             .iter()
             .map(|b| (b.key.as_str(), b.payload.as_slice()))
@@ -757,8 +734,13 @@ mod tests {
         assert_eq!(tags_of(&merge(&run)), expected);
         assert_eq!(tags_of(&read_leading_text(&run.concat())), expected);
 
+        // The `POPM` keeps its own rating too: a `TXXX` is another frame.
         let popm = tag(&[(b"POPM", vec![0, 10, 0, 0, 0, 7])], false);
-        assert_eq!(tags_of(&merge(&[popm, update])), expected);
+        assert_eq!(
+            merge(&[popm, update]).tags,
+            [("rating", "10"), ("playcount", "7"), ("rating", "5 stars")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
     }
 
     /// One `UFID` "with the same 'Owner identifier'", so a later MusicBrainz one
@@ -857,6 +839,85 @@ mod tests {
             ("LABEL", "LABEL"),
         ] {
             assert_eq!(crate::mp3::key_outside_id3(key.to_string()), folded);
+        }
+    }
+
+    /// What a scan of the tag served for `tags` reads.
+    fn rescanned(tags: &[(String, String)]) -> Vec<(String, String)> {
+        let inputs: Vec<_> = tags
+            .iter()
+            .map(|(k, v)| crate::input::TagInput::new(k, v))
+            .collect();
+        let (segments, _) = crate::mp3::build_id3v2_segments(&inputs, &[], &[]).unwrap();
+        let served = segments.iter().flat_map(|segment| match segment {
+            crate::layout::Segment::Inline(bytes) => bytes.clone(),
+            other => panic!("text tags are served inline, not from {other:?}"),
+        });
+        tags_of(&merge(&[served.collect()]))
+    }
+
+    /// Every kind of text-bearing frame followed, in an update tag, by every kind
+    /// in every form a value takes. A frame replaces one of its own kind, blank or
+    /// not, and leaves any other, though both give rows of the same key. What is
+    /// left is served and scanned back whole.
+    #[test]
+    fn a_frame_replaces_its_own_kind_and_no_other() {
+        type Frame = (String, [u8; 4], Vec<u8>);
+        let frames = |values: &[&str], popm: [Vec<u8>; 2]| -> Vec<Frame> {
+            let mut out: Vec<Frame> = Vec::new();
+            for v in values {
+                let mut add = |kind: &str, id: &[u8; 4], prefix: &[u8]| {
+                    out.push((kind.to_string(), *id, [prefix, v.as_bytes()].concat()));
+                };
+                add("TIT2", b"TIT2", b"\0");
+                add("TSSE", b"TSSE", b"\0");
+                add("COMM", b"COMM", b"\0eng\0");
+                add("COMM of note", b"COMM", b"\0engnote\0");
+                add("USLT", b"USLT", b"\0eng\0");
+                add("UFID", b"UFID", b"http://musicbrainz.org\0");
+                add("TXXX", b"TXXX", b"\0\0");
+                for d in [
+                    "title",
+                    "comment",
+                    "rating",
+                    "playcount",
+                    "musicbrainz_trackid",
+                ] {
+                    add(&format!("TXXX {d}"), b"TXXX", format!("\0{d}\0").as_bytes());
+                }
+                add("TXXX rating", b"TXXX", b"\0RATING\0");
+            }
+            out.extend(popm.map(|body| ("POPM".to_string(), *b"POPM", body)));
+            out
+        };
+        let earlier = frames(&["old"], [vec![0, 10], vec![0, 10, 0, 0, 0, 1]]);
+        let later = frames(
+            &["", "\0", "\0\0", "new", "new\0two"],
+            [vec![0, 20], vec![0, 20, 0, 0, 0, 2]],
+        );
+        for (kind, id, body) in &earlier {
+            let one = tag_v23(&[(id, body.clone())]);
+            for (later_kind, id, body) in &later {
+                let two = tag_v23(&[(id, body.clone())]);
+                let mut expected = tags_of(&merge(std::slice::from_ref(&two)));
+                if kind != later_kind {
+                    expected.extend(tags_of(&merge(std::slice::from_ref(&one))));
+                    expected.sort();
+                }
+                let got = merge(&[one.clone(), two]);
+                let case = format!("{kind}, then {later_kind} {body:?}");
+                assert_eq!(tags_of(&got), expected, "{case}");
+                // A blank beside a value of the same key is not written back.
+                let valued = |mut rows: Vec<(String, String)>| {
+                    rows.retain(|(_, v)| !v.is_empty());
+                    rows
+                };
+                assert_eq!(
+                    valued(rescanned(&got.tags)),
+                    valued(expected),
+                    "{case}, rescanned"
+                );
+            }
         }
     }
 }

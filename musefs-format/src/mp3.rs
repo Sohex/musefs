@@ -695,15 +695,12 @@ fn pictures_of(tag: &id3::Tag) -> Vec<EmbeddedPicture> {
         .collect()
 }
 
-/// Push the values of a `TXXX`, `COMM` or `USLT` frame under `key`. A NUL separates
-/// values there as it does in a text frame: Picard writes a track's several
-/// `MusicBrainz Artist Id`s so.
-fn push_values(out: &mut Vec<(String, String)>, key: &str, text: &str) {
-    if text.contains('\0') {
-        out.extend(split_values(text).map(|v| (key.to_string(), v.to_string())));
-    } else {
-        out.push((key.to_string(), text.to_string()));
-    }
+/// The values of a `TXXX`, `COMM`, `USLT` or MusicBrainz `UFID` frame. A NUL
+/// separates values there as it does in a text frame: Picard writes a track's
+/// several `MusicBrainz Artist Id`s so. Text with none is one value, empty or not.
+fn frame_values(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\0')
+        .filter(move |v| !v.is_empty() || text.is_empty())
 }
 
 /// The values of a NUL-separated list, without the empty ones a leading, doubled
@@ -722,39 +719,69 @@ fn split_values(text: &str) -> impl Iterator<Item = &str> {
 /// Multiple `COMM` or `USLT` frames (e.g. one per language) each emit a separate
 /// pair; their language and description fields are not preserved.
 pub fn read_tags(data: &[u8]) -> Vec<(String, String)> {
-    parse_tag(data).map_or_else(Vec::new, |tag| tags_of(&tag))
+    parse_tag(data).map_or_else(Vec::new, |tag| rows_of(text_frames(&tag)))
 }
 
-fn tags_of(tag: &id3::Tag) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut custom = Vec::new();
-    for frame in tag.frames() {
+/// A frame that the store keeps as text, with the rows it gives, if any.
+struct TextFrame {
+    /// The frame id, and what tells apart frames of one id that a tag may hold
+    /// several of. A frame in an update tag replaces the frames of its identity,
+    /// and a blank one does too (see `merge`), so this cannot be read off `rows`.
+    identity: (String, String),
+    rows: Vec<(String, String)>,
+}
+
+impl TextFrame {
+    /// A frame a tag holds one of, giving a row of `key` for each of `values`.
+    fn new<'a>(id: &str, key: &str, values: impl IntoIterator<Item = &'a str>) -> Self {
+        let rows = values.into_iter().map(|v| (key.to_string(), v.to_string()));
+        Self {
+            identity: (id.to_string(), String::new()),
+            rows: rows.collect(),
+        }
+    }
+
+    /// A frame a tag holds one of per `key`, compared case-insensitively.
+    fn keyed(id: &str, key: &str, text: &str) -> Self {
+        let mut frame = Self::new(id, key, frame_values(text));
+        frame.identity.1 = key.to_ascii_lowercase();
+        frame
+    }
+
+    fn is_custom(&self) -> bool {
+        self.identity.0 == "TXXX"
+    }
+}
+
+/// The rows of `frames`, those of `TXXX` frames last: see [`read_tags`].
+fn rows_of(mut frames: Vec<TextFrame>) -> Vec<(String, String)> {
+    frames.sort_by_key(TextFrame::is_custom);
+    frames.into_iter().flat_map(|frame| frame.rows).collect()
+}
+
+fn text_frames(tag: &id3::Tag) -> Vec<TextFrame> {
+    let frame = |frame: &id3::Frame| {
         let content = frame.content();
         if let Some(et) = content.extended_text() {
             let key = match et.description.as_str() {
-                "" => UNNAMED_TXXX.to_string(),
-                description => crate::tagmap::id3_txxx_to_key(description)
-                    .unwrap_or(description)
-                    .to_string(),
+                "" => UNNAMED_TXXX,
+                description => crate::tagmap::id3_txxx_to_key(description).unwrap_or(description),
             };
-            push_values(&mut custom, &key, &et.value);
+            Some(TextFrame::keyed("TXXX", key, &et.value))
         } else if let Some(c) = content.comment() {
             let key = comm_like_key("COMM", &c.lang, &c.description, "comment");
-            push_values(&mut out, &key, &c.text);
+            Some(TextFrame::keyed("COMM", &key, &c.text))
         } else if let Some(l) = content.lyrics() {
             let key = comm_like_key("USLT", &l.lang, &l.description, "lyrics");
-            push_values(&mut out, &key, &l.text);
-        } else if let Some(text) = content.text() {
+            Some(TextFrame::keyed("USLT", &key, &l.text))
+        } else {
+            let text = content.text()?;
             let id = frame.id();
-            let key =
-                crate::tagmap::id3_text_to_key(id).map_or_else(|| id.to_string(), str::to_string);
-            for value in split_values(text) {
-                out.push((key.clone(), value.to_string()));
-            }
+            let key = crate::tagmap::id3_text_to_key(id).unwrap_or(id);
+            Some(TextFrame::new(id, key, split_values(text)))
         }
-    }
-    out.extend(custom);
-    out
+    };
+    tag.frames().filter_map(frame).collect()
 }
 
 pub(crate) const MUSICBRAINZ_UFID_OWNER: &str = "http://musicbrainz.org";
@@ -772,6 +799,11 @@ pub(crate) const MUSICBRAINZ_UFID_OWNER: &str = "http://musicbrainz.org";
 /// header, and bodies are sliced verbatim.
 /// v2.2 (3-char ids) is not processed (rare; text/art still parse via the crate).
 pub fn read_binary_tags(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<(String, String)>) {
+    let (opaque, promoted) = binary_frames(data);
+    (opaque, rows_of(promoted))
+}
+
+fn binary_frames(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<TextFrame>) {
     let mut opaque = Vec::new();
     let mut promoted = Vec::new();
     if !id3v2_alloc_safe(data) || data[3] < 3 {
@@ -807,7 +839,7 @@ fn classify_binary_frame(
     id: &[u8],
     body: &[u8],
     opaque: &mut Vec<EmbeddedBinaryTag>,
-    promoted: &mut Vec<(String, String)>,
+    promoted: &mut Vec<TextFrame>,
 ) {
     // Handled by read_tags/read_pictures: text frames (T***), COMM, USLT, APIC.
     if id[0] == b'T' || id == b"COMM" || id == b"USLT" || id == b"APIC" {
@@ -819,14 +851,15 @@ fn classify_binary_frame(
             if let Some(nul) = body.iter().position(|&b| b == 0)
                 && let Some((&rating, counter)) = body[nul + 1..].split_first()
             {
-                promoted.push(("rating".to_string(), rating.to_string()));
+                let mut popm = TextFrame::new("POPM", "rating", [&*rating.to_string()]);
                 let c = counter
                     .iter()
                     .take(8)
                     .fold(0u64, |a, &b| (a << 8) | u64::from(b));
                 if c > 0 {
-                    promoted.push(("playcount".to_string(), c.to_string()));
+                    popm.rows.push(("playcount".to_string(), c.to_string()));
                 }
+                promoted.push(popm);
             }
         }
         b"UFID" => {
@@ -838,7 +871,11 @@ fn classify_binary_frame(
                 .and_then(|rest| rest.strip_prefix(b"\0"));
             if let Some(identifier) = identifier {
                 let identifier = String::from_utf8_lossy(identifier);
-                push_values(promoted, "musicbrainz_trackid", &identifier);
+                promoted.push(TextFrame::new(
+                    "UFID",
+                    "musicbrainz_trackid",
+                    frame_values(&identifier),
+                ));
             } else {
                 opaque.push(EmbeddedBinaryTag {
                     key: "UFID".to_string(),
@@ -2604,8 +2641,9 @@ mod tests {
             let (mut opaque, mut promoted) = (Vec::new(), Vec::new());
             classify_binary_frame(b"UFID", &body, &mut opaque, &mut promoted);
             assert!(opaque.is_empty());
-            assert!(promoted.iter().all(|(k, _)| k == "musicbrainz_trackid"));
-            promoted.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+            let rows = rows_of(promoted);
+            assert!(rows.iter().all(|(k, _)| k == "musicbrainz_trackid"));
+            rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
         };
         assert_eq!(classify(b"mbid"), ["mbid"]);
         assert_eq!(classify(b"mbid\0\0"), ["mbid"]);

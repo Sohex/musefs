@@ -408,9 +408,7 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
         if let Some(key) = info_to_key(&id) {
             let raw = String::from_utf8_lossy(&body[val_start..val_end]);
             let value = raw.trim_end_matches('\0').to_string();
-            if !value.is_empty() {
-                out.push((key.to_string(), value));
-            }
+            out.push((key.to_string(), value));
         }
         pos = val_start + size + (size & 1);
     }
@@ -450,7 +448,9 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     }
 
     let mut out = from_id3;
-    out.extend(lists.into_iter().rev().flatten());
+    // A blank value has replaced those before it, and is none itself.
+    let from_info = lists.into_iter().rev().flatten();
+    out.extend(from_info.filter(|(_, v)| !v.is_empty()));
     out
 }
 

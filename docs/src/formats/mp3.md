@@ -147,12 +147,15 @@ frame: §4 of the v2.3 document, and the
 document. The two agree except where noted below. musefs applies them at the
 grain the store keeps:
 
-- text, `TXXX`, `COMM` and `USLT` frames override by store key, compared
-  case-insensitively as the store compares keys. A `TXXX` is therefore unique
-  by its description, and a `COMM`/`USLT` by its language and descriptor;
-- a `POPM` overrides `rating` and `playcount` together, since both come from
-  one frame. Both versions allow one `POPM` per email address, but the store
-  does not keep the address;
+- a text frame overrides by its id, a `TXXX` by its description, and a
+  `COMM`/`USLT` by its language and descriptor, compared case-insensitively. A
+  blank frame overrides too, leaving no value;
+- only a frame of the same kind overrides. A `TXXX` named `rating` leaves an
+  earlier `POPM`, and one named `title` an earlier `TIT2`: both values are kept,
+  as they are when one tag holds both frames;
+- a `POPM` overrides an earlier one's rating and play count together. Both
+  versions allow one `POPM` per email address, but the store does not keep the
+  address;
 - an `APIC` overrides the pictures with the same description;
 - `UFID`, `AENC`, `RVA2` and `EQU2` override by their owner or identification
   string;

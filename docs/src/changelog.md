@@ -1208,9 +1208,12 @@ see the [Release notes](release-notes.md).
   grew with the square of the size. An ID3 tag of more than 4,096 frames is
   skipped.
 
-- **An ID3 tag that does not decode no longer erases the one before it** in a file
-  with several. A later tag whose custom `rating` is not a `POPM` no longer removes
-  an earlier play count either.
+- **A file with several ID3 tags loses no values it should keep.** A later tag that
+  does not decode no longer erases the one before it, and a later custom tag
+  (`TXXX`) no longer removes the rating, play count, title or MusicBrainz track id
+  held by a built-in frame of the same name. A blank frame in a later tag now
+  clears the earlier value, as ID3 says it should; so does a blank in a later WAV
+  INFO list, as in ffmpeg.
 
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, whose notice has to travel with the code; each
