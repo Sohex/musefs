@@ -984,6 +984,14 @@ def test_an_upgrade_drops_the_old_downloads_row_and_keeps_its_file(upgrade, caps
     assert f"removed store row for {old}" in capsys.readouterr().err
 
 
+def test_a_row_with_both_album_ids_alike_is_reported_once(upgrade, capsys):
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, ("musicbrainz_albumid", "release-group-mbid"), MANAGED])
+    assert upgrade.prune() == 1
+    assert capsys.readouterr().err.count("removed store row") == 1
+
+
 def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch):
     upgrade.sync("new.flac")
     name = os.fsdecode(b"old\xff.flac")

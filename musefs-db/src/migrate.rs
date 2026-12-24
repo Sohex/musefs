@@ -464,6 +464,12 @@ impl PendingMigration {
     /// rows a `CHECK`, `NOT NULL` or `UNIQUE` would refuse, and what did not
     /// arrive is the answer.
     ///
+    /// Only the tables are built, so a `UNIQUE` written inside `CREATE TABLE` is
+    /// checked and one made by `CREATE UNIQUE INDEX` is not. V4 has one of those,
+    /// `tags_ordinal_idx`, and no row can fail it: the primary key it replaces was
+    /// stricter. An index that a stored row could fail has to be built here too,
+    /// or the migration aborts on that row after this reported none.
+    ///
     /// Foreign keys are off for the pass. The question is per row and per table
     /// — a child whose parent is refused would otherwise be counted for a
     /// reason of its own that it does not have.
@@ -1973,6 +1979,26 @@ mod tests {
     /// it is built rather than stamped.
     fn gated_store(path: &std::path::Path) {
         crate::schema::seed_store_at_version(path, LATEST_VERSION - 1).unwrap();
+    }
+
+    /// The check before a migration builds the tables and not their indexes, so a row
+    /// that a unique index refuses would pass it and abort the migration. A new name
+    /// here needs a reason why no stored row can fail it, or a place in `probe`.
+    #[test]
+    fn every_unique_index_is_one_the_check_can_leave_out() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::migrate_all(&mut conn).unwrap();
+        let names: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'index' AND sql LIKE 'CREATE UNIQUE INDEX%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(names, ["tags_ordinal_idx"]);
     }
 
     #[test]

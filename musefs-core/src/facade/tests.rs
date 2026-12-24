@@ -216,15 +216,18 @@ fn a_removed_hard_link_does_not_stop_a_file_serving() {
         bytes
     );
 
-    let mut once = Some(relink);
-    set_after_backing_read_hook(move || {
-        if let Some(relink) = once.take() {
-            relink();
-        }
-    });
-    let during = fs.read(file_inode, Some(fh), 0, 1 << 20);
-    clear_after_backing_read_hook();
-    assert_eq!(during.unwrap(), bytes);
+    // The read starts over, without the bytes of its first attempt.
+    for handle in [Some(fh), None] {
+        let mut once = Some(relink.clone());
+        set_after_backing_read_hook(move || {
+            if let Some(relink) = once.take() {
+                relink();
+            }
+        });
+        let during = fs.read(file_inode, handle, 0, 1 << 20);
+        clear_after_backing_read_hook();
+        assert_eq!(during.unwrap(), bytes, "{handle:?}");
+    }
     fs.release_handle(fh);
     fs.release_handle(second);
 }

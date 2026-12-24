@@ -1520,7 +1520,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // Every read of the store has to happen before the handle is dropped, and
     // the handle has to be dropped before a revalidate can open its own: the
     // exclusive claim taken above is held for as long as it lives.
-    let owed = store.count_tracks_without_fingerprint()?;
+    let owed = store.count_tracks_awaiting_revalidate()?;
     let root = if owed > 0 {
         common_library_root(&store.list_backing_paths()?)
     } else {

@@ -329,27 +329,12 @@ impl<M> Db<M> {
         Ok(out)
     }
 
-    /// How many tracks carry no `fingerprint`.
-    ///
-    /// This is the deficiency a migration that retires the column leaves
-    /// behind, and the number `musefs migrate` reports so the user knows a
-    /// rescan is owed. `revalidate` already re-probes a row missing the
-    /// checksum its tier asks for, so it is also the number that goes back to
-    /// zero when they run one.
-    pub fn count_tracks_without_fingerprint(&self) -> Result<u64> {
-        Ok(self.conn.query_row(
-            "SELECT count(*) FROM tracks WHERE fingerprint IS NULL",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
     /// How many tracks no probe has visited since the store was upgraded: no
     /// `fingerprint` and no recorded inode. That is every row the 2.0.0
     /// migration leaves, and none a default-tier scan or revalidate writes.
     ///
-    /// The lasting half of the count `musefs migrate` reports once: `mount`,
-    /// `scan` and `revalidate` warn while it is non-zero (#705). A
+    /// `musefs migrate` reports it after an upgrade, and `mount`, `scan` and
+    /// `revalidate` warn while it is non-zero (#705). A
     /// `--checksum none` scan on a filesystem whose inode numbers are not
     /// recorded — FAT and exFAT, SMB shares, FUSE mounts, overlayfs, anything
     /// not known to keep them — writes neither and lands a row here too. A
@@ -819,27 +804,6 @@ mod render_key_tests {
         assert_eq!(keys[1].1, 0, "b content_version untouched");
         assert_eq!(keys[0].2, Format::Flac);
         assert_eq!(keys[1].2, Format::Mp3);
-    }
-
-    /// The number `musefs migrate` reports after retiring the column, so it has
-    /// to count the rows that are missing one and no others.
-    #[test]
-    fn count_tracks_without_fingerprint_counts_only_the_missing() {
-        use crate::models::ChecksumWrite;
-        let db = open_mem();
-        let a = db
-            .upsert_track(&new_track("/a.flac", Format::Flac))
-            .unwrap();
-        db.upsert_track(&new_track("/b.mp3", Format::Mp3)).unwrap();
-        assert_eq!(db.count_tracks_without_fingerprint().unwrap(), 2);
-
-        db.set_track_checksums(a, ChecksumWrite::Set(&"a".repeat(64)), ChecksumWrite::Keep)
-            .unwrap();
-        assert_eq!(db.count_tracks_without_fingerprint().unwrap(), 1);
-
-        db.set_track_checksums(a, ChecksumWrite::Clear, ChecksumWrite::Keep)
-            .unwrap();
-        assert_eq!(db.count_tracks_without_fingerprint().unwrap(), 2);
     }
 
     /// A row is owed a revalidate only while it lacks both values a probe
