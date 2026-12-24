@@ -668,6 +668,57 @@ fn migrate(db: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Without `--yes` and without a terminal to ask on, `migrate` refuses, names the
+/// flag, and leaves the store and its directory as they were.
+#[test]
+fn migrate_without_yes_or_a_terminal_refuses_and_names_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let out = musefs()
+        .args(["migrate", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--yes"), "must name the flag: {stderr}");
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION - 1);
+    let snapshot = dir
+        .path()
+        .join(format!("library.db.v{}.bak", musefs_db::LATEST_VERSION - 1));
+    assert!(!snapshot.exists(), "refused before the snapshot");
+}
+
+/// Off a terminal, an offer nobody answered declines itself and names the command
+/// to run later, rather than block on an answer nobody is there to give.
+/// `output()` gives the child no terminal on any stream, wherever the test runs.
+#[test]
+fn migrate_declines_unanswered_offers_off_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let out = musefs()
+        .args(["migrate", "--yes", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION);
+    assert!(stdout.contains("musefs revalidate /lib"), "{stdout}");
+    assert_eq!(
+        count(&db, "tracks WHERE fingerprint IS NULL"),
+        1,
+        "{stdout}"
+    );
+}
+
 /// The pre-flight names what `--repair` decides rather than deletes: a path
 /// stored twice, with both track ids and the one kept, and the picture links it
 /// moves onto an identical, correctly filed copy. With `--repair`, it says the

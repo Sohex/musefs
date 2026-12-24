@@ -1,9 +1,10 @@
 //! End-to-end cover for `musefs migrate` (#705): the pre-flight refusals, the
 //! snapshot, and the upgrade itself.
 //!
-//! Every test runs off a terminal, which is the shape a CI or a pipeline has:
-//! the confirmation must come from `--yes` and the two offers must decline
-//! themselves rather than block on an answer nobody is there to give.
+//! These run in the test's own process, which may or may not have a terminal, so
+//! every question is answered on the command line. That unanswered offers decline
+//! themselves off a terminal is pinned on the real binary, in
+//! `musefs/tests/cli_process.rs`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,10 +29,20 @@ fn user_version(path: &Path) -> i64 {
 }
 
 /// Migrate args as the parser produces them from a command line: confirmed, one
-/// probe worker, and both offers left unanswered so they decline off a terminal.
+/// probe worker, and both offers declined.
 fn args(db: &Path) -> MigrateArgs {
     let db = db.to_str().expect("tempdir paths are UTF-8");
-    let cli = Cli::parse_from(["musefs", "migrate", "--db", db, "--yes", "--jobs", "1"]);
+    let cli = Cli::parse_from([
+        "musefs",
+        "migrate",
+        "--db",
+        db,
+        "--yes",
+        "--jobs",
+        "1",
+        "--vacuum=false",
+        "--revalidate=false",
+    ]);
     let Command::Migrate(args) = cli.command else {
         panic!("expected migrate");
     };
@@ -125,21 +136,6 @@ fn an_occupied_snapshot_destination_is_refused_before_anything_changes() {
     assert!(err.contains("--no-snapshot"), "{err}");
     assert_eq!(user_version(&db), LATEST_VERSION - 1, "store not upgraded");
     assert_eq!(std::fs::read(&dest).unwrap(), b"not a database");
-}
-
-/// Off a terminal there is nobody to ask, so the command must name the flag
-/// rather than block on stdin.
-#[test]
-fn without_yes_and_without_a_terminal_it_refuses_and_names_the_flag() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = gated_store(dir.path());
-
-    let mut migrate_args = args(&db);
-    migrate_args.yes = false;
-    let err = run_migrate(&migrate_args).unwrap_err().to_string();
-
-    assert!(err.contains("--yes"), "{err}");
-    assert_eq!(user_version(&db), LATEST_VERSION - 1, "store not upgraded");
 }
 
 /// Running it twice is what a provisioning script does. The second run is a
@@ -290,13 +286,21 @@ fn a_revalidate_with_failures_is_reported_to_the_caller() {
 fn run_exits_two_only_when_the_offered_revalidate_counts_failures() {
     let dir = tempfile::tempdir().unwrap();
     let db = store_with_an_unparseable_track(dir.path());
-    let failing = musefs_cli::run(Cli::parse_from(migrate_argv(&db, &["--revalidate"]))).unwrap();
+    let failing = musefs_cli::run(Cli::parse_from(migrate_argv(
+        &db,
+        &["--vacuum=false", "--revalidate"],
+    )))
+    .unwrap();
     assert_eq!(failing, ExitCode::from(2));
     assert_eq!(user_version(&db), LATEST_VERSION, "the upgrade landed");
 
     let dir = tempfile::tempdir().unwrap();
     let db = gated_store(dir.path());
-    let clean = musefs_cli::run(Cli::parse_from(migrate_argv(&db, &["--revalidate"]))).unwrap();
+    let clean = musefs_cli::run(Cli::parse_from(migrate_argv(
+        &db,
+        &["--vacuum=false", "--revalidate"],
+    )))
+    .unwrap();
     assert_eq!(clean, ExitCode::SUCCESS);
 }
 
