@@ -3,7 +3,8 @@
 How musefs scans and synthesizes MP4-container audio (`.m4a`, `.m4b`). Only
 unfragmented files with exactly one audio (`soun`) track are accepted; chapter
 tracks (`text`, `sbtl`) may accompany it, and any other track — video above all
-— is skipped at scan time with an error naming the handler types found. For the
+— is skipped at scan time with an error naming the handler types found (see
+[what is not served](#what-is-not-served)). For the
 segment model these layouts plug into, see
 [the segment model](../architecture/serving.md#the-segment-model).
 
@@ -13,8 +14,13 @@ segment model these layouts plug into, see
   `©ART`, `aART`, `©alb`, `©day`, …) via the shared vocabulary
   (`musefs-format/src/tagmap.rs`).
 - **Vocabulary freeform keys** (ReplayGain fields, MusicBrainz album/artist
-  ids, `ISRC`, `COPYRIGHT`, …) round-trip through `----` freeform atoms under
+  ids, `ISRC`, …) round-trip through `----` freeform atoms under
   the `com.apple.iTunes` mean, matched case-insensitively.
+- **`copyright`** is written as the `cprt` atom, where players look for it
+  ([#821](https://github.com/Sohex/musefs/issues/821)). A `COPYRIGHT` freeform, which versions before 2.0.0 wrote, is
+  read as the same key.
+- **`gnre`**, iTunes' genre by number, is read as the genre's name where there is no
+  `©gen`, and served as `©gen`.
 - **Other text freeform atoms** round-trip keyed by their verbatim `name`,
   original casing preserved.
 - **Track and disc numbers, with totals**: the binary `trkn`/`disk` atoms are
@@ -60,9 +66,13 @@ segment model these layouts plug into, see
   binary atoms other than `trkn`/`disk`, the `tmpo`/`cpil`/`pgap` integer
   atoms, and `----` freeform.
 - `covr` ingestion accepts only JPEG (type 13) and PNG (type 14) artwork;
-  other type codes are skipped. MP4 has no picture-type or description
-  fields: scanned art becomes "front cover" with an empty description, and
-  any non-PNG stored art is emitted with the JPEG type code.
+  other type codes, and an image that states no type, are skipped, and the scan
+  logs it. MP4 has no picture-type or description fields: scanned art becomes
+  "front cover" with an empty description, and any non-PNG stored art is emitted
+  with the JPEG type code.
+- Text in an `ilst` atom is read as UTF-16 where its type says so (2) and as UTF-8
+  otherwise. Text that is neither is skipped, and the scan logs it. All of it is
+  served as UTF-8.
 - A `covr` image or binary `----` value larger than its size cap fails the
   whole file at scan time, counted under reason `oversize`. The size is checked
   before the payload is copied out of a potentially large `moov`, so the
@@ -75,6 +85,38 @@ segment model these layouts plug into, see
   cut short, is refused. The exception is an `mdat` written with size 0, which
   means it runs to the end of the file: a tag after it is part of it by the file's
   own account, and is served with the audio.
+
+## What is not served
+
+Each of these is legal in its place, and cannot be served by moving one block of audio
+by one distance, or is not audio alone. The scan refuses it as `unsupported` and logs
+which it is ([#822](https://github.com/Sohex/musefs/issues/822), [#823](https://github.com/Sohex/musefs/issues/823)):
+
+- a fragmented file (`moof` or `mvex` boxes), as streaming services use;
+- a file with more than one `mdat` box;
+- a file with no `ftyp` box, as `QuickTime` wrote before there were brands;
+- any tracks but one of audio, and chapters;
+- a track with no usable chunk-offset table;
+- a track whose samples are in another file, or in an `imda` box;
+- an `iloc` box outside `udta` that locates items by their place in the file;
+- a `saio` box, which locates the auxiliary data of encrypted samples, that points
+  outside the `mdat`. One that points into it is patched as chunk offsets are.
+
+## Metadata outside the `ilst`
+
+A `moov` may hold several `udta` boxes. The iTunes `ilst` is the first in any of them
+that has an item in it. Two older forms of text can stand directly in a `udta`, and
+fill in keys that neither the `ilst` nor keyed metadata (below) has
+([#821](https://github.com/Sohex/musefs/issues/821)):
+
+- classic QuickTime text atoms, of the same names as iTunes' (`©nam`, `©ART`, …, and
+  `©cpy` for `copyright`). Of several languages the first is read, as UTF-16 where it
+  opens with a byte-order mark. Text that is not UTF-8 either is read as Mac OS Roman
+  where its language code is a Macintosh one;
+- the ISO `cprt` box, as `copyright`.
+
+They are served as iTunes atoms. The 3GPP boxes (`titl`, `perf` and the like) are not
+read.
 
 ## QuickTime keyed metadata
 
@@ -94,8 +136,7 @@ paths:
 
 1. `moov/meta`, the movie level, where Apple writes it.
 2. `moov/udta/meta`, where ffmpeg writes it, beside or instead of the iTunes
-   `meta`. The iTunes `ilst` is read from the first `udta/meta` that is *not*
-   `mdta`.
+   `meta`. The iTunes `ilst` is never read from an `mdta` one.
 3. `trak/meta`, then `trak/mdia/meta`, per track: the two track-level locations
    the QuickTime File Format allows. Apple devices write `player.movie.audio.*`
    settings in the audio track.
@@ -219,7 +260,8 @@ box and serves `[ftyp][regenerated moov][mdat header][mdat payload]`:
    Only offset *values* are patched, never box sizes, so the new `moov` size is
    computable before the delta — no circular dependency. A 32-bit `stco` offset
    that would overflow fails synthesis rather than corrupt, and a track with
-   neither `stco` nor `co64` fails it too rather than being left unpatched.
+   neither `stco` nor `co64` fails it too rather than being left unpatched. The
+   offsets of a `saio` box shift by the same delta.
 3. A `moov` that sits after `mdat` (common for faststart-less files) is
    handled by a streaming reader that skips the mdat payload — the
    potentially hundreds-of-MB payload is never read at resolve time.

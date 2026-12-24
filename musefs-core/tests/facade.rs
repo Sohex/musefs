@@ -1690,7 +1690,7 @@ fn restamped_backing_file_does_not_wedge_a_warm_mount() {
     // MP3: its synthesis carries no structural blocks, so a re-probe rewrites
     // the stamp without the structural-store triggers bumping content_version.
     let src = lib.join("a.mp3");
-    common::write_mp3(&src, &[0xFFu8; 4096]);
+    common::write_mp3(&src, &[&[0xFF, 0xFB, 0x90, 0][..], &[0xFF; 4092]].concat());
 
     let writer = musefs_db::Db::open(&db_path).unwrap();
     scan_directory(&writer, &lib).unwrap();

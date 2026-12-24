@@ -33,12 +33,10 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::{
-    Mp3Bounds, TextFrame, binary_frames, id3v2_alloc_safe, parse_tag, pictures_of, rows_of,
-    text_frames,
-};
+use super::{Contents, Mp3Bounds, read_tag, rows_of};
 use crate::id3v2;
 use crate::input::{EmbeddedBinaryTag, EmbeddedPicture};
+use crate::skipped::Skipped;
 
 /// What the scan ingests from an MP3's ID3v2 tags, merged across all of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +46,9 @@ pub struct Mp3Metadata {
     pub tags: Vec<(String, String)>,
     pub pictures: Vec<EmbeddedPicture>,
     pub binary_tags: Vec<EmbeddedBinaryTag>,
+    /// What could not be read, one note for each frame or tag passed over. Not of a
+    /// tag that a later one replaces whole: nothing is missing for it.
+    pub skipped: Skipped,
 }
 
 /// Read every ID3v2 tag `bounds` located, and merge them in file order.
@@ -60,10 +61,9 @@ pub struct Mp3Metadata {
 /// - A v2.2 or v2.3 tag, or a v2.4 tag with the update flag, overrides only its
 ///   unique frames (see `Merge::update_with`).
 /// - A v2.4 tag without the update flag replaces everything merged before it.
-/// - A tag that cannot be read replaces nothing: discarding tags that could be
-///   read for one that cannot would lose metadata the file does carry. One the
-///   allocation guard refuses contributes nothing either. One with a frame that
-///   will not decode still gives its binary frames, as an update.
+/// - A tag that cannot be read whole replaces nothing: discarding tags that could
+///   be read for one that cannot would lose metadata the file does carry. What can
+///   be read of it still counts, as an update.
 ///
 /// Only the later tag's own version decides between the first two, so a v2.3 tag
 /// updates a v2.4 tag before it, and an unflagged v2.4 tag replaces a v2.3 one.
@@ -76,26 +76,14 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
         else {
             continue;
         };
-        if !id3v2_alloc_safe(tag) {
-            continue;
-        }
-        let parsed = parse_tag(tag);
-        let (binary_tags, mut text) = binary_frames(tag);
-        text.extend(parsed.iter().flat_map(text_frames));
-        let contents = Merge {
-            text,
-            pictures: parsed.iter().flat_map(pictures_of).collect(),
-            binary_tags,
-        };
-        // A tag that did not decode lacks its text and pictures: what is merged so
-        // far must outlive it.
-        if updates_earlier(tag) || parsed.is_none() {
-            merged.update_with(contents, tag[3]);
-        } else {
-            merged = contents;
-        }
+        merged.add(tag, read_tag(tag));
     }
     merged.into_metadata()
+}
+
+/// Read the one ID3v2 tag at the front of `data`, a WAV's `id3 ` chunk.
+pub(crate) fn read_one(data: &[u8]) -> Mp3Metadata {
+    Merge(read_tag(data)).into_metadata()
 }
 
 /// Merge the run of ID3v2 tags at the front of `data`, which a WAV carries (#809),
@@ -115,34 +103,24 @@ pub fn read_leading(data: &[u8]) -> Mp3Metadata {
 /// [`read_metadata`]'s.
 ///
 /// Text and pictures only. `binary_tags` is empty and nothing is promoted into
-/// `tags`: neither format takes either from an ID3 tag. A tag that cannot be read is
-/// therefore skipped whole.
+/// `tags`: neither format takes either from an ID3 tag.
 pub fn read_leading_text(data: &[u8]) -> Mp3Metadata {
     let mut merged = Merge::default();
     for extent in super::prepended_extents(data) {
         let Some(tag) = within(data, 0, &extent) else {
             continue;
         };
-        if let Some(parsed) = parse_tag(tag) {
-            let contents = Merge {
-                text: text_frames(&parsed),
-                pictures: pictures_of(&parsed),
-                binary_tags: Vec::new(),
-            };
-            if updates_earlier(tag) {
-                merged.update_with(contents, tag[3]);
-            } else {
-                merged = contents;
-            }
-        }
+        let mut contents = read_tag(tag);
+        contents.text.retain(|frame| !frame.is_promoted());
+        contents.binary_tags.clear();
+        merged.add(tag, contents);
     }
     merged.into_metadata()
 }
 
 /// Does `tag` update the tags found before it, rather than discard them? A v2.2
 /// or v2.3 tag always does (ID3v2.3.0 §4.19); a v2.4 tag only with the update
-/// flag (ID3v2.4.0 structure §5). `tag` has passed the allocation guard, so its
-/// major version is 2, 3 or 4.
+/// flag (ID3v2.4.0 structure §5).
 fn updates_earlier(tag: &[u8]) -> bool {
     matches!(tag[3], 2 | 3) || id3v2::is_update(tag)
 }
@@ -154,22 +132,29 @@ fn within<'a>(buf: &'a [u8], start: u64, extent: &Range<u64>) -> Option<&'a [u8]
     buf.get(from..to)
 }
 
-/// One tag's contents, or several merged. Text stays in frames until the end: a
+/// The contents of the tags merged so far. Text stays in frames until the end: a
 /// frame replaces its own kind, while two kinds may give rows of one key (a `POPM`
 /// and a `TXXX` can both be `rating`) and a blank frame gives none.
 #[derive(Default)]
-struct Merge {
-    text: Vec<TextFrame>,
-    pictures: Vec<EmbeddedPicture>,
-    binary_tags: Vec<EmbeddedBinaryTag>,
-}
+struct Merge(Contents);
 
 impl Merge {
     fn into_metadata(self) -> Mp3Metadata {
         Mp3Metadata {
-            tags: rows_of(self.text),
-            pictures: self.pictures,
-            binary_tags: self.binary_tags,
+            tags: rows_of(self.0.text),
+            pictures: self.0.pictures,
+            binary_tags: self.0.binary_tags,
+            skipped: self.0.skipped,
+        }
+    }
+
+    /// Fold in `later`, the contents of `tag`, the next in file order.
+    fn add(&mut self, tag: &[u8], later: Contents) {
+        // A tag not read whole lacks what it might have replaced the rest with.
+        if updates_earlier(tag) || !later.skipped.is_empty() {
+            self.update_with(later, tag[3]);
+        } else {
+            self.0 = later;
         }
     }
 
@@ -188,28 +173,32 @@ impl Merge {
     /// - binary frames by key and [`unique_by`].
     ///
     /// Everything `later` does not override stays.
-    fn update_with(&mut self, later: Self, version: u8) {
+    fn update_with(&mut self, later: Contents, version: u8) {
+        let merged = &mut self.0;
+        merged.skipped.extend(later.skipped);
         let replaced: HashSet<&(String, String)> = later.text.iter().map(|f| &f.identity).collect();
-        self.text.retain(|f| !replaced.contains(&f.identity));
-        self.text.extend(later.text);
+        merged.text.retain(|f| !replaced.contains(&f.identity));
+        merged.text.extend(later.text);
 
         let replaced: HashSet<&str> = later
             .pictures
             .iter()
             .map(|p| p.description.as_str())
             .collect();
-        self.pictures
+        merged
+            .pictures
             .retain(|p| !replaced.contains(p.description.as_str()));
-        self.pictures.extend(later.pictures);
+        merged.pictures.extend(later.pictures);
 
         let replaced: HashSet<(&str, &[u8])> = later
             .binary_tags
             .iter()
             .map(|b| (b.key.as_str(), unique_by(b, version)))
             .collect();
-        self.binary_tags
+        merged
+            .binary_tags
             .retain(|b| !replaced.contains(&(b.key.as_str(), unique_by(b, version))));
-        self.binary_tags.extend(later.binary_tags);
+        merged.binary_tags.extend(later.binary_tags);
     }
 }
 
@@ -220,17 +209,18 @@ impl Merge {
 /// their binary frames extracted.
 fn unique_by(frame: &EmbeddedBinaryTag, version: u8) -> &[u8] {
     match frame.key.as_str() {
-        // "There may only be one ... frame in each tag." IPLS, RVAD and EQUA are
-        // v2.3's alone: the v2.4 frames document does not define them.
-        "MCDI" | "ETCO" | "MLLT" | "SYTC" | "RVRB" | "PCNT" | "RBUF" | "POSS" | "OWNE" | "SEEK"
-        | "ASPI" | "IPLS" | "RVAD" | "EQUA" => &[],
+        // "There may only be one ... frame in each tag."
+        "MCDI" | "ETCO" | "MLLT" | "SYTC" | "RVRB" | "PCNT" | "POSS" | "OWNE" | "TIPL" | "TMCL" => {
+            &[]
+        }
         // v2.3: "There may only be one "USER" frame in a tag." v2.4 allows one
         // "with the same 'Language'", a descriptor left to the catch-all below.
         "USER" if version == 3 => &[],
         // "Only one with the same 'Owner identifier'" (UFID, AENC), "only one
         // with the same identification string" (RVA2, EQU2): a NUL-terminated
         // first field.
-        "UFID" | "AENC" | "RVA2" | "EQU2" => first_field(&frame.payload),
+        // A chapter or table of contents, by its element id (chapters addendum §3).
+        "UFID" | "AENC" | "RVA2" | "EQU2" | "CHAP" | "CTOC" => first_field(&frame.payload),
         // "There may only be one URL link frame of its kind in an tag, except
         // when stated otherwise": WXXX is one per description, and WCOM and WOAR
         // may repeat, "but not with the same content".
@@ -620,9 +610,8 @@ mod tests {
             binary_of(&m),
             vec![
                 ("PRIV", &b"owner\0kept"[..]),
-                ("IPLS", b"\0new people"),
-                ("RVAD", b"new volume"),
-                ("EQUA", b"new curve"),
+                // Under v2.4's name for it, and without the two v2.4 has no use for.
+                ("TIPL", b"\0new people"),
                 ("USER", b"\0franew terms"),
             ]
         );
@@ -630,30 +619,16 @@ mod tests {
 
     #[test]
     fn a_v2_4_update_keeps_a_user_frame_in_another_language() {
-        // v2.4 allows one USER per language, v2.3 one per tag; and the frames
-        // only v2.3 defines keep v2.3's rule in whichever tag they turn up.
+        // v2.4 allows one USER per language, v2.3 one per tag.
         let m = merge(&[
-            tag(
-                &[
-                    (b"USER", user(b"eng", "english terms")),
-                    (b"RVAD", b"old volume".to_vec()),
-                ],
-                false,
-            ),
-            tag(
-                &[
-                    (b"USER", user(b"fra", "french terms")),
-                    (b"RVAD", b"new volume".to_vec()),
-                ],
-                true,
-            ),
+            tag(&[(b"USER", user(b"eng", "english terms"))], false),
+            tag(&[(b"USER", user(b"fra", "french terms"))], true),
         ]);
         assert_eq!(
             binary_of(&m),
             vec![
                 ("USER", &b"\0engenglish terms"[..]),
                 ("USER", b"\0frafrench terms"),
-                ("RVAD", b"new volume"),
             ]
         );
     }
@@ -661,7 +636,7 @@ mod tests {
     #[test]
     fn a_tag_that_cannot_be_read_replaces_nothing() {
         let mut unreadable = tag(&[(b"TIT2", text("Two"))], false);
-        unreadable[5] = 0x80; // unsynchronisation: the guard refuses the tag
+        unreadable[3] = 9; // no such version
         let m = merge(&[tag(&[(b"TIT2", text("One"))], false), unreadable]);
         assert_eq!(tags_of(&m), sorted(&[("title", "One")]));
     }
@@ -709,33 +684,6 @@ mod tests {
         assert!(!id3v2::is_update(&tag(&[(b"TIT2", text("x"))], false)));
     }
 
-    #[test]
-    fn the_guard_reads_a_well_formed_v2_4_extended_header_and_nothing_else() {
-        let update = tag(&[(b"PRIV", b"o\0data".to_vec())], true);
-        assert!(id3v2_alloc_safe(&update));
-        // The frames behind the extended header are the ones walked and ingested.
-        let (opaque, _) = binary_frames(&update);
-        let got: Vec<(&str, &[u8])> = opaque
-            .iter()
-            .map(|b| (b.key.as_str(), b.payload.as_slice()))
-            .collect();
-        assert_eq!(got, vec![("PRIV", &b"o\0data"[..])]);
-        // An extended header filling the whole tag body is well-formed too.
-        assert!(id3v2_alloc_safe(&tag(&[], true)));
-
-        let refused = |f: &dyn Fn(&mut Vec<u8>)| {
-            let mut t = update.clone();
-            f(&mut t);
-            assert!(!id3v2_alloc_safe(&t), "{t:02x?}");
-        };
-        refused(&|t| t[3] = 3); // v2.3 lays its extended header out differently
-        refused(&|t| t[13] |= 0x80); // an extended-header size byte, high bit set
-        refused(&|t| t[14] = 2); // not v2.4's single flag byte
-        refused(&|t| t[13] = 5); // shorter than its own fixed part
-        refused(&|t| t[13] = 0x7F); // longer than the tag body
-        refused(&|t| t[20] = 0x7F); // the frame behind it claims more than the body
-    }
-
     /// A rating in a `TXXX` says nothing of the play count, which only a `POPM`
     /// carries, so an earlier play count stays in an MP3 and ahead of a FLAC.
     #[test]
@@ -773,11 +721,10 @@ mod tests {
         assert!(m.binary_tags.is_empty());
     }
 
-    /// The guard passes a tag whose frames are well laid out; one may still not
-    /// decode, here for its text encoding. Unflagged v2.4, it would otherwise
-    /// replace the tag before it with nothing.
+    /// A frame may not decode, here for its text encoding. Unflagged v2.4, the tag
+    /// would otherwise replace the one before it with less than it meant to.
     #[test]
-    fn a_tag_that_does_not_decode_replaces_nothing() {
+    fn a_tag_not_read_whole_replaces_only_what_it_gives() {
         let first = tag(
             &[(b"TIT2", text("One")), (b"APIC", apic(3, "d", b"i"))],
             false,
@@ -790,13 +737,12 @@ mod tests {
             ],
             false,
         );
-        assert!(id3v2_alloc_safe(&broken) && parse_tag(&broken).is_none());
-
         let leading = read_leading_text(&[&first[..], &broken].concat());
-        assert_eq!(leading, read_leading_text(&first));
+        assert_eq!(leading.tags, read_leading_text(&first).tags);
+        assert_eq!(leading.skipped.all().len(), 1, "{:?}", leading.skipped);
         assert_eq!(leading.pictures.len(), 1);
 
-        // Its binary frames are read without decoding the rest.
+        // The rest of it is read.
         let m = merge(&[first, broken]);
         assert_eq!(tags_of(&m), sorted(&[("rating", "200"), ("title", "One")]));
         assert_eq!(m.pictures.len(), 1);
@@ -832,10 +778,14 @@ mod tests {
         assert_eq!(cut, read_leading_text(&first));
         assert_eq!(cut.tags, [pair("title", "One"), pair("artist", "Artist")]);
 
-        // Unsynchronisation, which the allocation guard refuses.
         let mut unread = tag(&[(b"TIT2", text("Three"))], false);
-        unread[5] |= 0x80;
-        assert_eq!(read_leading_text(&[run, unread].concat()), got);
+        unread[3] = 9;
+        let with_unread = read_leading_text(&[run, unread].concat());
+        assert_eq!(with_unread.tags, got.tags);
+        assert_eq!(
+            with_unread.skipped,
+            ["the ID3 tag: version 2.9 is not known"]
+        );
         assert_eq!(read_leading_text(b"fLaC"), Mp3Metadata::default());
     }
 

@@ -5,6 +5,7 @@
 use crate::bytes::read_u32_le;
 use crate::error::{FormatError, Result};
 use crate::input::TagInput;
+use crate::skipped::{Skipped, shown};
 
 pub(crate) const VENDOR: &str = "musefs";
 
@@ -16,7 +17,14 @@ pub fn is_valid_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| (0x20..=0x7D).contains(&b) && b != b'=')
 }
 
-pub(crate) fn build(tags: &[TagInput]) -> Result<Vec<u8>> {
+/// [`is_valid_key`] for FLAC, native or in Ogg, whose own specification allows `~`
+/// too (RFC 9639 §8.6).
+pub fn is_valid_flac_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b'=')
+}
+
+/// The comments for `tags`, less those whose key `is_valid` refuses.
+pub(crate) fn build(tags: &[TagInput], is_valid: fn(&str) -> bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(
         &u32::try_from(VENDOR.len())
@@ -27,7 +35,7 @@ pub(crate) fn build(tags: &[TagInput]) -> Result<Vec<u8>> {
     // Skip keys outside the Vorbis field-name grammar (e.g. an `=` key would shift
     // the key/value boundary on re-parse). build() is the single enforcement point,
     // so it stays total for any caller — including the fuzz harness.
-    let valid: Vec<&TagInput> = tags.iter().filter(|t| is_valid_key(&t.key)).collect();
+    let valid: Vec<&TagInput> = tags.iter().filter(|t| is_valid(&t.key)).collect();
     out.extend_from_slice(
         &u32::try_from(valid.len())
             .map_err(|_| FormatError::TooLarge)?
@@ -47,36 +55,67 @@ pub(crate) fn build(tags: &[TagInput]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Parse a VorbisComment body into `(key, value)` pairs in order. Comments
-/// without a `=` are skipped. Known Vorbis field names are folded to their
-/// canonical (lowercase) key via the vocabulary; unknown fields are kept verbatim.
-/// Trailing bytes after the comment list (e.g. a Vorbis framing bit) are ignored.
-pub fn parse(body: &[u8]) -> Result<Vec<(String, String)>> {
+/// What a comment list holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Comments {
+    pub tags: Vec<(String, String)>,
+    /// Why each comment that could not be read was passed over.
+    pub skipped: Skipped,
+    /// Where the list ends, when all of it is there.
+    pub end: Option<usize>,
+}
+
+/// Parse a comment list into `(key, value)` pairs. A comment that cannot be read is
+/// passed over by itself (#816), and one without a `=` or a field name is no tag.
+pub fn parse(body: &[u8]) -> Comments {
+    let mut comments = Comments::default();
+    match parse_into(body, &mut comments) {
+        Ok(end) => comments.end = Some(end),
+        Err(_) => comments
+            .skipped
+            .add(|| "the comment list is cut short".to_string()),
+    }
+    comments
+}
+
+fn nameless(comment: &[u8], skipped: &mut Skipped) {
+    skipped.add(|| format!("the comment {}: it has no field name", shown(comment)));
+}
+
+fn parse_into(body: &[u8], out: &mut Comments) -> Result<usize> {
     let vendor_len = read_u32_le(body, 0)? as usize;
     let mut pos = 4 + vendor_len;
     let count = read_u32_le(body, pos)? as usize;
     pos += 4;
-    let mut out = Vec::with_capacity(count.min(body.len() / 4));
     for _ in 0..count {
         let clen = read_u32_le(body, pos)? as usize;
         pos += 4;
-        let end = pos + clen;
-        if end > body.len() {
-            return Err(FormatError::Malformed);
-        }
-        let comment = std::str::from_utf8(&body[pos..end]).map_err(|_| FormatError::Malformed)?;
-        if let Some((field, value)) = comment.split_once('=') {
-            // A comment whose field name is empty (e.g. "=value") is malformed and
-            // must not become an empty-key tag. The first-`=` split is preserved.
-            if !field.is_empty() {
-                let key = crate::tagmap::vorbis_to_key(field)
-                    .map_or_else(|| field.to_string(), str::to_string);
-                out.push((key, value.to_string()));
+        let comment = body.get(pos..pos + clen).ok_or(FormatError::Malformed)?;
+        pos += clen;
+        let Some(eq) = comment.iter().position(|&b| b == b'=') else {
+            if !comment.is_empty() {
+                nameless(comment, &mut out.skipped);
             }
+            continue;
+        };
+        let (field, value) = (&comment[..eq], &comment[eq + 1..]);
+        // A comment whose field name is empty (e.g. "=value") is malformed and
+        // must not become an empty-key tag. The first-`=` split is preserved.
+        if field.is_empty() {
+            nameless(comment, &mut out.skipped);
+            continue;
         }
-        pos = end;
+        if let (Ok(field), Ok(value)) = (std::str::from_utf8(field), std::str::from_utf8(value)) {
+            let key = crate::tagmap::vorbis_to_key(field)
+                .map_or_else(|| field.to_string(), str::to_string);
+            out.tags.push((key, value.to_string()));
+        } else {
+            out.skipped
+                .add(|| format!("{}: it is not UTF-8", shown(field)));
+        }
     }
-    Ok(out)
+    Ok(pos)
 }
 
 #[cfg(test)]
@@ -95,8 +134,8 @@ mod tests {
             TagInput::new("", "x"),
             TagInput::new("title", "Song"),
         ];
-        let body = build(&tags).unwrap();
-        let parsed = parse(&body).unwrap();
+        let body = build(&tags, is_valid_key).unwrap();
+        let parsed = parse(&body).tags;
         assert_eq!(
             parsed,
             vec![
@@ -116,8 +155,8 @@ mod tests {
             TagInput::new("\u{0}\u{1}", "v"),
             TagInput::new("ok", "v"),
         ];
-        let body = build(&tags).unwrap();
-        let parsed = parse(&body).unwrap();
+        let body = build(&tags, is_valid_key).unwrap();
+        let parsed = parse(&body).tags;
         assert_eq!(parsed, vec![("OK".to_string(), "v".to_string())]);
     }
 
@@ -127,8 +166,8 @@ mod tests {
             TagInput::new("artist", "Boards of Canada"),
             TagInput::new("title", "Roygbiv"),
         ];
-        let body = build(&tags).unwrap();
-        let parsed = parse(&body).unwrap();
+        let body = build(&tags, is_valid_key).unwrap();
+        let parsed = parse(&body).tags;
         assert_eq!(
             parsed,
             vec![
@@ -144,7 +183,9 @@ mod tests {
         let mut body = Vec::new();
         body.extend_from_slice(&0u32.to_le_bytes()); // vendor_len = 0
         body.extend_from_slice(&u32::MAX.to_le_bytes()); // count ~= 4 billion; cap prevents OOM
-        assert!(parse(&body).is_err());
+        let comments = parse(&body);
+        assert!(comments.tags.is_empty() && comments.end.is_none());
+        assert_eq!(comments.skipped, ["the comment list is cut short"]);
     }
 
     #[test]
@@ -163,14 +204,67 @@ mod tests {
         assert!(!is_valid_key("género")); // non-ASCII high bytes
     }
 
+    /// FLAC's own grammar allows one character more (RFC 9639 §8.6, #825).
+    #[test]
+    fn a_flac_key_may_hold_a_tilde() {
+        for key in ["title", " ", "}", "a~b"] {
+            assert!(is_valid_flac_key(key), "{key:?}");
+        }
+        for key in ["", "a=b", "a\u{1f}b", "a\u{7f}b", "género"] {
+            assert!(!is_valid_flac_key(key), "{key:?}");
+        }
+        let tags = [TagInput::new("my~key", "x")];
+        let written = |valid| parse(&build(&tags, valid).unwrap()).tags;
+        assert_eq!(written(is_valid_flac_key).len(), 1);
+        assert!(written(is_valid_key).is_empty());
+    }
+
+    /// #816: a comment that is not UTF-8 costs no other, and the list still has an end.
+    #[test]
+    fn a_bad_comment_is_passed_over_by_itself() {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        let comments: [&[u8]; 7] = [
+            b"TITLE=x",
+            b"COMMENT=\xE9",
+            b"F\xFFO=y",
+            b"none",
+            b"=nameless",
+            b"",
+            b"ARTIST=y",
+        ];
+        body.extend_from_slice(&7u32.to_le_bytes());
+        for c in comments {
+            body.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
+            body.extend_from_slice(c);
+        }
+        let len = body.len();
+        body.extend_from_slice(b"after");
+        let got = parse(&body);
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(got.tags, [pair("title", "x"), pair("artist", "y")]);
+        let why = [
+            "COMMENT: it is not UTF-8",
+            "F\\xffO: it is not UTF-8",
+            "the comment none: it has no field name",
+            "the comment =nameless: it has no field name",
+        ];
+        assert_eq!(got.skipped, why);
+        assert_eq!(got.end, Some(len));
+
+        // Cut inside the last comment: those before it are kept.
+        let cut = parse(&body[..len - 1]);
+        assert_eq!(cut.tags, [pair("title", "x")]);
+        assert_eq!((cut.skipped.all().len(), cut.end), (5, None));
+    }
+
     #[test]
     fn parse_canonicalizes_known_fields_and_preserves_unknown() {
         let tags = vec![
             TagInput::new("albumartist", "VA"),
             TagInput::new("custom_thing", "x"),
         ];
-        let body = build(&tags).unwrap();
-        let parsed = parse(&body).unwrap();
+        let body = build(&tags, is_valid_key).unwrap();
+        let parsed = parse(&body).tags;
         // build upper-cases unknown keys; parse folds known fields to canonical,
         // keeps unknown verbatim.
         assert_eq!(parsed[0], ("albumartist".to_string(), "VA".to_string()));
@@ -190,13 +284,13 @@ mod tests {
     #[test]
     fn parse_skips_empty_field_name() {
         // A "=value" comment has no field name; it must not become an empty-key tag.
-        assert!(parse(&body_with_one_comment("=value")).unwrap().is_empty());
+        assert!(parse(&body_with_one_comment("=value")).tags.is_empty());
     }
 
     #[test]
     fn parse_splits_on_first_equals() {
         // The exact boundary the issue is about: A=B=c -> key "A", value "B=c".
-        let parsed = parse(&body_with_one_comment("A=B=c")).unwrap();
+        let parsed = parse(&body_with_one_comment("A=B=c")).tags;
         assert_eq!(parsed, vec![("A".to_string(), "B=c".to_string())]);
     }
 }

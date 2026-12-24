@@ -357,7 +357,7 @@ proptest! {
             });
         }
         let audio_offset = file.len() as u64;
-        let mut audio = vec![0xFF, 0xFB];
+        let mut audio = vec![0xFF, 0xFB, 0x10, 0x00];
         audio.extend_from_slice(&audio_fill);
         file.extend_from_slice(&audio);
         if matches!(id3v1, Id3v1At::BeforeAppended) {

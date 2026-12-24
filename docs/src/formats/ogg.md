@@ -30,8 +30,8 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
   the shared vocabulary (`musefs-format/src/tagmap.rs`); any other field
   round-trips verbatim by its own name, in order, multi-values included.
   User-defined keys outside the Vorbis field-name grammar (empty, containing `=`,
-  control characters, or non-ASCII — outside ASCII `0x20`–`0x7D` minus `=`) are
-  dropped on synthesis and logged.
+  control characters, or non-ASCII — outside ASCII `0x20`–`0x7D` minus `=`, or
+  `0x20`–`0x7E` in FLAC-in-Ogg) are dropped on synthesis and logged.
 - **Embedded pictures**, with MIME type, picture type, description,
   dimensions, colour depth, and indexed-colour count — in both art encodings
   (see below). Both are built by FLAC's `PICTURE` parser and
@@ -41,7 +41,10 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
   packet are preserved; only the comment metadata and pictures are
   regenerated. FLAC-in-Ogg keeps its `APPLICATION`, `SEEKTABLE` and
   `CUESHEET` block packets verbatim from the file front (see the lossy edge
-  below for the rest).
+  below for the rest), behind the comment packet, which has to come first
+  ([#819](https://github.com/Sohex/musefs/issues/819)).
+- **Data after the comments in an `OpusTags` packet**, when its first byte says it is
+  to be kept (RFC 7845 §5.2). Anything else there is padding, and is dropped.
 
 ## Lossy edges
 
@@ -49,6 +52,12 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
 - Vorbis field names are case-insensitive by spec; canonical keys come back
   under their conventional uppercase names and unknown field names are
   upper-cased on synthesis.
+- A comment that is not UTF-8 is left out by itself, and the scan logs it
+  ([#816](https://github.com/Sohex/musefs/issues/816)). Before 2.0.0 one cost the file all its tags.
+- **A file whose audio begins on the page that ends its headers is refused** as
+  `unsupported` ([#819](https://github.com/Sohex/musefs/issues/819)). Vorbis, Opus and FLAC all require a new page
+  there. musefs replaces header pages whole, and used to serve such a file without
+  the audio on that page.
 - Opus and Vorbis carry no binary-tag slot: only text comments and pictures
   exist, so there is nothing else to preserve.
 - FLAC-in-Ogg keeps only the `APPLICATION`, `SEEKTABLE` and `CUESHEET`
@@ -242,7 +251,7 @@ written and the row stays, failing every revalidate after it.
 `musefs revalidate --prune` removes it
 ([#747](https://github.com/Sohex/musefs/issues/747)). Of the stored files a
 revalidate cannot re-probe, `--prune` removes only one refused as `unsupported`
-(a chained Ogg, or an M4A whose chunk-offset table cannot be used; a multiplexed
+([the full list](../guide/scanning.md#files-musefs-does-not-serve); a multiplexed
 Ogg fails as `unparseable` and keeps its row), and only while the file still carries the stamp the refusing probe
 saw. A file
 that merely fails to parse or to read keeps its row, since a download still in

@@ -252,7 +252,6 @@ mod tests {
             (vec![0xFF], false),
             (vec![], false),
             (vec![0xFF, 0xFB, 0x90], false),
-            (vec![0xFF, 0xF1, 0x50, 0x80, 0, 0], false),
         ] {
             let found = locate_every_way(&[vec![0; 3], audio.clone()].concat());
             if accepted {
@@ -261,6 +260,9 @@ mod tests {
                 assert_eq!(found, Err(FormatError::NotMp3), "{} bytes", audio.len());
             }
         }
+        // ADTS is refused by name (#817), here as behind a tag.
+        let adts = [vec![0; 3], vec![0xFF, 0xF1, 0x50, 0x80, 0, 0]].concat();
+        assert_eq!(locate_every_way(&adts), Err(FormatError::Adts));
         // A frame sync is still all that is asked of an MP3 with neither.
         assert!(locate_every_way(&[id3(), vec![0xFF, 0xFB]].concat()).is_ok());
     }

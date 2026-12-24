@@ -1429,6 +1429,22 @@ fn gated(found: i64) -> crate::error::DbError {
     }
 }
 
+/// Refuse a store of another version by name, for an open that cannot migrate it. One
+/// of version 0 is no store at all, which [`validate_identity`] says.
+pub(crate) fn check_version(conn: &Connection) -> Result<()> {
+    let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if found > LATEST_VERSION {
+        return Err(crate::error::DbError::StoreTooNew {
+            found,
+            supported: LATEST_VERSION,
+        });
+    }
+    if (1..LATEST_VERSION).contains(&found) {
+        return Err(gated(found));
+    }
+    Ok(())
+}
+
 /// Bring the store up to the latest version it may transparently reach, and
 /// refuse if a gated step stands between that and [`LATEST_VERSION`].
 pub fn migrate(conn: &mut Connection) -> Result<()> {

@@ -396,6 +396,61 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
+/// What the prune of one target deletes is gone by the next, in the dry run as well: a
+/// folder in the library whose files are all gone does not stop either.
+#[test]
+fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let root = dir.path().join("music");
+    let inner = root.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    for file in [root.join("kept.flac"), inner.join("gone.flac")] {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |command: &str, targets: &[&Path], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run("scan", &[&root], &[]).0, Some(0));
+    std::fs::remove_file(inner.join("gone.flac")).unwrap();
+
+    let dry = ["--prune", "--dry-run"];
+    // By itself, or first, the folder may be a drive that is not mounted.
+    assert_eq!(run("revalidate", &[&inner], &dry).0, Some(1));
+    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(1));
+    let (code, stdout, stderr) = run("revalidate", &[&root, &inner], &dry);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout.matches("would prune ").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("1 would be pruned").count(), 1, "{stdout}");
+    let (code, _, stderr) = run("revalidate", &[&root, &inner], &["--prune"]);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// The dry run makes no store of an empty file.
+#[test]
+fn a_prune_dry_run_leaves_a_file_that_is_no_store_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    std::fs::write(&db, b"").unwrap();
+    let mut musefs = musefs();
+    musefs
+        .arg("revalidate")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db);
+    let out = musefs.args(["--prune", "--dry-run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 /// A drive that is not mounted does not hold up the targets after it.
 #[test]
 fn a_refused_prune_goes_on_to_the_next_target() {
@@ -433,6 +488,118 @@ fn a_refused_prune_goes_on_to_the_next_target() {
     let (code, stderr) = run("revalidate", &roots, &["--prune", "--prune-all"]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// The list a dry run prints is what the prune then deletes, and it writes nothing: not
+/// the refresh of a changed file, nor a store that is not there.
+#[test]
+fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("music");
+    let db = dir.path().join("m.db");
+    std::fs::create_dir(&root).unwrap();
+    let file = |name: &str| root.join(name);
+    for name in ["gone.flac", "kept.flac", "refused.wav"] {
+        let bytes = if name.ends_with("wav") {
+            let fmt = [1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0];
+            let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+            wav.extend(fmt);
+            wav.extend(b"data\x04\0\0\0abcd");
+            wav
+        } else {
+            make_flac(&["TITLE=T"], &[0xAA; 30])
+        };
+        std::fs::write(file(name), bytes).unwrap();
+    }
+    let run = |db: &Path, args: &[&str], env: Option<&str>| {
+        let mut musefs = musefs();
+        // Named twice, as overlapping targets are: a track is listed once.
+        musefs.args([args[0].as_ref(), root.as_os_str(), root.as_os_str()]);
+        musefs.arg("--db").arg(db).args(&args[1..]);
+        if let Some(value) = env {
+            musefs.env("MUSEFS_PRUNE", value);
+        }
+        let out = musefs.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run(&db, &["scan"], None).0, Some(0));
+    std::fs::remove_file(file("gone.flac")).unwrap();
+    std::fs::write(file("kept.flac"), make_flac(&["TITLE=T"], &[0xAA; 60])).unwrap();
+    let mut rf64 = std::fs::read(file("refused.wav")).unwrap();
+    rf64[..4].copy_from_slice(b"RF64");
+    rf64.extend([0; 8]);
+    std::fs::write(file("refused.wav"), rf64).unwrap();
+
+    let stored = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut rows = conn
+            .prepare("SELECT CAST(backing_path AS TEXT), audio_length, updated_at FROM tracks ORDER BY 1")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<(String, i64, i64)>, _>>()
+            .unwrap()
+    };
+    let before = stored();
+    // `MUSEFS_PRUNE=false` satisfies what clap asks of `--dry-run`, and still
+    // nothing is written.
+    for (args, env) in [
+        (&["revalidate", "--prune", "--dry-run"][..], None),
+        (&["revalidate", "--dry-run"], Some("false")),
+        (&["revalidate", "--prune", "--dry-run", "--quiet"], None),
+    ] {
+        let (code, stdout, stderr) = run(&db, args, env);
+        // The refused file fails, as it does in the prune.
+        assert_eq!(code, Some(2), "{stderr}");
+        let listed: Vec<&str> = stdout.lines().filter(|l| l.starts_with("would")).collect();
+        assert_eq!(listed.len(), 2, "{stdout}");
+        assert!(
+            listed[0].contains("refused.wav: unsupported ") && listed[0].contains("RF64"),
+            "{stdout}"
+        );
+        assert!(
+            listed[1].ends_with("gone.flac: the file is gone"),
+            "{stdout}"
+        );
+        let summary = "1 would be updated, 0 unchanged, 2 would be pruned, 1 failed in ";
+        assert_eq!(
+            stdout.contains(summary),
+            !args.contains(&"--quiet"),
+            "{stdout}"
+        );
+        assert_eq!(stored(), before);
+    }
+
+    let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "-v"], None);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stdout.contains("1 updated, 0 unchanged, 2 pruned, 1 failed"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("gone.flac: the file is gone"), "{stderr}");
+    let after = stored();
+    assert_eq!(after.len(), 1);
+    assert!(after[0].0.ends_with("kept.flac"));
+
+    // What stops the prune stops the dry run.
+    std::fs::remove_file(file("kept.flac")).unwrap();
+    let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "--dry-run"], None);
+    assert_eq!((code, &*stdout), (Some(1), ""), "{stderr}");
+    assert!(stderr.contains("would refuse to prune 2 of 2"), "{stderr}");
+    let all = ["revalidate", "--prune", "--prune-all", "--dry-run"];
+    let (code, stdout, stderr) = run(&db, &all, None);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("kept.flac: the file is gone"), "{stdout}");
+    assert_eq!(stored(), after);
+
+    let missing = dir.path().join("missing.db");
+    let (code, _, stderr) = run(&missing, &["revalidate", "--prune", "--dry-run"], None);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!missing.exists());
 }
 
 #[test]

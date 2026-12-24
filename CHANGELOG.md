@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
+  each track, with the reason: its file is gone, or is in a form musefs does not
+  serve. It writes nothing to the store. A prune printed only a total, and deletes the
+  tags edited in the store with the track.
+
 - Path templates take an optional zero-pad spec: `${tracknumber:02}` renders
   track `3` as `03`, so a folder sorts in track order. The spec is `0<width>`
   (up to 255) after the last `:` in a braced field; it pads the leading digits
@@ -535,10 +540,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A WAV whose waveform is a `LIST('wavl')` is refused by name**
   ([#769](https://github.com/Sohex/musefs/issues/769)). It was skipped as
   unparseable. No mainstream decoder plays that layout, so it is now counted as
-  `unsupported` with the reason "WAVE waveform stored as LIST('wavl')", and a
+  `unsupported` with the reason "waveform stored as LIST('wavl')", and a
   stored row for a WAV later rewritten that way is removable by
   `revalidate --prune`. The WAV format page now states the supported surface:
-  RIFF and RIFX, `wavl` refused, RF64/BW64 out of scope.
+  RIFF and RIFX, and what is refused.
 
 - **Upgrading a 1.0.0 store no longer drops long tags.** The 1.1.0 step that made
   `tags.value`'s cap count bytes rebuilt the table at 256 KiB and deleted every
@@ -611,6 +616,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     ([#808](https://github.com/Sohex/musefs/issues/808));
   - an Ogg, Opus or WAV file with ID3v2 tags in front, which fill in what the file's
     own tags lack, as for FLAC ([#809](https://github.com/Sohex/musefs/issues/809)).
+- **Metadata the formats' own specifications allow, and musefs did not read.** An audit
+  of every supported format against its specification found these. Files already in the
+  store keep the tags they have; the
+  [release notes](https://sohex.github.io/musefs/release-notes.html) say how to update them.
+  - ID3v2.3 dates (`TYER`, `TDAT`, `TIME`) are stored as `date`, and served as v2.4's
+    `TDRC` rather than beside it ([#814](https://github.com/Sohex/musefs/issues/814)).
+  - ID3 tags with unsynchronisation, an extended header, chapters or frame flags are
+    read. One frame that cannot be read no longer costs the whole tag ([#815](https://github.com/Sohex/musefs/issues/815)).
+  - One comment that is not UTF-8, or one malformed picture, no longer costs a FLAC or
+    Ogg file all its tags or pictures ([#816](https://github.com/Sohex/musefs/issues/816)). Whatever a scan leaves out of a file,
+    here or in an ID3 tag, it logs.
+  - ID3 genre references such as `(17)` are stored as the genre's name ([#824](https://github.com/Sohex/musefs/issues/824)).
+  - WAV `INFO` text that is not UTF-8 is read as Windows-1252 instead of being mangled,
+    and `ICOP` and `IPRT` are read ([#820](https://github.com/Sohex/musefs/issues/820)).
+  - An M4A's tags are found in any `udta` box, and classic QuickTime text, `gnre` and
+    `cprt` are read. UTF-16 text is decoded as such. `copyright` is written as `cprt` ([#821](https://github.com/Sohex/musefs/issues/821)).
+- **Files that were served wrong, or accepted and then unreadable, are refused by name.**
+  They count as `unsupported`, and `revalidate --prune` removes a row stored for one:
+  AAC (ADTS) named `.mp3` ([#826](https://github.com/Sohex/musefs/issues/826)); an Ogg whose audio begins on the last header page,
+  which lost that audio ([#819](https://github.com/Sohex/musefs/issues/819)); a WAV with `fmt ` after `data`, which scanned and
+  then failed every read ([#818](https://github.com/Sohex/musefs/issues/818)); and an M4A that locates data outside its `mdat`
+  ([#822](https://github.com/Sohex/musefs/issues/822)). M4A files refused before, for being fragmented and the like, now say why
+  ([#823](https://github.com/Sohex/musefs/issues/823)), as do RF64 and BW64 WAVs.
+- **An M4A whose last `moov` box leaves its size open is served whole.** Such a box
+  runs to the end of `moov`, and took in the tags musefs writes after it. One whose
+  boxes run past the box they are in is no longer accepted: moving its audio could
+  damage it.
+- **Served files follow their specifications where they did not.** ID3 frames that
+  counted bytes in the original file, or that v2.4 does not have, are no longer copied
+  into the served tag, and `TIPL`/`TMCL` credits keep who did what ([#817](https://github.com/Sohex/musefs/issues/817)). Ogg FLAC
+  has its comment packet first, and long Opus headers mark their unfinished pages
+  ([#819](https://github.com/Sohex/musefs/issues/819)). FLAC keeps a tag key with `~` in it ([#825](https://github.com/Sohex/musefs/issues/825)).
 - **A FLAC with an ID3v2 tag in front no longer risks losing the last 128 bytes of its
   audio** ([#602](https://github.com/Sohex/musefs/issues/602)). Audio that happened to
   hold `TAG` just where an ID3v1 tag would start was taken for one. A frame now has to

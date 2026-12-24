@@ -165,6 +165,8 @@ pub struct ReadPacket {
     pub data: Vec<u8>,
     pub end_offset: usize,
     pub pages_through_end: u32,
+    /// Payload bytes behind the packet on the page it ends on: another packet's.
+    pub rest_of_page: usize,
 }
 
 /// Reassemble packets from the pages starting at `data[0]`, asking `more` after
@@ -213,6 +215,7 @@ pub fn read_packets_while(
                     data: std::mem::take(&mut cur),
                     end_offset: pos + h.total_len(),
                     pages_through_end: pages,
+                    rest_of_page: h.total_len() - payload_pos,
                 });
                 if !more(&out)? {
                     return Ok(out);
@@ -342,11 +345,14 @@ impl PayloadChunk {
 /// Lace one packet (a chunk list) into pages from sequence `seq_start`, emitting
 /// layout segments: page headers + literal payload as `Inline` (CRCs baked in),
 /// art runs as `OggArtSlice` (no bytes stored). Art bytes are streamed from `src`
-/// only to compute page CRCs. Returns `(segments, pages_used)`.
+/// only to compute page CRCs. `unfinished` is the granule position of a page on which
+/// the packet does not end; one on which it does has 0, as header pages do. Returns
+/// `(segments, pages_used)`.
 pub(crate) fn lace_chunks_to_segments(
     serial: u32,
     seq_start: u32,
     bos: bool,
+    unfinished: u64,
     chunks: &[PayloadChunk],
     src: &dyn ArtSource,
 ) -> crate::error::Result<(Vec<Segment>, u32)> {
@@ -379,7 +385,9 @@ pub(crate) fn lace_chunks_to_segments(
         header.extend_from_slice(CAPTURE);
         header.push(0);
         header.push(header_type);
-        header.extend_from_slice(&0u64.to_le_bytes()); // granule 0 (header page)
+        let ends = lace_pos + seg_count == laces.len();
+        let granule = if ends { 0 } else { unfinished };
+        header.extend_from_slice(&granule.to_le_bytes());
         header.extend_from_slice(&serial.to_le_bytes());
         header.extend_from_slice(&seq.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
@@ -714,7 +722,7 @@ mod tests {
             PayloadChunk::Bytes(tail.clone()),
         ];
         let src = MapArtSource::new([(42i64, image.clone())]);
-        let (segments, pages) = lace_chunks_to_segments(0x1234, 0, true, &chunks, &src).unwrap();
+        let (segments, pages) = lace_chunks_to_segments(0x1234, 0, true, 7, &chunks, &src).unwrap();
         assert!(pages >= 2, "art run should span multiple pages");
 
         // Reassemble the packet payload and confirm it equals head ++ art_out ++ tail.
@@ -737,6 +745,9 @@ mod tests {
             }
             assert_eq!(h.seq, seq_expected);
             seq_expected += 1;
+            // 0 where the packet ends, and what the caller asked for elsewhere.
+            let ends = pos + h.total_len() == flat.len();
+            assert_eq!(h.granule, if ends { 0 } else { 7 });
             // CRC self-check.
             let mut z = flat[pos..pos + h.total_len()].to_vec();
             z[22..26].copy_from_slice(&0u32.to_le_bytes());

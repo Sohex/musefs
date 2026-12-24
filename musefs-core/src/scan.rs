@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
 use musefs_db::{ChecksumWrite, Db, EmbeddedArt, Format, NewArt, NewTrack, Tag, TrackArt};
 use musefs_format::{
-    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, flac, id3v2, mp3, mp4, ogg, wav,
+    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, Skipped, flac, id3v2, mp3, mp4, ogg,
+    wav,
 };
 
 use crate::byte_budget::ByteBudget;
@@ -267,9 +268,9 @@ const SCAN_WARN_BURST: u64 = 10;
 enum SkipReason {
     /// Supported extension, but the bytes did not parse.
     Unparseable,
-    /// Parsed, but in a shape musefs refuses to serve: a chained Ogg (#722). A
-    /// property of the file rather than of the attempt, which is what lets
-    /// `revalidate --prune` act on it (#747).
+    /// Understood, but in a shape musefs refuses to serve, such as a chained Ogg
+    /// (#722): see [`FormatError::is_unsupported`]. A property of the file rather
+    /// than of the attempt, which is what lets `revalidate --prune` act on it (#747).
     Unsupported,
     /// Metadata over a storage cap — art, tag field, or binary frame (#644).
     Oversize,
@@ -290,12 +291,15 @@ enum SkipReason {
     WalkUnreadable,
     /// A symlink the walk could not resolve, or one closing a cycle.
     WalkSymlink,
+    /// Not a file passed over but part of one: it is stored without the tags or
+    /// pictures that could not be read (#815, #816).
+    PartialMetadata,
 }
 
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 10] = [
+    const ALL: [SkipReason; 11] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -306,6 +310,7 @@ impl SkipReason {
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::PartialMetadata,
     ];
 
     /// The reasons that increment `ScanStats::failed`. They partition it
@@ -325,6 +330,9 @@ impl SkipReason {
     /// tally) nor `failed` (a probe or ingest that ran and lost).
     const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
 
+    /// Counted in no `ScanStats` field either: the file itself was stored.
+    const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
+
     fn label(self) -> &'static str {
         match self {
             SkipReason::Unparseable => "unparseable",
@@ -337,6 +345,7 @@ impl SkipReason {
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
 
@@ -438,6 +447,11 @@ impl FailureTally {
         self.summary("walk errors", &SkipReason::WALK)
     }
 
+    /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
+    fn stored_summary(&self) -> Option<String> {
+        self.summary("stored with problems", &SkipReason::STORED)
+    }
+
     /// One summary line over `group`: `<label> <total>: reason=n, ...`, buckets
     /// ordered by descending count with ties broken by reason name (matching
     /// [`SkipTally::summary`]) and empty buckets omitted. `None` when the group
@@ -486,6 +500,8 @@ struct Failure {
     /// still across it (`probe_file`'s fstat sandwich). `revalidate --prune`
     /// deletes a refused row only while its file still carries this (#747).
     stamp: Option<BackingStamp>,
+    /// Why, by itself, for a file refused as [`SkipReason::Unsupported`].
+    refusal: Option<String>,
 }
 
 impl Failure {
@@ -494,8 +510,25 @@ impl Failure {
             reason,
             message,
             stamp: None,
+            refusal: None,
         }
     }
+
+    /// The file at `path` is in a form musefs does not serve.
+    fn unsupported(path: &Path, why: String) -> Failure {
+        let message = format!("skipping {}: {why}", path.display());
+        Failure {
+            refusal: Some(why),
+            ..Failure::new(SkipReason::Unsupported, message)
+        }
+    }
+}
+
+/// A stored file the probe refused, and its stamp then.
+struct Refused {
+    path: PathBuf,
+    stamp: BackingStamp,
+    why: String,
 }
 
 /// The tallies threaded through the directory walk: the owned per-extension skip
@@ -516,6 +549,33 @@ pub struct RevalidateStats {
     pub pruned: u64,
     pub failed: u64,
     pub raced: u64,
+}
+
+/// A track a prune would delete: see [`preview_prune`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrunedTrack {
+    pub path: PathBuf,
+    pub reason: PruneReason,
+}
+
+/// Why a prune deletes a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PruneReason {
+    /// Its file is gone.
+    Gone,
+    /// Its file is there, in a form musefs does not serve: this says which.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for PruneReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PruneReason::Gone => f.write_str("the file is gone"),
+            PruneReason::Unsupported(why) => f.write_str(why),
+        }
+    }
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -818,6 +878,8 @@ pub(crate) struct Probed {
     binary_tags: Vec<EmbeddedBinaryTag>,
     /// FLAC STREAMINFO/SEEKTABLE as (kind, body) pairs; empty for other formats.
     structural_blocks: Vec<(String, Vec<u8>)>,
+    /// The tags and pictures that could not be read, and so are not among these.
+    skipped: Skipped,
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
@@ -826,10 +888,9 @@ pub(crate) struct Probed {
 /// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
 /// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
 fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    // Promoted values first, as for MP3, so a `POPM` rating precedes a `TXXX` one.
-    let (mut binary_tags, mut tags) = wav::read_binary_tags(prefix);
-    tags.extend(wav::read_tags(prefix));
-    let mut pictures = wav::read_pictures(prefix);
+    let own = wav::read_metadata(prefix);
+    let (mut tags, mut pictures) = (own.tags, own.pictures);
+    let (mut binary_tags, mut skipped) = (own.binary_tags, own.skipped);
     if id3v2::starts_with_tag(prefix) {
         let id3 = mp3::read_leading(prefix);
         fill_absent_keys(&mut tags, id3.tags);
@@ -837,6 +898,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
             pictures = id3.pictures;
         }
         let present: HashSet<_> = binary_tags.iter().map(|t| t.key.clone()).collect();
+        skipped.extend(id3.skipped);
         let absent = id3.binary_tags.into_iter();
         binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
     }
@@ -848,6 +910,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
         pictures,
         binary_tags,
         structural_blocks: Vec::new(),
+        skipped,
     }
 }
 
@@ -865,6 +928,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         pictures: metadata.pictures,
         binary_tags: metadata.binary_tags,
         structural_blocks: Vec::new(),
+        skipped: metadata.skipped,
     }
 }
 
@@ -884,9 +948,12 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
 /// synthesized file is regenerated metadata in front of untouched audio.
 fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     let (structural_blocks, binary_tags) = flac::split_preserved(&scan.preserved);
-    let mut tags = flac::read_vorbis_comments(prefix).unwrap_or_default();
-    let mut pictures = flac::read_pictures(prefix).unwrap_or_default();
-    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
+    // Neither fails here: the audio was located past every block they walk.
+    let comments = flac::read_vorbis_comments_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = flac::read_pictures_reporting(prefix).unwrap_or_default();
+    skipped.extend(bad);
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: Format::Flac,
         audio_offset: scan.audio_offset,
@@ -895,23 +962,21 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         pictures,
         binary_tags,
         structural_blocks,
+        skipped,
     }
 }
 
 /// Assemble the Ogg `Probed`, reading tags and pictures out of `prefix`, with any
 /// ID3v2 tags in front of the stream (#809) as the fallback they are for a FLAC
 /// (see [`flac_probed`]).
-fn ogg_probed(
-    path: &Path,
-    prefix: &[u8],
-    codec: ogg::Codec,
-    audio_offset: u64,
-    audio_length: u64,
-) -> Probed {
-    let (mut pictures, art_drops) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
-    log_ogg_art_drops(path, &art_drops);
-    let mut tags = ogg::read_tags(prefix).unwrap_or_default();
-    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
+fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length: u64) -> Probed {
+    let comments = ogg::read_tags_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
+    for d in bad {
+        skipped.add(|| format!("a picture ({} bytes): {}", d.bytes, d.reason));
+    }
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: match codec {
             ogg::Codec::Opus => Format::Opus,
@@ -924,6 +989,7 @@ fn ogg_probed(
         pictures,
         binary_tags: Vec::new(),
         structural_blocks: Vec::new(),
+        skipped,
     }
 }
 
@@ -933,11 +999,13 @@ fn fill_from_leading_id3(
     prefix: &[u8],
     tags: &mut Vec<(String, String)>,
     pictures: &mut Vec<EmbeddedPicture>,
+    skipped: &mut Skipped,
 ) {
     if !id3v2::starts_with_tag(prefix) {
         return;
     }
     let id3 = mp3::read_leading_text(prefix);
+    skipped.extend(id3.skipped);
     let text = id3.tags.into_iter();
     fill_absent_keys(
         tags,
@@ -981,6 +1049,7 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
     } else if has_ext(path, "m4a") || has_ext(path, "m4b") {
         let bounds = mp4::locate_audio(bytes).ok()?;
         let (pictures, art_drops) = mp4::read_pictures_reporting(bytes, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(bytes);
         let (binary_tags, bin_drops) = mp4::read_binary_tags_reporting(bytes, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). This oracle path
         // has no error channel, so it reports the same verdict as `None` — which
@@ -993,15 +1062,15 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             format: Format::M4a,
             audio_offset: bounds.audio_offset,
             audio_length: bounds.audio_length,
-            tags: mp4::read_tags(bytes),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped,
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
         Some(ogg_probed(
-            path,
             bytes,
             scan.codec,
             scan.audio_offset,
@@ -1249,8 +1318,8 @@ fn checksums_of(
 }
 
 /// Run [`probe_file`] under a panic boundary so a residual parser panic — one
-/// the format-layer alloc guards (`id3v2_alloc_safe` and friends) don't catch —
-/// drops just that file instead of unwinding the scan worker thread. An unwound
+/// the format layer's own bounds don't catch — drops just that file instead of
+/// unwinding the scan worker thread. An unwound
 /// worker would skip its `failed.fetch_add`, and a crafted directory could kill
 /// every worker, closing the channel so the writer reports success while
 /// silently truncating the rest of the library (#425). A caught panic is folded
@@ -1304,20 +1373,20 @@ fn probe_body(
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
             Err(e) => {
-                // 1.3.0 stored these, and no open of one can succeed.
-                let reason = match e {
-                    mp4::Mp4ScanError::Format(FormatError::Mp4ChunkOffsets) => {
-                        SkipReason::Unsupported
+                return Ok(ProbeBody::Failed(match e {
+                    // 1.3.0 stored these, and no open of one can succeed.
+                    mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
+                        Failure::unsupported(path, e.to_string())
                     }
-                    _ => SkipReason::Unparseable,
-                };
-                return Ok(ProbeBody::Failed(Failure::new(
-                    reason,
-                    format!("skipping {}: {e}", path.display()),
-                )));
+                    _ => Failure::new(
+                        SkipReason::Unparseable,
+                        format!("skipping {}: {e}", path.display()),
+                    ),
+                }));
             }
         };
         let (pictures, art_drops) = mp4::read_pictures_reporting(&scan.moov, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(&scan.moov);
         let (binary_tags, bin_drops) =
             mp4::read_binary_tags_reporting(&scan.moov, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). Reported as
@@ -1334,10 +1403,11 @@ fn probe_body(
             format: Format::M4a,
             audio_offset: scan.mdat_payload_offset,
             audio_length: scan.mdat_payload_len,
-            tags: mp4::read_tags(&scan.moov),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped,
         }));
     }
 
@@ -1389,10 +1459,7 @@ fn probe_body(
                 )));
             }
             Probe::Unsupported(why) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unsupported,
-                    format!("skipping {}: {why}", path.display()),
-                )));
+                return Ok(ProbeBody::Failed(Failure::unsupported(path, why)));
             }
             Probe::NeedMore(up_to) => {
                 // Read everything we're willing to probe? Widening can't help.
@@ -1419,22 +1486,15 @@ fn probe_body(
     if has_ext(path, "wav") && file_len > MAX_PROBE_BYTES {
         match wav::locate_audio_at_ceiling(&prefix, file_len) {
             Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
-            Err(musefs_format::FormatError::WavWaveList) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unsupported,
-                    format!("skipping {}: {WAVL_REFUSAL}", path.display()),
-                )));
+            Err(e) if e.is_unsupported() => {
+                let refusal = Failure::unsupported(path, e.to_string());
+                return Ok(ProbeBody::Failed(refusal));
             }
             Err(_) => {}
         }
     }
     Ok(ProbeBody::Failed(unparseable(path, file_len)))
 }
-
-/// Why a WAV whose waveform is a `LIST('wavl')` is refused (#769). No mainstream
-/// decoder plays one, so it is `unsupported` — a property of the file that
-/// `revalidate --prune` may act on — rather than unparseable.
-const WAVL_REFUSAL: &str = "WAVE waveform stored as LIST('wavl')";
 
 /// The "nothing parsed" verdict for one file, naming the probe ceiling when the
 /// file is large enough that the ceiling is the likely reason.
@@ -1459,11 +1519,21 @@ enum Probe {
     Skip(&'static str),
     /// The file parsed, but is in a shape musefs refuses to serve. Reported the
     /// same way as [`Probe::Skip`], under its own reason (#747).
-    Unsupported(&'static str),
+    Unsupported(String),
 }
 
 /// What [`Probe::Skip`] says when nothing about a file parsed at all.
 const UNPARSEABLE: &str = "no parseable audio metadata";
+
+/// The verdict on a file whose format-layer probe failed: one musefs knows and does
+/// not serve is refused by name.
+fn refused(e: &FormatError) -> Probe {
+    if e.is_unsupported() {
+        Probe::Unsupported(e.to_string())
+    } else {
+        Probe::Skip(UNPARSEABLE)
+    }
+}
 
 /// The last page-sized window of a file, for the Ogg final-page check (#722).
 struct OggTail {
@@ -1503,7 +1573,7 @@ fn probe_prefix(
         match flac::locate_audio_bounded(prefix, file_len, tail) {
             Ok(Extent::Complete(scan)) => Probe::Done(flac_probed(prefix, &scan)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "mp3") {
         // No tail: its trailing tags reach past the probe ceiling, or do not walk.
@@ -1515,7 +1585,7 @@ fn probe_prefix(
                 Probe::Done(mp3_probed(prefix, &mp3_tail.bytes, file_len, &b))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ogg_ext(path) {
         match ogg::read_metadata_bounded(prefix, file_len) {
@@ -1536,12 +1606,13 @@ fn probe_prefix(
                 // here, as refused or served, instead of being served by default.
                 match chaining {
                     ogg::Chaining::Chained => {
-                        return Probe::Unsupported("chained Ogg (more than one logical bitstream)");
+                        return Probe::Unsupported(
+                            "chained Ogg (more than one logical bitstream)".to_string(),
+                        );
                     }
                     ogg::Chaining::Single | ogg::Chaining::Unknown => {}
                 }
                 Probe::Done(ogg_probed(
-                    path,
                     prefix,
                     header.codec,
                     header.audio_offset,
@@ -1549,14 +1620,13 @@ fn probe_prefix(
                 ))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "wav") {
         match wav::locate_audio_bounded(prefix, file_len) {
             Ok(Extent::Complete(b)) => Probe::Done(wav_probed(prefix, &b)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(musefs_format::FormatError::WavWaveList) => Probe::Unsupported(WAVL_REFUSAL),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else {
         Probe::Skip(UNPARSEABLE)
@@ -1669,6 +1739,8 @@ struct Unit {
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
+    /// The line to log of it once stored: see [`partial_metadata`].
+    partial: Option<String>,
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -1916,22 +1988,16 @@ fn storable_binary_tags(
         .collect()
 }
 
-/// Log every embedded picture the Ogg reader skipped as undecodable (#673).
-///
-/// Unlike the MP4 oversize drops these do not fail the file: one bad
-/// `METADATA_BLOCK_PICTURE` costs that picture alone, and the rest of the file
-/// ingests normally. What they must not be is silent — the scan path swallows
-/// the reader's error, so without this line an operator sees a track appear with
-/// no art and no explanation.
-fn log_ogg_art_drops(path: &Path, drops: &[ogg::PictureDrop]) {
-    for d in drops {
-        log::warn!(
-            "{}: skipping undecodable embedded art ({}, {} bytes)",
-            path.display(),
-            d.reason,
-            d.bytes
-        );
-    }
+/// The line that says what of a file's metadata could not be read, or `None` when all
+/// of it was. Without it, a track appears with tags or art missing and no explanation
+/// (#673, #815, #816).
+fn partial_metadata(path: &Path, skipped: &Skipped) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "{}: stored without what could not be read of its metadata: {skipped}",
+            path.display()
+        )
+    })
 }
 
 /// Build the [`CoreError`](crate::error::CoreError) for an mp4 payload the
@@ -2625,7 +2691,7 @@ fn scan_directory_in(
     }
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
     let mut stats = run_pipeline(
-        db,
+        Some(db),
         files,
         opts,
         WritePolicy::Full,
@@ -2662,6 +2728,9 @@ fn log_failure_summaries(failures: &FailureTally) {
     if let Some(summary) = failures.walk_summary() {
         log::warn!("{summary}");
     }
+    if let Some(summary) = failures.stored_summary() {
+        log::warn!("{summary}");
+    }
 }
 
 /// Dispatched files that finished without being committed: probe failures plus
@@ -2689,13 +2758,16 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// counted, not fatal: every one of them is recorded in `failures` (which also
 /// caps their warns) so the reason breakdown its caller logs partitions
 /// `ScanStats::failed` exactly.
+///
+/// Without a `writer` nothing is written, and `scanned` counts the files that would
+/// have been. No checksum is computed either: there is nowhere to put one.
 fn run_pipeline(
-    db: &Db,
+    writer: Option<&Db>,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
     failures: &Arc<FailureTally>,
-    unsupported: &Arc<std::sync::Mutex<Vec<(PathBuf, BackingStamp)>>>,
+    unsupported: &Arc<std::sync::Mutex<Vec<Refused>>>,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<ScanStats> {
     use std::sync::atomic::AtomicUsize;
@@ -2761,6 +2833,9 @@ fn run_pipeline(
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        let partial = (policy == WritePolicy::Full)
+                            .then(|| partial_metadata(&abs_path, &probed.skipped))
+                            .flatten();
                         let weight = payload_weight(&probed);
                         budget.acquire(weight); // backpressure on in-flight art bytes
                         // Both checksums came back from the probe, derived from
@@ -2773,6 +2848,7 @@ fn run_pipeline(
                             weight,
                             fingerprint: checksums.fingerprint,
                             content_hash: checksums.content_hash,
+                            partial,
                         };
                         if tx.send(unit).is_err() {
                             budget.release(weight);
@@ -2782,13 +2858,15 @@ fn run_pipeline(
                     Ok(ProbeOutcome::Failed(f)) => {
                         // A refusal of the file's shape, from a probe that held
                         // it still: what `revalidate --prune` may act on (#747).
-                        if f.reason == SkipReason::Unsupported
-                            && let Some(stamp) = f.stamp
-                        {
+                        if let (Some(why), Some(stamp)) = (f.refusal, f.stamp) {
                             unsupported
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push((abs_path.clone(), stamp));
+                                .push(Refused {
+                                    path: abs_path,
+                                    stamp,
+                                    why,
+                                });
                         }
                         failures.record(f.reason, format_args!("{}", f.message));
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -2837,23 +2915,28 @@ fn run_pipeline(
         if batch.is_empty() {
             return Ok(());
         }
-        let mut bw = db.bulk_writer()?;
+        let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes
         // the Probed — capture each unit's weight before the move (#68).
         let mut released = 0u64;
         // `Ingested` reports committed files, so buffer the paths and emit only
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
-        let mut committed: Vec<PathBuf> = Vec::new();
-        for unit in batch.drain(..) {
+        let mut committed: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for mut unit in batch.drain(..) {
             released += unit.weight;
+            let partial = unit.partial.take();
             let abs_path = unit.abs_path.clone();
             // One savepoint per file. A constraint the scanner cannot pre-check
             // is discovered here, with the rest of the batch's rows already in
             // the transaction, so the offending file's writes have to be undone
             // without taking the batch down with them (#662).
-            match bw.item(|bw| ingest_unit(bw, unit, strictness, policy)) {
-                Ok(()) => committed.push(abs_path),
+            let written = match &mut bw {
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
+                None => Ok(()),
+            };
+            match written {
+                Ok(()) => committed.push((abs_path, partial)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
                 // committable. Count it like any other per-file failure and
@@ -2879,8 +2962,13 @@ fn run_pipeline(
                 }
             }
         }
-        bw.commit()?;
-        for abs_path in committed {
+        if let Some(bw) = bw {
+            bw.commit()?;
+        }
+        for (abs_path, partial) in committed {
+            if let Some(line) = partial {
+                failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+            }
             *scanned += 1;
             *finished += 1;
             if let Some(p) = progress {
@@ -3090,6 +3178,28 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
     revalidate_in(db, root, opts, &Arc::default())
 }
 
+/// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
+/// the tracks it would delete, in the order it would. Writes nothing.
+///
+/// `already` holds the paths of tracks that prunes of other roots would have deleted
+/// before this one, which are taken to be gone from the store.
+///
+/// It is the same pass over the same files, so it takes about as long, fails where the
+/// prune would, and counts in `updated` and `pruned` what would have been. Only what
+/// the store itself would refuse to write is not foreseen.
+pub fn preview_prune<M>(
+    db: &Db<M>,
+    root: &Path,
+    opts: &ScanOptions,
+    already: &BTreeSet<PathBuf>,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
+    let opts = ScanOptions {
+        prune: true,
+        ..opts.clone()
+    };
+    revalidate_pass(db, None, root, &opts, &Arc::default(), already)
+}
+
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
 /// through `inodes`, which a test can hold to see what the pass asked.
 fn revalidate_in(
@@ -3098,6 +3208,19 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
+    revalidate_pass(db, Some(db), root, opts, inodes, &BTreeSet::new()).map(|(stats, _)| stats)
+}
+
+/// One revalidate of `root`, writing through `writer`, or a preview of it without one.
+/// Also returns the tracks pruned.
+fn revalidate_pass<M>(
+    db: &Db<M>,
+    writer: Option<&Db>,
+    root: &Path,
+    opts: &ScanOptions,
+    inodes: &Arc<InodeKeeping>,
+    already: &BTreeSet<PathBuf>,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
@@ -3117,7 +3240,9 @@ fn revalidate_in(
             &failures,
         )?;
     }
-    db.apply_bulk_pragmas_self()?;
+    if let Some(writer) = writer {
+        writer.apply_bulk_pragmas_self()?;
+    }
 
     /// What the skip pass needs to know about one stored row.
     #[derive(Clone, Copy)]
@@ -3136,6 +3261,7 @@ fn revalidate_in(
     let existing: HashMap<PathBuf, Stored> = db
         .list_tracks()?
         .into_iter()
+        .filter(|t| !already.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
                 stamp: BackingStamp::from_track(&t),
@@ -3219,10 +3345,10 @@ fn revalidate_in(
         });
     }
 
-    let mut pruned = 0u64;
-    let unsupported: Arc<std::sync::Mutex<Vec<(PathBuf, BackingStamp)>>> = Arc::default();
+    let mut pruned = Vec::new();
+    let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
-        db,
+        writer,
         changed,
         opts,
         WritePolicy::StructuralOnly,
@@ -3240,14 +3366,14 @@ fn revalidate_in(
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) {
+            if !track.backing_path.starts_with(root) || already.contains(&track.backing_path) {
                 continue;
             }
             stored += 1;
             if let Err(e) = std::fs::metadata(&track.backing_path)
                 && e.kind() == std::io::ErrorKind::NotFound
             {
-                gone.push(track.id);
+                gone.push((track.id, track.backing_path));
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
@@ -3267,7 +3393,15 @@ fn revalidate_in(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        for (path, stamp) in refused {
+        let mut prune = |id: i64, path: PathBuf, reason: PruneReason| -> Result<()> {
+            if let Some(writer) = writer {
+                writer.delete_track(id)?;
+                log::info!("pruned {}: {reason}", path.display());
+            }
+            pruned.push(PrunedTrack { path, reason });
+            Ok(())
+        };
+        for Refused { path, stamp, why } in refused {
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.
@@ -3275,15 +3409,15 @@ fn revalidate_in(
                 BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
             });
             if as_refused && let Some(track) = db.get_track_by_path(&path)? {
-                db.delete_track(track.id)?;
-                pruned += 1;
+                prune(track.id, path, PruneReason::Unsupported(why))?;
             }
         }
-        for id in gone {
-            db.delete_track(id)?;
-            pruned += 1;
+        for (id, path) in gone {
+            prune(id, path, PruneReason::Gone)?;
         }
-        db.gc_orphan_art()?;
+        if let Some(writer) = writer {
+            writer.gc_orphan_art()?;
+        }
     } else if !refused.is_empty() {
         log::warn!(
             "{} stored track(s) are in a form this version refuses to serve and fail every \
@@ -3293,13 +3427,14 @@ fn revalidate_in(
     }
 
     log_failure_summaries(&failures);
-    Ok(RevalidateStats {
+    let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
-        pruned,
+        pruned: pruned.len() as u64,
         failed: scan.failed + skip_failed,
         raced: scan.raced,
-    })
+    };
+    Ok((stats, pruned))
 }
 
 /// The most a correct FLAC or Ogg probe leaves between the end of the audio and the
@@ -3533,6 +3668,8 @@ mod bounded_probe_tests;
 mod hardening_tests;
 #[cfg(test)]
 mod ogg_probe_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod scan_unit_tests;
 #[cfg(test)]

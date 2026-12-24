@@ -9,6 +9,7 @@ mod bytes;
 mod convert;
 mod error;
 pub mod flac;
+mod genre;
 pub mod id3v2;
 mod input;
 mod layout;
@@ -17,6 +18,7 @@ pub mod mp4;
 pub mod ogg;
 pub mod probe;
 mod size;
+mod skipped;
 mod tagmap;
 mod vorbiscomment;
 pub mod wav;
@@ -31,7 +33,8 @@ pub use input::{
 pub use layout::{LayoutError, RegionLayout, Segment};
 pub use ogg::{Codec, OggHeader, OggScan};
 pub use probe::Extent;
-pub use vorbiscomment::is_valid_key as is_valid_vorbis_key;
+pub use skipped::Skipped;
+pub use vorbiscomment::{Comments, is_valid_flac_key, is_valid_key as is_valid_vorbis_key};
 
 // tagmap is pure &str→key mapping with no byte parsing and is already exercised
 // indirectly by the per-format fuzz targets (which pass arbitrary tag keys through
