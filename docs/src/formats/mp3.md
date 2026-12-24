@@ -187,7 +187,8 @@ Three more points about the order and the tags merged:
 - **A tag musefs cannot read discards nothing.** A tag the allocation guard
   refuses (see below) contributes no tags, and it does not wipe out the tags
   before it either: replacing readable metadata with none would lose
-  information the file does carry.
+  information the file does carry. A tag with a frame that will not decode
+  contributes its binary frames, rating and play count, and wipes out nothing.
 
 ## Lossy edges
 
@@ -222,7 +223,8 @@ Three more points about the order and the tags merged:
   denial-of-service guard (see below), when it has a major version other than
   2–4, unsynchronisation, an ID3v2.3 extended header, a malformed ID3v2.4
   extended header, non-zero frame flags (compression/encryption), malformed
-  synchsafe size fields, or `CHAP`/`CTOC` chapter frames. A well-formed v2.4
+  synchsafe size fields, `CHAP`/`CTOC` chapter frames, or more than 4,096
+  frames. A well-formed v2.4
   extended header is read, for its update flag. Such files still mount and
   serve; the skipped tag just contributes no scanned tags.
 - ID3v2.2 binary frames are not extracted (3-char ids; text and art still

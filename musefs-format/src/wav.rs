@@ -434,24 +434,23 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .map(crate::mp3::read_tags)
         .unwrap_or_default();
 
-    let mut from_info: Vec<(String, String)> = Vec::new();
+    // Last list first: a value stays unless a source already taken has its key.
+    let mut taken: HashSet<String> = from_id3.iter().map(|(k, _)| k.clone()).collect();
+    let mut lists: Vec<Vec<(String, String)>> = Vec::new();
     for body in chunks
         .iter()
+        .rev()
         .filter(|(id, _, _)| id == b"LIST")
         .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
     {
-        let later = read_info_tags(body, order);
-        from_info.retain(|(k, _)| !later.iter().any(|(l, _)| l == k));
-        from_info.extend(later);
+        let mut list = read_info_tags(body, order);
+        list.retain(|(k, _)| !taken.contains(k));
+        taken.extend(list.iter().map(|(k, _)| k.clone()));
+        lists.push(list);
     }
 
-    let id3_keys: HashSet<&str> = from_id3.iter().map(|(k, _)| k.as_str()).collect();
-    let mut out = from_id3.clone();
-    for (k, v) in from_info {
-        if !id3_keys.contains(k.as_str()) {
-            out.push((k, v));
-        }
-    }
+    let mut out = from_id3;
+    out.extend(lists.into_iter().rev().flatten());
     out
 }
 

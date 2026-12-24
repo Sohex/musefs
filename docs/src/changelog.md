@@ -1203,6 +1203,15 @@ see the [Release notes](release-notes.md).
 - **A custom tag with no name in an MP3 or WAV is kept**, under the key
   `id3:TXXX:`. It was silently dropped.
 
+- **A crafted MP3, FLAC or WAV can no longer stall a scan** with a very large
+  number of tag entries: under 1 MiB of ID3 frames took 17 seconds, and the time
+  grew with the square of the size. An ID3 tag of more than 4,096 frames is
+  skipped.
+
+- **An ID3 tag that does not decode no longer erases the one before it** in a file
+  with several. A later tag whose custom `rating` is not a `POPM` no longer removes
+  an earlier play count either.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, whose notice has to travel with the code; each
   crate now ships it, through a `LICENSE` symlink to the workspace root's, which

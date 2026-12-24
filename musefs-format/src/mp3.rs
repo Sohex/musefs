@@ -531,6 +531,11 @@ pub fn synthesize_layout(
     Ok(RegionLayout::validated(segments)?)
 }
 
+/// The most frames a tag may hold and still be parsed. The `id3` crate compares
+/// each frame it reads with all those before it: 40,000 of them, under 1 MiB, take
+/// it 17 seconds. Real tags hold tens.
+const MAX_FRAMES: usize = 4096;
+
 /// Returns false when `data` begins with an ID3v2 tag whose declared frame sizes
 /// could drive an unbounded allocation in the `id3` crate (which eagerly
 /// `with_capacity`s a frame's declared size — and ID3v2.3 frame sizes are plain
@@ -540,6 +545,7 @@ pub fn synthesize_layout(
 /// (see [`frames_start`]), a malformed synchsafe body/frame-size field (any
 /// byte with high bit set), or an unrecognised major version are skipped
 /// (those files lose scan-time tag extraction, but cannot OOM the scanner).
+/// So are tags of more than [`MAX_FRAMES`] frames, which would stall it.
 fn id3v2_alloc_safe(data: &[u8]) -> bool {
     // id3::Tag::read_from2 scans forward to locate a tag, so handing it any
     // buffer that is not a validated ID3v2 tag at offset 0 risks the unbounded
@@ -579,10 +585,15 @@ fn id3v2_alloc_safe(data: &[u8]) -> bool {
     // validated.  We still reject if a frame's declared size exceeds tag_end.
     let scan_end = data.len();
     let mut pos = frames_start;
+    let mut frames = 0;
     while pos + header_len <= scan_end {
         // A zero first id byte marks the start of the padding region.
         if data[pos] == 0 {
             break;
+        }
+        frames += 1;
+        if frames > MAX_FRAMES {
+            return false;
         }
         // CHAP and CTOC frames contain embedded sub-frames; the id3 crate
         // allocates based on those sub-frame sizes, creating a recursive OOM
@@ -647,15 +658,22 @@ fn frames_start(data: &[u8], tag_end: usize) -> Option<usize> {
     id3v2::extended_header_len(data, tag_end).map(|len| id3v2::HEADER_LEN + len)
 }
 
+/// Parse the ID3v2 tag at the front of `data`. `None` when the allocation guard
+/// refuses it or a frame will not decode.
+fn parse_tag(data: &[u8]) -> Option<id3::Tag> {
+    if !id3v2_alloc_safe(data) {
+        return None;
+    }
+    id3::Tag::read_from2(std::io::Cursor::new(data)).ok()
+}
+
 /// Extract all APIC pictures from an MP3's ID3v2 tag as embedded pictures, for
 /// scan-time art ingestion. Returns empty if there is no tag or no pictures.
 pub fn read_pictures(data: &[u8]) -> Vec<EmbeddedPicture> {
-    if !id3v2_alloc_safe(data) {
-        return Vec::new();
-    }
-    let Ok(tag) = id3::Tag::read_from2(std::io::Cursor::new(data)) else {
-        return Vec::new();
-    };
+    parse_tag(data).map_or_else(Vec::new, |tag| pictures_of(&tag))
+}
+
+fn pictures_of(tag: &id3::Tag) -> Vec<EmbeddedPicture> {
     tag.pictures()
         .map(|p| EmbeddedPicture {
             mime: p.mime_type.clone(),
@@ -696,20 +714,18 @@ fn split_values(text: &str) -> impl Iterator<Item = &str> {
 
 /// Read an existing ID3v2 tag and fold it into canonical `(key, value)` pairs.
 /// Text frames map via the vocabulary (NUL-separated multi-value yields one pair
-/// per value, in `TXXX`/`COMM`/`USLT` too); unmapped text frames pass through keyed by their frame id; `TXXX`
-/// frames key on their description (folded to canonical when known), and come after
-/// every built-in frame, so that the built-in field's value is a shared key's
-/// first and synthesis returns it there; `COMM`/`USLT`
-/// yield `comment`/`lyrics` (text only). Other/binary frames are skipped.
+/// per value, in `TXXX`/`COMM`/`USLT` too); unmapped text frames pass through keyed
+/// by their frame id; `TXXX` frames key on their description (folded to canonical
+/// when known), and come after every built-in frame, so that the built-in field's
+/// value is a shared key's first and synthesis returns it there; `COMM`/`USLT` yield
+/// `comment`/`lyrics` (text only). Other/binary frames are skipped.
 /// Multiple `COMM` or `USLT` frames (e.g. one per language) each emit a separate
 /// pair; their language and description fields are not preserved.
 pub fn read_tags(data: &[u8]) -> Vec<(String, String)> {
-    if !id3v2_alloc_safe(data) {
-        return Vec::new();
-    }
-    let Ok(tag) = id3::Tag::read_from2(std::io::Cursor::new(data)) else {
-        return Vec::new();
-    };
+    parse_tag(data).map_or_else(Vec::new, |tag| tags_of(&tag))
+}
+
+fn tags_of(tag: &id3::Tag) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut custom = Vec::new();
     for frame in tag.frames() {
@@ -1589,6 +1605,16 @@ mod tests {
         f4.extend_from_slice(&[0x00, 0x01]); // non-zero frame flags
         f4.extend_from_slice(&[1, 2, 3, 4]);
         assert!(!id3v2_alloc_safe(&id3v2(0x04, 0x00, 14, &f4)));
+    }
+
+    #[test]
+    fn alloc_safe_bounds_the_frame_count() {
+        let tag = |frames: usize| {
+            let body = v23_frame(b"TIT2", 2, b"\x00a").repeat(frames);
+            id3v2(0x03, 0x00, u32::try_from(body.len()).unwrap(), &body)
+        };
+        assert!(id3v2_alloc_safe(&tag(MAX_FRAMES)));
+        assert!(!id3v2_alloc_safe(&tag(MAX_FRAMES + 1)));
     }
 
     #[test]

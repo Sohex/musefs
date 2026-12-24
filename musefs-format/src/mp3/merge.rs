@@ -33,7 +33,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::{Mp3Bounds, id3v2_alloc_safe, read_binary_tags, read_pictures, read_tags};
+use super::{Mp3Bounds, id3v2_alloc_safe, parse_tag, pictures_of, read_binary_tags, tags_of};
 use crate::id3v2;
 use crate::input::{EmbeddedBinaryTag, EmbeddedPicture};
 
@@ -57,9 +57,10 @@ pub struct Mp3Metadata {
 /// - A v2.2 or v2.3 tag, or a v2.4 tag with the update flag, overrides only its
 ///   unique frames (see `Mp3Metadata::update_with`).
 /// - A v2.4 tag without the update flag replaces everything merged before it.
-/// - A tag the allocation guard will not parse contributes nothing and replaces
-///   nothing: discarding tags that could be read for one that cannot would lose
-///   metadata the file does carry.
+/// - A tag that cannot be read replaces nothing: discarding tags that could be
+///   read for one that cannot would lose metadata the file does carry. One the
+///   allocation guard refuses contributes nothing either. One with a frame that
+///   will not decode still gives its binary frames, as an update.
 ///
 /// Only the later tag's own version decides between the first two, so a v2.3 tag
 /// updates a v2.4 tag before it, and an unflagged v2.4 tag replaces a v2.3 one.
@@ -72,10 +73,9 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
         else {
             continue;
         };
-        let Some(contents) = Mp3Metadata::read(tag) else {
-            continue;
-        };
-        merged.fold(tag, contents);
+        if let Some(contents) = TagContents::read(tag) {
+            merged.fold(tag, contents);
+        }
     }
     merged
 }
@@ -84,19 +84,26 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
 /// carries: a FLAC's leading run (#773). The rules are [`read_metadata`]'s.
 ///
 /// Text and pictures only. `binary_tags` is empty and nothing is promoted into
-/// `tags`: a FLAC takes neither from an ID3 tag.
+/// `tags`: a FLAC takes neither from an ID3 tag. A tag that cannot be read is
+/// therefore skipped whole.
 pub fn read_leading_text(data: &[u8]) -> Mp3Metadata {
     let mut merged = Mp3Metadata::default();
     for extent in super::prepended_extents(data) {
-        let Some(tag) = within(data, 0, &extent).filter(|tag| id3v2_alloc_safe(tag)) else {
+        let Some(tag) = within(data, 0, &extent) else {
             continue;
         };
-        let contents = Mp3Metadata {
-            tags: read_tags(tag),
-            pictures: read_pictures(tag),
-            binary_tags: Vec::new(),
-        };
-        merged.fold(tag, contents);
+        if let Some(parsed) = parse_tag(tag) {
+            let contents = TagContents {
+                metadata: Mp3Metadata {
+                    tags: tags_of(&parsed),
+                    pictures: pictures_of(&parsed),
+                    binary_tags: Vec::new(),
+                },
+                rated_by_popm: false,
+                decoded: true,
+            };
+            merged.fold(tag, contents);
+        }
     }
     merged
 }
@@ -116,30 +123,49 @@ fn within<'a>(buf: &'a [u8], start: u64, extent: &Range<u64>) -> Option<&'a [u8]
     buf.get(from..to)
 }
 
-impl Mp3Metadata {
-    /// One tag's contents, or `None` when the allocation guard refuses to let
-    /// it be parsed.
+/// One tag's metadata, with what merging it depends on.
+struct TagContents {
+    metadata: Mp3Metadata,
+    /// Whether `rating` came from a `POPM`, which carries the play count too.
+    rated_by_popm: bool,
+    /// Whether every frame decoded. `metadata` lacks the text and pictures of a
+    /// tag that did not.
+    decoded: bool,
+}
+
+impl TagContents {
+    /// Read `tag`, or `None` when the allocation guard refuses to let it be
+    /// parsed.
     fn read(tag: &[u8]) -> Option<Self> {
         if !id3v2_alloc_safe(tag) {
             return None;
         }
         // Promoted values first: see `read_tags` on the order of a shared key.
         let (binary_tags, mut tags) = read_binary_tags(tag);
-        tags.extend(read_tags(tag));
+        let rated_by_popm = tags.iter().any(|(k, _)| k == "rating");
+        let parsed = parse_tag(tag);
+        tags.extend(parsed.iter().flat_map(tags_of));
         Some(Self {
-            tags,
-            pictures: read_pictures(tag),
-            binary_tags,
+            metadata: Mp3Metadata {
+                tags,
+                pictures: parsed.iter().flat_map(pictures_of).collect(),
+                binary_tags,
+            },
+            rated_by_popm,
+            decoded: parsed.is_some(),
         })
     }
+}
 
+impl Mp3Metadata {
     /// Take `contents`, read from `tag`, the next tag in file order: as an update
-    /// of what is merged so far, or in its place, as `tag`'s version decides.
-    fn fold(&mut self, tag: &[u8], contents: Self) {
-        if updates_earlier(tag) {
+    /// of what is merged so far, or in its place, as `tag`'s version decides. One
+    /// that did not decode never takes its place.
+    fn fold(&mut self, tag: &[u8], contents: TagContents) {
+        if updates_earlier(tag) || !contents.decoded {
             self.update_with(contents, tag[3]);
         } else {
-            *self = contents;
+            *self = contents.metadata;
         }
     }
 
@@ -147,79 +173,83 @@ impl Mp3Metadata {
     /// updates the tags before it. Each of its frames overrides the corresponding
     /// frames merged so far, where "corresponding" follows the frames documents,
     /// which v2.3 and v2.4 state alike for all but the binary frames
-    /// [`same_unique_frame`] singles out, at the grain the store keeps:
+    /// [`unique_by`] singles out, at the grain the store keeps:
     ///
     /// - text, `TXXX`, `COMM` and `USLT` frames by store key, compared
     ///   case-insensitively as the store compares keys: one text frame "of its
     ///   kind", one `TXXX` "with the same description", one `COMM`/`USLT` "with
     ///   the same language and content descriptor";
-    /// - a `POPM` by both keys it promotes to, `rating` and `playcount`;
+    /// - a `POPM` by both keys it promotes to, `rating` and `playcount`; a `TXXX`
+    ///   rating says nothing of the play count and leaves it;
     /// - an `APIC` by description, "only one with the same content descriptor";
-    /// - binary frames as [`same_unique_frame`] decides.
+    /// - binary frames by key and [`unique_by`].
     ///
     /// Everything `later` does not override stays.
-    fn update_with(&mut self, later: Self, version: u8) {
+    fn update_with(&mut self, later: TagContents, version: u8) {
+        let TagContents {
+            metadata: later,
+            rated_by_popm,
+            ..
+        } = later;
         let mut replaced: HashSet<String> = later
             .tags
             .iter()
             .map(|(k, _)| k.to_ascii_lowercase())
             .collect();
-        if replaced.contains("rating") {
+        if rated_by_popm {
             replaced.insert("playcount".to_string());
         }
         self.tags
             .retain(|(k, _)| !replaced.contains(&k.to_ascii_lowercase()));
         self.tags.extend(later.tags);
 
-        self.pictures.retain(|p| {
-            !later
-                .pictures
-                .iter()
-                .any(|q| q.description == p.description)
-        });
+        let replaced: HashSet<&str> = later
+            .pictures
+            .iter()
+            .map(|p| p.description.as_str())
+            .collect();
+        self.pictures
+            .retain(|p| !replaced.contains(p.description.as_str()));
         self.pictures.extend(later.pictures);
 
-        self.binary_tags.retain(|b| {
-            !later
-                .binary_tags
-                .iter()
-                .any(|l| same_unique_frame(b, l, version))
-        });
+        let replaced: HashSet<(&str, &[u8])> = later
+            .binary_tags
+            .iter()
+            .map(|b| (b.key.as_str(), unique_by(b, version)))
+            .collect();
+        self.binary_tags
+            .retain(|b| !replaced.contains(&(b.key.as_str(), unique_by(b, version))));
         self.binary_tags.extend(later.binary_tags);
     }
 }
 
-/// Does `later`, from an update tag of major version `version`, override
-/// `earlier`? Both are binary frames, kept byte-exact; the uniqueness rules
-/// quoted are the frames documents'. Only v2.3 and v2.4 tags have their binary
-/// frames extracted.
-fn same_unique_frame(earlier: &EmbeddedBinaryTag, later: &EmbeddedBinaryTag, version: u8) -> bool {
-    if earlier.key != later.key {
-        return false;
-    }
-    match earlier.key.as_str() {
+/// The part of a binary frame that, with its key, an update tag of major version
+/// `version` may carry once: a later frame overrides an earlier one when both
+/// match. Empty for a frame unique by key alone. Frames are kept byte-exact; the
+/// uniqueness rules quoted are the frames documents'. Only v2.3 and v2.4 tags have
+/// their binary frames extracted.
+fn unique_by(frame: &EmbeddedBinaryTag, version: u8) -> &[u8] {
+    match frame.key.as_str() {
         // "There may only be one ... frame in each tag." IPLS, RVAD and EQUA are
         // v2.3's alone: the v2.4 frames document does not define them.
         "MCDI" | "ETCO" | "MLLT" | "SYTC" | "RVRB" | "PCNT" | "RBUF" | "POSS" | "OWNE" | "SEEK"
-        | "ASPI" | "IPLS" | "RVAD" | "EQUA" => true,
+        | "ASPI" | "IPLS" | "RVAD" | "EQUA" => &[],
         // v2.3: "There may only be one "USER" frame in a tag." v2.4 allows one
         // "with the same 'Language'", a descriptor left to the catch-all below.
-        "USER" if version == 3 => true,
+        "USER" if version == 3 => &[],
         // "Only one with the same 'Owner identifier'" (UFID, AENC), "only one
         // with the same identification string" (RVA2, EQU2): a NUL-terminated
         // first field.
-        "UFID" | "AENC" | "RVA2" | "EQU2" => {
-            first_field(&earlier.payload) == first_field(&later.payload)
-        }
+        "UFID" | "AENC" | "RVA2" | "EQU2" => first_field(&frame.payload),
         // "There may only be one URL link frame of its kind in an tag, except
         // when stated otherwise": WXXX is one per description, and WCOM and WOAR
         // may repeat, "but not with the same content".
-        "WXXX" | "WCOM" | "WOAR" => earlier.payload == later.payload,
-        id if id.starts_with('W') => true,
+        "WXXX" | "WCOM" | "WOAR" => &frame.payload,
+        id if id.starts_with('W') => &[],
         // Unique by their whole contents (PRIV, LINK, COMR, SIGN), or by a
         // descriptor musefs does not decode (GEOB, SYLT, USER, ENCR, GRID): an
         // identical frame is the one duplicate recognised.
-        _ => earlier.payload == later.payload,
+        _ => &frame.payload,
     }
 }
 
@@ -714,6 +744,51 @@ mod tests {
         refused(&|t| t[13] = 5); // shorter than its own fixed part
         refused(&|t| t[13] = 0x7F); // longer than the tag body
         refused(&|t| t[20] = 0x7F); // the frame behind it claims more than the body
+    }
+
+    /// A rating in a `TXXX` says nothing of the play count, which only a `POPM`
+    /// carries, so an earlier play count stays in an MP3 and ahead of a FLAC.
+    #[test]
+    fn an_update_txxx_rating_leaves_the_play_count() {
+        let update = tag_v23(&[(b"TXXX", txxx_latin1("rating", "5 stars"))]);
+        let counted = tag(&[(b"TXXX", txxx("playcount", "7"))], false);
+        let expected = sorted(&[("playcount", "7"), ("rating", "5 stars")]);
+        let run = [counted, update.clone()];
+        assert_eq!(tags_of(&merge(&run)), expected);
+        assert_eq!(tags_of(&read_leading_text(&run.concat())), expected);
+
+        let popm = tag(&[(b"POPM", vec![0, 10, 0, 0, 0, 7])], false);
+        assert_eq!(tags_of(&merge(&[popm, update])), expected);
+    }
+
+    /// The guard passes a tag whose frames are well laid out; one may still not
+    /// decode, here for its text encoding. Unflagged v2.4, it would otherwise
+    /// replace the tag before it with nothing.
+    #[test]
+    fn a_tag_that_does_not_decode_replaces_nothing() {
+        let first = tag(
+            &[(b"TIT2", text("One")), (b"APIC", apic(3, "d", b"i"))],
+            false,
+        );
+        let broken = tag(
+            &[
+                (b"TPE1", b"\x09Artist".to_vec()),
+                (b"PRIV", b"owner\0x".to_vec()),
+                (b"POPM", vec![0, 200]),
+            ],
+            false,
+        );
+        assert!(id3v2_alloc_safe(&broken) && parse_tag(&broken).is_none());
+
+        let leading = read_leading_text(&[&first[..], &broken].concat());
+        assert_eq!(leading, read_leading_text(&first));
+        assert_eq!(leading.pictures.len(), 1);
+
+        // Its binary frames are read without decoding the rest.
+        let m = merge(&[first, broken]);
+        assert_eq!(tags_of(&m), sorted(&[("rating", "200"), ("title", "One")]));
+        assert_eq!(m.pictures.len(), 1);
+        assert_eq!(m.binary_tags.len(), 1);
     }
 
     /// #773: a FLAC's leading run is merged by the same rule, text and pictures

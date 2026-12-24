@@ -132,3 +132,21 @@ fn a_later_info_list_replaces_the_keys_it_carries() {
         pairs(&[("title", "One"), ("genre", "Jazz"), ("artist", "Two")])
     );
 }
+
+/// Each list is checked against the keys of the lists after it, not against their
+/// entries: pairing these two entry by entry takes minutes.
+#[test]
+fn large_info_lists_merge_without_pairing_their_entries() {
+    let list = |id| info_payload(&vec![(id, "x"); 200_000]);
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (b"LIST", list(b"INAM")),
+        (b"LIST", list(b"IART")),
+        (b"data", vec![0u8; 4]),
+    ]);
+    let started = std::time::Instant::now();
+    let tags = read_tags(&wav);
+    assert_eq!(tags.len(), 400_000);
+    assert_eq!((&*tags[0].0, &*tags[399_999].0), ("title", "artist"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
