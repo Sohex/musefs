@@ -7,7 +7,9 @@ pub const CAPTURE: &[u8; 4] = b"OggS";
 /// The largest an Ogg page can be: 27 fixed header bytes + a 255-entry segment
 /// table + 255 × 255 payload bytes. A window this wide is guaranteed to contain
 /// one whole page wherever it is anchored.
-pub const MAX_PAGE_BYTES: u64 = 27 + 255 + 255 * 255;
+pub const MAX_PAGE_BYTES: u64 = MAX_PAGE_LEN as u64;
+/// The same, as a length in memory.
+pub(crate) const MAX_PAGE_LEN: usize = 27 + 255 + 255 * 255;
 
 /// Header-type flag bits.
 pub const FLAG_CONTINUED: u8 = 0x01;

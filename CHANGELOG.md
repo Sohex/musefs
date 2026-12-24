@@ -1176,10 +1176,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an embedder that catches the error and keeps running no longer leaks a thread
   and its in-flight art bytes per failed scan
   ([#618](https://github.com/Sohex/musefs/issues/618)).
-- Locating an Ogg page for a seeking read now bounds how many candidate pages it
-  will CRC-validate, so a file whose audio region is packed with false `OggS`
-  markers cannot amplify a single read into thousands of positioned reads
-  ([#619](https://github.com/Sohex/musefs/issues/619)).
+- Seeking in an Ogg file whose audio looks like Ogg pages works, and stays cheap. A
+  seek validated every candidate page with reads of its own, so a file packed with
+  false `OggS` markers could turn one read into thousands
+  ([#619](https://github.com/Sohex/musefs/issues/619)). All of them are now judged
+  from one read. Where the audio held a whole valid page, a seek could also take that
+  for a page of the file and serve its sequence number and checksum changed
+  ([#812](https://github.com/Sohex/musefs/issues/812)).
 - `access` is implemented, so a mount no longer logs a `[Not Implemented]`
   warning from fuser ([#624](https://github.com/Sohex/musefs/issues/624)).
 

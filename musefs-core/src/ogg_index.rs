@@ -4,10 +4,9 @@
 //! `serve_ogg_window` patches headers algebraically and serves payload slices
 //! via exact positioned reads — no in-memory index, no first-read scan cost.
 
-use std::cmp::Ordering;
 use std::os::unix::fs::FileExt;
 
-use musefs_format::ogg::{patch_page_header_algebraic, verify_page_crc};
+use musefs_format::ogg::{PageCrcs, patch_page_header_algebraic, verify_page_crc};
 
 use musefs_db::convert::usize_from;
 
@@ -31,27 +30,116 @@ pub type LastPageMemo = std::sync::Mutex<Option<(u64, u64, Vec<u8>)>>;
 const MAX_OGG_PAGE_BYTES: u64 = 65_307;
 /// Maximum Ogg page header size: 27 fixed + 255 seg-table.
 const MAX_OGG_HEADER_BYTES: usize = 282;
-/// Maximum full-page CRC validations one `find_page_start` backwards scan may pay.
-///
-/// Each validation is two positioned reads of up to ~64 KiB (#619). The cheap
-/// header pre-filter is what normally keeps the count at one: a coincidental `OggS`
-/// in audio payload also has to carry a zero version byte and a zero-topped
-/// header-type byte, so a real file resolves on its first surviving candidate. A
-/// backing file whose audio region is packed with `OggS\x00\x00` clears the
-/// pre-filter at every offset instead, and without a bound a single non-sequential
-/// read would pay one validation per window byte — up to ~65,000. This budget caps
-/// that at a fixed, small multiple of the legitimate cost while leaving orders of
-/// magnitude more headroom than any real stream needs; past it the scan fails
-/// closed like every other file-derived value on this path.
-const MAX_CRC_CHECKS: usize = 64;
 /// How much of a page [`opens_page`] judges: the capture, the version and the flags.
 const PAGE_OPENING_BYTES: usize = 6;
+/// How far past a page's start it can reach, with the opening of the one after it.
+const PAGE_REACH: u64 = 65_313;
 
 /// Positioned read that records serve-path pread metrics (count + bytes).
 /// Counts on the attempt, like `on_open` — a failed read is still a round-trip.
 fn read_counted(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     crate::metrics::on_pread(buf.len() as u64);
     f.read_exact_at(buf, offset)
+}
+
+/// A stretch of the file, for judging whatever in it may be the start of a page.
+///
+/// Audio can hold bytes that pass for the opening of a page, a crafted file one every
+/// six bytes, and a healthy one that many too. So that they need not be rationed, none
+/// of them costs a read or a CRC of its own (#619, #812): a window is read once and its
+/// CRCs worked out once, and a search moves on by a page's length at least before it
+/// reads another.
+struct Pages<'a> {
+    backing: &'a std::fs::File,
+    audio_end: u64,
+    /// The pages that start in here are held whole, with what follows them.
+    starts: std::ops::Range<u64>,
+    /// The file from `starts.start`, as far as it goes.
+    bytes: Vec<u8>,
+    crcs: Option<PageCrcs>,
+}
+
+impl<'a> Pages<'a> {
+    fn new(backing: &'a std::fs::File, audio_end: u64) -> Self {
+        Self {
+            backing,
+            audio_end,
+            starts: 0..0,
+            bytes: Vec::new(),
+            crcs: None,
+        }
+    }
+
+    /// Hold every page that starts in `starts`.
+    fn hold(&mut self, starts: std::ops::Range<u64>) -> Result<()> {
+        // A page may run past the audio, which shows that the bounds are wrong. In a file
+        // that has lost some of the audio, one cut short would pass for damage.
+        let file_end = self.backing.metadata()?.len();
+        if file_end < self.audio_end {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        let end = file_end.min(starts.end.saturating_add(PAGE_REACH));
+        self.crcs = None;
+        self.bytes.resize(usize_from(end - starts.start), 0);
+        read_counted(self.backing, &mut self.bytes, starts.start)?;
+        self.starts = starts;
+        Ok(())
+    }
+
+    /// Where in `bytes` the page at `start` is, or would be.
+    fn index(&mut self, start: u64) -> Result<usize> {
+        if self.starts.contains(&start) {
+            return Ok(usize_from(start - self.starts.start));
+        }
+        self.hold(start..start.saturating_add(MAX_OGG_PAGE_BYTES))?;
+        Ok(0)
+    }
+
+    /// [`opens_page`], of what is at `start`.
+    fn open_at(&mut self, start: u64) -> Result<bool> {
+        let at = self.index(start)?;
+        Ok(self.bytes.get(at..).is_some_and(opens_page))
+    }
+
+    /// Is there a whole page at `start`, with a valid CRC?
+    fn crc_ok(&mut self, start: u64) -> Result<bool> {
+        let at = self.index(start)?;
+        let crcs = self.crcs.get_or_insert_with(|| PageCrcs::new(&self.bytes));
+        Ok(crcs.page_ok(&self.bytes, at))
+    }
+
+    /// Where the page at `start` ends, if there is one with a valid CRC.
+    fn valid_page_end(&mut self, start: u64) -> Result<Option<u64>> {
+        if !self.crc_ok(start)? {
+            return Ok(None);
+        }
+        let at = self.index(start)?;
+        Ok(page_lengths(&self.bytes[at..])
+            .map(|(header_len, payload_len)| start + (header_len + payload_len) as u64))
+    }
+
+    /// Does the page at `start` end at another, or at the end of the audio? One that
+    /// does is served as a page though its CRC is wrong, and every search must reckon
+    /// with that, or what is served would depend on where a read starts.
+    ///
+    /// One limit is accepted. A page that lost exactly as many bytes as the pages after
+    /// it are long ends well too, as does one whose end falls on bytes in a later page's
+    /// payload that pass for the opening of one, and a walk that comes through it serves
+    /// those as its payload, where a read starting in one finds it by its CRC. Only the
+    /// CRC of every page walked would tell, which would read each in full however little
+    /// is asked for.
+    fn ends_well(&mut self, start: u64) -> Result<bool> {
+        let at = self.index(start)?;
+        let audio = usize_from(self.audio_end - self.starts.start).min(self.bytes.len());
+        let audio = &self.bytes[..audio];
+        let Some((header_len, payload_len)) = audio.get(at..).and_then(page_lengths) else {
+            return Ok(false);
+        };
+        let end = at + header_len + payload_len;
+        Ok(audio
+            .get(end..)
+            .is_some_and(|after| after.is_empty() || opens_page(after)))
+    }
 }
 
 /// Find the absolute file offset of the Ogg page whose region contains or
@@ -62,27 +150,28 @@ fn read_counted(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Resu
 ///
 /// Where no valid page starts within a page's length before `abs_target`, the page
 /// is the one at `audio_offset` if that is in reach. If not, but some damaged page in
-/// reach [ends well](page_ends_well), the walk may have come through it, and nothing
+/// reach [ends well](Pages::ends_well), the walk may have come through it, and nothing
 /// proves that it did: this errors `Malformed` rather than guess. `None` when there is
 /// none of those either, as in a long tag appended to the file.
 ///
 /// General case: reads the window `[max(audio_offset, abs_target−65307), abs_target]`,
-/// with what a capture at its end needs,
-/// in one `pread` and scans backwards for the rightmost OggS page start. Each
-/// candidate that passes the cheap header checks (version byte 0,
-/// `header_type & 0xF8 == 0`, segment table fits) is then CRC-validated by
-/// `page_crc_ok`; a coincidental `OggS` in audio payload fails the CRC check, so
-/// the scan rejects it and continues. This makes page location deterministic —
-/// the byte-identical guarantee holds unconditionally, not just probabilistically.
+/// with what a capture at its end needs, in one `pread`, and takes the last page in it
+/// with a valid CRC that is not inside another. The page `abs_target` is in starts in
+/// the window, and what else is in there is in the pages before it or in its own
+/// payload: a coincidental `OggS`, whose CRC is wrong, or even a whole page, which only
+/// the page around it shows to be audio. That one may start before the window, so where
+/// there is a doubt the pages are followed from a page's length further back. So a read
+/// of an undamaged stream serves the same bytes wherever it starts. Two things are
+/// beyond telling: a whole page inside a damaged page, which is taken for a page, and
+/// pages inside one another's payloads whose CRCs were made to match bytes of the page
+/// after, two or more in a row. No encoder or accident comes to that.
 ///
 /// This per-seek cost — one bounded backward `pread` (≤ `MAX_OGG_PAGE_BYTES`) plus
-/// a byte scan and a full-page CRC per OggS candidate — is paid only on
-/// non-sequential reads; sequential playback rides the memo fast path below. It is
-/// accepted as-is (#437) rather than reintroducing the page index this stateless
-/// design deliberately removed. The CRC validations are capped at
-/// `MAX_CRC_CHECKS` per invocation, so a backing file crafted to clear the cheap
-/// pre-filter at every offset cannot amplify one seek into ~65,000 full-page reads
-/// — the scan errors `Malformed` past the budget (#619).
+/// a byte scan and a full-page CRC — is paid only on non-sequential reads;
+/// sequential playback rides the memo fast path below. It is accepted as-is (#437)
+/// rather than reintroducing the page index this stateless design deliberately
+/// removed. The last candidate is nearly always the page. If it is not, or may be inside
+/// another, one more `pread` of three pages' length settles them all, however many there are (see [`Pages`]).
 ///
 /// Fast path: if `memo` holds a page whose `[start, start+total_len)` region
 /// contains `abs_target`, return that start directly — skipping both the backward
@@ -90,9 +179,8 @@ fn read_counted(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Resu
 /// resolved file (whose backing bytes are immutable for its life), so reusing it is
 /// as sound as the forward page-length walk `serve_ogg_window` already trusts.
 fn find_page_start(
-    backing: &std::fs::File,
+    pages: &mut Pages,
     audio_offset: u64,
-    audio_end: u64,
     abs_target: u64,
     memo: Option<&LastPageMemo>,
 ) -> Result<Option<u64>> {
@@ -124,35 +212,53 @@ fn find_page_start(
     let scan_start = abs_target
         .saturating_sub(MAX_OGG_PAGE_BYTES)
         .max(audio_offset);
-    let window_len = usize_from(audio_end.min(abs_target.saturating_add(4)) - scan_start);
+    let window_end = pages.audio_end.min(abs_target.saturating_add(4));
+    let window_len = usize_from(window_end - scan_start);
     let mut window = vec![0u8; window_len];
-    read_counted(backing, &mut window, scan_start)?;
+    read_counted(pages.backing, &mut window, scan_start)?;
 
-    // Scan backwards for the rightmost CRC-valid OggS capture.
-    let mut i = window_len.saturating_sub(4);
-    let mut crc_checks = 0usize;
-    let mut damaged = false;
-    loop {
-        if opens_page(&window[i..]) {
-            let candidate = scan_start + i as u64;
-            if page_crc_ok_within(backing, candidate, &mut crc_checks)? {
-                return Ok(Some(candidate));
-            }
-            damaged |= page_ends_well(backing, candidate, audio_end)?;
+    let candidates: Vec<usize> = (0..window_len)
+        .filter(|&i| opens_page(&window[i..]))
+        .collect();
+    if let Some((&last, before)) = candidates.split_last() {
+        let start = scan_start + last as u64;
+        // Nearly always the page, and in no other.
+        let may_hold_it = |&i: &usize| may_take_in(&window[i..], last - i);
+        if page_crc_ok(pages.backing, start)? && !before.iter().any(may_hold_it) {
+            return Ok(Some(start));
         }
-        if i == 0 {
-            break;
-        }
-        i -= 1;
     }
-    // The first page is where it is, damaged or not.
+    // The first page is where it is, damaged or not, and the walk from it is what every
+    // other search has to agree with.
     if scan_start == audio_offset {
         return Ok(Some(audio_offset));
     }
-    if damaged {
-        return Err(musefs_format::FormatError::Malformed.into());
+    if candidates.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // Whatever page the first of them may be in starts within a page's length of it.
+    let settle_from = scan_start
+        .saturating_sub(MAX_OGG_PAGE_BYTES)
+        .max(audio_offset);
+    pages.hold(settle_from..window_end)?;
+    let mut found = None;
+    let mut found_end = settle_from;
+    let mut damaged = false;
+    for start in settle_from..=abs_target {
+        if start < found_end || !pages.open_at(start)? {
+            continue;
+        }
+        if let Some(end) = pages.valid_page_end(start)? {
+            found = Some(start);
+            found_end = end;
+        } else {
+            damaged |= start >= scan_start && pages.ends_well(start)?;
+        }
+    }
+    match found.filter(|&start| start >= scan_start) {
+        None if damaged => Err(musefs_format::FormatError::Malformed.into()),
+        found => Ok(found),
+    }
 }
 
 /// Could a page start with `bytes`? Judged on as much of the header as they hold:
@@ -164,53 +270,13 @@ fn opens_page(bytes: &[u8]) -> bool {
         && bytes.get(5).is_none_or(|&flags| flags & 0xF8 == 0)
 }
 
-/// [`page_crc_ok`], spending from the budget `checks` counts up to
-/// [`MAX_CRC_CHECKS`] before the I/O, so a region packed with candidates cannot
-/// amplify one read into ~65,000 full-page ones (#619).
-fn page_crc_ok_within(
-    backing: &std::fs::File,
-    page_start: u64,
-    checks: &mut usize,
-) -> Result<bool> {
-    if *checks == MAX_CRC_CHECKS {
-        return Err(musefs_format::FormatError::Malformed.into());
-    }
-    *checks += 1;
-    page_crc_ok(backing, page_start)
-}
-
 /// The first page in `[from, until)`, or `until`: one with a valid CRC, or one that
-/// is damaged and still [ends well](page_ends_well).
-fn next_page_start(
-    backing: &std::fs::File,
-    audio_end: u64,
-    from: u64,
-    until: u64,
-    checks: &mut usize,
-) -> Result<u64> {
-    let mut window = vec![0u8; usize_from(MAX_OGG_PAGE_BYTES)];
-    let mut start = from;
-    while start < until {
-        crate::metrics::on_pread(window.len() as u64);
-        let read = backing.read_at(&mut window, start)?;
-        // Too few bytes left for a capture, so for a page.
-        let Some(last) = read.checked_sub(4) else {
-            break;
-        };
-        for i in 0..=last {
-            let candidate = start + i as u64;
-            if candidate >= until {
-                break;
-            }
-            if opens_page(&window[i..read])
-                && (page_crc_ok_within(backing, candidate, checks)?
-                    || page_ends_well(backing, candidate, audio_end)?)
-            {
-                return Ok(candidate);
-            }
+/// is damaged and still [ends well](Pages::ends_well).
+fn next_page_start(pages: &mut Pages, from: u64, until: u64) -> Result<u64> {
+    for start in from..until {
+        if pages.open_at(start)? && (pages.crc_ok(start)? || pages.ends_well(start)?) {
+            return Ok(start);
         }
-        // The last three bytes may open a capture the next window completes.
-        start += read as u64 - 3;
     }
     Ok(until)
 }
@@ -222,29 +288,6 @@ fn page_ends_at(backing: &std::fs::File, end: u64, audio_end: u64) -> Result<boo
     let capture = &mut capture[..usize_from(audio_end - end).min(PAGE_OPENING_BYTES)];
     read_counted(backing, capture, end)?;
     Ok(opens_page(capture))
-}
-
-/// Does the page at `start` end at another, or at the end of the audio? One that
-/// does is served as a page though its CRC is wrong, and every search must reckon
-/// with that, or what is served would depend on where a read starts.
-///
-/// One limit is accepted. A page that lost exactly as many bytes as the pages after
-/// it are long ends well too, as does one whose end falls on bytes in a later page's
-/// payload that pass for the opening of one, and a walk that comes through it serves those as its
-/// payload, where a read starting in one finds it by its CRC. Only the CRC of every
-/// page walked would tell, which would read each in full however little is asked for.
-fn page_ends_well(backing: &std::fs::File, start: u64, audio_end: u64) -> Result<bool> {
-    let mut header = vec![0u8; MAX_OGG_HEADER_BYTES.min(usize_from(audio_end - start))];
-    read_counted(backing, &mut header, start)?;
-    let Some((header_len, payload_len)) = page_lengths(&header) else {
-        return Ok(false);
-    };
-    let end = start + (header_len + payload_len) as u64;
-    match end.cmp(&audio_end) {
-        Ordering::Less => page_ends_at(backing, end, audio_end),
-        Ordering::Equal => Ok(true),
-        Ordering::Greater => Ok(false),
-    }
 }
 
 /// How many bytes of the next page's capture a payload read up to `read_end` can
@@ -266,9 +309,15 @@ fn page_lengths(header: &[u8]) -> Option<(usize, usize)> {
     opens_page(header).then_some((header_len, payload_len))
 }
 
+/// Could the page `header` opens take in what is `distance` past its start? One whose
+/// header is cut short could.
+fn may_take_in(header: &[u8], distance: usize) -> bool {
+    page_lengths(header).is_none_or(|(header_len, payload_len)| header_len + payload_len > distance)
+}
+
 /// Read the full page at `page_start` and verify its stored CRC. Returns
-/// `Ok(false)` (not an error) on a CRC mismatch, a too-short header, or EOF, so
-/// the backward scan treats the candidate as a false positive and continues.
+/// `Ok(false)` (not an error) on a CRC mismatch, a too-short header, or EOF: the
+/// candidate is then a false positive.
 fn page_crc_ok(backing: &std::fs::File, page_start: u64) -> Result<bool> {
     // Read up to the max header (tolerating a short read at EOF) to learn the
     // page length without a second round trip.
@@ -344,12 +393,12 @@ pub fn serve_ogg_window(
         .checked_add(rstart)
         .ok_or(musefs_format::FormatError::Malformed)?;
     let abs_rend = audio_end.min(audio_offset.saturating_add(rend));
-    let entry = find_page_start(backing.file(), audio_offset, audio_end, abs_rstart, memo)?;
+    let mut pages = Pages::new(backing.file(), audio_end);
+    let entry = find_page_start(&mut pages, audio_offset, abs_rstart, memo)?;
     let mut pos = entry.unwrap_or(abs_rstart);
     // Set while `pos` is in no page: where to look for the next one. Past `pos` when
     // what is there was refused, so that the walk always advances.
     let mut search_from = entry.is_none().then_some(pos);
-    let mut crc_checks = 0usize;
 
     // Reused across pages — refilled per page, never exceeds MAX_OGG_HEADER_BYTES.
     let mut hdr_buf: Vec<u8> = Vec::new();
@@ -367,8 +416,7 @@ pub fn serve_ogg_window(
     let mut last_entry: Option<(u64, u64, Vec<u8>)> = None;
     while pos < abs_rend {
         if let Some(search) = search_from.take() {
-            let next =
-                next_page_start(backing.file(), audio_end, search, abs_rend, &mut crc_checks)?;
+            let next = next_page_start(&mut pages, search, abs_rend)?;
             let from = pos.max(abs_rstart);
             backing.read_append(out, usize_from(next.saturating_sub(from)), from)?;
             pos = next;
@@ -397,7 +445,7 @@ pub fn serve_ogg_window(
         let Some((header_len, payload_len)) = page else {
             // A real page that fails those is another stream's, or the bounds cut it
             // short. Anything else is no page.
-            if opens_page(&hdr_buf) && page_crc_ok_within(backing.file(), pos, &mut crc_checks)? {
+            if opens_page(&hdr_buf) && pages.crc_ok(pos)? {
                 return Err(musefs_format::FormatError::Malformed.into());
             }
             search_from = Some(pos + 1);
@@ -469,7 +517,7 @@ pub fn serve_ogg_window(
         // is wrong. It is passed over like any other damage.
         if !ends
             && !page_ends_at(backing.file(), audio_offset + page_end, audio_end)?
-            && !page_crc_ok(backing.file(), pos)?
+            && !pages.crc_ok(pos)?
         {
             out.truncate(out_before);
             search_from = Some(pos + 1);
@@ -509,14 +557,9 @@ mod tests {
         abs_target: u64,
         memo: Option<&LastPageMemo>,
     ) -> Result<u64> {
-        super::find_page_start(
-            backing,
-            audio_offset,
-            backing.metadata()?.len(),
-            abs_target,
-            memo,
-        )
-        .map(|start| start.expect("a page"))
+        let mut pages = Pages::new(backing, backing.metadata()?.len());
+        super::find_page_start(&mut pages, audio_offset, abs_target, memo)
+            .map(|start| start.expect("a page"))
     }
 
     struct TestBr {
@@ -867,28 +910,16 @@ mod tests {
         );
     }
 
+    /// Healthy audio may hold as many lookalikes as a crafted file, and the page they
+    /// are in is still found (#812).
     #[test]
-    fn find_page_start_bounds_crc_validations() {
-        // One short of the budget: every fake is rejected in turn and the real page
-        // start — the MAX_CRC_CHECKS-th validation — still resolves. This is the
-        // keep-scanning-past-false-positives behaviour the bound must not break.
-        let (_d, path, ao, target) = packed_false_oggs_fixture(MAX_CRC_CHECKS - 1);
-        let backing = std::fs::File::open(&path).unwrap();
-        assert_eq!(
-            find_page_start(&backing, ao, target, None).unwrap(),
-            ao,
-            "{} false candidates must still leave budget for the real page start",
-            MAX_CRC_CHECKS - 1,
-        );
-        // One more fake exhausts the budget before the scan reaches the real start,
-        // so it fails closed rather than paying an unbounded number of full-page
-        // reads for a single seek into a crafted region (#619).
-        let (_d, path, ao, target) = packed_false_oggs_fixture(MAX_CRC_CHECKS);
-        let backing = std::fs::File::open(&path).unwrap();
-        assert!(
-            find_page_start(&backing, ao, target, None).is_err(),
-            "the CRC-validation budget must fail closed on a packed OggS region",
-        );
+    fn find_page_start_passes_over_any_number_of_false_oggs() {
+        for fakes in [1, 2, 63, 64, 65, 2_000] {
+            let (_d, path, ao, target) = packed_false_oggs_fixture(fakes);
+            let backing = std::fs::File::open(&path).unwrap();
+            let found = find_page_start(&backing, ao, target, None).unwrap();
+            assert_eq!(found, ao, "{fakes} false candidates");
+        }
     }
 
     // ── serve_ogg_window tests ────────────────────────────────────────────────
@@ -1128,8 +1159,9 @@ mod tests {
         );
         // At the end, where a sequential read carries on, → still its page. One byte
         // further → scan → none.
-        let found =
-            |target, memo| super::find_page_start(&backing, ao, 80_000, target, memo).unwrap();
+        let found = |target, memo| {
+            super::find_page_start(&mut Pages::new(&backing, 80_000), ao, target, memo).unwrap()
+        };
         assert_eq!(found(71_100, Some(&memo)), Some(70_100));
         assert_eq!(found(71_101, Some(&memo)), None);
         // Without the memo, not even an inside target has one.
@@ -1461,50 +1493,49 @@ mod tests {
             file.extend_from_slice(&stored[0]);
             std::fs::write(&path, &file).unwrap();
             let backing = std::fs::File::open(&path).unwrap();
-            let find =
-                |until| next_page_start(&backing, file.len() as u64, 0, until, &mut 0).unwrap();
+            let find = |until| {
+                let mut pages = Pages::new(&backing, file.len() as u64);
+                next_page_start(&mut pages, 0, until).unwrap()
+            };
             assert_eq!(find(file.len() as u64), before);
             assert_eq!(find(before), before, "none before it");
             assert_eq!(find(before - 1), before - 1);
         }
     }
 
-    /// Candidates that fail their CRC are paid for out of a budget (#619).
+    /// So does the walk, in bytes that are in no page.
     #[test]
-    fn serve_ogg_window_bounds_crc_validations_past_a_page() {
-        let serve = |fakes| {
-            let (_dir, path, start, end) = packed_false_oggs_fixture(fakes);
-            let backing = std::fs::File::open(&path).unwrap();
-            let test_br = TestBr::new();
-            let br = test_br.reader(&backing, u64::MAX);
-            let len = end - start;
-            let mut out = Vec::new();
-            serve_ogg_window(&br, start, len, 2, 0xABCD, 0, len, &mut out, None)
-        };
-        serve(MAX_CRC_CHECKS).unwrap();
-        assert!(serve(MAX_CRC_CHECKS + 1).is_err());
+    fn serve_ogg_window_passes_over_any_number_of_false_oggs() {
+        let (stored, served) = stored_and_served(2, 300);
+        let cut = &stored[0][..stored[0].len() - 10];
+        for fakes in [1, 64, 65, 6_000] {
+            let fakes = FAKE_PAGE_HEADER.repeat(fakes);
+            for before in [&stored[0][..], cut] {
+                let file = [before, &fakes, &stored[1]].concat();
+                let kept = if before == cut { cut } else { &served[0] };
+                let want = [kept, &fakes, &served[1]].concat();
+                assert_eq!(serve_damaged(&file, file.len() as u64), want);
+            }
+        }
     }
 
-    /// A page cut short was judged already, and takes nothing from the budget for
-    /// finding the one after it.
+    /// An undamaged stream whose pages are full of page headers reads the same from
+    /// anywhere (#812).
     #[test]
-    fn serve_ogg_window_does_not_judge_a_cut_page_twice() {
-        let (stored, _) = stored_and_served(1, 300);
-        let serve = |fakes| {
-            let cut = &stored[0][..stored[0].len() - 10];
-            let file = [cut, &FAKE_PAGE_HEADER.repeat(fakes)].concat();
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("a.ogg");
-            std::fs::write(&path, &file).unwrap();
-            let backing = std::fs::File::open(&path).unwrap();
-            let test_br = TestBr::new();
-            let br = test_br.reader(&backing, u64::MAX);
-            let len = file.len() as u64;
-            let mut out = Vec::new();
-            serve_ogg_window(&br, 0, len, 2, 0xABCD, 0, len, &mut out, None).map(|()| out == file)
-        };
-        assert!(serve(MAX_CRC_CHECKS).unwrap());
-        assert!(serve(MAX_CRC_CHECKS + 1).is_err());
+    fn a_healthy_stream_full_of_page_headers_can_be_read_from_anywhere() {
+        let payload = FAKE_PAGE_HEADER.repeat(200);
+        let page = |seq| lace_packet_pub(0xABCD, seq, false, 0, &payload).0;
+        let served: Vec<u8> = (0..30).flat_map(|seq| page(seq + 2)).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        std::fs::write(&path, (0..30).flat_map(page).collect::<Vec<u8>>()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let len = served.len() as u64;
+        for from in (0..len).step_by(1_009) {
+            let to = (from + 700).min(len);
+            let got = cold_read(&file, from, to).unwrap();
+            assert_eq!(got, served[usize_from(from)..usize_from(to)], "at {from}");
+        }
     }
 
     /// `file` served for `[from, to)` by a cold read, which may refuse.
@@ -1684,12 +1715,190 @@ mod tests {
         assert!(cold_read(&file, sequence, sequence + 4).is_err());
     }
 
+    /// Whole pages in a page's payload are audio, though their CRCs are right.
+    #[test]
+    fn a_page_embedded_in_a_page_is_not_walked_from() {
+        let page = |seq, payload: &[u8]| lace_packet_pub(0xABCD, seq, false, 0, payload).0;
+        let other_stream = lace_packet_pub(1, 0, true, 0, &[7u8; 50]).0;
+        let inner = [page(40, &[7u8; 50]), page(41, &[7u8; 90]), other_stream].concat();
+        // Two deep, in a page of the greatest length, and up against both its ends.
+        let nested = page(42, &inner);
+        let mut payload = [&nested[..], &inner].concat().repeat(200);
+        payload.truncate(65_025 - inner.len());
+        payload.extend_from_slice(&inner);
+        let payloads = [&inner, &payload, &inner, &payload];
+        let stream = |from| -> Vec<u8> {
+            let pages = (from..).zip(payloads);
+            pages.flat_map(|(seq, p)| page(seq, p)).collect()
+        };
+        let (stored, served) = (stream(5), stream(7));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        std::fs::write(&path, &stored).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        for at in (0..stored.len()).step_by(211) {
+            let to = stored.len().min(at + 300);
+            let got = cold_read(&file, at as u64, to as u64).unwrap();
+            assert!(got == served[at..to], "at {at}");
+        }
+    }
+
+    /// Nor is a page that starts in a page's payload and runs on into the next one,
+    /// whether or not it stops where that does. The page it starts in may itself start
+    /// out of reach of the read.
+    #[test]
+    fn a_page_made_to_cross_into_the_next_does_not_hide_it() {
+        let page = |seq, payload: &[u8]| lace_packet_pub(0xABCD, seq, false, 0, payload).0;
+        let next = page(9, &[7u8; 600]);
+        for before in [0, 3] {
+            for taken in [200, next.len()] {
+                // A page of the greatest length whose payload ends with some of the
+                // next: as much as is not that is laid in the payload of the one before.
+                let body = [&vec![7u8; 64_000 - taken][..], &next[..taken]].concat();
+                let crossing = page(8, &body);
+                let laid = &crossing[..crossing.len() - taken];
+                let filler = vec![7u8; 65_024 - laid.len()];
+                let around = page(8, &[&filler, laid].concat());
+                assert!(parsed_whole(&around) && parsed_whole(&crossing));
+
+                let lead: Vec<u8> = (5..5 + before)
+                    .flat_map(|seq| page(seq, &vec![7u8; 60_000]))
+                    .collect();
+                let stored = [&lead[..], &around, &next, &page(10, &[7u8; 900])].concat();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("a.ogg");
+                std::fs::write(&path, &stored).unwrap();
+                let file = std::fs::File::open(&path).unwrap();
+                let len = stored.len() as u64;
+                let whole = cold_read(&file, 0, len).unwrap();
+                let sequence = lead.len() + around.len() + 18;
+                assert_eq!(whole[sequence], 11);
+                for from in (sequence - 400..stored.len()).step_by(7) {
+                    let got = cold_read(&file, from as u64, len).unwrap();
+                    assert!(
+                        got == whole[from..],
+                        "{before} before, {taken} taken, at {from}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Far from any page, what only looks like one is no reason to refuse a read.
+    #[test]
+    fn a_false_capture_out_of_reach_of_any_page_is_served() {
+        let (stored, served) = stored_and_served(1, 300);
+        let junk = vec![0x55; 70_000];
+        // Damaged, but it ends well. It is within two pages' length of the read.
+        let mut damaged = stored[0].clone();
+        damaged[100] ^= 1;
+        let open = [
+            &junk[..],
+            &damaged,
+            &stored[0],
+            &junk,
+            FAKE_PAGE_HEADER,
+            &junk[..99],
+        ]
+        .concat();
+        let file = [&stored[0][..], &open].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        std::fs::write(&path, &file).unwrap();
+        let backing = std::fs::File::open(&path).unwrap();
+        let whole = cold_read(&backing, 0, file.len() as u64).unwrap();
+        assert!(whole.starts_with(&served[0]));
+        let from = file.len() - 50;
+        let got = cold_read(&backing, from as u64, file.len() as u64).unwrap();
+        assert_eq!(got, whole[from..]);
+        assert_eq!(got, file[from..]);
+    }
+
+    /// Is `bytes` one valid page, start to end?
+    fn parsed_whole(bytes: &[u8]) -> bool {
+        page_lengths(bytes).is_some_and(|(header, payload)| header + payload == bytes.len())
+            && verify_page_crc(bytes).unwrap()
+    }
+
+    /// A page cut short by the file losing its end is not taken for damaged audio.
+    #[test]
+    fn a_file_shorter_than_its_audio_is_refused() {
+        let (stored, _) = stored_and_served(3, 300);
+        let file = stored.concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        std::fs::write(&path, &file[..file.len() - 1]).unwrap();
+        let backing = std::fs::File::open(&path).unwrap();
+        let start = (stored[0].len() + stored[1].len()) as u64;
+        let find =
+            |audio_end| next_page_start(&mut Pages::new(&backing, audio_end), start, start + 1);
+        assert!(find(file.len() as u64).is_err());
+        // Cut off before the scan, it is damage like any other.
+        assert_eq!(find(file.len() as u64 - 1).unwrap(), start + 1);
+    }
+
+    /// A page that ends where the next starts does not take it in, or every seek would
+    /// read as much again to settle which is inside which.
+    #[test]
+    fn a_page_takes_in_what_is_before_its_end() {
+        let page = lace_packet_pub(0xABCD, 5, false, 0, &[7u8; 600]).0;
+        assert!(may_take_in(&page, page.len() - 1));
+        assert!(!may_take_in(&page, page.len()));
+        assert!(may_take_in(&page[..28], page.len()), "a header cut short");
+    }
+
+    /// The longest page is judged along with what follows it, from the last place in a
+    /// window that one can start at.
+    #[test]
+    fn a_window_reaches_past_the_longest_page() {
+        assert_eq!(PAGE_REACH, MAX_OGG_PAGE_BYTES + PAGE_OPENING_BYTES as u64);
+        let mut page = lace_packet_pub(0xABCD, 5, false, 0, &vec![7u8; 65_025]).0;
+        page.truncate(usize_from(MAX_OGG_PAGE_BYTES));
+        page[5_000] ^= 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        for (after, ends_well) in [(&b"OggS\0\0tail"[..], true), (b"OggS\0\xfftail", false)] {
+            let file = [&[0u8; 9][..], &page, after].concat();
+            std::fs::write(&path, &file).unwrap();
+            let backing = std::fs::File::open(&path).unwrap();
+            let mut pages = Pages::new(&backing, file.len() as u64);
+            pages.hold(0..10).unwrap();
+            assert_eq!(pages.ends_well(9).unwrap(), ends_well);
+            // The audio may end before the file does, and then the page ends with it.
+            let mut pages = Pages::new(&backing, 9 + page.len() as u64);
+            pages.hold(5..10).unwrap();
+            assert!(pages.ends_well(9).unwrap());
+        }
+    }
+
+    /// Nor is it a page if its CRC is right but its flags are none a page can have.
+    #[test]
+    fn next_page_start_passes_over_a_page_with_unknown_flags() {
+        let (stored, _) = stored_and_served(2, 300);
+        let mut odd = stored[0].clone();
+        odd[5] = 0x08;
+        let sequence = u32::from_le_bytes(odd[18..22].try_into().unwrap());
+        let odd = musefs_format::ogg::patch_page_header(&odd, sequence)
+            .map(|header| [&header[..], &odd[header.len()..]].concat())
+            .unwrap();
+        assert!(verify_page_crc(&odd).unwrap());
+        // Something after it that is no page, so that only its CRC speaks for it.
+        let file = [&odd[..], b"junk", &stored[1]].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        std::fs::write(&path, &file).unwrap();
+        let backing = std::fs::File::open(&path).unwrap();
+        let mut pages = Pages::new(&backing, file.len() as u64);
+        let found = next_page_start(&mut pages, 0, file.len() as u64).unwrap();
+        assert_eq!(found, (odd.len() + 4) as u64);
+    }
+
     /// One piece of a damaged stream: a page of `len` payload bytes, then what was
     /// done to it.
     type Piece = (usize, u8, usize, usize);
 
     /// The stream `pieces` describe, or `None` for one with a page that lost exactly
-    /// the length of what follows it, the limit [`page_ends_well`] accepts.
+    /// the length of what follows it, the limit [`Pages::ends_well`] accepts.
     fn damaged_stream(pieces: &[Piece]) -> Option<Vec<u8>> {
         let mut file = lace_packet_pub(0xABCD, 5, false, 0, &[7u8; 100]).0;
         let mut starts = Vec::new();

@@ -215,19 +215,23 @@ served, and the scan refuses it instead: the file counts as `failed`, not
 A file whose final page does not end at its last byte — a truncated download, or a
 file with an ID3v1 or APE tag appended (but for an ID3v1 tag dropped as above) — proves nothing either way, and still
 scans. Bytes that are in no page, there or in a damaged stretch between two pages,
-are served as they are: players skip them in the original too. Two reads there fail
-(`EIO`) rather than guess where a page starts: one that meets more than 64 false page
-starts, and one that seeks to where damaged pages are in reach (65,307 bytes back) but
-no valid one is. Playing on through the same damage does not seek, and works. One
+are served as they are: players skip them in the original too. One read there fails
+(`EIO`) rather than guess where a page starts: one that seeks to where damaged pages
+are in reach (65,307 bytes back) but no valid one is. Playing on through the same
+damage does not seek, and works. One
 limit is accepted: a page that lost exactly as many bytes as the pages after it are
 long, or whose end now falls on bytes that pass for the opening of a page, seems to
 end where it should. What it seems to hold is then served with its original sequence
 numbers.
 
-A tail that exhausts the check's budget of whole-page CRC validations
-(`MAX_TAIL_CRC_CHECKS`, 64) proves nothing either: a crafted file can plant a length-to-EOF page
-candidate at every offset, and past the budget the scanner stops looking and
-accepts the file rather than paying for every one.
+Audio may itself hold what looks like the start of a page, any number of times, or even
+a whole page with a valid CRC. A page counts only if its CRC is right and it is not
+inside another that is, both when a seek looks for the page it lands in and when the
+scan looks for the final one. Two things are beyond telling, and a seek may take them
+for pages: a whole page inside a *damaged* one, and a run of pages forged so that the
+CRC of each covers part of the page after the one it is in. However many candidates there are, a search reads a
+stretch of the file once and works out all their CRCs from one pass over it
+(`ogg::PageCrcs`), so a crafted file cannot make one read cost thousands.
 
 The serve path carries the same check as a belt: a page whose serial is not the
 resolved file's is refused (`EIO`) rather than renumbered. That catches a chain

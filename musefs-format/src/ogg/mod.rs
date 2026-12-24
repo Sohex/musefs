@@ -2,6 +2,7 @@ mod art_source;
 mod b64;
 mod crc;
 mod page;
+mod window;
 
 pub use art_source::{ArtSource, MapArtSource};
 
@@ -11,6 +12,7 @@ pub use page::patch_page_header;
 pub use page::{
     FLAG_BOS, MAX_PAGE_BYTES, PageHeader, parse_page, patch_page_header_algebraic, verify_page_crc,
 };
+pub use window::PageCrcs;
 
 use crate::error::{FormatError, Result};
 use crate::id3v2;
@@ -386,7 +388,7 @@ pub enum Chaining {
 }
 
 /// Classify a file by the serial of its final page, where `tail` is its last
-/// `tail.len()` bytes starting at absolute offset `tail_start`.
+/// `tail.len()` bytes.
 ///
 /// `validate_single_bitstream` can only prove things about the *header* region,
 /// which is where multiplexing shows up. A chain is complete logical bitstreams
@@ -403,47 +405,31 @@ pub enum Chaining {
 ///
 /// A `tail` at least [`MAX_PAGE_BYTES`] long (or covering the whole file) always
 /// contains the final page whole, so the CRC below is always checkable.
-pub fn classify_tail(tail: &[u8], tail_start: u64, serial: u32) -> Chaining {
-    let file_end = tail_start + tail.len() as u64;
-    // Backwards, like the serve path's page location: the final page is the one
-    // whose declared length lands exactly on the last byte, and its CRC is what
-    // separates it from a coincidental `OggS` in audio payload.
-    let mut i = tail.len().saturating_sub(4);
-    let mut crc_checks = 0usize;
-    loop {
+pub fn classify_tail(tail: &[u8], serial: u32) -> Chaining {
+    // No page is longer, and what is kept for the CRCs is four times as long.
+    let skipped = tail.len().saturating_sub(page::MAX_PAGE_LEN);
+    let tail = &tail[skipped..];
+    let mut crcs = None;
+    // Forwards: audio may hold a whole page, which can end where the page it is in does.
+    for i in 0..tail.len() {
         if tail[i..].starts_with(page::CAPTURE)
             && let Ok(h) = page::parse_page(tail, i)
-            && tail_start + (i + h.total_len()) as u64 == file_end
+            && i + h.total_len() == tail.len()
+            // A crafted tail can plant such a page at every few bytes, and none of them
+            // may cost a CRC of its own (#619).
+            && crcs
+                .get_or_insert_with(|| PageCrcs::new(tail))
+                .page_ok(tail, i)
         {
-            // Spend from the budget before the CRC, which walks the whole page: a
-            // crafted tail can plant a length-to-EOF candidate at every offset,
-            // and without a bound one file would cost ~65,000 whole-page CRCs
-            // (the amplification #619 bounded on the serve path's own scan). A
-            // real file resolves on its first candidate. Past the budget nothing
-            // is proven, which is what `Unknown` already means.
-            if crc_checks == MAX_TAIL_CRC_CHECKS {
-                return Chaining::Unknown;
-            }
-            crc_checks += 1;
-            if page::verify_page_crc(&tail[i..]).unwrap_or(false) {
-                return if h.serial == serial {
-                    Chaining::Single
-                } else {
-                    Chaining::Chained
-                };
-            }
+            return if h.serial == serial {
+                Chaining::Single
+            } else {
+                Chaining::Chained
+            };
         }
-        if i == 0 {
-            return Chaining::Unknown;
-        }
-        i -= 1;
     }
+    Chaining::Unknown
 }
-
-/// Whole-page CRC validations one [`classify_tail`] scan may pay. Mirrors the
-/// serve path's `MAX_CRC_CHECKS`: orders of magnitude more headroom than a real
-/// file needs, and a fixed small multiple of the legitimate cost.
-const MAX_TAIL_CRC_CHECKS: usize = 64;
 
 /// Where the audio of a file that opens with `front` ends, with the verdict of
 /// [`classify_tail`] there. `tail` is the file's end, from absolute offset
@@ -452,22 +438,22 @@ const MAX_TAIL_CRC_CHECKS: usize = 64;
 /// The audio runs to the end of the file, less an `ID3v1` tag. One is looked for only
 /// where an ID3v2 tag stands in front of the stream, as for FLAC: whatever wrote that
 /// takes the file for an MP3, and may have left both. It would be a stale copy of the
-/// metadata, and would hide the final page. A page has to end where the tag starts:
-/// audio may hold `TAG` at that very place, and no byte of it may be dropped.
+/// metadata, and would hide the final page. A page has to end where the tag starts,
+/// and none where the file does: audio may hold `TAG` at that very place, behind a whole
+/// page even, and no byte of it may be dropped.
 pub fn classify_end(front: &[u8], tail: &[u8], tail_start: u64, serial: u32) -> (u64, Chaining) {
-    if id3v2::starts_with_tag(front)
+    let verdict = classify_tail(tail, serial);
+    if verdict == Chaining::Unknown
+        && id3v2::starts_with_tag(front)
         && let Some((audio, trailer)) = tail.split_last_chunk::<128>()
         && trailer.starts_with(b"TAG")
     {
-        let verdict = classify_tail(audio, tail_start, serial);
+        let verdict = classify_tail(audio, serial);
         if verdict != Chaining::Unknown {
             return (tail_start + audio.len() as u64, verdict);
         }
     }
-    (
-        tail_start + tail.len() as u64,
-        classify_tail(tail, tail_start, serial),
-    )
+    (tail_start + tail.len() as u64, verdict)
 }
 
 pub fn locate_audio(data: &[u8]) -> Result<OggScan> {
@@ -1412,17 +1398,11 @@ mod tests {
         // The scanner passes only the file's last page-sized window, not the file.
         let (data, _) = chained_opus();
         let start = data.len() - 200;
-        assert_eq!(
-            classify_tail(&data[start..], start as u64, 0x1234),
-            Chaining::Chained
-        );
+        assert_eq!(classify_tail(&data[start..], 0x1234), Chaining::Chained);
         // A window that does not reach the final page's start proves nothing —
         // which is why the scanner reads a whole page's worth.
         let short = data.len() - 64;
-        assert_eq!(
-            classify_tail(&data[short..], short as u64, 0x1234),
-            Chaining::Unknown
-        );
+        assert_eq!(classify_tail(&data[short..], 0x1234), Chaining::Unknown);
     }
 
     #[test]
@@ -1435,7 +1415,7 @@ mod tests {
         for i in 0..tail.len() - 27 {
             tail[i..i + 4].copy_from_slice(page::CAPTURE);
         }
-        assert_eq!(classify_tail(&tail, 0, 0x1234), Chaining::Unknown);
+        assert_eq!(classify_tail(&tail, 0x1234), Chaining::Unknown);
     }
 
     #[test]
@@ -1485,20 +1465,40 @@ mod tests {
         page
     }
 
+    /// Neither a crafted tail nor an odd one hides the final page, however many places
+    /// in it pass for one that ends the file.
     #[test]
-    fn classify_tail_stops_after_a_bounded_number_of_crc_checks() {
-        // Decoys are what a crafted tail costs: without a bound, one file would
-        // pay a whole-page CRC per candidate — the amplification #619 bounded on
-        // the serve path's own backward scan. Just inside the budget the real
-        // page is still found; one decoy more and detection is given up rather
-        // than amplified. The serve path's serial check is what still fails such
-        // a file closed, which is why giving up here is `Unknown`, not an error.
-        let within = tail_with_decoys(MAX_TAIL_CRC_CHECKS - 1);
-        assert_eq!(classify_tail(&within, 0, 0x1234), Chaining::Chained);
-        assert_eq!(classify_tail(&within, 0, 0x5678), Chaining::Single);
+    fn classify_tail_finds_the_final_page_behind_any_number_of_decoys() {
+        for decoys in [1, 63, 64, 65, 200] {
+            let tail = tail_with_decoys(decoys);
+            assert_eq!(classify_tail(&tail, 0x1234), Chaining::Chained);
+            assert_eq!(classify_tail(&tail, 0x5678), Chaining::Single);
+        }
+    }
 
-        let past = tail_with_decoys(MAX_TAIL_CRC_CHECKS);
-        assert_eq!(classify_tail(&past, 0, 0x1234), Chaining::Unknown);
+    /// The final page's payload may end with a whole page, of whatever stream, which is
+    /// audio. It neither makes a chain of the file nor lets a `TAG` after it be a tag.
+    #[test]
+    fn a_page_inside_the_final_page_is_not_the_final_page() {
+        let inner = lace_packet(0x5678, 0, true, 0, &[3u8; 40]).0;
+        let last = lace_packet(0x1234, 9, false, 0, &[&[7; 90][..], &inner].concat()).0;
+        assert!(last.ends_with(&inner));
+        let before = lace_packet(0x1234, 8, false, 0, &vec![7u8; 65_025]).0;
+        for tail in [last.clone(), [before, last].concat()] {
+            assert_eq!(classify_tail(&tail, 0x1234), Chaining::Single);
+            assert_eq!(classify_tail(&tail, 0x5678), Chaining::Chained);
+        }
+
+        let mut tag = [b' '; 128];
+        tag[..3].copy_from_slice(b"TAG");
+        let own = lace_packet(0x1234, 9, false, 0, &[7; 40]).0;
+        let audio = lace_packet(0x1234, 9, false, 0, &[&own[..], &tag].concat()).0;
+        let end = classify_end(b"ID3\x04\0\0\0\0\0\0", &audio, 5, 0x1234);
+        assert_eq!(end, (5 + audio.len() as u64, Chaining::Single));
+        // Behind a page that is not in one, it is a tag.
+        let tagged = [&own[..], &tag].concat();
+        let end = classify_end(b"ID3\x04\0\0\0\0\0\0", &tagged, 5, 0x1234);
+        assert_eq!(end, (5 + own.len() as u64, Chaining::Single));
     }
 
     #[test]
