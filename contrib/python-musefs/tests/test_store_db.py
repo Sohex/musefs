@@ -133,6 +133,29 @@ def test_prune_missing_refuses_when_every_file_is_gone(db_path, tmp_path):
         conn.close()
 
 
+def test_prune_missing_keeps_a_row_pointed_elsewhere_meanwhile(db_path, monkeypatch):
+    conn = connect(db_path)
+    try:
+        track_id = conn.execute(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+            "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+            (path_param("/gone/a.flac"),),
+        ).lastrowid
+
+        def gone_then_moved(*_args):
+            conn.execute(
+                "UPDATE tracks SET backing_path = ? WHERE id = ?",
+                (path_param("/moved/a.flac"), track_id),
+            )
+            return True
+
+        monkeypatch.setattr("musefs_common.store._backing_is_gone", gone_then_moved)
+        assert prune_missing(conn, [track_id]) == 0
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(track_id,)]
+    finally:
+        conn.close()
+
+
 def test_prune_missing_scoped_to_track_ids(db_path, tmp_path):
     conn = connect(db_path)
     try:

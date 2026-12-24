@@ -259,11 +259,19 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, allow_all=False):
     that pruned nothing can then tell an intact library from an unreachable one.
     """
     rows = list(_rows_to_prune(conn, track_ids))
-    gone = [(track_id,) for track_id, path in rows if _backing_is_gone(track_id, path, unreadable)]
+    gone = [
+        (track_id, path_param(path))
+        for track_id, path in rows
+        if _backing_is_gone(track_id, path, unreadable)
+    ]
     if track_ids is None and gone and len(gone) == len(rows) and not allow_all:
         raise LibraryMissing(len(gone))
-    conn.executemany("DELETE FROM tracks WHERE id = ?", gone)
-    return len(gone)
+    # By path too: a scan can point a row at its moved file while the paths are being
+    # looked at, and the path found gone is then not that row's any more.
+    return sum(
+        conn.execute("DELETE FROM tracks WHERE id = ? AND backing_path = ?", row).rowcount
+        for row in gone
+    )
 
 
 def replace_tags(conn, track_id, pairs):

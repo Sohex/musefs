@@ -161,6 +161,11 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   all on files it does have, and prints each path. Downloads are not touched. Two
   Lidarrs must not share a store.
 
+- **A prune no longer races another writer.** `prune_missing` deleted by id after
+  looking at the path, so a row a scan had meanwhile pointed at its moved file went
+  too; it now deletes by id and path. A Lidarr album or artist delete reads which
+  rows are its own and deletes them in one write transaction.
+
 - **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
   `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A
   file saved in Picard and then synced, or one a Lidarr upgrade replaced under

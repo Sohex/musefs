@@ -1,5 +1,6 @@
 import io
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -15,7 +16,7 @@ from musefs_common import (
     track_id_for_path,
 )
 from musefs_common.contract import normalize_rows
-from musefs_common.store import replace_tags
+from musefs_common.store import replace_tags, track_ids_by_tag
 
 from musefs_lidarr.errors import LidarrApiError
 from musefs_lidarr.events import EventType, LidarrEvent
@@ -27,6 +28,7 @@ from musefs_lidarr.sync import (
     collect_all_payloads,
     collect_event_payloads,
     config_from_env,
+    prune_deleted,
     prune_superseded,
     scan_if_enabled,
     sync_event_with_payloads,
@@ -980,6 +982,7 @@ def test_an_upgrade_drops_the_old_downloads_row_and_keeps_its_file(upgrade, caps
 def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch):
     upgrade.sync("new.flac")
     name = os.fsdecode(b"old\xff.flac")
+    assert os.fsencode(name) == b"old\xff.flac"
     try:
         upgrade.add_row(name)
     except OSError as exc:
@@ -992,7 +995,7 @@ def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch)
     monkeypatch.setattr("sys.stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
     assert upgrade.prune() == 1
     sys.stderr.flush()
-    assert b"old\\udcff.flac" in raw.getvalue()
+    assert name.encode("utf-8", errors="backslashreplace") in raw.getvalue()
     assert upgrade.names() == ["new.flac"]
 
 
@@ -1034,6 +1037,15 @@ def test_superseded_rows_are_matched_by_either_id(upgrade, old_tags):
             id="one file for two tracks, one of them with no new file",
         ),
         pytest.param([OLD_TAGS[0], MANAGED], id="no ids to go by"),
+        pytest.param(
+            [
+                *OLD_TAGS,
+                ("musicbrainz_releasetrackid", "track-mbid"),
+                ("musicbrainz_releasetrackid", "another"),
+                MANAGED,
+            ],
+            id="one file for two tracks, one with no recording id and no new file",
+        ),
     ],
 )
 def test_a_row_nothing_replaced_is_kept(upgrade, kept_tags):
@@ -1057,3 +1069,39 @@ def test_an_album_lidarr_has_no_files_for_is_left_alone(upgrade):
     upgrade.sync("only.flac")
     assert upgrade.prune(track_files=[]) == 0
     assert upgrade.names() == ["only.flac"]
+
+
+@pytest.mark.parametrize("delete", ["upgrade", "album delete"])
+def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatch, delete):
+    """Another tagger's sync drops the marker, so one landing between the marker
+    being read and the delete would lose what it had just written."""
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    blocked = []
+
+    def read_then_retag(conn, *args):
+        ids = track_ids_by_tag(conn, *args)
+        other = connect(upgrade.config.db_path)
+        try:
+            other.execute("PRAGMA busy_timeout = 0")
+            other.execute("DELETE FROM tags WHERE key = ?", (MANAGED_KEY,))
+            other.commit()
+        except sqlite3.OperationalError as err:
+            blocked.append(str(err))
+        finally:
+            other.close()
+        return ids
+
+    monkeypatch.setattr("musefs_lidarr.sync.track_ids_by_tag", read_then_retag)
+    if delete == "upgrade":
+        assert upgrade.prune() == 1
+    else:
+        event = LidarrEvent(
+            event_type=EventType.ALBUM_DELETED,
+            raw_type="AlbumDeleted",
+            album_mbid="release-group-mbid",
+        )
+        assert prune_deleted(config=upgrade.config, event=event) == 2
+    assert blocked
+    assert set(blocked) == {"database is locked"}

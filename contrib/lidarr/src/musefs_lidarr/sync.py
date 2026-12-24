@@ -238,17 +238,22 @@ def sync_rename_prune(
 ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
 
 
-def _track_mbids(conn, track_id: int) -> list[set[str]]:
-    """The row's recording ids and release-track ids, one set for each tag.
+def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
+    """Whether every track on the row is among the ``present`` ids.
 
-    Versions before 2.0.0 wrote the two under each other's names, so the caller
-    must not care which set is which.
+    By its recordings or by its release tracks, whichever answers: another release
+    of an album shares only the recordings. A sync writes each id once per track, so
+    the longer list counts the tracks, and a shorter one leaves some of them out
+    (Lidarr has no recording id for every track) and proves nothing. Versions before
+    2.0.0 wrote the two under each other's names, so neither is preferred.
     """
     tags = tags_for_track(conn, track_id)
-    return [
-        {tag.value for tag in tags if tag.key == key}
+    lists = [
+        [tag.value for tag in tags if tag.key == key]
         for key in ("musicbrainz_trackid", "musicbrainz_releasetrackid")
     ]
+    count = max(map(len, lists))
+    return count > 0 and any(len(ids) == count and present.issuperset(ids) for ids in lists)
 
 
 def prune_superseded(
@@ -274,8 +279,22 @@ def prune_superseded(
     an upgrade of everything: a link that cannot be followed resolves to a path
     with no row, which stands in for nothing. Files are never touched.
     """
+    keys_by_album = defaultdict(dict)
+    for track_file in track_files:
+        key = realpath_key(track_file["path"])
+        keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
+    mbids_by_file = defaultdict(set)
+    for track in tracks:
+        mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {
+            track.get("foreignRecordingId"),
+            track.get("foreignTrackId"),
+        }
+
     conn = connect(config.db_path)
     try:
+        # Held from the first read: a tagger that takes a row over drops its marker,
+        # and must not do that between the read and the delete.
+        conn.execute("BEGIN IMMEDIATE")
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
         # Grouped up front: `--all` passes every album Lidarr has, and `tags` has no
@@ -287,17 +306,6 @@ def prune_superseded(
         ):
             if track_id in managed:
                 rows_by_album[mbid].append(track_id)
-        keys_by_album = defaultdict(dict)
-        for track_file in track_files:
-            key = realpath_key(track_file["path"])
-            keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
-        mbids_by_file = defaultdict(set)
-        for track in tracks:
-            mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {
-                track.get("foreignRecordingId"),
-                track.get("foreignTrackId"),
-            }
-
         superseded = []
         for album_id, album in albums_by_id.items():
             keys = keys_by_album[album_id]
@@ -308,22 +316,21 @@ def prune_superseded(
                 if key in rows:
                     present |= mbids_by_file[file_id]
             for track_id in rows_by_album[album.get("foreignAlbumId")]:
-                if track_id not in current and any(
-                    ids and ids <= present for ids in _track_mbids(conn, track_id)
-                ):
+                if track_id not in current and _all_replaced(conn, track_id, present):
                     superseded.append(track_id)
-        for track_id in superseded:
-            (raw,) = conn.execute(
-                "SELECT backing_path FROM tracks WHERE id = ?", (track_id,)
-            ).fetchone()
+        paths = [
+            conn.execute("SELECT backing_path FROM tracks WHERE id = ?", (track_id,)).fetchone()[0]
+            for track_id in superseded
+        ]
+        deleted = delete_tracks(conn, superseded)
+        conn.commit()
+        for raw in paths:
             # stderr, which escapes a path that is not valid UTF-8; stdout raises.
             warning_printer(
                 f"musefs-lidarr-sync: removed store row for {path_value(raw)}: "
                 "Lidarr has another file for it now",
                 file=sys.stderr,
             )
-        deleted = delete_tracks(conn, superseded)
-        conn.commit()
         return deleted
     except Exception:
         conn.rollback()
@@ -357,6 +364,9 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
 
     conn = connect(config.db_path)
     try:
+        # Held from the first read: a tagger that takes a row over drops its marker,
+        # and must not do that between the read and the delete.
+        conn.execute("BEGIN IMMEDIATE")
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
         matched = {tid for key in keys for tid in track_ids_by_tag(conn, key, value)}
