@@ -357,7 +357,14 @@ impl fuser::Filesystem for PassthroughFs {
         reply.ok();
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         nap(self.lat.open);
         let Some(p) = self.ipath(ino.0) else {
             return reply.error(fuser::Errno::ENOENT);
@@ -469,6 +476,8 @@ impl fuser::Filesystem for PassthroughFs {
         _mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         nap(self.lat.open);
@@ -587,6 +596,7 @@ impl fuser::Filesystem for PassthroughFs {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         nap(self.lat.other);
@@ -635,6 +645,7 @@ impl fuser::Filesystem for PassthroughFs {
         newparent: INodeNo,
         newname: &std::ffi::OsStr,
         _flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
         nap(self.lat.other);
@@ -659,6 +670,7 @@ impl fuser::Filesystem for PassthroughFs {
         name: &std::ffi::OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
         nap(self.lat.other);
