@@ -35,7 +35,7 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 # Used to rewind a store's user_version, so the migrate command can be exercised
 # against a store an older musefs build would have left behind.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
 # `musefs-db`'s test scaffolding (`seed_store_at_version`), for building a store
 # an older musefs left behind; compiled for tests only (#751).

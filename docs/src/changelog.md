@@ -1181,6 +1181,11 @@ see the [Release notes](release-notes.md).
   which stays at the tag push; the retry procedure in
   [Releasing](contributing/releasing.md) says to re-run CI first.
 
+- **The bundled SQLite is now 3.54.1.** `rusqlite` 0.43 brings in the fix for
+  RUSTSEC-2026-0459 (CVE-2026-119375), where opening a crafted store beside a
+  crafted `-wal` file could return stale process memory. `rustix` 1.1.6 clears
+  RUSTSEC-2026-0486, in functions musefs does not call.
+
 - **The `bitmaps` advisories are cleared.** `imbl` 7.0.2 depends on
   `imbl-sized-chunks` 0.2.0, which no longer uses `bitmaps`, so
   RUSTSEC-2026-0247 (unmaintained) and RUSTSEC-2025-0167 (unsound, and

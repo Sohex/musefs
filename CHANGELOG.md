@@ -604,6 +604,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timed out waiting for runs that had already happened. It now uses the run's
   `created_at`, which stays at the tag push.
 
+- **The bundled SQLite is now 3.54.1.** `rusqlite` 0.43 brings in the fix for
+  RUSTSEC-2026-0459 (CVE-2026-119375), where opening a crafted store beside a
+  crafted `-wal` file could return stale process memory. `rustix` 1.1.6 clears
+  RUSTSEC-2026-0486, in functions musefs does not call.
+
 - **The `bitmaps` advisories are cleared.** `imbl` 7.0.2 no longer depends on
   `bitmaps`, which removes RUSTSEC-2026-0247 (unmaintained) and
   RUSTSEC-2025-0167 (unsound, and unreachable from musefs); their audit and
