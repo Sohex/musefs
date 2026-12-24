@@ -21,8 +21,8 @@ schema check, the scan shell-out, content-addressing, and the write loop.
 
 ### The write flow
 
-The canonical order is **connect → check_schema_version → run_scan → build
-`Record`s → sync_files → commit → prune_missing**. The caller owns the
+The canonical order is **run_scan → connect → check_schema_version → build
+`Record`s → sync_files → commit**. The caller owns the
 transaction — nothing here commits for you.
 
 ```python
@@ -32,7 +32,6 @@ from musefs_common import (
     Record,
     check_schema_version,
     connect,
-    prune_missing,
     realpath_key,
     run_scan,
     sync_files,
@@ -65,13 +64,19 @@ def sync(db_path, files, *, musefs_bin="musefs"):
 
         stats = sync_files(conn, records)  # full-replace of plugin text tags
         conn.commit()  # the caller commits
-
-        prune_missing(conn)  # drop rows whose backing file vanished
-        conn.commit()
         return stats
     finally:
         conn.close()
 ```
+
+The scan adds rows for files the store does not have and leaves the others alone.
+Pass `force=True` to re-seed them from the files first, as the beets plugin does,
+which replaces every tag and picture the store holds for them.
+
+Pruning is not part of a sync. Deleting the rows of files that are gone takes
+their tags and art along, and storage that is briefly missing looks the same, so
+leave it to a deliberate act: `musefs revalidate --prune`, or `prune_missing` in
+a command the user runs for it.
 
 For a dry run, pass `dry_run=True` to `sync_files` and `conn.rollback()` instead
 of committing — `SyncStats` still reports what *would* change.
@@ -307,6 +312,8 @@ for a custom write loop)
   `musefs migrate` against the store.
 - `ScanError(kind, *, binary, target, …)` — a `musefs scan` failure; `.kind` ∈
   `{"not_found", "timeout", "failed"}`, with context attributes for messaging.
+- `LibraryMissing(tracks)` — raised by a `prune_missing` over every track that
+  finds none of the `.tracks` files; nothing was deleted.
 - `ArtDigestMismatch(art_id, sha256)` — raised by `upsert_art` when the `art`
   row filed under `.sha256` (id `.art_id`) holds bytes that do not hash to it,
   which only a crafted or corrupt store can contain. It subclasses

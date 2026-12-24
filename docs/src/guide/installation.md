@@ -74,7 +74,7 @@ timestamps and stable inode numbers get the full check; see
 [freshness](../architecture/tree-scanning.md) for how it works and the full
 list.
 
-> **Note:** On Ubuntu 24.04+ (libfuse ≥ 3.17) the `fusermount3` AppArmor
+> **Note:** On Ubuntu 25.04 and later the `fusermount3` AppArmor
 > profile only permits unprivileged mounts under whitelisted prefixes
 > (`$HOME/**`, `/mnt`, `/media`, `/tmp`, …). Mounting elsewhere fails with
 > `fusermount3: mount failed: Permission denied` — see

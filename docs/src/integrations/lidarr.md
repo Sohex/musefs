@@ -22,7 +22,7 @@ The package installs two console scripts that plug into Lidarr's hooks:
   import or rename: it queries Lidarr's API for the affected tracks' metadata
   (title, artist/albumartist, album, track/disc numbers, release date,
   MusicBrainz ids, genres) plus each album's cover art, runs `musefs scan` on
-  the files to create/refresh their track rows (the structural columns only
+  the files to create the track rows they lack (the structural columns only
   musefs can compute), and writes the tags and art into the store. Transient
   API failures (network errors, timeouts, 5xx) are retried with backoff so a
   blip or a Lidarr restart mid-import doesn't silently drop the sync.
@@ -52,7 +52,7 @@ pip install -e contrib/lidarr
 
 You also need the `musefs` binary reachable by the sync script (see
 `MUSEFS_BIN` below) and a musefs store/mount of your own — see the
-[main README](../introduction.md).
+[quick start](../guide/quick-start.md).
 
 ## Required Lidarr settings
 
@@ -205,6 +205,14 @@ binary are importable/on `PATH`.
   them. The backing audio is never touched — pruning only drops the store rows,
   not the files Lidarr keeps in the backing directory. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
+- **Renames prune the old path, in hardlink mode only.** The destination entry is
+  then the path the store holds, so after a rename the sync removes the row of
+  the old path once its file is gone. With symlinks the stored path is the
+  downloaded file, which a rename does not move.
+- **A file replaced at the same path** fails to open in the mount until
+  `musefs revalidate` re-probes it: the sync's scan leaves a file already in the
+  store alone. With hardlinks, an upgrade that lands on the old file's name is
+  such a case.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
   marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's

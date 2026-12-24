@@ -25,11 +25,11 @@ The default `444`/`555` bits are world-readable, so any account can read once
 world bits (e.g. `--file-mode 440 --dir-mode 550`) — only then does
 `--owner`/`--group` gate access rather than merely label it.
 
-**Non-root mounts need `user_allow_other`.** When you are not root, libfuse
+**Non-root mounts need `user_allow_other`.** When you are not root, `fusermount3`
 refuses an `allow_other` mount unless `/etc/fuse.conf` contains a line
 `user_allow_other`. musefs checks this before mounting and fails with an
 explanatory error if it is missing; add the line to `/etc/fuse.conf`, or run
-musefs as root. (This is libfuse/system policy, not a musefs restriction.) The
+musefs as root. (This is FUSE system policy, not a musefs restriction.) The
 published container images already include this line, so non-root `allow_other`
 mounts work out of the box there.
 
@@ -50,8 +50,8 @@ user. This surprises root-run tooling (Ansible, boot scripts):
 ## Configuring with environment variables
 
 Most scalar flags of `mount`, `scan`, `revalidate`, `vacuum` and `migrate` can
-also be set with a `MUSEFS_*` environment variable — uppercase the long flag and turn dashes into
-underscores (e.g. `--poll-interval-ms` → `MUSEFS_POLL_INTERVAL_MS`, the
+also be set with a `MUSEFS_*` environment variable — uppercase the long flag and
+turn dashes into underscores (e.g. `--poll-interval-ms` → `MUSEFS_POLL_INTERVAL_MS`, the
 `mount` mountpoint → `MUSEFS_MOUNTPOINT`). An explicit flag always overrides
 its env var, which overrides the default. Boolean flags (e.g.
 `MUSEFS_KEEP_CACHE`, `MUSEFS_FOLLOW_SYMLINKS`,
@@ -61,10 +61,10 @@ case-insensitive boolish value — `true`/`false`, `yes`/`no`, `on`/`off`,
 `1`/`0` — and reject anything else. Set to the empty string, the way
 `Environment=MUSEFS_QUIET=` in a systemd unit or `MUSEFS_QUIET=` in an env file
 blanks a variable, a boolean flag's variable counts as unset and the flag keeps
-its default. The repeatable `--fallback`,
-`mount --dry-run`, `revalidate`'s `--prune-all` and `--dry-run`, the `scan` and `revalidate` targets, and `migrate`'s
-`--snapshot`, `--no-snapshot`, `--repair`, `--vacuum` and `--revalidate` are
-command-line only. See
+its default. These are command-line only: the repeatable `--fallback`, `-v`,
+`mount --dry-run`, `revalidate`'s `--prune-all` and `--dry-run`, the `scan` and
+`revalidate` targets, and `migrate`'s `--snapshot`, `--no-snapshot`, `--repair`,
+`--vacuum` and `--revalidate`. See
 [`contrib/systemd/musefs.conf.example`](../../../contrib/systemd/musefs.conf.example)
 for a commented example covering the common settings.
 
@@ -79,8 +79,7 @@ These variables are read the same way no matter how musefs is launched:
 exported into the shell before running the binary directly
 (`MUSEFS_DB=… musefs mount`), set via a systemd `EnvironmentFile=` or
 `Environment=` directive, or passed into a container with `-e`/`--env-file`.
-The configuration surface is identical across all three; the sections below
-just show the per-deployment wiring.
+The configuration surface is identical across all three.
 
 ## Running as a systemd user service
 

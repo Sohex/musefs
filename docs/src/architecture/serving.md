@@ -11,14 +11,14 @@ sum to the served file size. Six variants:
 - `ArtImage { art_id, len }` — embedded cover art; only the length lives in
   the layout. Image bytes stream from the DB blob in chunks at read time and
   are never buffered whole. This invariant also holds for Ogg synthesis,
-  where page CRCs are computed from page-bounded `ArtSource` windows
-  (previously the documented exception).
+  where page CRCs are computed from page-bounded `ArtSource` windows.
 - `BackingAudio { offset, len }` — a run of the original file's audio frames,
   served by positioned reads (`read_exact_at`) against the backing file.
-- `OggAudio { offset, len, seq_delta }` — original Ogg audio pages served
+- `OggAudio { offset, len, seq_delta, serial }` — original Ogg audio pages served
   with each page's sequence number shifted by `seq_delta` and its CRC
-  recomputed in place (a resized header changes the page count). The byte
-  length is unchanged — renumbering patches, never recopies.
+  recomputed in place (a resized header changes the page count). A page of any
+  other stream than `serial` is refused. The byte length is unchanged —
+  renumbering patches, never recopies.
 - `OggArtSlice { art_id, offset, len, base64, art_total }` — a window of an
   embedded picture served lazily from the blob store; when `base64`, the
   window is base64-encoded incrementally at read time.

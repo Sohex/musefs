@@ -11,8 +11,8 @@ Picard has no way to redirect its Save to a database, so this plugin adds a
 **context-menu action** instead: match/edit as usual, then right-click your
 selection → **"Sync to musefs"** *instead of* pressing Save. The plugin:
 
-1. runs `musefs scan` on each selected file to create/refresh its track row and
-   structural columns (the offsets only musefs can compute), then
+1. runs `musefs scan` on each selected file to create its track row and
+   structural columns (the offsets only musefs can compute) if it has none, then
 2. writes Picard's tags and cover art into the store, keyed by the file's
    canonical real path.
 
@@ -65,11 +65,12 @@ settings (handy for testing).
 - **Cover art:** every image Picard holds that can be saved to tags is synced,
   in Picard's order, with its picture type (front, back, booklet or medium,
   otherwise Other) and its comment as the description. Images over the store's
-  art size cap are skipped. Picard art wins when present; otherwise any art
-  `musefs scan` ingested from the file's embedded picture is preserved.
-  Re-syncing a file with no Picard
-  art lets the embedded picture re-seed when autoscan is on (musefs scan
-  re-reads the file); with autoscan off, existing art is left untouched.
+  art size cap are skipped. Picard art wins when present; with none, the art the
+  store already holds for the file is left as it is. To go back to the file's own
+  embedded picture, run `musefs scan --force` on it, then sync again.
+- **A file that changed on disk** since it was first scanned fails to open in the
+  mount until `musefs revalidate` re-probes it. A sync does not: its scan leaves
+  a file already in the store alone.
 - **Tags are fully replaced** with Picard's view on every sync.
 - **Field coverage:** every populated Picard tag is synced under its canonical
   musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,

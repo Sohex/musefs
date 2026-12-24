@@ -118,7 +118,7 @@ podman run -d --name musefs \
 # consumer container: bind the same host path rslave; the mount propagates in.
 podman run -d --name player \
   --mount type=bind,source=/srv/musefs-mnt,destination=/music,bind-propagation=rslave \
-  ghcr.io/sohex/yourmediamanager:latest
+  your-media-manager:latest
 ```
 
 Use a named volume (or an already-writable host path) for the store: a bind from
@@ -154,7 +154,7 @@ musefs mount /srv/musefs-mnt --db /store/musefs.db --allow-other &
 
 podman run -d \
   --mount type=bind,source=/srv/musefs-mnt,destination=/music,bind-propagation=rslave \
-  ghcr.io/sohex/yourmediamanager:latest
+  your-media-manager:latest
 # the container reads the re-tagged view at /music, byte-for-byte live
 ```
 

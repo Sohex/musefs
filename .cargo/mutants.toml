@@ -86,7 +86,7 @@ exclude_re = [
     # header. The `size + (size & 1)` operator at :35 and the `& 1` at :43 cannot
     # zero the advance (min 8) and stay IN scope (caught by that same test).
     # guard: op="+" fn="walk_chunks" rows=2
-    'musefs-format/src/wav\.rs:115:28:',
+    'musefs-format/src/wav\.rs:116:28:',
     # dirty_min_flip_ancestors (add-side walk) `id < introducing_id(child)`: the
     # `<`->`<=` boundary is unreachable-different. Equality needs the walked id to
     # BE the subtree's introducing id, which only a moved-in id can satisfy (pure
@@ -378,7 +378,7 @@ exclude_re = [
     # wav data_bounds `fmt > data` -> `>=`: both are payload offsets of different
     # chunks of one walk, which always advances, so they are never equal. Equivalent.
     # guard: op=">" fn="data_bounds" rows=1
-    'musefs-format/src/wav\.rs:141:56: replace > with >= in data_bounds',
+    'musefs-format/src/wav\.rs:142:56: replace > with >= in data_bounds',
     # wav walk_chunks advance guard `next <= ceiling as u64` -> `true`: forcing
     # the guard true sets `pos = next` even when `next > ceiling`, but the loop's
     # `while pos + 8 <= ceiling` test is then immediately false (next can't wrap —

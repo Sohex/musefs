@@ -46,7 +46,7 @@ pub(crate) const MAX_ART_BYTES: usize = 16 * 1024 * 1024 - 64 * 1024;
 
 /// Per-frame cap for opaque binary tags, mirroring `MAX_ART_BYTES`. A file with
 /// an oversize payload (e.g. a GEOB embedding a multi-MB file) fails.
-const MAX_BINARY_TAG_BYTES: usize = MAX_ART_BYTES;
+pub(crate) const MAX_BINARY_TAG_BYTES: usize = MAX_ART_BYTES;
 
 /// Outcome of probing one backing file. `Failed` carries the reason and the
 /// line to log for a file that was supported and then lost — unparseable bytes,

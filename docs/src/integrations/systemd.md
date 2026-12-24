@@ -25,8 +25,9 @@ systemctl --user enable --now musefs.service
 Enable the periodic re-scan too (edit the library path in
 `musefs-scan.service` first). It runs `musefs revalidate <library> --prune`,
 which refreshes the rows of files that changed on disk, and deletes the rows of
-files that are gone or that this version refuses as unsupported (a chained Ogg
-an older musefs stored), taking their curated tags with them. It adds no new
+files that are gone or that this version
+[refuses as unsupported](../guide/scanning.md#files-musefs-does-not-serve),
+taking their curated tags with them. It adds no new
 files; run `musefs scan` over the library for those. If the library is on a drive
 that is not mounted, the unit fails and deletes nothing.
 
@@ -105,8 +106,8 @@ sandboxing is possible. The two units differ sharply:
 - **Settings.** `musefs.conf.example` is a commented example of the common
   `MUSEFS_*` mount/scan variables; it leaves some out, such as
   `MUSEFS_WORKERS` and `MUSEFS_CHECKSUM`. Every scalar `mount`, `scan` and
-  `revalidate` flag except `--dry-run` has a `MUSEFS_*` form — uppercase the
-  long flag, dashes to underscores. Explicit flags override env vars;
+  `revalidate` flag except `--dry-run` and `--prune-all` has a `MUSEFS_*` form —
+  uppercase the long flag, dashes to underscores. Explicit flags override env vars;
   `--fallback` and scan targets are command-line only (set them in
   `ExecStart`).
 - **Inline overrides.** Prefer `systemctl --user edit musefs` to add

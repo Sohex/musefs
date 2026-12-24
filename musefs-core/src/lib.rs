@@ -54,6 +54,20 @@ mod cross_layer_caps {
         );
     }
 
+    /// The scanner fails a file whose art or binary tag is over these caps, so that
+    /// the store's `CHECK` never has to refuse the row. Each layer writes its own.
+    #[test]
+    fn scan_payload_caps_match_the_store() {
+        assert_eq!(
+            i64::try_from(crate::scan::MAX_ART_BYTES).unwrap(),
+            musefs_db::limits::MAX_ART_BYTES,
+        );
+        assert_eq!(
+            i64::try_from(crate::scan::MAX_BINARY_TAG_BYTES).unwrap(),
+            musefs_db::limits::MAX_BINARY_TAG_BYTES,
+        );
+    }
+
     /// #644 put the `tags.value` cap *at* FLAC's block ceiling rather than below
     /// it, and that equality is load-bearing twice over. It is why the cap can
     /// be described as inherited from the format rather than invented, and it is

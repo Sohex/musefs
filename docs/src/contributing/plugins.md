@@ -51,5 +51,6 @@ Gotchas that have bitten before:
   `python contrib/python-musefs/vendor_to_picard.py`. Drift is enforced by a
   `musefs-db` unit test and the Picard vendor-sync test.
 - `MAX_ART_BYTES` in `contrib/python-musefs/src/musefs_common/constants.py`
-  is **hand-mirrored** from `musefs-core/src/scan.rs` — update both sides
-  together.
+  is **hand-mirrored** from `musefs-db/src/limits.rs` and
+  `musefs-core/src/scan.rs` — update all three together. Tests on both sides
+  fail if they part.

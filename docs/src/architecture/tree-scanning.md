@@ -274,7 +274,7 @@ which would otherwise leave the batch committing a half-ingested track — a
 `tracks` row whose tags or art never landed. The savepoint rolls the file back
 whole, and the rest of the batch stays committable (#662).
 
-Before v1.4 an over-cap picture or binary tag was instead dropped with a warning
+Before 2.0.0 an over-cap picture or binary tag was instead dropped with a warning
 and the rest of the track stored. That left users with a mount quietly missing
 data behind a `warn` that is easy to lose in a scan of ten thousand files, and
 it did not cover text tags at all — an over-cap `tags.value` reached the DB
@@ -313,7 +313,7 @@ and nothing is resolved at all.
 `revalidate` is the maintenance pass: it re-probes only files whose
 `(size, mtime_ns, ctime_ns, ino)` freshness stamp changed — a ctime-only move
 (e.g. a forged-mtime in-place rewrite) is still re-probed — and it preserves any
-external tag edits in the DB by refreshing only Layer A. It also re-probes rows
+external tag edits in the DB by refreshing only what a probe derives from the file: audio bounds, freshness stamp, checksums, structural blocks, and what it declares about its own pictures. It also re-probes rows
 the stamp *cannot* fully decide: a FLAC missing its structural blocks, a row
 below the requested checksum tier, and a row with no recorded inode on a
 filesystem whose inode numbers are recorded. That one is what makes it the
@@ -347,7 +347,7 @@ content-addressing, the `musefs scan` shell-out); the
 [beets plugin](../integrations/beets.md), the
 [Picard plugin](../integrations/picard.md), and the
 [Lidarr integration](../integrations/lidarr.md) (a Custom Script workflow)
-build host-specific tag mapping on top of it. Each one's README covers its own
+build host-specific tag mapping on top of it. Each one's page covers its own
 setup and behavior;
 [CONTRIBUTING](../contributing/setup.md) covers their test suites and the
 generated-schema/vendoring mechanics.

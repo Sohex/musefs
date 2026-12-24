@@ -30,7 +30,7 @@ passes unit tests, but mounted end-to-end behaviour is not yet validated.*
 ```bash
 cargo install musefs    # compiles from source — needs a Rust toolchain,
                         # a C compiler and make; prebuilt binaries
-                        # and container images: see Installing
+                        # and container images: see Installation
 
 musefs scan ~/Music --db library.db        # ingest your library
 mkdir -p ~/mnt/music
