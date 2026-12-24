@@ -288,6 +288,11 @@ pub enum Command {
         /// their tags and art links; then GC orphaned art.
         #[arg(long, env = "MUSEFS_PRUNE", value_parser = clap::builder::BoolishValueParser::new())]
         prune: bool,
+        /// With `--prune`, delete the tracks even when none under a target has its
+        /// file there, which otherwise stops the prune: that is what an unmounted
+        /// drive looks like.
+        #[arg(long, requires = "prune")]
+        prune_all: bool,
         /// Probe worker threads (0 = available parallelism). 1 = sequential.
         #[arg(long, env = "MUSEFS_JOBS", default_value_t = 0)]
         jobs: usize,
@@ -353,7 +358,8 @@ pub struct MigrateArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
     pub vacuum: Option<bool>,
     /// Revalidate the library afterwards, recomputing what the upgrade retired.
-    /// Omit to be asked.
+    /// Omit to be asked. Given on a store already upgraded, it runs while any track
+    /// is still owed one.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
     pub revalidate: Option<bool>,
     /// Probe worker threads for that revalidate (0 = available parallelism).
@@ -448,10 +454,12 @@ fn warn_if_revalidate_owed(db: &Db, db_path: &Path) -> Result<()> {
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_revalidate(
     db_path: &Path,
     targets: &[PathBuf],
     prune: bool,
+    prune_all: bool,
     jobs: usize,
     follow_symlinks: bool,
     quiet: bool,
@@ -466,12 +474,21 @@ pub fn run_revalidate(
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune = prune;
+    opts.prune_all = prune_all;
     let mut total_failed = 0u64;
+    let mut refused = 0usize;
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
-        let stats = musefs_core::revalidate_with(&db, target, &opts)
-            .with_context(|| format!("revalidating {}", target.display()))?;
+        let stats = match musefs_core::revalidate_with(&db, target, &opts) {
+            // One unmounted drive says nothing about the targets after it.
+            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
+                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
+                refused += 1;
+                continue;
+            }
+            stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
+        };
         total_failed += stats.failed;
         if !quiet {
             progress::suspend(|| {
@@ -489,6 +506,11 @@ pub fn run_revalidate(
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
+    anyhow::ensure!(
+        refused == 0,
+        "refused to prune {refused} of {} targets, as reported above",
+        targets.len()
+    );
     Ok(total_failed)
 }
 
@@ -996,16 +1018,60 @@ fn common_library_root(paths: &[PathBuf]) -> Option<PathBuf> {
         .then(|| common.iter().collect())
 }
 
+/// The error for an explicit `--revalidate` that cannot run: fail, rather than
+/// let a script read the missing revalidate as a clean one. The upgrade itself
+/// stands, and the message says so.
+fn no_library_root() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the store is upgraded, but --revalidate was not run: the stored tracks share no \
+         directory below the filesystem root to revalidate from; run `musefs revalidate` over \
+         each library root"
+    )
+}
+
+/// Run the revalidate an upgrade leaves owed, over `root`. Returns how many files
+/// it left undone: the failures it counted, or the tracks still owed one, if more.
+/// A file that is gone is no failure to `revalidate`, but here it may be a whole
+/// library that is not mounted.
+fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
+    let failed = run_revalidate(
+        &args.db,
+        &[root.to_path_buf()],
+        false,
+        false,
+        args.jobs,
+        false,
+        false,
+        ChecksumMode::Fingerprint,
+    )?;
+    let owed = Db::open(&args.db)?.count_tracks_awaiting_revalidate()?;
+    if failed > 0 || owed > 0 {
+        println!(
+            "the store is upgraded, but the revalidate counted {failed} failed file(s) and left \
+             {owed} track(s) not re-probed; this run exits 2. If their files are gone for good, \
+             `musefs revalidate {} --db {} --prune` removes them, with --prune-all \
+             if it was all of them.",
+            root.display(),
+            args.db.display()
+        );
+    }
+    Ok(failed.max(owed))
+}
+
 /// Upgrade the store at `args.db` to the schema this build needs.
 ///
 /// The order is the point: everything that can refuse the run does so before
 /// anything is written, the user is told what is about to happen and agrees to
 /// it, a snapshot makes it reversible, and only then does the store change.
 ///
-/// Returns how many files the follow-up revalidate counted as failed, zero when
-/// none ran, so the caller can exit `2` the way `revalidate` itself does
-/// (#750): the store is upgraded either way, but a script chaining on the exit
-/// status must be able to tell a partial revalidate from a clean one.
+/// A store already upgraded still gets the revalidate an explicit
+/// `--revalidate` asks for while any track is owed one, so a run cut short after
+/// the upgrade can be retried.
+///
+/// Returns how many files the follow-up revalidate left undone, zero when none
+/// ran, so the caller can exit `2` (#750): the store is upgraded either way, but
+/// a script chaining on the exit status must be able to tell a partial
+/// revalidate from a clean one.
 pub fn run_migrate(args: &MigrateArgs) -> Result<u64> {
     run_migrate_on(
         args,
@@ -1044,7 +1110,23 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             "{} is already at schema version {to}; nothing to migrate.",
             db.display()
         );
-        return Ok(0);
+        drop(pending);
+        if args.vacuum == Some(true) {
+            println!(
+                "  --vacuum was not run; to compact it: musefs vacuum --db {}",
+                db.display()
+            );
+        }
+        if args.revalidate != Some(true) {
+            return Ok(0);
+        }
+        let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
+        if store.count_tracks_awaiting_revalidate()? == 0 {
+            return Ok(0);
+        }
+        let root = common_library_root(&store.list_backing_paths()?);
+        drop(store);
+        return revalidate_upgraded(args, &root.ok_or_else(no_library_root)?);
     }
 
     // Refuse a store somebody else is using before reporting anything, so the
@@ -1358,7 +1440,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     };
     drop(store);
 
-    let mut failed = 0u64;
+    let mut undone = 0u64;
     if owed > 0 {
         println!(
             "{owed} track(s) now carry no fingerprint; a revalidate recomputes them and \
@@ -1370,21 +1452,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             .map(|r| format!("Revalidate {} now?", r.display()));
         match (root, offer) {
             (Some(root), Some(question)) if prompt::decide(args.revalidate, &question, false)? => {
-                failed = run_revalidate(
-                    db,
-                    &[root],
-                    false,
-                    args.jobs,
-                    false,
-                    false,
-                    ChecksumMode::Fingerprint,
-                )?;
-                if failed > 0 {
-                    println!(
-                        "the store is upgraded, but the revalidate counted {failed} failed \
-                         file(s); this run exits 2, as `musefs revalidate` would."
-                    );
-                }
+                undone = revalidate_upgraded(args, &root)?;
             }
             (Some(root), _) => println!(
                 "  run later: musefs revalidate {} --db {}",
@@ -1397,19 +1465,12 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
                     db.display()
                 );
                 if args.revalidate == Some(true) {
-                    // Asked for explicitly and not done: fail, rather than let a
-                    // script read the missing revalidate as a clean one. The
-                    // upgrade itself stands, and the message says so.
-                    anyhow::bail!(
-                        "the store is upgraded, but --revalidate was not run: the stored \
-                         tracks share no directory below the filesystem root to \
-                         revalidate from; run `musefs revalidate` over each library root"
-                    );
+                    return Err(no_library_root());
                 }
             }
         }
     }
-    Ok(failed)
+    Ok(undone)
 }
 
 /// Print a sample of the paths a `mount --dry-run` would expose, walking the
@@ -1565,13 +1626,22 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             targets,
             db,
             prune,
+            prune_all,
             jobs,
             follow_symlinks,
             quiet,
             checksum,
         } => {
-            let failed =
-                run_revalidate(&db, &targets, prune, jobs, follow_symlinks, quiet, checksum)?;
+            let failed = run_revalidate(
+                &db,
+                &targets,
+                prune,
+                prune_all,
+                jobs,
+                follow_symlinks,
+                quiet,
+                checksum,
+            )?;
             Ok(if failed > 0 {
                 ExitCode::from(2)
             } else {
@@ -1581,11 +1651,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Command::Mount(args) => run_mount(&args).map(|()| ExitCode::SUCCESS),
         Command::Vacuum { db } => run_vacuum(&db).map(|()| ExitCode::SUCCESS),
         Command::Migrate(args) => {
-            // The store upgrade succeeded if this returns at all; a failure
-            // count comes from the revalidate it offered, and marks the run
-            // partial exactly as `revalidate`'s own does (#750).
-            let failed = run_migrate(&args)?;
-            Ok(if failed > 0 {
+            // The store upgrade succeeded if this returns at all; the count
+            // comes from the revalidate it ran, and marks the run partial (#750).
+            let undone = run_migrate(&args)?;
+            Ok(if undone > 0 {
                 ExitCode::from(2)
             } else {
                 ExitCode::SUCCESS
@@ -2230,6 +2299,11 @@ mod tests {
         use clap::Parser;
         let cli =
             Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
+        // It widens what `--prune` deletes, and asks for nothing alone.
+        assert!(
+            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune-all"])
+                .is_err()
+        );
         let Command::Revalidate { prune, targets, .. } = cli.command else {
             panic!("expected Revalidate");
         };

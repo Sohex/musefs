@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::convert::usize_from;
@@ -186,13 +187,8 @@ fn txxx_frame_data(desc: &str, value: &str) -> Vec<u8> {
 /// [`comm_like_key`]), defaulting to `XXX` / empty for the shared `comment` /
 /// `lyrics` key.
 fn comm_like_frame_data(lang: &str, description: &str, value: &str) -> Vec<u8> {
-    let l = lang.as_bytes();
     let mut d = vec![ENC_UTF8];
-    d.extend_from_slice(&[
-        *l.first().unwrap_or(&b'X'),
-        *l.get(1).unwrap_or(&b'X'),
-        *l.get(2).unwrap_or(&b'X'),
-    ]);
+    d.extend_from_slice(&lang_field(lang).unwrap_or(*b"XXX"));
     d.extend_from_slice(description.as_bytes());
     d.push(0x00); // content descriptor terminator
     d.extend_from_slice(value.as_bytes());
@@ -202,7 +198,23 @@ fn comm_like_frame_data(lang: &str, description: &str, value: &str) -> Vec<u8> {
 /// ID3 languages treated as "no specific language": a COMM/USLT frame with one
 /// of these and an empty descriptor folds to the shared `comment`/`lyrics` key.
 fn is_placeholder_lang(lang: &str) -> bool {
-    matches!(lang.to_ascii_lowercase().as_str(), "" | "xxx" | "und")
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "" | "xxx" | "und"
+    )
+}
+
+/// The three-byte field for `lang`, `XXX` when it is empty, or `None` when it does
+/// not fit one. A shorter one is NUL-padded, as the taggers that write one do.
+fn lang_field(lang: &str) -> Option<[u8; 3]> {
+    if lang.is_empty() {
+        return Some(*b"XXX");
+    }
+    let mut field = [0; 3];
+    for (i, c) in lang.chars().enumerate() {
+        *field.get_mut(i)? = u8::try_from(c).ok()?;
+    }
+    Some(field)
 }
 
 /// Canonical key for a COMM/USLT frame. The common case (placeholder language,
@@ -211,8 +223,14 @@ fn is_placeholder_lang(lang: &str) -> bool {
 /// `id3:<FRAME>:<lang>:<descriptor>` so per-language / description-keyed frames
 /// stay distinct across a round-trip; only MP3/WAV re-emit that key.
 fn comm_like_key(frame: &str, lang: &str, description: &str, default_key: &str) -> String {
-    if description.is_empty() && is_placeholder_lang(lang) {
+    // Some taggers leave the language NUL. The store takes no control character in
+    // a key, so with one the frame would be lost.
+    let lang = lang.replace(|c: char| c.is_ascii_control(), "");
+    if description.is_empty() && is_placeholder_lang(&lang) {
         default_key.to_string()
+    } else if lang.is_empty() {
+        // As it is written, so that it is the key of a frame that says so.
+        format!("id3:{frame}:XXX:{description}")
     } else {
         format!("id3:{frame}:{lang}:{description}")
     }
@@ -238,7 +256,8 @@ const UNNAMED_TXXX: &str = "id3:TXXX:";
 
 /// Inverse of [`comm_like_key`]: parse `id3:COMM:<lang>:<desc>` /
 /// `id3:USLT:<lang>:<desc>` into `(frame_id, lang, descriptor)`; the descriptor
-/// may itself contain `:`. None for any other key.
+/// may itself contain `:`. None for any other key, and for a language that does
+/// not fit the frame, whose key is then served as a `TXXX` like any custom one.
 fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
     let rest = key.strip_prefix("id3:")?;
     let (frame, langdesc) = rest.split_once(':')?;
@@ -248,7 +267,24 @@ fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
         _ => return None,
     };
     let (lang, desc) = langdesc.split_once(':')?;
+    lang_field(lang)?;
     Some((frame_id, lang, desc))
+}
+
+/// The key a scan gives the frame that `key` is written to. Keys that share it
+/// (`title` and `TIT2`, `comment` and `id3:COMM:XXX:`) share the frame.
+pub(crate) fn frame_key(key: &str) -> Cow<'_, str> {
+    if is_id3_text_frame_id(key) {
+        return crate::tagmap::id3_text_to_key(key).unwrap_or(key).into();
+    }
+    match parse_comm_like_key(key) {
+        Some((b"COMM", lang, "")) if is_placeholder_lang(lang) => "comment".into(),
+        Some((b"USLT", lang, "")) if is_placeholder_lang(lang) => "lyrics".into(),
+        // An empty language is written as `XXX`.
+        Some((b"COMM", "", desc)) => format!("id3:COMM:XXX:{desc}").into(),
+        Some((b"USLT", "", desc)) => format!("id3:USLT:XXX:{desc}").into(),
+        _ => crate::tagmap::id3_txxx_to_key(key).unwrap_or(key).into(),
+    }
 }
 
 /// True if `key` is shaped like an ID3v2 text frame id (`T` + 3 upper/digit),
@@ -390,7 +426,7 @@ pub fn build_id3v2_segments(
     }
 
     let (promoted, rest) = split_promoted(tags);
-    let groups = crate::tagmap::group_by_field(rest);
+    let groups = crate::tagmap::group_by_field(rest, frame_key);
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -741,10 +777,10 @@ impl TextFrame {
         }
     }
 
-    /// A frame a tag holds one of per `key`, compared case-insensitively.
-    fn keyed(id: &str, key: &str, text: &str) -> Self {
+    /// A frame a tag holds one of per `descriptor`, compared case-insensitively.
+    fn described(id: &str, descriptor: &str, key: &str, text: &str) -> Self {
         let mut frame = Self::new(id, key, frame_values(text));
-        frame.identity.1 = key.to_ascii_lowercase();
+        frame.identity.1 = descriptor.to_ascii_lowercase();
         frame
     }
 
@@ -763,17 +799,23 @@ fn text_frames(tag: &id3::Tag) -> Vec<TextFrame> {
     let frame = |frame: &id3::Frame| {
         let content = frame.content();
         if let Some(et) = content.extended_text() {
-            let key = match et.description.as_str() {
+            let description = et.description.as_str();
+            let key = match description {
                 "" => UNNAMED_TXXX,
-                description => crate::tagmap::id3_txxx_to_key(description).unwrap_or(description),
+                _ => crate::tagmap::id3_txxx_to_key(description).unwrap_or(description),
             };
-            Some(TextFrame::keyed("TXXX", key, &et.value))
+            // By description: two may share a key, as `MusicBrainz Artist Id` and
+            // `musicbrainz_artistid` do.
+            Some(TextFrame::described("TXXX", description, key, &et.value))
         } else if let Some(c) = content.comment() {
             let key = comm_like_key("COMM", &c.lang, &c.description, "comment");
-            Some(TextFrame::keyed("COMM", &key, &c.text))
+            // Not by key: `XXX` and `und` share one.
+            let by = format!("{}:{}", c.lang, c.description);
+            Some(TextFrame::described("COMM", &by, &key, &c.text))
         } else if let Some(l) = content.lyrics() {
             let key = comm_like_key("USLT", &l.lang, &l.description, "lyrics");
-            Some(TextFrame::keyed("USLT", &key, &l.text))
+            let by = format!("{}:{}", l.lang, l.description);
+            Some(TextFrame::described("USLT", &by, &key, &l.text))
         } else {
             let text = content.text()?;
             let id = frame.id();
@@ -2589,6 +2631,79 @@ mod tests {
         assert_served(&[("RATING", "80")], &[], &[("RATING", "80")]);
     }
 
+    /// Keys written to the same frame share it, the canonical key's values first,
+    /// and each is scanned back under that key.
+    #[test]
+    fn keys_of_one_frame_share_it() {
+        for (key, other, id) in [
+            ("title", "TIT2", b"TIT2"),
+            ("date", "TDRC", b"TDRC"),
+            ("comment", "id3:COMM:XXX:", b"COMM"),
+            ("comment", "id3:COMM:und:", b"COMM"),
+            ("lyrics", "id3:USLT:XXX:", b"USLT"),
+            ("musicbrainz_albumid", "MusicBrainz Album Id", b"TXXX"),
+        ] {
+            let tags = [(other, "two"), (key, "one")];
+            assert_served(&tags, &[], &[(key, "one"), (key, "two")]);
+            let tag = inline_bytes(&tags.map(|(k, v)| TagInput::new(k, v)));
+            assert_eq!(tag.windows(4).filter(|w| w == id).count(), 1, "{other}");
+        }
+        // Another language or a descriptor is another frame.
+        let apart = [
+            ("comment", "one"),
+            ("id3:COMM:eng:", "two"),
+            ("id3:COMM:XXX:note", "three"),
+        ];
+        assert_served(&apart, &[], &apart);
+    }
+
+    /// A language that is not three characters. One too long for the field has no
+    /// frame to go in, and is served as the custom tag its key names.
+    #[test]
+    fn a_language_of_another_length_is_kept() {
+        for tags in [
+            &[("id3:COMM:eng:x", "one"), ("id3:COMM:english:x", "two")][..],
+            &[("comment", "one"), ("id3:COMM:XXXY:", "two")],
+            &[("id3:USLT:en:", "one")],
+            &[("id3:COMM:\u{e9}ng:", "one")],
+            &[("id3:COMM:\u{4e2d}:", "one")],
+        ] {
+            assert_served(tags, &[], tags);
+        }
+    }
+
+    /// Some taggers write NULs for the language. The store refuses a key with one.
+    #[test]
+    fn a_language_of_nuls_is_none() {
+        use id3::TagLike;
+        for (lang, comment, lyrics) in [
+            ("\0\0\0", "comment", "lyrics"),
+            ("   ", "comment", "lyrics"),
+            ("en\0", "id3:COMM:en:", "id3:USLT:en:"),
+        ] {
+            let mut tag = id3::Tag::new();
+            tag.add_frame(id3::frame::Comment {
+                lang: lang.into(),
+                description: String::new(),
+                text: "one".into(),
+            });
+            tag.add_frame(id3::frame::Lyrics {
+                lang: lang.into(),
+                description: String::new(),
+                text: "two".into(),
+            });
+            let mut buf = Vec::new();
+            tag.write_to(&mut buf, id3::Version::Id3v24).unwrap();
+            let read = read_tags(&buf);
+            let want = [(comment, "one"), (lyrics, "two")];
+            assert_eq!(
+                read,
+                want.map(|(k, v)| (k.to_string(), v.to_string())),
+                "{lang:?}"
+            );
+        }
+    }
+
     /// ID3 allows one `TXXX` per description and one `COMM` per language and
     /// descriptor, so several values share one frame.
     #[test]
@@ -2648,6 +2763,20 @@ mod tests {
         assert_eq!(classify(b"mbid"), ["mbid"]);
         assert_eq!(classify(b"mbid\0\0"), ["mbid"]);
         assert_eq!(classify(b"mb\0id"), ["mb", "id"]);
+    }
+
+    /// An empty language is written as `XXX`, so its key shares the frame of the one
+    /// that says so, and a scan gives a NUL language that key.
+    #[test]
+    fn an_empty_language_shares_the_frame_it_is_written_as() {
+        for (frame, default) in [("COMM", "comment"), ("USLT", "lyrics")] {
+            let named = format!("id3:{frame}:XXX:note");
+            assert_eq!(comm_like_key(frame, "\0\0\0", "note", default), named);
+            assert_eq!(frame_key(&format!("id3:{frame}::note")), named);
+            assert_eq!(frame_key(&named), named);
+            let other = format!("id3:{frame}:eng:note");
+            assert_eq!(frame_key(&other), other);
+        }
     }
 
     /// A vocabulary key in two spellings is one field, so one frame, with the

@@ -33,7 +33,7 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   served as a `TXXX`. The scan stores a built-in frame's value ahead of a `TXXX`
   sharing its key, so both return where they came from.
 - **Comments and lyrics** (`COMM`/`USLT`): one tag row per value. A frame with a
-  placeholder language (`XXX`/`und`/empty) and no descriptor folds to the shared
+  placeholder language (`XXX`/`und`/blank or NUL) and no descriptor folds to the shared
   `comment`/`lyrics` key; one carrying a real language or descriptor is keyed
   `id3:COMM:<lang>:<desc>` / `id3:USLT:<lang>:<desc>` so per-language or
   description-keyed frames stay distinct, and both fields are restored on
@@ -202,7 +202,9 @@ Three more points about the order and the tags merged:
 - A `COMM`/`USLT` frame folded to the shared `comment`/`lyrics` key (placeholder
   language, no descriptor) is re-emitted with language `XXX` and an empty
   descriptor, so a source `und` placeholder comes back as `XXX`. Frames carrying
-  a real language or descriptor are preserved (see above).
+  a real language or descriptor are preserved (see above). A key whose language
+  does not fit the frame's three bytes, which only an external writer makes, is
+  served as a `TXXX` of that name.
 - `POPM`: the owner ("email to user") field is dropped by design. One `POPM` is
   written; a second one's rating and play count become `TXXX` frames.
 - A lone `TXXX` named exactly `rating`, `playcount` or `musicbrainz_trackid`, in
@@ -213,6 +215,9 @@ Three more points about the order and the tags merged:
 - Of several `TXXX` frames with one description, or `COMM`/`USLT` frames with one
   language and descriptor, only the last is scanned. ID3 forbids the repeat; a
   file should carry one frame with several values.
+- A control character in a `TXXX` description or a comment's descriptor, such as a
+  line break, is stored as a space. The same goes for the other formats' custom tag
+  names.
 - Many readers show only the first of several values in a comment or lyrics frame.
 - **ID3v1 is not read.** A file whose only tag is ID3v1 scans with no tags
   (populate the DB via beets/Picard instead). Its trailer is excluded from the

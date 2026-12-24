@@ -841,13 +841,20 @@ DROP TABLE art_hold_v4;
 -- a mount takes its watermark from whatever is there when it opens. Here, after
 -- every refill and before the changelog triggers come back, nothing inserts
 -- into it while it is gone. `track_changes_prune` is on the table, so it goes
--- with it and comes back with it; `seq` restarts at 1, which nothing depends on.
+-- with it and comes back with it. `seq` starts past every `content_version`, for
+-- `tracks_reused_id_ai` below. One within reach of the largest integer is no count
+-- of changes, and would leave no `seq` to allocate.
 DROP TABLE track_changes;
 CREATE TABLE track_changes (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id INTEGER NOT NULL,
     CHECK (typeof(track_id) = 'integer')
 );
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'track_changes', versions.top
+    FROM (SELECT max(content_version) AS top FROM tracks
+          WHERE content_version < 4611686018427387904) AS versions
+    WHERE versions.top > 0;
 CREATE TRIGGER track_changes_prune AFTER INSERT ON track_changes BEGIN
     DELETE FROM track_changes WHERE seq <= NEW.seq - 8192;
 END;
@@ -1058,12 +1065,56 @@ END;
 -- keys on it -- which is why it is AUTOINCREMENT and never handed back out
 -- (#678) -- and foreign keys do not protect it: a childless track has nothing
 -- referencing its old id, so it could be rekeyed freely, onto a deleted id
--- included. The WHEN guard is load-bearing, as it is for the reparent refusals.
+-- included. No `OF id`: that matches the column by name, and `rowid`, `_rowid_`
+-- and `oid` are names for the same value. The WHEN guard is load-bearing, since
+-- every update of a track fires this.
 CREATE TRIGGER tracks_reject_rekey
-BEFORE UPDATE OF id ON tracks
+BEFORE UPDATE ON tracks
 WHEN NEW.id <> OLD.id
 BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
+END;
+
+-- `INSERT OR REPLACE` and `UPDATE OR REPLACE` delete the row in their way without
+-- firing its delete trigger (that takes PRAGMA recursive_triggers, which is off by
+-- default), so the refresh never saw the old id go. Log it before it does. An
+-- upsert gets here too, and spends one more ring slot on a row it keeps.
+CREATE TRIGGER tracks_changelog_bi BEFORE INSERT ON tracks BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE id = NEW.id OR backing_path = NEW.backing_path;
+END;
+CREATE TRIGGER tracks_changelog_bu BEFORE UPDATE ON tracks
+WHEN NEW.backing_path <> OLD.backing_path
+BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
+END;
+
+-- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
+-- would start `content_version` again at 0, and it can climb back to a value a
+-- mount has cached the old row under. Start it past any the id can have had: every
+-- bump logs a change, and the count of changes started past every version there
+-- was, so no version is above the count. That outlives the rows of the log, which
+-- may all be gone. An insert has not yet moved `sqlite_sequence` when this runs, so
+-- a new id is above it.
+CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
+WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
+BEGIN
+    UPDATE tracks
+    SET content_version = 1 + coalesce((SELECT seq FROM sqlite_sequence
+                                        WHERE name = 'track_changes'), 0)
+    WHERE id = NEW.id;
+END;
+
+-- The same statement given an existing art id would put other bytes under it, past
+-- `art_reject_content_update`, and foreign keys allow it: the id is back before the
+-- statement ends. A writer that lets SQLite pick the id never matches.
+CREATE TRIGGER art_reject_replace
+BEFORE INSERT ON art
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+BEGIN
+    SELECT RAISE(ABORT,
+        'art rows are immutable; insert a new content-addressed row and relink via track_art');
 END;
 
 ";
@@ -4820,9 +4871,13 @@ mod constraint_tests {
             "track_art_ad",
             "tracks_changelog_ai",
             "tracks_changelog_au",
+            "tracks_changelog_bi",
+            "tracks_changelog_bu",
+            "tracks_reused_id_ai",
             "tracks_changelog_ad",
             "track_changes_prune",
             "art_reject_content_update",
+            "art_reject_replace",
             "art_ad",
             "tracks_geometry_au",
             "structural_blocks_ai",
@@ -4838,7 +4893,7 @@ mod constraint_tests {
                 "missing trigger on fresh DB: {expected}"
             );
         }
-        assert_eq!(names.len(), 20, "unexpected trigger count: {names:?}");
+        assert_eq!(names.len(), 24, "unexpected trigger count: {names:?}");
     }
 
     #[test]
@@ -5118,6 +5173,31 @@ mod art_immutability_tests {
         );
     }
 
+    /// Foreign keys allow this one: the linked id is back before the statement ends.
+    #[test]
+    fn art_content_replace_is_rejected() {
+        let conn = migrated();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let track = insert_track(&conn, "/a.flac");
+        let art = insert_art(&conn, &"a".repeat(64), &[1, 2, 3]);
+        conn.execute(
+            "INSERT INTO track_art (track_id, art_id, ordinal) VALUES (?1, ?2, 0)",
+            [track, art],
+        )
+        .unwrap();
+        let replace = |sha: &str| {
+            conn.execute(
+                "INSERT OR REPLACE INTO art (id, sha256, byte_len, data) \
+                 VALUES (?1, ?2, 3, X'040506')",
+                params![art, sha],
+            )
+        };
+        let err = replace(&"b".repeat(64)).unwrap_err().to_string();
+        assert!(err.contains("art rows are immutable"), "{err}");
+        // The same content under its own id is no change.
+        replace(&"a".repeat(64)).unwrap();
+    }
+
     #[test]
     fn art_noop_update_is_allowed() {
         let conn = migrated();
@@ -5214,9 +5294,22 @@ mod track_id_immutability_tests {
         assert!(err.contains("track ids are immutable"), "{err}");
     }
 
-    /// The `WHEN` guard: `BEFORE UPDATE OF id` fires whenever the column is
-    /// named in a `SET` list, so a writer rewriting a row wholesale without
-    /// moving it must still get through.
+    /// An INTEGER PRIMARY KEY has three more names, and `UPDATE OF id` matches
+    /// none of them.
+    #[test]
+    fn a_rekey_through_a_rowid_alias_is_refused() {
+        let conn = migrated_with_track();
+        for alias in ["rowid", "_rowid_", "oid"] {
+            let err = conn
+                .execute(&format!("UPDATE tracks SET {alias} = 99 WHERE id = 1"), [])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("track ids are immutable"), "{alias}: {err}");
+        }
+    }
+
+    /// The `WHEN` guard: the trigger fires on every update, so a writer
+    /// rewriting a row wholesale without moving it must still get through.
     #[test]
     fn naming_id_without_changing_it_is_allowed() {
         let conn = migrated_with_track();
@@ -5240,6 +5333,99 @@ mod track_id_immutability_tests {
         conn.execute("UPDATE tracks SET id = 99 WHERE id = 1", [])
             .unwrap();
         assert_eq!(logged(&conn), vec![1, 99]);
+    }
+
+    /// `OR REPLACE` deletes a row without firing its delete trigger.
+    #[test]
+    fn a_replaced_track_is_logged() {
+        const COLS: &str = "format, audio_offset, audio_length, backing_size, \
+                            backing_mtime_ns, updated_at";
+        let conn = migrated_with_track();
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO tracks (backing_path, {COLS}) \
+                 SELECT backing_path, {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![1, 2], "by path");
+
+        conn.execute(
+            &format!(
+                "INSERT INTO tracks (backing_path, {COLS}) \
+                 SELECT CAST('/other' AS BLOB), {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+        conn.execute(
+            "UPDATE OR REPLACE tracks \
+             SET backing_path = (SELECT backing_path FROM tracks WHERE id = 2) WHERE id = 3",
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![2, 3], "by an update");
+
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO tracks (id, backing_path, {COLS}) \
+                 SELECT id, CAST('/new' AS BLOB), {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![3, 3, 3], "by id, and its new version");
+    }
+
+    /// A row put back under an id a mount may have cached must not reach a version
+    /// the id has had, however it is put back. One under a new id starts at 0.
+    #[test]
+    fn a_reused_id_starts_past_every_version_it_had() {
+        const INSERT: &str = "INTO tracks (id, backing_path, format, audio_offset, \
+             audio_length, backing_size, backing_mtime_ns, updated_at) \
+             VALUES (1, CAST('/a' AS BLOB), 'flac', 0, 1, 1, 0, 0)";
+        let conn = migrated_with_track();
+        let version = |id: i64| -> i64 {
+            conn.query_row(
+                "SELECT content_version FROM tracks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(version(1), 0);
+        let mut last = 0;
+        for put_back in [
+            format!("INSERT OR REPLACE {INSERT}"),
+            format!("DELETE FROM tracks; INSERT {INSERT}"),
+            format!("INSERT OR REPLACE {INSERT}"),
+        ] {
+            conn.execute_batch(&put_back).unwrap();
+            assert!(version(1) > last, "{} after {last}: {put_back}", version(1));
+            conn.execute_batch(
+                "INSERT INTO tags (track_id, key, value, ordinal) VALUES (1, 'a', 'b', 0);
+                 UPDATE tags SET value = 'c'; UPDATE tags SET value = 'd';",
+            )
+            .unwrap();
+            last = version(1);
+        }
+        // With no change left in the log, which counts on regardless.
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+        conn.execute_batch(&format!(
+            "DELETE FROM tracks; DELETE FROM track_changes; INSERT {INSERT}"
+        ))
+        .unwrap();
+        assert!(version(1) > last);
+        conn.execute_batch(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
+             backing_size, backing_mtime_ns, updated_at) \
+             VALUES (CAST('/b' AS BLOB), 'flac', 0, 1, 1, 0, 0)",
+        )
+        .unwrap();
+        assert_eq!(version(2), 0);
     }
 }
 
@@ -5347,6 +5533,11 @@ mod v4_changelog_ring_tests {
     /// A V3 store whose ring holds a real change and a row the V1 definition
     /// accepted but the refresh cannot read.
     fn migrated_from_a_v3_ring() -> Connection {
+        migrated_from_v3_at(0)
+    }
+
+    /// The same, its track at `content_version`.
+    fn migrated_from_v3_at(content_version: i64) -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         for (target, migration) in (1i64..).zip(super::MIGRATIONS).take(3) {
@@ -5360,6 +5551,8 @@ mod v4_changelog_ring_tests {
             [],
         )
         .unwrap();
+        conn.execute("UPDATE tracks SET content_version = ?1", [content_version])
+            .unwrap();
         conn.execute(
             "INSERT INTO track_changes (track_id) VALUES ('not an id')",
             [],
@@ -5376,6 +5569,35 @@ mod v4_changelog_ring_tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
+    }
+
+    /// The count of changes is what a reused id's version starts from, and it is new
+    /// while the versions are not.
+    #[test]
+    fn a_reused_id_starts_past_a_version_from_before_the_upgrade() {
+        const REPLACE: &str = "INSERT OR REPLACE INTO tracks (id, backing_path, format, \
+             audio_offset, audio_length, backing_size, backing_mtime_ns, updated_at) \
+             VALUES (1, CAST('/a' AS BLOB), 'flac', 0, 0, 0, 0, 0)";
+        let version = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT content_version FROM tracks", [], |r| r.get(0))
+                .unwrap()
+        };
+        for before in [0, 1, 5_000, (1 << 62) - 1] {
+            let conn = migrated_from_v3_at(before);
+            assert_eq!(version(&conn), before);
+            // Twice, since the first leaves a log behind.
+            for _ in 0..2 {
+                let last = version(&conn);
+                conn.execute(REPLACE, []).unwrap();
+                assert!(version(&conn) > last, "{} after {last}", version(&conn));
+            }
+        }
+        // One that is no count of changes must not use up the log's numbers.
+        for before in [1 << 62, i64::MAX] {
+            let conn = migrated_from_v3_at(before);
+            conn.execute(REPLACE, []).unwrap();
+            assert!(version(&conn) < 10);
+        }
     }
 
     /// Nothing is carried over: the ring is disposable, and the migration is

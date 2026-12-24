@@ -34,12 +34,19 @@ By default `revalidate` never deletes anything. Pass `--prune` to delete tracks
 whose backing file is gone from disk (scoped to the revalidated root) and
 garbage-collect any art left unreferenced. It also deletes a track whose file is
 still there but in a form this version refuses to serve — a chained Ogg stored
-by 1.3.0, which no scan can refresh and which otherwise fails every revalidate
+by 1.3.0, or an M4A whose chunk-offset table is missing or incomplete, which no
+scan can refresh and which otherwise fails every revalidate
 ([#747](https://github.com/Sohex/musefs/issues/747)). Only that refusal counts:
 a file that fails to parse, or cannot be read, keeps its row. Without
 `--prune`, a revalidate that meets one says so. Pruning is opt-in because it removes
 a track's curated metadata along with its row, so a transient mount blip or an
 unplugged drive can't silently drop your edits.
+
+When none of the tracks stored under a target has its file there, `--prune` deletes
+nothing and exits `1`: an unmounted drive leaves an empty directory, which looks
+just like a library deleted whole. If it was deleted, add `--prune-all`. A drive
+mounted *below* the target is not caught while any other track under the target is
+there, so give each such drive its own target. The other targets are still done.
 
 The scope is the track's stored path, which is always fully resolved. With
 `--follow-symlinks`, a track reached through a symlink is stored under the path
@@ -340,9 +347,14 @@ each file's inode, except on filesystems whose inode numbers musefs does not
 record (FAT and exFAT, SMB shares, FUSE mounts and others — see
 [installation](installation.md)), and
 restores each file's own picture metadata. The offer
-never prunes. If the revalidate counts any file as failed, `migrate` exits `2`
-once it is done, as `revalidate` itself would, even though the store is
-upgraded ([#750](https://github.com/Sohex/musefs/issues/750)). The
+never prunes. If the revalidate counts any file as failed, or leaves any track
+not re-probed because its file is not there, `migrate` exits `2` once it is done,
+even though the store is upgraded
+([#750](https://github.com/Sohex/musefs/issues/750)). Mount the library, or
+remove the tracks of deleted files with `revalidate --prune` (and `--prune-all`, if
+that is all of them), and run
+`migrate --revalidate` again: on an upgraded store it runs only the revalidate,
+and only while a track is owed one. The
 [release notes](../release-notes.md#upgrading-from-v130) list what else the
 first revalidate changes, including every synthesized file's modification time.
 
@@ -377,8 +389,8 @@ The two offers decline themselves unless you ask for them:
 | `--repair` | Delete rows the new schema refuses. Nothing is deleted without it; refuses alongside `--no-snapshot`. |
 | `--snapshot PATH` | Write the snapshot here instead of beside the store. |
 | `--no-snapshot` | Take no snapshot. The upgrade is then not reversible. |
-| `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. |
-| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. A revalidate that counts failures makes `migrate` exit `2`; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
+| `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. On a store already upgraded it does nothing and says so; run `musefs vacuum`. |
+| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. One that counts failures, or leaves a track not re-probed, makes `migrate` exit `2`; given again on an upgraded store, it runs while any track is still owed one; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
 | `--jobs N` | Probe worker threads for that revalidate. |
 
 `--db`, `--yes` and `--jobs` also read `MUSEFS_DB`, `MUSEFS_YES` and

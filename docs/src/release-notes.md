@@ -266,8 +266,8 @@ A few files need more than that:
   still plays a chain's first stream, but reads into its second stream fail with
   `EIO`. `musefs revalidate --prune`
   removes them. The run that does so still exits `2`, and the next one does not.
-  `migrate`'s offer never prunes; if its revalidate counts failures,
-  `migrate` exits `2` ([#750]).
+  `migrate`'s offer never prunes; if its revalidate counts failures, or leaves
+  a track not re-probed because its file is gone, `migrate` exits `2` ([#750]).
 - **Files whose names are not valid UTF-8** ([#680]). 1.3.0 stored each under
   a mangled path it could not serve, and merged two whose names differed only in
   those bytes into one track. A `scan` adds the real files as new tracks. Until

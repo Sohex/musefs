@@ -12,7 +12,7 @@ from .constants import (
     MAX_TAG_VALUE_LEN,
     SCAN_TIMEOUT_SECONDS,
 )
-from .errors import ArtDigestMismatch, ScanError, SchemaMismatch
+from .errors import ArtDigestMismatch, LibraryMissing, ScanError, SchemaMismatch
 from .paths import realpath_key
 from .scan import ScanResult, run_scan
 from .store import (
@@ -46,6 +46,7 @@ __all__ = [
     "SchemaMismatch",
     "ScanError",
     "ArtDigestMismatch",
+    "LibraryMissing",
     "ScanResult",
     "realpath_key",
     "run_scan",

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::{
     ArtInput, BinaryTagInput, BoxRef, FormatError, Mp4Scan, RegionLayout, Result, Segment,
     TagInput, child_boxes, child_boxes_lenient, find_path, is_keyed_meta, read_box, read_u32_be,
@@ -191,7 +193,11 @@ pub(super) fn build_udta(
     arts: &[ArtInput],
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
-    let groups = crate::tagmap::group_by_field(tags);
+    let groups = crate::tagmap::group_by_field(tags, |key| {
+        crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key)
+            .unwrap_or(key)
+            .into()
+    });
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
     // then cover art (streamed). `ilst_inline` accumulates framing until a streamed
@@ -399,36 +405,8 @@ fn without_keyed_meta(container: &[u8], b: BoxRef, descend: bool) -> Result<Vec<
 /// is rejected rather than skipped — `stbl` requires one, and silently leaving a
 /// track unpatched is corruption.
 pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
-    // Locate every table first: `find_path` borrows `kept` immutably, and the
-    // patch loop below needs it mutably.
-    let mut tables: Vec<(usize, usize, usize)> = Vec::new();
-    for t in child_boxes(kept)?
-        .into_iter()
-        .filter(|b| &b.kind == b"trak")
-    {
-        let base = t.payload_start();
-        let trak = t.payload(kept);
-        let (range, entry) = match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"])? {
-            Some(r) => (r, 4usize),
-            None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
-                Some(r) => (r, 8usize),
-                None => return Err(FormatError::Malformed),
-            },
-        };
-        let (start, len) = range;
-        tables.push((base + start, len, entry));
-    }
-    if tables.is_empty() {
-        return Err(FormatError::Malformed);
-    }
-
-    for (start, len, entry) in tables {
-        let count = read_u32_be(kept, start + 4)? as usize;
-        for i in 0..count {
-            let pos = start + 8 + i * entry;
-            if pos + entry > start + len {
-                return Err(FormatError::Malformed);
-            }
+    for (entries, entry) in chunk_offset_tables(kept)? {
+        for pos in entries.step_by(entry) {
             if entry == 4 {
                 let v = i64::from(read_u32_be(kept, pos)?) + delta;
                 let new_val = u32::try_from(v).map_err(|_| FormatError::TooLarge)?;
@@ -445,6 +423,44 @@ pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where each track's chunk offsets are in a `moov` payload, and how wide each is:
+/// 4 bytes in an `stco`, 8 in a `co64`. The scan asks too, so that it refuses a file synthesis could
+/// not serve.
+pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
+    // A box on the way to the table that cannot be read leaves it as unusable.
+    let unusable = |_| FormatError::Mp4ChunkOffsets;
+    let mut tables = Vec::new();
+    for t in child_boxes(kept)?
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+    {
+        let base = t.payload_start();
+        let trak = t.payload(kept);
+        let (range, entry) =
+            match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"]).map_err(unusable)? {
+                Some(r) => (r, 4usize),
+                None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])
+                    .map_err(unusable)?
+                {
+                    Some(r) => (r, 8usize),
+                    None => return Err(FormatError::Mp4ChunkOffsets),
+                },
+            };
+        let (start, len) = range;
+        let count = read_u32_be(trak, start + 4).map_err(unusable)? as usize;
+        let entries_len = count.saturating_mul(entry);
+        if entries_len.saturating_add(8) > len {
+            return Err(FormatError::Mp4ChunkOffsets);
+        }
+        let entries = base + start + 8;
+        tables.push((entries..entries + entries_len, entry));
+    }
+    if tables.is_empty() {
+        return Err(FormatError::Mp4ChunkOffsets);
+    }
+    Ok(tables)
 }
 
 /// Regenerate a re-tagged `moov` and produce the serving layout
@@ -567,6 +583,21 @@ mod single_value_tests {
         let got = served(tags);
         let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
         assert_eq!(got, expected);
+    }
+
+    /// A freeform's native name joins the key it stands for, in one atom.
+    #[test]
+    fn a_native_freeform_name_shares_its_keys_atom() {
+        assert_served(
+            &[
+                ("MusicBrainz Album Id", "two"),
+                ("musicbrainz_albumid", "one"),
+            ],
+            &[
+                ("musicbrainz_albumid", "one"),
+                ("musicbrainz_albumid", "two"),
+            ],
+        );
     }
 
     /// #776: a number atom takes the first value it can hold, and every other

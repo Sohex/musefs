@@ -47,7 +47,8 @@ plugins under `contrib/` write tags and art here out-of-band.
   ctime** below), and `structural_blocks_ai`/`_ad`. From v4, `structural_blocks_au`
   joins those two, `tags_reject_reparent` and
   `track_art_reject_reparent` make row ownership immutable,
-  `tracks_reject_rekey` makes a track's id immutable, and
+  `tracks_reject_rekey` makes a track's id immutable, `art_reject_replace`
+  extends art's immutability to `INSERT OR REPLACE`, and
   `structural_blocks_reject_update` makes a structural block immutable, for the
   same reason art content is.
 
@@ -401,6 +402,16 @@ the old id go. The upgrade to v4 starts the id sequence past the highest id the
 old changelog ring still names, so a track deleted from the top of the range
 before the upgrade does not have its id handed out after it.
 
+**Prefer `ON CONFLICT` to `OR REPLACE`.** `INSERT OR REPLACE` deletes the row in
+its way and inserts another, and SQLite fires no delete trigger for it. On
+`tracks` that gives the file a new id and drops the old row's tags and art with
+it; `tracks_changelog_bi` and `tracks_changelog_bu` log the old id, so a mount
+lets go of it. A row put back under an id used before starts its `content_version`
+past any the id has had (`tracks_reused_id_ai`), so nothing cached for the old row
+matches it. On `art`, `art_reject_replace` aborts one that would put other
+bytes under an existing id. With foreign keys off, one that gives the same image a
+new id leaves the links to the old id dangling.
+
 **And a structural block is replaced, never updated.** `structural_blocks` is
 scanner-owned, so no external writer should touch it at all, but SQL permits an
 `UPDATE` whatever the contract says, and an in-place rewrite of `body` or
@@ -493,7 +504,8 @@ revalidate --prune`; the plugin never prunes on its own (it exposes the
 revalidate pass via `beet musefs --revalidate`). The `prune_missing` helper in
 `musefs_common` implements the same by-existence delete for writers that prefer
 to own pruning themselves; like `revalidate --prune` it deletes only on a
-confirmed "not found" and keeps any row whose path it merely failed to stat. Link-tree writers (e.g. the Lidarr integration) never
+confirmed "not found", keeps any row whose path it merely failed to stat, and
+refuses when every file is gone. Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
 source-reported album/artist deletion removes the rows carrying the matching
 MusicBrainz id.

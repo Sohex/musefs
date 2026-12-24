@@ -843,13 +843,20 @@ DROP TABLE art_hold_v4;
 -- a mount takes its watermark from whatever is there when it opens. Here, after
 -- every refill and before the changelog triggers come back, nothing inserts
 -- into it while it is gone. `track_changes_prune` is on the table, so it goes
--- with it and comes back with it; `seq` restarts at 1, which nothing depends on.
+-- with it and comes back with it. `seq` starts past every `content_version`, for
+-- `tracks_reused_id_ai` below. One within reach of the largest integer is no count
+-- of changes, and would leave no `seq` to allocate.
 DROP TABLE track_changes;
 CREATE TABLE track_changes (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id INTEGER NOT NULL,
     CHECK (typeof(track_id) = 'integer')
 );
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'track_changes', versions.top
+    FROM (SELECT max(content_version) AS top FROM tracks
+          WHERE content_version < 4611686018427387904) AS versions
+    WHERE versions.top > 0;
 CREATE TRIGGER track_changes_prune AFTER INSERT ON track_changes BEGIN
     DELETE FROM track_changes WHERE seq <= NEW.seq - 8192;
 END;
@@ -1060,12 +1067,56 @@ END;
 -- keys on it -- which is why it is AUTOINCREMENT and never handed back out
 -- (#678) -- and foreign keys do not protect it: a childless track has nothing
 -- referencing its old id, so it could be rekeyed freely, onto a deleted id
--- included. The WHEN guard is load-bearing, as it is for the reparent refusals.
+-- included. No `OF id`: that matches the column by name, and `rowid`, `_rowid_`
+-- and `oid` are names for the same value. The WHEN guard is load-bearing, since
+-- every update of a track fires this.
 CREATE TRIGGER tracks_reject_rekey
-BEFORE UPDATE OF id ON tracks
+BEFORE UPDATE ON tracks
 WHEN NEW.id <> OLD.id
 BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
+END;
+
+-- `INSERT OR REPLACE` and `UPDATE OR REPLACE` delete the row in their way without
+-- firing its delete trigger (that takes PRAGMA recursive_triggers, which is off by
+-- default), so the refresh never saw the old id go. Log it before it does. An
+-- upsert gets here too, and spends one more ring slot on a row it keeps.
+CREATE TRIGGER tracks_changelog_bi BEFORE INSERT ON tracks BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE id = NEW.id OR backing_path = NEW.backing_path;
+END;
+CREATE TRIGGER tracks_changelog_bu BEFORE UPDATE ON tracks
+WHEN NEW.backing_path <> OLD.backing_path
+BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
+END;
+
+-- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
+-- would start `content_version` again at 0, and it can climb back to a value a
+-- mount has cached the old row under. Start it past any the id can have had: every
+-- bump logs a change, and the count of changes started past every version there
+-- was, so no version is above the count. That outlives the rows of the log, which
+-- may all be gone. An insert has not yet moved `sqlite_sequence` when this runs, so
+-- a new id is above it.
+CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
+WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
+BEGIN
+    UPDATE tracks
+    SET content_version = 1 + coalesce((SELECT seq FROM sqlite_sequence
+                                        WHERE name = 'track_changes'), 0)
+    WHERE id = NEW.id;
+END;
+
+-- The same statement given an existing art id would put other bytes under it, past
+-- `art_reject_content_update`, and foreign keys allow it: the id is back before the
+-- statement ends. A writer that lets SQLite pick the id never matches.
+CREATE TRIGGER art_reject_replace
+BEFORE INSERT ON art
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+BEGIN
+    SELECT RAISE(ABORT,
+        'art rows are immutable; insert a new content-addressed row and relink via track_art');
 END;
 
 PRAGMA user_version = 4;

@@ -241,21 +241,16 @@ fn info_fourcc(key: &str) -> Option<&'static [u8; 4]> {
 }
 
 /// Build the `LIST`/`INFO` chunk payload (`"INFO"` + subchunks) from the first
-/// value of each mappable tag key, in first-seen order. Subchunk sizes are
+/// value of each mappable field, grouped as the `id3 ` chunk's are so that the two
+/// agree on it, in first-seen order. Subchunk sizes are
 /// written in `order`. Returns `None` when no tag maps to an INFO field (so the
 /// chunk is omitted entirely).
 fn build_info_payload(tags: &[TagInput], order: ByteOrder) -> Result<Option<Vec<u8>>> {
-    let mut entries: Vec<(&'static [u8; 4], &str)> = Vec::new();
-    let mut used: Vec<&str> = Vec::new();
-    for t in tags {
-        if used.contains(&t.key.as_str()) {
-            continue;
-        }
-        if let Some(cc) = info_fourcc(&t.key) {
-            used.push(t.key.as_str());
-            entries.push((cc, t.value.as_str()));
-        }
-    }
+    let entries: Vec<(&'static [u8; 4], &str)> =
+        crate::tagmap::group_by_field(tags, crate::mp3::frame_key)
+            .into_iter()
+            .filter_map(|(key, tags)| Some((info_fourcc(&key)?, tags[0].value.as_str())))
+            .collect();
     if entries.is_empty() {
         return Ok(None);
     }
@@ -417,7 +412,7 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
 
 /// Read WAV tags for scan-time seeding: an embedded `id3 ` chunk (full ID3v2) and a
 /// `LIST`/`INFO` chunk, merged per field with id3 taking precedence and INFO filling
-/// gaps. Walks chunk headers without reading the `data` payload.
+/// gaps, keys compared in any case as synthesis does. Walks chunk headers without reading the `data` payload.
 ///
 /// Every `LIST` of type `INFO` is read, wherever other `LIST` types (`adtl` cue
 /// labels) stand, in file order: a later one replaces the values of each key it
@@ -433,7 +428,10 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .unwrap_or_default();
 
     // Last list first: a value stays unless a source already taken has its key.
-    let mut taken: HashSet<String> = from_id3.iter().map(|(k, _)| k.clone()).collect();
+    let mut taken: HashSet<String> = from_id3
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
     let mut lists: Vec<Vec<(String, String)>> = Vec::new();
     for body in chunks
         .iter()
@@ -956,6 +954,25 @@ mod tests {
             .unwrap();
         // "INFO"(4) + "INAM"(4) + len(4) + "ab\0"(3) + pad(1) = 16.
         assert_eq!(odd.len(), 16);
+    }
+
+    /// The `id3 ` chunk serves the canonical key's value first, whatever the order.
+    #[test]
+    fn info_holds_the_value_id3_serves_first() {
+        for (tags, value) in [
+            (
+                &[("TITLE", "custom"), ("title", "built-in")][..],
+                "built-in",
+            ),
+            (&[("TIT2", "native")], "native"),
+        ] {
+            let tags: Vec<_> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+            let info = build_info_payload(&tags, ByteOrder::Little)
+                .unwrap()
+                .unwrap();
+            let read = read_info_tags(&info[4..], ByteOrder::Little);
+            assert_eq!(read, [("title".to_string(), value.to_string())]);
+        }
     }
 
     #[test]

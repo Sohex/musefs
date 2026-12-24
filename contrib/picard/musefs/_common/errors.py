@@ -33,6 +33,18 @@ class SchemaMismatch(Exception):  # noqa: N818
         return head
 
 
+class LibraryMissing(Exception):  # noqa: N818
+    """``prune_missing`` found none of the store's backing files: more likely a
+    drive that is not mounted than a library deleted whole. Nothing was deleted."""
+
+    def __init__(self, tracks):
+        self.tracks = tracks
+        super().__init__(
+            f"refusing to prune: none of the {tracks} stored tracks has its file, as when "
+            f"a drive is not mounted; pass allow_all=True if they are gone for good"
+        )
+
+
 class ScanError(Exception):  # noqa: N818
     """A `musefs scan` invocation failed. ``kind`` is one of ``"not_found"``,
     ``"timeout"``, ``"failed"``; the remaining attributes carry enough context

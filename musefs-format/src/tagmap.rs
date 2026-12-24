@@ -4,6 +4,7 @@
 //! synthesis (canonical -> native). Tags absent from the vocabulary are
 //! user-defined and round-trip verbatim through each format's extension slot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::input::TagInput;
@@ -252,20 +253,24 @@ pub(crate) fn key_to_mp4(key: &str) -> Option<Mp4Slot> {
     VOCAB.iter().find(|e| e.key == k).map(|e| e.mp4)
 }
 
-/// `tags` grouped by the field each belongs to, in first-seen order. A vocabulary
-/// key names its field in any case, so `TITLE` joins `title`: written apart, they
+/// `tags` grouped by the field each belongs to, in first-seen order. `scanned`
+/// gives the key a format reads back from the field it writes a key to, so a
+/// native name such as ID3's `TIT2` joins the key it stands for. A vocabulary key
+/// names its field in any case, so `TITLE` joins `title`: written apart, they
 /// would be two frames where a format allows one. The values under the canonical
 /// spelling come first, since those are the ones read from the built-in field.
 /// Any other key is its own field, exactly as spelled.
 pub(crate) fn group_by_field<'a>(
     tags: impl IntoIterator<Item = &'a TagInput>,
-) -> Vec<(&'a str, Vec<&'a TagInput>)> {
-    let mut groups: Vec<(&str, Vec<&TagInput>)> = Vec::new();
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    scanned: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Vec<(Cow<'a, str>, Vec<&'a TagInput>)> {
+    let mut groups: Vec<(Cow<str>, Vec<&TagInput>)> = Vec::new();
+    let mut index: HashMap<Cow<str>, usize> = HashMap::new();
     for tag in tags {
-        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(&tag.key));
-        let field = canonical.map_or(tag.key.as_str(), |e| e.key);
-        let at = *index.entry(field).or_insert_with(|| {
+        let key = scanned(&tag.key);
+        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(&key));
+        let field = canonical.map_or(key, |e| e.key.into());
+        let at = *index.entry(field.clone()).or_insert_with(|| {
             groups.push((field, Vec::new()));
             groups.len() - 1
         });

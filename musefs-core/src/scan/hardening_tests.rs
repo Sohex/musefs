@@ -969,6 +969,7 @@ fn revalidate_buckets_unchanged_and_prunes_missing() {
         dir.path(),
         &ScanOptions {
             prune: true,
+            prune_all: true,
             ..Default::default()
         },
     )
@@ -1589,7 +1590,7 @@ fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
 }
 
 #[test]
-fn ingest_skips_empty_and_control_char_keys() {
+fn ingest_skips_empty_and_cleans_control_char_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.mp3");
     std::fs::write(&path, b"x").unwrap();
@@ -1602,10 +1603,10 @@ fn ingest_skips_empty_and_control_char_keys() {
         &meta,
         probed_with_text_tags(&[
             ("artist", "Alice"),
-            ("", "dropped"),        // empty key
-            ("a\u{7}b", "dropped"), // control char
-            ("a\u{0}b", "dropped"), // embedded NUL — DB CHECK can't see it, the floor can
-            ("a=b", "kept"),        // '=' is NOT a floor violation
+            ("", "dropped"),     // empty key
+            ("a\u{7}b", "kept"), // control char, stored as a space
+            ("a\u{0}b", "kept"), // embedded NUL — the DB CHECK can't see it
+            ("a=b", "kept"),     // '=' is NOT a floor violation
         ]),
     )
     .unwrap();
@@ -1617,12 +1618,12 @@ fn ingest_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    // get_tags is ORDER BY key, ordinal: '=' (0x3D) sorts before 'a' (0x61).
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    // get_tags is ORDER BY key, ordinal: ' ' (0x20) sorts before '=' (0x3D).
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 #[test]
-fn ingest_bulk_skips_empty_and_control_char_keys() {
+fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
     let db = Db::open_in_memory().unwrap();
     {
         let mut bw = db.bulk_writer().unwrap();
@@ -1638,8 +1639,8 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
             probed_with_text_tags(&[
                 ("artist", "Alice"),
                 ("", "dropped"),
-                ("a\u{7}b", "dropped"),
-                ("a\u{0}b", "dropped"), // embedded NUL — floor drops it
+                ("a\u{7}b", "kept"),
+                ("a\u{0}b", "kept"),
                 ("a=b", "kept"),
             ]),
         )
@@ -1653,7 +1654,7 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 /// Probed with two structural blocks of the SAME kind, to make the per-kind
@@ -1910,6 +1911,7 @@ fn ingest_numbers_binary_tags_per_key() {
 fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     let mut ordinals = HashMap::new();
     let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
         vec![
             EmbeddedBinaryTag {
                 key: "PRIV".to_string(),
@@ -1924,6 +1926,22 @@ fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     );
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].ordinal, 0);
+}
+
+/// A binary tag's name is cleaned as a text tag's is, and numbered under the result.
+#[test]
+fn storable_binary_tags_cleans_its_keys() {
+    let tag = |key: &str| EmbeddedBinaryTag {
+        key: key.to_string(),
+        payload: vec![1],
+    };
+    let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
+        vec![tag("a b"), tag("a\nb"), tag("\n")],
+        &mut HashMap::new(),
+    );
+    let got: Vec<_> = got.iter().map(|t| (t.key.as_str(), t.ordinal)).collect();
+    assert_eq!(got, [("a b", 0), ("a b", 1)]);
 }
 
 // --- #655 / #651: mutation-gate survivors from PR #656 ---
@@ -2108,4 +2126,101 @@ fn only_constraint_violations_are_per_file_rejections() {
     // mistaken for one the scan can carry on past.
     let io = crate::error::CoreError::BackingChanged("/a.flac".into());
     assert!(!super::is_store_rejection(&io), "{io}");
+}
+
+/// The store takes no control character in a key, and the tag was dropped for one.
+#[test]
+fn a_tag_name_with_control_characters_is_kept() {
+    for (key, stored) in [
+        ("plain", Some("plain")),
+        ("del\u{7f} caf\u{e9}", Some("del\u{7f} caf\u{e9}")),
+        ("two\r\nlines", Some("two lines")),
+        ("\u{1}ends\n", Some("ends")),
+        ("\n", None),
+        ("", None),
+    ] {
+        assert_eq!(storable_key(key).as_deref(), stored, "{key:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tag = id3::Tag::new();
+    use id3::TagLike;
+    tag.add_frame(id3::frame::ExtendedText {
+        description: "my\nkey".into(),
+        value: "kept".into(),
+    });
+    let mut mp3 = Vec::new();
+    tag.write_to(&mut mp3, id3::Version::Id3v24).unwrap();
+    mp3.extend_from_slice(b"\xff\xfb\x90\x00");
+    mp3.extend_from_slice(&[0; 413]);
+    std::fs::write(dir.path().join("a.mp3"), mp3).unwrap();
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    let id = db.list_tracks().unwrap()[0].id;
+    let tags = db.get_tags(id).unwrap();
+    assert_eq!((&*tags[0].key, &*tags[0].value), ("my key", "kept"));
+}
+
+/// A cleaned name is stored, so everything that judges a tag by its name must see
+/// the name it is stored under.
+#[test]
+fn a_cleaned_tag_name_is_judged_as_stored() {
+    let path = Path::new("/a.flac");
+    let long = "v".repeat(usize::try_from(MAX_TAG_VALUE_LEN).unwrap() + 1);
+    assert!(check_storable(path, &probed_with_text_tags(&[("my\nkey", &long)])).is_err());
+    // One with no name left is not stored at all.
+    check_storable(path, &probed_with_text_tags(&[("\n", &long)])).unwrap();
+
+    let half = "v".repeat(usize::try_from(musefs_format::flac::MAX_BLOCK_BODY / 2).unwrap());
+    let fits = |second| {
+        let mut probed = probed_with_text_tags(&[("a", &half), (second, &half)]);
+        probed.format = Format::Flac;
+        check_metadata_fits_format(path, &probed).is_ok()
+    };
+    assert!(!fits("my\nkey"));
+    assert!(fits("\n"));
+
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let mut tags = vec![pair("ARTIST", "A"), pair("al\nbum", "C")];
+    fill_absent_keys(
+        &mut tags,
+        vec![
+            pair("artist\n", "B"),
+            pair("al bum", "D"),
+            pair("new\n", "E"),
+        ],
+    );
+    assert_eq!(
+        tags,
+        [
+            pair("ARTIST", "A"),
+            pair("al\nbum", "C"),
+            pair("new\n", "E")
+        ]
+    );
+}
+
+/// 1.3.0 stored an M4A whose chunk-offset table it could not patch. No revalidate
+/// can refresh one and no open can serve it, so `--prune` must be able to remove it.
+#[test]
+fn an_m4a_with_a_bad_chunk_offset_table_is_unsupported_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.m4a");
+    let mut m4a = super::scan_unit_tests::mp4_with_binary_freeform("com.x", "Y", b"x");
+    let count = m4a.windows(4).position(|w| w == b"stco").unwrap() + 8;
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    std::fs::write(&path, &m4a).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
+
+    m4a[count..count + 4].copy_from_slice(&9u32.to_be_bytes());
+    m4a.push(0); // so that it is probed again
+    m4a.extend_from_slice(b"\0\0\x08free");
+    std::fs::write(&path, &m4a).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..Default::default()
+    };
+    let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+    assert_eq!((stats.failed, stats.pruned), (1, 1));
 }

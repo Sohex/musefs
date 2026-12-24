@@ -1215,6 +1215,49 @@ see the [Release notes](release-notes.md).
   clears the earlier value, as ID3 says it should; so does a blank in a later WAV
   INFO list, as in ffmpeg.
 
+- **`migrate --revalidate` no longer reports a revalidate it did not finish as
+  done.** It exits `2` when tracks are left not re-probed, as when the library is
+  not mounted; it exited `0`. Run again on the upgraded store, it does the
+  revalidate still owed; it did nothing.
+
+- **A track's id cannot be changed through `rowid`**, the other name SQLite gives
+  it. The refusal covered only `id`.
+
+- **Two keys for one ID3 frame no longer lose a value.** `title` beside `TIT2`, or
+  `comment` beside `id3:COMM:XXX:`, were written as two frames, of which readers
+  keep one. They now share it.
+
+- **`revalidate --prune` refuses when every track under a target is gone.** That is
+  what an unmounted drive looks like, and the prune deleted all of its tracks and
+  their edited tags. It now deletes nothing and exits `1`; `--prune-all` overrides.
+  `musefs_common.prune_missing` raises `LibraryMissing` the same way, with
+  `allow_all`.
+
+- **Ogg and Opus files with bytes in no page can be read.** A truncated file, one
+  with an ID3v1 or APE tag appended, or one damaged between two pages scanned, then
+  failed with `EIO`. Those bytes are now served as they are. An M4A whose
+  chunk-offset table is missing or overruns its box is refused at scan instead of
+  at each open, and `revalidate --prune` removes one already stored.
+
+- **A tag whose name has a control character is kept**, with a space in its place.
+  It was dropped without a word. `scan --force` picks it up, replacing the tags in
+  the store with the files' own.
+
+- **A row put back under a track id used before is served afresh.** Its
+  `content_version` started again from 0, and could match what a mount had cached.
+
+- **A track replaced with `INSERT OR REPLACE` leaves a running mount.** The mount
+  kept listing the old row beside the new one. The same statement can no longer
+  put other bytes under an existing art id.
+
+- **Comments and lyrics with a NUL language are scanned.** Some taggers write one,
+  and the frame was dropped. Rescan with `scan --force` to pick them up, which
+  replaces the tags in the store with the files' own.
+
+- **A built-in tag names the path ahead of a custom one of the same name.** With a
+  `TXXX` named `TITLE` beside the real title, `$title` took the custom value. WAV's
+  `INFO` chunk took it too.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, whose notice has to travel with the code; each
   crate now ships it, through a `LICENSE` symlink to the workspace root's, which

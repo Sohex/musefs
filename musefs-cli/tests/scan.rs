@@ -248,6 +248,7 @@ fn revalidate_with_progress_reports_unchanged() {
         &db_path,
         &[backing.path().to_path_buf()],
         false,
+        false,
         0,
         false,
         false,

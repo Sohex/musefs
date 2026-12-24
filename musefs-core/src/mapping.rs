@@ -21,10 +21,14 @@ pub(crate) fn tags_to_inputs(tags: Vec<Tag>) -> Vec<TagInput> {
 /// ordinal) of each key, borrowed from the rows. Relies on `Db::get_tags` ordering
 /// by `(key, ordinal)`. Keys are ASCII-lowercased so a `$field` placeholder
 /// resolves regardless of the stored key's case (unlike `tags_to_inputs`, which
-/// passes keys verbatim to synthesis).
+/// passes keys verbatim to synthesis). A key stored in lowercase wins over another
+/// spelling, as in synthesis: `title` is the built-in field, `TITLE` a custom one.
 pub(crate) fn tags_to_fields(tags: &[Tag]) -> BTreeMap<String, &str> {
     let mut map = BTreeMap::new();
-    for t in tags {
+    let (lowercase, other): (Vec<&Tag>, Vec<&Tag>) = tags
+        .iter()
+        .partition(|t| !t.key.bytes().any(|b| b.is_ascii_uppercase()));
+    for t in lowercase.into_iter().chain(other) {
         map.entry(t.key.to_ascii_lowercase())
             .or_insert_with(|| t.value.as_str());
     }
@@ -179,6 +183,17 @@ mod tests {
         let fields = tags_to_fields(&tags);
         assert_eq!(fields.get("myrating").copied(), Some("5"));
         assert_eq!(fields.get("albumartist").copied(), Some("VA"));
+    }
+
+    /// The store orders `TITLE` ahead of `title`.
+    #[test]
+    fn tags_to_fields_prefers_the_built_in_key() {
+        let tags = [
+            Tag::new("TITLE", "custom", 0),
+            Tag::new("title", "built-in", 0),
+            Tag::new("title", "second", 1),
+        ];
+        assert_eq!(tags_to_fields(&tags)["title"], "built-in");
     }
 
     #[test]

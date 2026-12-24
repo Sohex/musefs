@@ -680,6 +680,38 @@ fn a_rekeyed_track_leaves_no_ghost_in_the_live_tree() {
     );
 }
 
+/// `INSERT OR REPLACE` gives the row a new id and fires no delete trigger for the
+/// old one, which stayed in the tree beside it.
+#[test]
+fn a_replaced_track_leaves_no_ghost_in_the_live_tree() {
+    const COLS: &str = "backing_path, format, audio_offset, audio_length, backing_size, \
+                        backing_mtime_ns, backing_ctime_ns, updated_at";
+    let target = small_corpus(2);
+    let db_path = target.db_path.clone();
+    let corpus = target.corpus_dir.clone();
+    let db = Db::open(&db_path).unwrap();
+    scan_directory(&db, &corpus).unwrap();
+    let fs = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.pragma_update(None, "foreign_keys", true).unwrap();
+    raw.execute(
+        &format!(
+            "INSERT OR REPLACE INTO tracks ({COLS}) \
+             SELECT {COLS} FROM tracks ORDER BY id LIMIT 1"
+        ),
+        [],
+    )
+    .unwrap();
+
+    assert!(fs.poll_refresh().unwrap());
+    let reference = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
+    assert_eq!(
+        tree_fingerprint(&fs).into_keys().collect::<Vec<_>>(),
+        tree_fingerprint(&reference).into_keys().collect::<Vec<_>>(),
+    );
+}
+
 /// A changelog row whose `track_id` is not an integer (#760), from a store
 /// written with its constraints off. It used to be a conversion error, and an
 /// error moves no watermark, so every later poll re-read the same window and
@@ -974,11 +1006,53 @@ fn revalidate_prunes_only_with_flag() {
     assert_eq!(stats.pruned, 0);
     assert_eq!(db.list_tracks().unwrap().len(), 1);
 
+    // An unmounted drive looks the same, so this takes the second flag too.
     let mut opts = musefs_core::ScanOptions::default();
     opts.prune = true;
+    let err = musefs_core::revalidate_with(&db, dir.path(), &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            musefs_core::CoreError::LibraryMissing { tracks: 1, .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
+
+    opts.prune_all = true;
     let stats = musefs_core::revalidate_with(&db, dir.path(), &opts).unwrap();
     assert_eq!(stats.pruned, 1);
     assert_eq!(db.list_tracks().unwrap().len(), 0);
+}
+
+/// What is stored elsewhere says nothing about a root, and a root with nothing
+/// stored under it has nothing to lose.
+#[test]
+fn a_prune_judges_only_the_tracks_under_its_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let [here, there, empty] = ["here", "there", "empty"].map(|name| dir.path().join(name));
+    for root in [&here, &there, &empty] {
+        std::fs::create_dir(root).unwrap();
+    }
+    for file in [
+        here.join("a.flac"),
+        there.join("b.flac"),
+        there.join("c.flac"),
+    ] {
+        common::write_flac(&file, &["TITLE=A"], &[0xAA; 30]);
+    }
+    scan_directory(&db, dir.path()).unwrap();
+    std::fs::remove_file(there.join("b.flac")).unwrap();
+    std::fs::remove_file(here.join("a.flac")).unwrap();
+
+    let mut opts = musefs_core::ScanOptions::default();
+    opts.prune = true;
+    let prune = |root: &std::path::Path| musefs_core::revalidate_with(&db, root, &opts);
+    assert!(prune(&here).is_err(), "c.flac is not under it");
+    assert_eq!(prune(&empty).unwrap().pruned, 0);
+    assert_eq!(prune(&there).unwrap().pruned, 1);
+    assert_eq!(prune(dir.path()).unwrap().pruned, 1);
 }
 
 #[test]

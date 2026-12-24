@@ -99,6 +99,32 @@ fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `TITLE` and `title` are one field when served, so an ID3 tag with either leaves
+/// no gap for INFO to fill.
+#[test]
+fn an_id3_key_in_another_case_still_wins_over_info() {
+    let mut id3 = id3::Tag::new();
+    id3.add_frame(id3::frame::ExtendedText {
+        description: "TITLE".into(),
+        value: "Custom".into(),
+    });
+    let mut chunk = Vec::new();
+    id3.write_to(&mut chunk, Version::Id3v24).unwrap();
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "Info"), (b"IART", "Artist")]),
+        ),
+        (b"id3 ", chunk),
+        (b"data", vec![0u8; 4]),
+    ]);
+    assert_eq!(
+        read_tags(&wav),
+        pairs(&[("TITLE", "Custom"), ("artist", "Artist")])
+    );
+}
+
 /// #775: a `LIST` of another type ahead of the INFO list does not hide it.
 #[test]
 fn a_list_of_another_type_does_not_hide_the_info_list() {

@@ -65,7 +65,8 @@ is a shape musefs did not anticipate.
 
 Two more buckets are new in 2.0.0. `unsupported` counts files that parsed but
 hold a shape musefs refuses to serve: a chained Ogg, several streams
-concatenated end to end ([Ogg](../formats/ogg.md#one-bitstream-per-file)). A row
+concatenated end to end ([Ogg](../formats/ogg.md#one-bitstream-per-file)), or an M4A whose chunk-offset
+table is missing or incomplete. A row
 1.3.0 stored for one is removed by `musefs revalidate --prune`.
 `checksum-failed` counts files whose checksum, at the tier `--checksum` asks
 for, could not be computed; such a file is failed rather than stored one tier

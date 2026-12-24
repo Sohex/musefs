@@ -742,9 +742,10 @@ fn synthesize_carries_the_nero_chapter_list_through() {
 }
 
 #[test]
-fn synthesize_rejects_a_track_with_no_chunk_offset_box() {
+fn a_track_with_no_chunk_offset_box_is_refused() {
     // Leaving a track unpatched is corruption, so a `stbl` with neither `stco`
-    // nor `co64` fails synthesis rather than being skipped.
+    // nor `co64` is refused rather than skipped: at scan, so that no such file is
+    // stored, and by the patch itself.
     let chapterless = bx(
         b"trak",
         &bx(
@@ -761,13 +762,18 @@ fn synthesize_rejects_a_track_with_no_chunk_offset_box() {
             .concat(),
         ),
     );
-    let moov = bx(
-        b"moov",
-        &[bx(b"mvhd", &[0u8; 8]), soun_trak(), chapterless].concat(),
+    let mut kept = [bx(b"mvhd", &[0u8; 8]), soun_trak(), chapterless].concat();
+    let buf = [
+        bx(b"ftyp", b"M4A isom"),
+        bx(b"moov", &kept),
+        bx(b"mdat", b"X"),
+    ]
+    .concat();
+    assert_eq!(
+        read_structure(&buf).err(),
+        Some(FormatError::Mp4ChunkOffsets)
     );
-    let buf = [bx(b"ftyp", b"M4A isom"), moov, bx(b"mdat", b"X")].concat();
-    let scan = read_structure(&buf).unwrap();
-    assert!(synthesize_layout(&scan, &[TagInput::new("title", "N")], &[], &[]).is_err());
+    assert!(patch_chunk_offsets(&mut kept, 0).is_err());
 }
 
 /// Like `mk_mp4` but the soun trak's stbl carries a `co64` (8-byte offsets)
@@ -1687,7 +1693,7 @@ fn patch_chunk_offsets_rejects_count_past_table() {
     let mut kept = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
     assert!(matches!(
         patch_chunk_offsets(&mut kept, 0),
-        Err(FormatError::Malformed)
+        Err(FormatError::Mp4ChunkOffsets)
     ));
 }
 
@@ -3305,4 +3311,53 @@ fn read_binary_tags_never_reads_keyed_items() {
     let (tags, dropped) = read_binary_tags_reporting(&buf, 0);
     assert!(tags.is_empty());
     assert!(dropped.is_empty());
+}
+
+/// A table synthesis could not patch is refused at scan, not at each open.
+#[test]
+fn a_chunk_offset_table_longer_than_its_box_is_refused_at_scan() {
+    let file = mk_mp4(true, b"AUDIO", &[1, 2]);
+    read_structure(&file).unwrap();
+    let count = file.windows(4).position(|w| w == b"stco").unwrap() + 8;
+    for entries in [3u32, u32::MAX] {
+        let mut bad = file.clone();
+        bad[count..count + 4].copy_from_slice(&entries.to_be_bytes());
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets)
+        );
+    }
+}
+
+/// However the table is unusable, the file is refused under the one name that lets
+/// `revalidate --prune` remove a track stored for it.
+#[test]
+fn an_unreadable_chunk_offset_table_is_refused_by_name() {
+    let whole = mk_mp4(true, b"AUDIO", &[1, 2]);
+    let at = |kind: &[u8]| whole.windows(4).position(|w| w == kind).unwrap();
+    // A size past the end of the box around it, for each box down to the table.
+    for kind in [b"stbl", b"stco"] {
+        let mut bad = whole.clone();
+        bad[at(kind) - 4..at(kind)].copy_from_slice(&0xFFFF_u32.to_be_bytes());
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets),
+            "{}",
+            String::from_utf8_lossy(kind)
+        );
+    }
+    // A table that ends its track before its count.
+    let hdlr = bx(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0");
+    let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &[0; 4])));
+    let trak = bx(b"trak", &bx(b"mdia", &[hdlr, minf].concat()));
+    let short = [
+        bx(b"ftyp", b"M4A isom"),
+        bx(b"moov", &trak),
+        bx(b"mdat", b"X"),
+    ]
+    .concat();
+    assert_eq!(
+        read_structure(&short).err(),
+        Some(FormatError::Mp4ChunkOffsets)
+    );
 }
