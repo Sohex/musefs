@@ -11,6 +11,9 @@ pub(crate) const ID3V1_LEN: u64 = 128;
 
 const APE_BLOCK_LEN: u64 = ape::BLOCK_LEN as u64;
 
+/// Bytes in an `ID3v2` tag's header, and in its footer.
+const ID3V2_END_LEN: u64 = 10;
+
 /// Ceiling on how many tags the walk steps over.
 const MAX_TAGS: usize = 64;
 
@@ -41,18 +44,22 @@ pub(crate) fn only_tags<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> io::
 /// The length of the tag that opens at `start`, if one of at most `left` bytes does.
 fn opening_tag<R: Read + Seek>(r: &mut R, start: u64, left: u64) -> io::Result<Option<u64>> {
     let head = read_at(r, start, left.min(APE_BLOCK_LEN))?;
-    let ape = ape::len_from_header(&head);
-    let len = if head.starts_with(b"TAG") {
-        Some(ID3V1_LEN)
-    } else {
-        ape.or_else(|| id3v2::total_len(&head).ok().flatten().map(|len| len as u64))
-    };
-    let len = len.filter(|&len| len <= left);
-    if let (Some(_), Some(len)) = (ape, len) {
-        let foot = read_at(r, start + len - APE_BLOCK_LEN, APE_BLOCK_LEN)?;
-        return Ok((ape::len_from_footer(&foot) == Some(len)).then_some(len));
+    if head.starts_with(b"TAG") {
+        return Ok((ID3V1_LEN <= left).then_some(ID3V1_LEN));
     }
-    Ok(len)
+    if let Some(len) = ape::len_from_header(&head).filter(|&len| len <= left) {
+        let foot = read_at(r, start + len - APE_BLOCK_LEN, APE_BLOCK_LEN)?;
+        return Ok(ape::are_a_pair(&head, &foot).then_some(len));
+    }
+    let id3v2 = id3v2::total_len(&head).ok().flatten();
+    let Some(len) = id3v2.map(|len| len as u64).filter(|&len| len <= left) else {
+        return Ok(None);
+    };
+    let whole = !id3v2::has_footer(&head) || {
+        let foot = read_at(r, start + len - ID3V2_END_LEN, ID3V2_END_LEN)?;
+        id3v2::are_a_pair(&head[..foot.len()], &foot)
+    };
+    Ok(whole.then_some(len))
 }
 
 /// The length of the tag that closes at `end`, if one of at most `left` bytes does.
@@ -63,14 +70,19 @@ fn closing_tag<R: Read + Seek>(r: &mut R, end: u64, left: u64) -> io::Result<Opt
         && let Some(len) = ape::len_from_footer(foot).filter(|&len| len <= left)
     {
         let head = read_at(r, end - len, APE_BLOCK_LEN)?;
-        let whole = !ape::footer_has_header(foot) || ape::len_from_header(&head) == Some(len);
+        let whole = if ape::footer_has_header(foot) {
+            ape::are_a_pair(&head, foot)
+        } else {
+            // A header there contradicts the footer.
+            ape::len_from_header(&head).is_none()
+        };
         return Ok(whole.then_some(len));
     }
     if let Some((_, foot)) = last.split_last_chunk::<10>()
         && let Some(len) = id3v2::len_from_footer(foot).filter(|&len| len <= left)
     {
-        let head = read_at(r, end - len, foot.len() as u64)?;
-        return Ok(id3v2::is_copied_by(&head, foot).then_some(len));
+        let head = read_at(r, end - len, ID3V2_END_LEN)?;
+        return Ok(id3v2::are_a_pair(&head, foot).then_some(len));
     }
     let id3v1 = last.len() as u64 == ID3V1_LEN && last.starts_with(b"TAG");
     Ok(id3v1.then_some(ID3V1_LEN))
@@ -143,7 +155,13 @@ mod tests {
             tag
         };
         let last = ape.len() - 1;
+        // The same length from both, of which one counts a header and one says there
+        // is none.
+        let mut denies = spoil(&ape, last - 19);
+        denies[last - 19] = ape[last - 19] + 32;
+        denies[last - 8] = 0;
         for bad in [
+            denies,
             spoil(&ape, 0),
             spoil(&ape, 12),
             spoil(&ape, last),
@@ -153,8 +171,14 @@ mod tests {
             assert!(!check(&[bare.clone(), bad].concat()));
         }
         for at in [0, 4, 9, id3v2.len() - 10, id3v2.len() - 1] {
+            assert!(!check(&spoil(&id3v2, at)), "{at}");
             assert!(!check(&[bare.clone(), spoil(&id3v2, at)].concat()), "{at}");
         }
+        // A footer that is declared and is not there. Only v2.4 declares one.
+        let mut tag = [&b"ID3\x04\0\x10\0\0\0\0"[..], &[0; 10]].concat();
+        assert!(!check(&tag));
+        tag[3] = 3;
+        assert!(check(&tag[..10]));
         // One longer than what is left, by its last byte.
         for tag in [&bare, &id3v2, &ape] {
             assert!(!check(&tag[1..]));

@@ -163,6 +163,19 @@ pub mod fixtures {
         out
     }
 
+    /// A FLAC frame whose CRCs hold, around `n` bytes that decode to nothing.
+    pub fn flac_frame(n: usize) -> Vec<u8> {
+        let header = vec![0xFF, 0xF8, 0xC9, 0x18, 0x00];
+        let mut frame = crate::flac::close_frame_header(header);
+        frame.extend(vec![0x55; n]);
+        crate::flac::close_frame(frame)
+    }
+
+    /// `frame`, a FLAC frame less its CRC-16, with that added.
+    pub fn close_flac_frame(frame: Vec<u8>) -> Vec<u8> {
+        crate::flac::close_frame(frame)
+    }
+
     /// FLAC = `fLaC` + STREAMINFO + VORBIS_COMMENT + `audio`.
     pub fn flac(audio: &[u8]) -> Vec<u8> {
         make_flac(

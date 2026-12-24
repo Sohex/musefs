@@ -136,7 +136,12 @@ fn prepended_extents(run: &[u8]) -> Vec<Range<u64>> {
     let mut extents = Vec::new();
     let mut rest = run;
     let mut start = 0u64;
-    while let Ok(Some(len)) = id3v2::total_len(rest) {
+    // Bounded for its own sake, though the walk that found the run was too: a length
+    // of zero here would add to the list for ever.
+    for _ in 0..id3v2::MAX_LEADING_TAGS {
+        let Ok(Some(len)) = id3v2::total_len(rest) else {
+            break;
+        };
         let Some(next) = rest.get(len..) else {
             break;
         };

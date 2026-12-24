@@ -37,6 +37,9 @@ fn main() {
         "seed_front_and_back",
         &fixtures::mp3_with_front_and_back_tags(),
     );
+    // An ID3v1 tag behind a frame that ends where it starts.
+    let trailed = [&fixtures::flac_frame(20)[..], &fixtures::id3v1_trailer()].concat();
+    write("flac", "seed_id3_both_ends", &fixtures::flac_with_leading_id3(&trailed));
     // Padding and an APE tag in front of the audio, then two whole frames, which a
     // search has to find (#808).
     let frame = [&[0xFFu8, 0xFB, 0x90, 0x00][..], &[0xAB; 413]].concat();

@@ -37,7 +37,8 @@ pub(super) fn locate(prefix: &[u8], file_len: u64) -> Result<Extent<Front>> {
     let mut id3v2_tags = Vec::new();
     let mut padding = 0;
     let mut searched = false;
-    for _ in 0..MAX_STEPS {
+    // The last turn only sees the audio behind as many steps as there may be.
+    for _ in 0..=MAX_STEPS {
         let run = match id3v2::leading_tags_len(&prefix[at..])? {
             Extent::Complete(run) => run,
             Extent::NeedMore { up_to } if at as u64 + up_to > file_len => {
@@ -102,7 +103,7 @@ pub(super) fn locate(prefix: &[u8], file_len: u64) -> Result<Extent<Front>> {
 }
 
 /// The length of the `APE` tag at the front of `rest`, the start of the file's last
-/// `left` bytes. Its header and footer must agree on it; anything else there is not
+/// `left` bytes. Its header and footer must agree; anything else there is not
 /// an MP3.
 fn ape_tag(rest: &[u8], left: u64) -> Result<Extent<usize>> {
     let block = ape::BLOCK_LEN;
@@ -121,7 +122,7 @@ fn ape_tag(rest: &[u8], left: u64) -> Result<Extent<usize>> {
     let Some(tag) = rest.get(..usize_from(len)) else {
         return Ok(Extent::NeedMore { up_to: len });
     };
-    if ape::len_from_footer(&tag[tag.len() - block..]) != Some(len) {
+    if !ape::are_a_pair(tag, &tag[tag.len() - block..]) {
         return Err(FormatError::NotMp3);
     }
     Ok(Extent::Complete(tag.len()))
@@ -269,8 +270,13 @@ mod tests {
         let tag = ape();
         let mut disagrees = tag.clone();
         disagrees[tag.len() - 20] += 1;
+        // One that gives the same length, and says there is no header to count.
+        let mut denies = tag.clone();
+        denies[tag.len() - 20] += 32;
+        denies[tag.len() - 9] = 0;
         for front in [
             disagrees,
+            denies,
             ape_tag_without_header("Title", "Stale"),
             b"APETAGEX".to_vec(),
             b"A".to_vec(),
@@ -319,8 +325,8 @@ mod tests {
     #[test]
     fn the_steps_are_bounded() {
         let file = |steps| [ape().repeat(steps), frames(2)].concat();
-        assert!(locate_audio(&file(MAX_STEPS - 1)).is_ok());
-        let over = locate_audio(&file(MAX_STEPS));
+        assert!(locate_audio(&file(MAX_STEPS)).is_ok());
+        let over = locate_audio(&file(MAX_STEPS + 1));
         assert_eq!(over, Err(FormatError::Malformed));
     }
 }

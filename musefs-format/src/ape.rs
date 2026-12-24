@@ -48,6 +48,15 @@ pub(crate) fn len_from_footer(block: &[u8]) -> Option<u64> {
     (flags & IS_HEADER == 0).then_some(header + size)
 }
 
+/// Are these the two ends of one tag? They must agree in version, size and item count,
+/// and the footer must say that there is a header.
+pub(crate) fn are_a_pair(header: &[u8], footer: &[u8]) -> bool {
+    len_from_header(header).is_some()
+        && len_from_footer(footer).is_some()
+        && footer_has_header(footer)
+        && header[8..20] == footer[8..20]
+}
+
 /// Does the footer `block` opens with say that its tag has a header?
 pub(crate) fn footer_has_header(block: &[u8]) -> bool {
     parse(block).is_some_and(|(_, flags)| flags & HAS_HEADER != 0)
@@ -66,6 +75,26 @@ mod tests {
         assert_eq!(len_from_footer(&tag[tag.len() - BLOCK_LEN..]), Some(len));
         assert!(footer_has_header(&tag[tag.len() - BLOCK_LEN..]));
         assert!(!footer_has_header(b"APETAGEX"));
+        let (head, foot) = (&tag[..BLOCK_LEN], &tag[tag.len() - BLOCK_LEN..]);
+        assert!(are_a_pair(head, foot));
+        for (a, b) in [(head, head), (foot, foot), (foot, head)] {
+            assert!(!are_a_pair(a, b));
+        }
+        // The version, the size, the count, and the flag for a header.
+        let with = |at: usize, bytes: &[u8]| {
+            let mut other = foot.to_vec();
+            other[at..at + bytes.len()].copy_from_slice(bytes);
+            other
+        };
+        for other in [
+            with(8, &1000u32.to_le_bytes()),
+            with(12, &[foot[12] + 1]),
+            with(16, &[2]),
+            with(20, &[0; 4]),
+        ] {
+            assert!(len_from_footer(&other).is_some());
+            assert!(!are_a_pair(head, &other));
+        }
         // Neither end passes for the other.
         assert_eq!(len_from_footer(&tag), None);
         assert_eq!(len_from_header(&tag[tag.len() - BLOCK_LEN..]), None);

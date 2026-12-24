@@ -7,8 +7,8 @@ mod common;
 use musefs_core::{ScanOptions, scan_directory_full_oracle, scan_directory_with};
 use musefs_db::Db;
 use musefs_format::fuzz_check::fixtures::{
-    ape_tag, ape_tag_without_header, id3v1_trailer, id3v24_text_tag, m4a, m4a_keyed_moov_last,
-    ogg_flac, ogg_opus, ogg_vorbis, wav,
+    ape_tag, ape_tag_without_header, close_flac_frame, flac, flac_frame, id3v1_trailer,
+    id3v24_text_tag, m4a, m4a_keyed_moov_last, ogg_flac, ogg_opus, ogg_vorbis, wav,
 };
 use musefs_format::ogg::page_test_support::lace_packet_pub;
 
@@ -170,6 +170,23 @@ fn a_chained_ogg_between_id3_tags_is_still_refused() {
     assert_eq!(page.len(), 65_306);
     let tagged = [id3(), ogg_opus(), page, id3v1_trailer()].concat();
     assert_eq!(probe(&tagged, "opus"), None);
+}
+
+/// A FLAC behind an ID3v2 tag may have an ID3v1 tag too, which is told from audio that
+/// holds `TAG` in its place by the frame that ends in front of it.
+#[test]
+fn a_flac_loses_an_id3v1_tag_and_no_audio() {
+    let mut last = flac_frame(0);
+    last.truncate(6);
+    last.extend(vec![0x55; 100_000]);
+    let n = last.len();
+    last[n - 126..n - 123].copy_from_slice(b"TAG");
+    let audio = close_flac_frame(last);
+    let file = [id3(), flac(&audio)].concat();
+    let start = (file.len() - audio.len()) as u64;
+    let whole = Some((start, audio.len() as u64));
+    assert_eq!(probe(&file, "flac"), whole);
+    assert_eq!(probe(&[file, id3v1_trailer()].concat(), "flac"), whole);
 }
 
 #[test]

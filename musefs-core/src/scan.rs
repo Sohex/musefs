@@ -1071,7 +1071,22 @@ fn read_into(
     Ok(())
 }
 
-/// Read the file's last 128 bytes (for the MP3 ID3v1 trailer check), or `None`
+/// The file's end, for [`flac::locate_audio_bounded`] to look for an ID3v1 trailer in:
+/// `None` where no `TAG` says there may be one, and the last frame of the audio with it
+/// where one does.
+fn read_flac_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::FileExt;
+    if !read_tail_128(file, file_len)?.is_some_and(|tail| tail.starts_with(b"TAG")) {
+        return Ok(None);
+    }
+    let want = file_len.min(flac::MAX_FRAME_LEN + ID3V1_TRAILER_BYTES);
+    let mut bytes = vec![0; usize_from(want)];
+    file.read_exact_at(&mut bytes, file_len - want)?;
+    crate::metrics::on_scan_read(want);
+    Ok(Some(bytes))
+}
+
+/// Read the file's last 128 bytes, where an ID3v1 trailer would be, or `None`
 /// if the file is shorter than 128 bytes.
 fn read_tail_128(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<[u8; 128]>> {
     if file_len < 128 {
@@ -1340,7 +1355,7 @@ fn probe_body(
     // `ID3` magic sits in the first 3 bytes, so this verdict does not change as
     // the window widens below.
     let tail = if has_ext(path, "flac") && flac::has_leading_id3(&prefix) {
-        read_tail_128(file, file_len)?
+        read_flac_tail(file, file_len)?
     } else {
         None
     };
@@ -1362,7 +1377,7 @@ fn probe_body(
             path,
             &prefix,
             file_len,
-            tail.as_ref(),
+            tail.as_deref(),
             mp3_tail.as_ref(),
             ogg_tail.as_ref(),
         ) {
@@ -1480,7 +1495,7 @@ fn probe_prefix(
     path: &Path,
     prefix: &[u8],
     file_len: u64,
-    tail: Option<&[u8; 128]>,
+    tail: Option<&[u8]>,
     mp3_tail: Option<&Mp3Tail>,
     ogg_tail: Option<&OggTail>,
 ) -> Probe {
