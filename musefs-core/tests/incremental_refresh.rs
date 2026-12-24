@@ -1019,7 +1019,7 @@ fn revalidate_prunes_only_with_flag() {
     );
     assert_eq!(db.list_tracks().unwrap().len(), 1);
 
-    opts.prune_all = true;
+    opts.prune_confirmed = true;
     let stats = musefs_core::revalidate_with(&db, dir.path(), &opts).unwrap();
     assert_eq!(stats.pruned, 1);
     assert_eq!(db.list_tracks().unwrap().len(), 0);
@@ -1052,7 +1052,75 @@ fn a_prune_judges_only_the_tracks_under_its_root() {
     assert!(prune(&here).is_err(), "c.flac is not under it");
     assert_eq!(prune(&empty).unwrap().pruned, 0);
     assert_eq!(prune(&there).unwrap().pruned, 1);
-    assert_eq!(prune(dir.path()).unwrap().pruned, 1);
+
+    // From above, `here` is one folder with nothing left in it.
+    let stats = prune(dir.path()).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (0, 1));
+}
+
+/// One drive of several is offline: its folder is empty, or gone. Only a file missing
+/// from a folder that still has something in it is known to have been deleted.
+#[test]
+fn a_prune_keeps_the_tracks_of_a_folder_that_vanished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let files = [
+        "online/album/deleted.flac",
+        "online/album/there.flac",
+        "unmounted/artist/one/a.flac",
+        "unmounted/artist/two/b.flac",
+        "ejected/c.flac",
+    ]
+    .map(|name| root.join(name));
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        common::write_flac(file, &["TITLE=A"], &[0xAA; 30]);
+    }
+    scan_directory(&db, &root).unwrap();
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::remove_dir_all(root.join("unmounted/artist")).unwrap();
+    std::fs::remove_dir_all(root.join("ejected")).unwrap();
+
+    let mut opts = musefs_core::ScanOptions::default();
+    let stats = musefs_core::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!(
+        (stats.pruned, stats.kept),
+        (0, 0),
+        "no prune, nothing to keep"
+    );
+
+    opts.prune = true;
+    let none = std::collections::BTreeSet::new();
+    let (stats, listed) = musefs_core::preview_prune(&db, &root, &opts, &none).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (1, 3));
+    assert_eq!(listed[0].path, files[0]);
+
+    let stats = musefs_core::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (1, 3));
+    let mut left: Vec<_> = db
+        .list_tracks()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.backing_path)
+        .collect();
+    left.sort();
+    let mut expected = files[1..].to_vec();
+    expected.sort();
+    assert_eq!(left, expected);
+
+    // The empty mount point takes both, and a folder deleted whole only the one.
+    opts.prune_confirmed = true;
+    let stats = musefs_core::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (0, 3));
+    opts.prune_confirmed = false;
+    opts.prune_recursive = true;
+    let stats = musefs_core::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (1, 2));
+    opts.prune_confirmed = true;
+    let stats = musefs_core::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!((stats.pruned, stats.kept), (2, 0));
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
 }
 
 #[test]

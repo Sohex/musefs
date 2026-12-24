@@ -268,8 +268,8 @@ binary are importable/on `PATH`.
   added.
 - **Deleting a finished download** tells the sync nothing. With hardlinks the
   mount goes on serving the library's copy. With symlinks the audio itself is
-  gone, and `musefs revalidate --prune` drops its track; the
-  [systemd timer](systemd.md) runs one on a schedule.
+  gone, and `musefs revalidate --prune` drops its track, with `--recursive` if the
+  download's folder went with it.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
   marker. Without it, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's

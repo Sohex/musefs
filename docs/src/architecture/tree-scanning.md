@@ -339,8 +339,15 @@ root whose backing file is gone, or is present but refused as unsupported (a
 chained Ogg that an older binary stored, for example,
 [#747](https://github.com/Sohex/musefs/issues/747); [the full
 list](../guide/scanning.md#files-musefs-does-not-serve)), and garbage-collects
-now-unreferenced art. It refuses, and deletes nothing, when every track under
-the root is gone, unless `--prune-all` is given. `--dry-run` (`preview_prune`)
+now-unreferenced art. Storage that is not there must not pass for deleted files, so
+only a gone file whose folder still has something in it is taken for deleted. If the
+folder is gone too the track is kept unless `--recursive` is given; if the highest
+folder that vanished with it is still there but empty, as an unmounted drive's is,
+unless `--confirm` is. When every track under the root is gone the pass fails and
+deletes nothing, unless `--confirm` is given. The files are all looked at before the
+folders, and each once more after its folder, so a drive that comes or goes during the
+pass keeps its tracks. The delete itself requires the row to be as it was read, since
+another scan may have pointed it at a moved file. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
 would delete. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its

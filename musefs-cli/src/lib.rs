@@ -283,16 +283,22 @@ pub enum Command {
         /// Path to the SQLite database.
         #[arg(long, env = "MUSEFS_DB")]
         db: PathBuf,
-        /// Delete tracks whose backing file is gone, or whose file this build
-        /// refuses as unsupported (such as a chained Ogg an older musefs stored), with
-        /// their tags and art links; then GC orphaned art.
+        /// Delete tracks whose backing file is gone from a folder that still has
+        /// something in it, or whose file this build refuses as unsupported (such as a
+        /// chained Ogg an older musefs stored), with their tags and art links; then GC
+        /// orphaned art. See `--recursive` and `--confirm` for the rest.
         #[arg(long, env = "MUSEFS_PRUNE", value_parser = clap::builder::BoolishValueParser::new())]
         prune: bool,
-        /// With `--prune`, delete the tracks even when none under a target has its
-        /// file there, which otherwise stops the prune: that is what an unmounted
-        /// drive looks like.
+        /// With `--prune`, also delete the tracks whose folder is gone along with the
+        /// file. They are kept otherwise, and the folder named.
         #[arg(long, requires = "prune")]
-        prune_all: bool,
+        recursive: bool,
+        /// With `--prune`, vouch that the storage is there: also delete tracks where
+        /// all that is left is an empty folder, or where no file under the target is
+        /// left. They are kept otherwise, since that is what a drive that is not
+        /// mounted looks like.
+        #[arg(long, requires = "prune")]
+        confirm: bool,
         /// With `--prune`, list the tracks it would delete, and why, and write
         /// nothing to the store: no refresh either. Takes about as long.
         #[arg(long, requires = "prune")]
@@ -457,13 +463,16 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
+/// Returns how many files and tracks it left undone: those that failed, and those a
+/// prune kept because their folder is gone too.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_revalidate(
     db_path: &Path,
     targets: &[PathBuf],
     prune: bool,
-    prune_all: bool,
+    recursive: bool,
+    confirm: bool,
     jobs: usize,
     follow_symlinks: bool,
     quiet: bool,
@@ -478,8 +487,9 @@ pub fn run_revalidate(
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune = prune;
-    opts.prune_all = prune_all;
-    let mut total_failed = 0u64;
+    opts.prune_recursive = recursive;
+    opts.prune_confirmed = confirm;
+    let mut undone = 0u64;
     let mut refused = 0usize;
     for target in targets {
         reporter.start_target();
@@ -493,7 +503,7 @@ pub fn run_revalidate(
             }
             stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        total_failed += stats.failed;
+        undone += stats.failed + stats.kept;
         if !quiet {
             progress::suspend(|| {
                 println!(
@@ -515,15 +525,18 @@ pub fn run_revalidate(
         "refused to prune {refused} of {} targets, as reported above",
         targets.len()
     );
-    Ok(total_failed)
+    Ok(undone)
 }
 
 /// List what `run_revalidate` would prune, and write nothing. A `prune` it would
 /// refuse is refused here.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_prune_preview(
     db_path: &Path,
     targets: &[PathBuf],
-    prune_all: bool,
+    recursive: bool,
+    confirm: bool,
     jobs: usize,
     follow_symlinks: bool,
     quiet: bool,
@@ -542,8 +555,9 @@ pub fn run_prune_preview(
     opts.follow_symlinks = follow_symlinks;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
-    opts.prune_all = prune_all;
-    let mut total_failed = 0u64;
+    opts.prune_recursive = recursive;
+    opts.prune_confirmed = confirm;
+    let mut undone = 0u64;
     let mut refused = 0usize;
     // What the prunes of the targets before have deleted, by the time of the next.
     let mut listed = std::collections::BTreeSet::new();
@@ -558,7 +572,7 @@ pub fn run_prune_preview(
             }
             preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        total_failed += stats.failed;
+        undone += stats.failed + stats.kept;
         progress::suspend(|| {
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
@@ -584,7 +598,7 @@ pub fn run_prune_preview(
         "would refuse to prune {refused} of {} targets, as reported above",
         targets.len()
     );
-    Ok(total_failed)
+    Ok(undone)
 }
 
 /// Environment variables for `scan` flags that 2.0.0 removed, each with what to
@@ -1112,6 +1126,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         &[root.to_path_buf()],
         false,
         false,
+        false,
         args.jobs,
         false,
         false,
@@ -1122,8 +1137,8 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         println!(
             "the store is upgraded, but the revalidate counted {failed} failed file(s) and left \
              {owed} track(s) not re-probed; this run exits 2. If their files are gone for good, \
-             `musefs revalidate {} --db {} --prune` removes them, with --prune-all \
-             if it was all of them.",
+             `musefs revalidate {} --db {} --prune` removes them, with --recursive if \
+             their folders are gone too, and --confirm if it was all of them.",
             root.display(),
             args.db.display()
         );
@@ -1699,7 +1714,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             targets,
             db,
             prune,
-            prune_all,
+            recursive,
+            confirm,
             dry_run,
             jobs,
             follow_symlinks,
@@ -1711,7 +1727,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 run_prune_preview(
                     &db,
                     &targets,
-                    prune_all,
+                    recursive,
+                    confirm,
                     jobs,
                     follow_symlinks,
                     quiet,
@@ -1722,7 +1739,8 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     &db,
                     &targets,
                     prune,
-                    prune_all,
+                    recursive,
+                    confirm,
                     jobs,
                     follow_symlinks,
                     quiet,
@@ -2388,7 +2406,7 @@ mod tests {
             Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
         // One widens what `--prune` deletes and one lists it: neither asks for anything
         // alone.
-        for flag in ["--prune-all", "--dry-run"] {
+        for flag in ["--recursive", "--confirm", "--dry-run"] {
             assert!(
                 Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err()
             );

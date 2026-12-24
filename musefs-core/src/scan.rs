@@ -547,6 +547,9 @@ pub struct RevalidateStats {
     pub updated: u64,
     pub unchanged: u64,
     pub pruned: u64,
+    /// Tracks a prune left although their file is gone, because its folder is
+    /// missing or empty too. See [`revalidate_with`].
+    pub kept: u64,
     pub failed: u64,
     pub raced: u64,
 }
@@ -1736,10 +1739,13 @@ pub struct ScanOptions {
     /// whose file is present but refused as unsupported (#747), then GC
     /// orphaned art. Off by default.
     pub prune: bool,
-    /// With `prune`, delete the tracks even when none under the root has its file,
-    /// which otherwise fails as
+    /// With `prune`, also delete the tracks whose folder is gone along with the file.
+    pub prune_recursive: bool,
+    /// With `prune`, the caller has seen to it that the storage is there: also delete
+    /// the tracks that went with a folder now empty, and those of a root where no
+    /// track has its file, which otherwise fails as
     /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
-    pub prune_all: bool,
+    pub prune_confirmed: bool,
 }
 
 impl Default for ScanOptions {
@@ -1754,7 +1760,8 @@ impl Default for ScanOptions {
             strictness: MatchStrictness::Auto,
             force: false,
             prune: false,
-            prune_all: false,
+            prune_recursive: false,
+            prune_confirmed: false,
         }
     }
 }
@@ -3220,8 +3227,11 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// for the next revalidation) rather than re-probed or pruned.
 ///
 /// With `prune`, a root under which every stored track's file is gone fails, and
-/// nothing is deleted, unless `prune_all` is set: that is what a library that is not
-/// mounted looks like.
+/// nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
+/// not mounted looks like. A track whose file is gone from a folder that still has
+/// something in it is deleted. One whose folder went too takes `prune_recursive`, and
+/// one below a folder left empty, as an unmounted drive's is, `prune_confirmed`; without
+/// them it is kept, and counted in `kept`.
 ///
 /// With `prune`, a track whose file is present but refused as unsupported
 /// (chained Ogg an older binary stored) is deleted as well, provided the file
@@ -3229,6 +3239,85 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// for that pass: the file was refused.
 pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<RevalidateStats> {
     revalidate_in(db, root, opts, &Arc::default())
+}
+
+/// Whether `path` is confirmed absent, and not just out of reach.
+fn is_gone(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What a prune has to be told before it deletes a track whose file is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneNeeds {
+    /// `prune_recursive`: the track's folder is gone as well.
+    recursive: bool,
+    /// `prune_confirmed`: what is left of its folders is an empty one.
+    confirmed: bool,
+}
+
+impl PruneNeeds {
+    fn met_by(self, opts: &ScanOptions) -> bool {
+        (!self.recursive || opts.prune_recursive) && (!self.confirmed || opts.prune_confirmed)
+    }
+
+    fn flags(self) -> &'static str {
+        match (self.recursive, self.confirmed) {
+            (true, false) => "--recursive",
+            (false, true) => "--confirm",
+            _ => "--recursive --confirm",
+        }
+    }
+}
+
+/// The highest folder above `path`, up to `root`, that is missing or empty along with
+/// every folder below it, and what deleting the track then needs. `None` when the
+/// folder `path` is in has something in it.
+///
+/// `has_entries` remembers the folders already looked at. One that cannot be read
+/// has shown nothing, so it counts as empty.
+fn vanished_folder(
+    path: &Path,
+    root: &Path,
+    has_entries: &mut HashMap<PathBuf, bool>,
+) -> Option<(PathBuf, PruneNeeds)> {
+    let folder = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .take_while(|dir| {
+            !*has_entries.entry(dir.to_path_buf()).or_insert_with(|| {
+                std::fs::read_dir(dir)
+                    .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+            })
+        })
+        .last()?;
+    let needs = PruneNeeds {
+        recursive: path.parent().is_some_and(is_gone),
+        confirmed: !is_gone(folder),
+    };
+    Some((folder.to_path_buf(), needs))
+}
+
+/// Say which tracks a prune left, by folder, and what would delete them. Bounded, since
+/// every album of a library can have lost its own.
+fn log_kept(kept: &BTreeMap<PathBuf, (u64, PruneNeeds)>) {
+    const NAMED: usize = 10;
+    for (folder, (tracks, needs)) in kept.iter().take(NAMED) {
+        log::warn!(
+            "kept {tracks} track(s) whose files are gone, because {} is {}; if they were \
+             deleted for good, add {}",
+            folder.display(),
+            if needs.confirmed {
+                "empty, as when a drive is not mounted"
+            } else {
+                "gone too"
+            },
+            needs.flags()
+        );
+    }
+    if kept.len() > NAMED {
+        log::warn!("and in {} more folder(s)", kept.len() - NAMED);
+    }
 }
 
 /// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
@@ -3415,6 +3504,7 @@ fn revalidate_pass<M>(
     }
 
     let mut pruned = Vec::new();
+    let mut kept = BTreeMap::new();
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
@@ -3439,20 +3529,37 @@ fn revalidate_pass<M>(
                 continue;
             }
             stored += 1;
-            if let Err(e) = std::fs::metadata(&track.backing_path)
-                && e.kind() == std::io::ErrorKind::NotFound
-            {
+            if is_gone(&track.backing_path) {
                 gone.push(track);
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
         // under it reads as deleted. Before anything is.
-        if stored > 0 && gone.len() as u64 == stored && !opts.prune_all {
+        if stored > 0 && gone.len() as u64 == stored && !opts.prune_confirmed {
             return Err(crate::error::CoreError::LibraryMissing {
                 root: root.to_path_buf(),
                 tracks: stored,
             });
         }
+
+        // One of several drives leaves an empty folder too, or none, so only a file
+        // whose folder still has something in it is known to have been deleted. The
+        // files were all looked at first, and are again after their folder: a drive
+        // that comes or goes meanwhile then shows in one or the other.
+        let mut has_entries = HashMap::new();
+        gone.retain(|track| {
+            if let Some((folder, needs)) =
+                vanished_folder(&track.backing_path, root, &mut has_entries)
+                && !needs.met_by(opts)
+            {
+                let (tracks, all) = kept.entry(folder).or_insert((0, PruneNeeds::default()));
+                *tracks += 1;
+                all.recursive |= needs.recursive;
+                all.confirmed |= needs.confirmed;
+                return false;
+            }
+            is_gone(&track.backing_path)
+        });
 
         // A stored file this build refuses to serve — a chained Ogg an older
         // binary accepted (#722) — can be neither re-probed nor rescanned into a
@@ -3507,11 +3614,13 @@ fn revalidate_pass<M>(
         );
     }
 
+    log_kept(&kept);
     log_failure_summaries(&failures);
     let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
         pruned: pruned.len() as u64,
+        kept: kept.values().map(|(tracks, _)| tracks).sum(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
     };

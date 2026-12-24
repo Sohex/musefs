@@ -307,7 +307,7 @@ A few files need more than that:
   a mangled path it could not serve, and merged two whose names differed only in
   those bytes into one track. A `scan` adds the real files as new tracks. Until
   `revalidate --prune` removes the mangled row, along with any tags you had put
-  on it, the mount lists that row as an entry that fails to open, and a real
+  on it (with `--recursive` if a folder's name was the mangled part), the mount lists that row as an entry that fails to open, and a real
   file with the same displayed name appears with a ` (2)` suffix.
 
 **Sync tools will see changed files, twice unless you revalidate first**
@@ -347,6 +347,17 @@ store refused something" should check for `2` and read the summary.
 - The per-extension breakdown of `skipped` is logged at `info`, not `warn`, so it
   needs `-v` or `RUST_LOG=info`. The `skipped N` count still prints at any level
   ([#651]).
+
+**`revalidate --prune` keeps more.** 1.3.0 deleted the track, and its edited tags, of
+every file it did not find, which on a day one drive was not mounted meant all of that
+drive's. Now `--prune` alone deletes a track only when its file is gone from a folder
+that still has something in it. Tracks whose folder is gone or empty are kept and
+reported, and the run exits `2`; with none of a target's files there it exits `1`. After
+deleting whole folders, run it with `--recursive`. `--confirm` is for when all that is
+left is an empty folder, or nothing: [what a prune
+keeps](guide/maintenance.md#what-a-prune-keeps) lists the cases. A scheduled prune needs
+no change, but now fails on such a day, and after you delete a folder until you run it
+with the flag.
 
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:

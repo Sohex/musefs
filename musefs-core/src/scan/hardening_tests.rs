@@ -966,6 +966,42 @@ fn probe_reports_unparseable_with_its_reason() {
     }
 }
 
+/// The folder named is the highest with nothing in it, so one drive is one line, and
+/// never one above the root.
+#[test]
+fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("mount")).unwrap();
+    std::fs::create_dir_all(root.join("artist/album")).unwrap();
+    std::fs::write(root.join("artist/album/cover.jpg"), b"x").unwrap();
+    std::fs::create_dir(root.join("artist/emptied")).unwrap();
+    let named = |path: &str, below: &str| {
+        super::vanished_folder(&root.join(path), &root.join(below), &mut HashMap::new())
+            .map(|(dir, needs)| (dir.strip_prefix(root).unwrap().to_path_buf(), needs.flags()))
+    };
+    let both = "--recursive --confirm";
+    assert_eq!(named("mount/a/b/t.flac", ""), Some(("mount".into(), both)));
+    assert_eq!(
+        named("ejected/a/t.flac", ""),
+        Some(("ejected".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/other/t.flac", ""),
+        Some(("artist/other".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/emptied/t.flac", ""),
+        Some(("artist/emptied".into(), "--confirm"))
+    );
+    assert_eq!(named("artist/album/t.flac", ""), None);
+    assert_eq!(
+        named("mount/a/t.flac", "mount"),
+        Some(("mount".into(), both)),
+        "not above the root"
+    );
+}
+
 #[test]
 fn revalidate_buckets_unchanged_and_prunes_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -989,7 +1025,7 @@ fn revalidate_buckets_unchanged_and_prunes_missing() {
         dir.path(),
         &ScanOptions {
             prune: true,
-            prune_all: true,
+            prune_confirmed: true,
             ..Default::default()
         },
     )

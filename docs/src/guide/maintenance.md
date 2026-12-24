@@ -28,6 +28,7 @@ schema v4 migration could not carry over
 ```bash
 musefs revalidate /path/to/music --db library.db          # refresh changed rows
 musefs revalidate /path/to/music --db library.db --prune  # also delete gone or refused tracks
+musefs revalidate /path/to/music --db library.db --prune --recursive  # and the tracks of deleted folders
 musefs revalidate /path/to/music --db library.db --prune --dry-run  # list what --prune would delete
 ```
 
@@ -43,11 +44,37 @@ a file that fails to parse, or cannot be read, keeps its row. Without
 removes a track's curated metadata along with its row, so a transient mount blip or an
 unplugged drive can't silently drop your edits.
 
-When none of the tracks stored under a target has its file there, `--prune` deletes
-nothing and exits `1`: an unmounted drive leaves an empty directory, which looks
-just like a library deleted whole. If it was deleted, add `--prune-all`. A drive
-mounted *below* the target is not caught while any other track under the target is
-there, so give each such drive its own target. The other targets are still done.
+### What a prune keeps
+
+A drive that is not mounted looks much like a library that was deleted, so `--prune`
+deletes a gone file's track only while the folder it was in still has something in
+it. Anything more takes a flag of its own:
+
+| What is left | Deletes the tracks |
+| ------------ | ------------------ |
+| the folder, with something in it | `--prune` |
+| no folder: it was deleted with the files | `--prune --recursive` |
+| an empty folder, the files deleted from it | `--prune --confirm` |
+| an empty folder, whole folders deleted from it | `--prune --recursive --confirm` |
+
+`--confirm` says that you have checked the storage is there. An empty folder needs it
+because that is what an unmounted drive leaves behind. So does a target under which
+no stored track has its file, whatever is left there: without `--confirm` that is an
+error, which exits `1` and prunes nothing under that target. The other targets are
+still done.
+
+Tracks kept for want of a flag are counted by folder on stderr, with the flags that
+would delete them, and the run exits `2`:
+
+```text
+kept 212 track(s) whose files are gone, because /path/to/music/usb is empty, as when a drive is not mounted; if they were deleted for good, add --recursive --confirm
+```
+
+Some systems remove a drive's folder when it is unplugged, and that cannot be told
+from a folder you deleted. With `--recursive`, make sure your drives are there, or name
+the folder above the deleted one as the target instead of the whole library.
+
+### Previewing a prune
 
 To see what a prune would delete first, add `--dry-run`. It prints a line for each
 track, with the reason, and a summary, and writes nothing to the store:
@@ -58,10 +85,11 @@ would prune /path/to/music/b.flac: the file is gone
 dry run of /path/to/music: 3 would be updated, 940 unchanged, 2 would be pruned, 1 failed in 2 seconds; nothing was written
 ```
 
-It reads the files the prune would, so it takes about as long. It is refused where the
-prune would be, and exits `2` where the prune would, which a refused file is enough
-for. `--quiet` leaves out only the summary. After a prune that was not previewed, `-v`
-has it log each track as it deletes it.
+It reads the files the prune would, so it takes about as long. Give it the same
+`--recursive` and `--confirm`: it lists what they add. It is refused where the prune
+would be, and exits `2` where the prune would, which a refused file or a kept track is
+enough for. `--quiet` leaves out only the summary. After a prune that was not
+previewed, `-v` has it log each track as it deletes it.
 
 The scope is the track's stored path, which is always fully resolved. With
 `--follow-symlinks`, a track reached through a symlink is stored under the path
@@ -366,8 +394,8 @@ never prunes. If the revalidate counts any file as failed, or leaves any track
 not re-probed because its file is not there, `migrate` exits `2` once it is done,
 even though the store is upgraded
 ([#750](https://github.com/Sohex/musefs/issues/750)). Mount the library, or
-remove the tracks of deleted files with `revalidate --prune` (and `--prune-all`, if
-that is all of them), and run
+remove the tracks of deleted files with `revalidate --prune` (with `--recursive` if
+their folders are gone too, and `--confirm` if that is all of them), and run
 `migrate --revalidate` again: on an upgraded store it runs only the revalidate,
 and only while a track is owed one. The
 [release notes](../release-notes.md#upgrading-from-v130) list what else the

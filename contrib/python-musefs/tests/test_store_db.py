@@ -128,7 +128,37 @@ def test_prune_missing_refuses_when_every_file_is_gone(db_path, tmp_path):
             prune_missing(conn)
         assert exc.value.tracks == 2
         assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 2
-        assert prune_missing(conn, allow_all=True) == 2
+        assert prune_missing(conn, recursive=True, confirm=True) == 2
+    finally:
+        conn.close()
+
+
+def test_prune_missing_keeps_the_tracks_of_a_folder_that_vanished(db_path, tmp_path):
+    """One drive of several is offline."""
+    for folder in ("online", "unmounted"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "online" / "there.flac").write_bytes(b"x")
+    names = ["online/there", "online/deleted", "unmounted/artist/a", "ejected/b"]
+    conn = connect(db_path)
+    try:
+        ids = [insert_track(conn, str(tmp_path / f"{name}.flac")) for name in names]
+        conn.commit()
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 1
+        a, b = (str(tmp_path / name) for name in ("unmounted/artist/a.flac", "ejected/b.flac"))
+        kept.sort()
+        assert [(track_id, path) for track_id, path, _ in kept] == [(ids[2], a), (ids[3], b)]
+        assert f"{tmp_path / 'unmounted'} is empty" in kept[0][2]
+        assert "pass recursive=True and confirm=True" in kept[0][2]
+        assert f"{tmp_path / 'ejected'} is gone too; pass recursive=True if" in kept[1][2]
+
+        assert prune_missing(conn, confirm=True) == 0
+        # A caller that names the tracks has judged them.
+        assert prune_missing(conn, [ids[3]]) == 1
+        insert_track(conn, b)
+        assert prune_missing(conn, recursive=True) == 1
+        assert prune_missing(conn, recursive=True, confirm=True) == 1
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(ids[0],)]
     finally:
         conn.close()
 
