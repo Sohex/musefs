@@ -36,26 +36,22 @@ Anything logged during the scan (skip warnings, per-file
 failures) is printed above the bar, which is lifted out of the way and redrawn
 underneath, so warnings stay readable and scroll back intact.
 
-The per-target summary reads
-`scanned <target>: N file(s), Z already present, skipped X, failed Y in <elapsed>`,
-where `N` counts the files stored or refreshed.
-`already present` counts files bare `scan` skipped because they were already
-tracked. `skipped` counts every file that isn't a supported audio format — cover
-art, `.cue` / `.log` / `.nfo` sidecars, and anything else non-audio — so a large
-`skipped` number (hundreds or thousands on a big library) is expected, not an
-error.
-A per-extension breakdown of the skip count is logged at end of scan at
-`info` (e.g. `skipped 42: jpg=20, cue=10, log=8, <none>=4`, so it needs `-v` or
-`RUST_LOG=info`), letting you tell expected sidecars from anything genuinely
-unexpected. `failed` is the one to watch: those are audio files musefs
+The per-target summary reads `scanned <target>: N file(s), Z already present,
+skipped X, failed Y in <elapsed>`, where `N` counts the files stored or
+refreshed. `already present` counts files bare `scan` skipped because they were
+already tracked. `skipped` counts every file that isn't a supported audio format
+— cover art, `.cue` / `.log` / `.nfo` sidecars, and anything else non-audio — so
+a large `skipped` number (hundreds or thousands on a big library) is expected,
+not an error. A per-extension breakdown of the skip count is logged at end of
+scan at `info` (e.g. `skipped 42: jpg=20, cue=10, log=8, <none>=4`, so it needs
+`-v` or `RUST_LOG=info`), letting you tell expected sidecars from anything
+genuinely unexpected. `failed` is the one to watch: those are audio files musefs
 recognised by extension but could not parse, does not serve, or could not store.
-Its own
-breakdown by reason is logged at end of scan too —
-`failed 38: unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is
-visible without `-v`; a further `walk errors N: unreadable=9, symlink=3` line
-accounts for directories and entries the walk itself could not read (those are
-counted in neither `skipped` nor `failed`, since no file was ever queued for
-them).
+Its own breakdown by reason is logged at end of scan too — `failed 38:
+unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is visible
+without `-v`; a further `walk errors N: unreadable=9, symlink=3` line accounts
+for directories and entries the walk itself could not read (those are counted in
+neither `skipped` nor `failed`, since no file was ever queued for them).
 
 The reasons are:
 

@@ -209,10 +209,18 @@ binary are importable/on `PATH`.
   then the path the store holds, so after a rename the sync removes the row of
   the old path once its file is gone. With symlinks the stored path is the
   downloaded file, which a rename does not move.
-- **A file replaced at the same path** fails to open in the mount until
-  `musefs revalidate` re-probes it: the sync's scan leaves a file already in the
-  store alone. With hardlinks, an upgrade that lands on the old file's name is
-  such a case.
+- **Upgrades need a follow-up.** The sync's scan leaves a file already in the
+  store alone, and Lidarr does not say which file an upgrade replaced.
+  - With symlinks, the upgrade is a new download and gets a track of its own. The
+    old download's track stays beside it while that file exists, so the mount shows
+    both, one of them with ` (2)` in its name. Delete the old download, then run
+    `musefs revalidate --prune` over the downloads directory.
+  - With hardlinks, an upgrade that lands on the old file's name fails to open in
+    the mount until `musefs revalidate` re-probes it.
+- **Deleting a finished download** tells the sync nothing. With symlinks the
+  audio itself is gone, and `musefs revalidate --prune` drops its track. With
+  hardlinks the audio is still there, but removing the other link changes the
+  file's ctime, so it fails to open until `musefs revalidate` re-probes it.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
   marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's

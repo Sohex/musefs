@@ -310,34 +310,35 @@ one target's geometry with another's path
 yields paths under the canonicalized root that are canonical by construction,
 and nothing is resolved at all.
 
-`revalidate` is the maintenance pass: it re-probes only files whose
-`(size, mtime_ns, ctime_ns, ino)` freshness stamp changed — a ctime-only move
-(e.g. a forged-mtime in-place rewrite) is still re-probed — and it preserves any
-external tag edits in the DB by refreshing only what a probe derives from the file: audio bounds, freshness stamp, checksums, structural blocks, and what it declares about its own pictures. It also re-probes rows
-the stamp *cannot* fully decide: a FLAC missing its structural blocks, a row
-below the requested checksum tier, and a row with no recorded inode on a
-filesystem whose inode numbers are recorded. That one is what makes it the
-repopulation path for a store upgraded to v4, where every row starts without
-one. It re-probes, once, a FLAC or Ogg row for a file over the 64 MiB probe
-ceiling whose audio stops more than 128 bytes short of the file's end: no
-correct probe of those formats leaves more than an ID3v1 trailer out, and that
-is the shape an earlier probe stored when it cut such a file's audio short at
-the ceiling. The re-probe refreshes the bounds and leaves curated tags and art
-alone, and a corrected row no longer matches. New files are
-ignored: `revalidate` only touches rows that already exist in the store.
-Deletion is opt-in via `--prune`, which removes tracks under the scanned root
-whose backing file is gone, or is present but refused as unsupported (a chained
-Ogg that an older binary stored, for example, [#747](https://github.com/Sohex/musefs/issues/747);
-[the full list](../guide/scanning.md#files-musefs-does-not-serve)),
-and garbage-collects now-unreferenced art. It refuses, and deletes nothing, when
-every track under the root is gone, unless `--prune-all` is given. `--dry-run`
-(`preview_prune`) is the same pass without a writer, so the tracks it lists are
-the ones the prune would delete. Pruning
-is scoped to the scanned root, so revalidating one library root never removes
-tracks belonging to another. Because a track is keyed by its *canonical*
-backing path, a file scanned via `--follow-symlinks` whose real target lives
-outside the scanned root falls outside the prune scope: if that target later
-disappears, its stale row is not pruned by revalidating this root.
+`revalidate` is the maintenance pass: it re-probes only files whose `(size,
+mtime_ns, ctime_ns, ino)` freshness stamp changed — a ctime-only move (e.g. a
+forged-mtime in-place rewrite) is still re-probed — and it preserves any
+external tag edits in the DB by refreshing only what a probe derives from the
+file: audio bounds, freshness stamp, checksums, structural blocks, and what it
+declares about its own pictures. It also re-probes rows the stamp *cannot* fully
+decide: a FLAC missing its structural blocks, a row below the requested checksum
+tier, and a row with no recorded inode on a filesystem whose inode numbers are
+recorded. That one is what makes it the repopulation path for a store upgraded
+to v4, where every row starts without one. It re-probes, once, a FLAC or Ogg row
+for a file over the 64 MiB probe ceiling whose audio stops more than 128 bytes
+short of the file's end: no correct probe of those formats leaves more than an
+ID3v1 trailer out, and that is the shape an earlier probe stored when it cut
+such a file's audio short at the ceiling. The re-probe refreshes the bounds and
+leaves curated tags and art alone, and a corrected row no longer matches. New
+files are ignored: `revalidate` only touches rows that already exist in the
+store. Deletion is opt-in via `--prune`, which removes tracks under the scanned
+root whose backing file is gone, or is present but refused as unsupported (a
+chained Ogg that an older binary stored, for example,
+[#747](https://github.com/Sohex/musefs/issues/747); [the full
+list](../guide/scanning.md#files-musefs-does-not-serve)), and garbage-collects
+now-unreferenced art. It refuses, and deletes nothing, when every track under
+the root is gone, unless `--prune-all` is given. `--dry-run` (`preview_prune`)
+is the same pass without a writer, so the tracks it lists are the ones the prune
+would delete. Pruning is scoped to the scanned root, so revalidating one library
+root never removes tracks belonging to another. Because a track is keyed by its
+*canonical* backing path, a file scanned via `--follow-symlinks` whose real
+target lives outside the scanned root falls outside the prune scope: if that
+target later disappears, its stale row is not pruned by revalidating this root.
 
 ## The contrib ecosystem
 

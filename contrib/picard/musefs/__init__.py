@@ -1,7 +1,7 @@
 """musefs Picard plugin: sync Picard metadata into the musefs SQLite store.
 
 Right-click selected files/albums/clusters → "Sync to musefs". The plugin
-runs `musefs scan` on each file (autoscan) to create/refresh its track row,
+runs `musefs scan` on each file (autoscan) to create its track row,
 then writes Picard's tags + cover images into the store keyed by realpath. The
 audio file is never saved by Picard, preserving musefs's no-rewrite invariant.
 

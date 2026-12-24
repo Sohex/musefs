@@ -68,9 +68,10 @@ settings (handy for testing).
   art size cap are skipped. Picard art wins when present; with none, the art the
   store already holds for the file is left as it is. To go back to the file's own
   embedded picture, run `musefs scan --force` on it, then sync again.
-- **A file that changed on disk** since it was first scanned fails to open in the
-  mount until `musefs revalidate` re-probes it. A sync does not: its scan leaves
-  a file already in the store alone.
+- **Saving a file in Picard changes it on disk**, and the mount refuses a file
+  that changed since it was probed. A sync does not re-probe it: its scan leaves
+  a file already in the store alone. Run `musefs revalidate` over the saved files,
+  or only sync and leave them unsaved.
 - **Tags are fully replaced** with Picard's view on every sync.
 - **Field coverage:** every populated Picard tag is synced under its canonical
   musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,
