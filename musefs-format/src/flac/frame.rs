@@ -26,6 +26,21 @@ const fn table(poly: u16) -> [u16; 256] {
 const CRC8: [u16; 256] = table(0x0700);
 const CRC16: [u16; 256] = table(0x8005);
 
+/// Where in [`CRC16`] the entry with a given low byte is. No two share one, which is
+/// what lets the CRC run backwards.
+const CRC16_INDEX: [u8; 256] = {
+    let mut index = [0; 256];
+    let mut entry = 0u8;
+    loop {
+        let [_, low] = CRC16[entry as usize].to_be_bytes();
+        index[low as usize] = entry;
+        if entry == u8::MAX {
+            break index;
+        }
+        entry += 1;
+    }
+};
+
 /// Zero for anything that is followed by its own CRC.
 fn crc(table: &[u16; 256], data: &[u8]) -> u16 {
     data.iter().fold(0, |crc, &byte| {
@@ -58,20 +73,25 @@ pub(crate) fn close_header(mut header: Vec<u8>) -> Vec<u8> {
 /// is not found, however much of the file is at hand, so that every probe agrees.
 pub const FRAME_SEARCH_LEN: u64 = 65_536 * 33 + 128;
 
-/// Whole frames one search may checksum. A real file needs one or two, since a header
-/// in the middle of audio has to pass its own CRC first.
-const MAX_FRAME_CHECKS: usize = 64;
-
 /// Does a whole frame, of at most [`FRAME_SEARCH_LEN`] bytes, end at the last byte of
 /// `audio`?
+///
+/// One pass, from the end, settles every place where one may start: it runs the CRC
+/// backwards from the zero that a frame has to end in. `state` is the one that the bytes
+/// from `start` on would take there, and a frame's CRC starts from zero too.
 pub(super) fn ends_in_a_frame(audio: &[u8]) -> bool {
     let first = audio.len().saturating_sub(usize_from(FRAME_SEARCH_LEN));
-    (first..audio.len())
-        .rev()
-        .map(|start| &audio[start..])
-        .filter(|frame| opens_with_a_header(frame))
-        .take(MAX_FRAME_CHECKS)
-        .any(|frame| crc(&CRC16, frame) == 0)
+    let mut state = 0u16;
+    for start in (first..audio.len()).rev() {
+        let [_, low] = state.to_be_bytes();
+        let index = CRC16_INDEX[usize::from(low)];
+        let [high, _] = (state ^ CRC16[usize::from(index)]).to_be_bytes();
+        state = u16::from_be_bytes([index ^ audio[start], high]);
+        if state == 0 && opens_with_a_header(&audio[start..]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Does `frame` open with a frame header that has no reserved value, and whose CRC-8
@@ -195,17 +215,20 @@ mod tests {
         assert!(!ends_in_a_frame(&[0xFF, 0xF8, 0xC9, 0x18, 0x00]));
     }
 
-    /// Headers in the audio are passed over, up to a point.
+    /// A frame may hold any number of headers, and of whole frames.
     #[test]
-    fn the_search_is_bounded() {
-        let decoy = &flac_frame(10)[..6];
-        let real = |decoys: usize| {
-            let mut out = flac_frame(0);
-            out.truncate(6);
-            out.extend(decoy.repeat(decoys));
-            close(out)
-        };
-        assert!(ends_in_a_frame(&real(MAX_FRAME_CHECKS - 1)));
-        assert!(!ends_in_a_frame(&real(MAX_FRAME_CHECKS)));
+    fn what_a_frame_holds_does_not_hide_it() {
+        for held in [&flac_frame(10)[..6], &flac_frame(0), &flac_frame(3)] {
+            for times in [1, 64, 5_000] {
+                let mut outer = flac_frame(0);
+                outer.truncate(6);
+                outer.extend(held.repeat(times));
+                // So that no frame it holds ends where it does.
+                outer.push(1);
+                let outer = close(outer);
+                assert!(ends_in_a_frame(&outer));
+                assert!(!ends_in_a_frame(&outer[1..]));
+            }
+        }
     }
 }
