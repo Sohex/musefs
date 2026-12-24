@@ -121,6 +121,50 @@ runs the doctor preflight first (skip with `--skip-lidarr-preflight`), then
 queries all Lidarr artists and syncs their known track files into the musefs
 DB.
 
+## Tags it writes
+
+Each sync replaces a track's text tags with these. A field Lidarr has no value
+for is left out.
+
+| Tag | From Lidarr |
+| --- | ----------- |
+| `title` | track title |
+| `tracknumber`, `discnumber` | track number, medium number |
+| `artist`, `albumartist` | artist name, the same in both |
+| `album`, `date` | album title, release date |
+| `genre` | the album's genres, then the artist's |
+| `musicbrainz_trackid` | the recording |
+| `musicbrainz_releasetrackid` | the track on that release |
+| `musicbrainz_albumid` | the release Lidarr has selected for the album |
+| `musicbrainz_releasegroupid` | the release group, which is what Lidarr calls an album |
+| `musicbrainz_artistid` | the artist |
+| `musefs_lidarr_managed` | always `1`; see *Ownership marker* under [Notes](#notes) |
+
+The MusicBrainz tags have the names Picard and beets use, where
+`musicbrainz_trackid` is the recording and not the track.
+
+### MusicBrainz ids changed in 2.0.0
+
+Earlier versions wrote three of these ids under the wrong names:
+
+| Tag | Before 2.0.0 | From 2.0.0 |
+| --- | ------------ | ---------- |
+| `musicbrainz_trackid` | release track | recording |
+| `musicbrainz_releasetrackid` | recording | release track |
+| `musicbrainz_albumid` | release group | release |
+| `musicbrainz_releasegroupid` | not written | release group |
+
+A track keeps the old values, and the mount serves them, until it is next synced.
+To correct everything at once, run this after upgrading both musefs and the
+plugin:
+
+```bash
+musefs-lidarr-sync --all
+```
+
+If your mount's `--template`, or anything that reads the served files, uses one of
+these tags, expect its value to change. Files on disk are not touched.
+
 ## Migrating an existing Lidarr library
 
 The forward path above (new import → import script symlink → sync) works
@@ -190,7 +234,7 @@ binary are importable/on `PATH`.
 
 ## Notes
 
-- **Tags are fully replaced** with Lidarr's view on every sync (scanner-written
+- **Tags are fully replaced** with [Lidarr's view](#tags-it-writes) on every sync (scanner-written
   binary tags always survive — see the
   [external-writer contract](../architecture/store.md#the-external-writer-contract)).
 - **Cover art:** each album's Lidarr cover is fetched and written as the front

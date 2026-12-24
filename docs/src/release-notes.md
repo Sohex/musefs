@@ -396,8 +396,11 @@ the new one. The [contrib changelog](integrations/overview.md#contrib-changelog)
 has the package side.
 
 If you use the Lidarr plugin, run `musefs-lidarr-sync --all` once afterwards. It
-corrects MusicBrainz ids that earlier versions wrote under the wrong names, and
-removes tracks that upgrades left behind in symlink mode. Do this only if one
+corrects the recording, release-track and release ids, which earlier versions
+wrote under the wrong tags
+([what changed](integrations/lidarr.md#musicbrainz-ids-changed-in-200)); a template
+that uses one of those tags will give different paths. It also removes tracks that
+upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
 
