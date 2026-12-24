@@ -103,7 +103,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.x'
@@ -159,17 +159,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ matrix.triple }}
       - name: Install Zig and cargo-zigbuild
         env:
-          ZIG_VERSION: "0.14.0"
-          CARGO_ZIGBUILD_VERSION: "0.22.3"
+          ZIG_VERSION: "0.17.1"
+          CARGO_ZIGBUILD_VERSION: "0.25.1"
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" | tar -xJ
-          echo "$PWD/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ
+          echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           # The release assets are cargo-dist-named (no version in the filename,
           # .tar.xz, binary nested under a <triple>/ dir), so strip that dir and
           # select just the binary into ~/.cargo/bin.
@@ -226,7 +226,7 @@ jobs:
             platform: linux/riscv64
             # Same base as docker/Dockerfile.musl, which Dependabot bumps; it
             # does not see image names inside workflows, so bump these by hand.
-            image: alpine:3.24
+            image: alpine:3.25
             pkg: apk add --no-cache fuse3 ffmpeg >/dev/null
     runs-on: ${{ matrix.runner }}
     # Emulated (riscv64) legs run under QEMU and are slow/flaky; keep them
@@ -267,7 +267,7 @@ jobs:
           docker run --rm \
             --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "$PWD":/w -w /w \
-            alpine:3.24 \
+            alpine:3.25 \
             sh -c 'apk add --no-cache fuse3 ffmpeg >/dev/null && sh scripts/smoke-binary.sh ./bin/musefs'
       - name: Smoke (emulated container)
         if: matrix.mode == 'emulated'
@@ -360,7 +360,7 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
