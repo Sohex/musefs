@@ -648,6 +648,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   clears the earlier value, as ID3 says it should; so does a blank in a later WAV
   INFO list, as in ffmpeg.
 
+- **`migrate --revalidate` no longer reports a revalidate it did not finish as
+  done.** It exits `2` when tracks are left not re-probed, as when the library is
+  not mounted; it exited `0`. Run again on the upgraded store, it does the
+  revalidate still owed; it did nothing.
+
+- **A track's id cannot be changed through `rowid`**, the other name SQLite gives
+  it. The refusal covered only `id`.
+
+- **Two keys for one ID3 frame no longer lose a value.** `title` beside `TIT2`, or
+  `comment` beside `id3:COMM:XXX:`, were written as two frames, of which readers
+  keep one. They now share it.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, which has to travel with the code; each crate now
   ships it, and the crates that lacked them gained a README, keywords,

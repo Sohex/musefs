@@ -340,9 +340,13 @@ each file's inode, except on filesystems whose inode numbers musefs does not
 record (FAT and exFAT, SMB shares, FUSE mounts and others — see
 [installation](installation.md)), and
 restores each file's own picture metadata. The offer
-never prunes. If the revalidate counts any file as failed, `migrate` exits `2`
-once it is done, as `revalidate` itself would, even though the store is
-upgraded ([#750](https://github.com/Sohex/musefs/issues/750)). The
+never prunes. If the revalidate counts any file as failed, or leaves any track
+not re-probed because its file is not there, `migrate` exits `2` once it is done,
+even though the store is upgraded
+([#750](https://github.com/Sohex/musefs/issues/750)). Mount the library, or
+remove the tracks of deleted files with `revalidate --prune`, and run
+`migrate --revalidate` again: on an upgraded store it runs only the revalidate,
+and only while a track is owed one. The
 [release notes](../release-notes.md#upgrading-from-v130) list what else the
 first revalidate changes, including every synthesized file's modification time.
 
@@ -378,7 +382,7 @@ The two offers decline themselves unless you ask for them:
 | `--snapshot PATH` | Write the snapshot here instead of beside the store. |
 | `--no-snapshot` | Take no snapshot. The upgrade is then not reversible. |
 | `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. |
-| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. A revalidate that counts failures makes `migrate` exit `2`; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
+| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. One that counts failures, or leaves a track not re-probed, makes `migrate` exit `2`; given again on an upgraded store, it runs while any track is still owed one; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
 | `--jobs N` | Probe worker threads for that revalidate. |
 
 `--db`, `--yes` and `--jobs` also read `MUSEFS_DB`, `MUSEFS_YES` and

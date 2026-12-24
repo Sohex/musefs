@@ -411,22 +411,64 @@ fn store_with_an_unparseable_track(dir: &Path) -> PathBuf {
     // probe refuses it, which is a failure, not a crash.
     let broken = library.join("broken.flac");
     std::fs::write(&broken, b"not a flac at all").unwrap();
+    let db = gated_store(dir);
+    add_track(&db, &library, "broken.flac");
+    db
+}
+
+/// Store a row for `name` in `library`, whether or not there is such a file.
+fn add_track(db: &Path, library: &Path, name: &str) {
     // Canonical, as a scan stores it: revalidate keys the files it walks on
     // their canonical paths, and on macOS the temp directory is behind the
     // `/var` -> `/private/var` symlink.
-    let broken = std::fs::canonicalize(&broken).unwrap();
-
-    let db = gated_store(dir);
-    rusqlite::Connection::open(&db)
+    let path = std::fs::canonicalize(library).unwrap().join(name);
+    rusqlite::Connection::open(db)
         .unwrap()
         .execute(
             "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
              backing_size, backing_mtime_ns, backing_ctime_ns, updated_at) \
              VALUES (CAST(?1 AS BLOB), 'flac', 0, 0, 0, 0, 0, 0)",
-            [broken.to_str().expect("tempdir paths are UTF-8")],
+            [path.to_str().expect("tempdir paths are UTF-8")],
         )
         .unwrap();
-    db
+}
+
+/// A smallest FLAC: one last STREAMINFO block and some audio bytes.
+fn write_flac(path: &Path) {
+    let mut flac = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0\x0A\xC4\x42\xF0\0\0\0\0".to_vec();
+    flac.extend_from_slice(&[0; 16]);
+    flac.extend_from_slice(&[0xAB; 64]);
+    std::fs::write(path, flac).unwrap();
+}
+
+fn migrate_status(db: &Path, revalidate: &str) -> ExitCode {
+    let argv = migrate_argv(db, &["--vacuum=false", revalidate]);
+    musefs_cli::run(Cli::parse_from(argv)).unwrap()
+}
+
+/// A library that is not mounted leaves an empty directory: the revalidate finds
+/// nothing to fail on and does nothing. The run is partial until every track has
+/// been re-probed, on the upgrade and on each retry, which does the work itself.
+#[test]
+fn an_explicit_revalidate_exits_two_until_no_track_is_owed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lib");
+    std::fs::create_dir(&library).unwrap();
+    let db = gated_store(dir.path());
+    add_track(&db, &library, "a.flac");
+
+    assert_eq!(migrate_status(&db, "--revalidate"), ExitCode::from(2));
+    assert_eq!(user_version(&db), LATEST_VERSION, "the upgrade landed");
+    assert_eq!(migrate_status(&db, "--revalidate"), ExitCode::from(2));
+    // Not asked for, so not owed to this run.
+    assert_eq!(migrate_status(&db, "--revalidate=false"), ExitCode::SUCCESS);
+
+    write_flac(&library.join("a.flac"));
+    let owed = || Db::open(&db).unwrap().count_tracks_awaiting_revalidate();
+    assert_eq!(owed().unwrap(), 1);
+    assert_eq!(migrate_status(&db, "--revalidate"), ExitCode::SUCCESS);
+    assert_eq!(owed().unwrap(), 0, "the retry re-probed it");
+    assert_eq!(migrate_status(&db, "--revalidate"), ExitCode::SUCCESS);
 }
 
 /// The command line `musefs migrate` gets in a script: confirmed, one probe
@@ -508,4 +550,6 @@ fn an_explicit_revalidate_that_cannot_run_fails_after_upgrading() {
         LATEST_VERSION,
         "the upgrade itself stands"
     );
+    let err = run_migrate(&migrate_args).unwrap_err().to_string();
+    assert!(err.contains("--revalidate was not run"), "a retry: {err}");
 }

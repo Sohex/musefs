@@ -191,7 +191,9 @@ pub(super) fn build_udta(
     arts: &[ArtInput],
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
-    let groups = crate::tagmap::group_by_field(tags);
+    let groups = crate::tagmap::group_by_field(tags, |key| {
+        crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key).unwrap_or(key)
+    });
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
     // then cover art (streamed). `ilst_inline` accumulates framing until a streamed
@@ -567,6 +569,21 @@ mod single_value_tests {
         let got = served(tags);
         let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
         assert_eq!(got, expected);
+    }
+
+    /// A freeform's native name joins the key it stands for, in one atom.
+    #[test]
+    fn a_native_freeform_name_shares_its_keys_atom() {
+        assert_served(
+            &[
+                ("MusicBrainz Album Id", "two"),
+                ("musicbrainz_albumid", "one"),
+            ],
+            &[
+                ("musicbrainz_albumid", "one"),
+                ("musicbrainz_albumid", "two"),
+            ],
+        );
     }
 
     /// #776: a number atom takes the first value it can hold, and every other

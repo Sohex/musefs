@@ -251,6 +251,19 @@ fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
     Some((frame_id, lang, desc))
 }
 
+/// The key a scan gives the frame that `key` is written to. Keys that share it
+/// (`title` and `TIT2`, `comment` and `id3:COMM:XXX:`) share the frame.
+fn frame_key(key: &str) -> &str {
+    if is_id3_text_frame_id(key) {
+        return crate::tagmap::id3_text_to_key(key).unwrap_or(key);
+    }
+    match parse_comm_like_key(key) {
+        Some((b"COMM", lang, "")) if is_placeholder_lang(lang) => "comment",
+        Some((b"USLT", lang, "")) if is_placeholder_lang(lang) => "lyrics",
+        _ => crate::tagmap::id3_txxx_to_key(key).unwrap_or(key),
+    }
+}
+
 /// True if `key` is shaped like an ID3v2 text frame id (`T` + 3 upper/digit),
 /// excluding `TXXX` itself. Used to round-trip unmapped standard text frames.
 fn is_id3_text_frame_id(key: &str) -> bool {
@@ -390,7 +403,7 @@ pub fn build_id3v2_segments(
     }
 
     let (promoted, rest) = split_promoted(tags);
-    let groups = crate::tagmap::group_by_field(rest);
+    let groups = crate::tagmap::group_by_field(rest, frame_key);
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -741,10 +754,10 @@ impl TextFrame {
         }
     }
 
-    /// A frame a tag holds one of per `key`, compared case-insensitively.
-    fn keyed(id: &str, key: &str, text: &str) -> Self {
+    /// A frame a tag holds one of per `descriptor`, compared case-insensitively.
+    fn described(id: &str, descriptor: &str, key: &str, text: &str) -> Self {
         let mut frame = Self::new(id, key, frame_values(text));
-        frame.identity.1 = key.to_ascii_lowercase();
+        frame.identity.1 = descriptor.to_ascii_lowercase();
         frame
     }
 
@@ -763,17 +776,20 @@ fn text_frames(tag: &id3::Tag) -> Vec<TextFrame> {
     let frame = |frame: &id3::Frame| {
         let content = frame.content();
         if let Some(et) = content.extended_text() {
-            let key = match et.description.as_str() {
+            let description = et.description.as_str();
+            let key = match description {
                 "" => UNNAMED_TXXX,
-                description => crate::tagmap::id3_txxx_to_key(description).unwrap_or(description),
+                _ => crate::tagmap::id3_txxx_to_key(description).unwrap_or(description),
             };
-            Some(TextFrame::keyed("TXXX", key, &et.value))
+            // By description: two may share a key, as `MusicBrainz Artist Id` and
+            // `musicbrainz_artistid` do.
+            Some(TextFrame::described("TXXX", description, key, &et.value))
         } else if let Some(c) = content.comment() {
             let key = comm_like_key("COMM", &c.lang, &c.description, "comment");
-            Some(TextFrame::keyed("COMM", &key, &c.text))
+            Some(TextFrame::described("COMM", &key, &key, &c.text))
         } else if let Some(l) = content.lyrics() {
             let key = comm_like_key("USLT", &l.lang, &l.description, "lyrics");
-            Some(TextFrame::keyed("USLT", &key, &l.text))
+            Some(TextFrame::described("USLT", &key, &key, &l.text))
         } else {
             let text = content.text()?;
             let id = frame.id();
@@ -2587,6 +2603,32 @@ mod tests {
         );
         // Another spelling is another key, as the store keeps it.
         assert_served(&[("RATING", "80")], &[], &[("RATING", "80")]);
+    }
+
+    /// Keys written to the same frame share it, the canonical key's values first,
+    /// and each is scanned back under that key.
+    #[test]
+    fn keys_of_one_frame_share_it() {
+        for (key, other, id) in [
+            ("title", "TIT2", b"TIT2"),
+            ("date", "TDRC", b"TDRC"),
+            ("comment", "id3:COMM:XXX:", b"COMM"),
+            ("comment", "id3:COMM:und:", b"COMM"),
+            ("lyrics", "id3:USLT:XXX:", b"USLT"),
+            ("musicbrainz_albumid", "MusicBrainz Album Id", b"TXXX"),
+        ] {
+            let tags = [(other, "two"), (key, "one")];
+            assert_served(&tags, &[], &[(key, "one"), (key, "two")]);
+            let tag = inline_bytes(&tags.map(|(k, v)| TagInput::new(k, v)));
+            assert_eq!(tag.windows(4).filter(|w| w == id).count(), 1, "{other}");
+        }
+        // Another language or a descriptor is another frame.
+        let apart = [
+            ("comment", "one"),
+            ("id3:COMM:eng:", "two"),
+            ("id3:COMM:XXX:note", "three"),
+        ];
+        assert_served(&apart, &[], &apart);
     }
 
     /// ID3 allows one `TXXX` per description and one `COMM` per language and

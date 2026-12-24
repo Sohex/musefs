@@ -417,7 +417,7 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
 
 /// Read WAV tags for scan-time seeding: an embedded `id3 ` chunk (full ID3v2) and a
 /// `LIST`/`INFO` chunk, merged per field with id3 taking precedence and INFO filling
-/// gaps. Walks chunk headers without reading the `data` payload.
+/// gaps, keys compared in any case as synthesis does. Walks chunk headers without reading the `data` payload.
 ///
 /// Every `LIST` of type `INFO` is read, wherever other `LIST` types (`adtl` cue
 /// labels) stand, in file order: a later one replaces the values of each key it
@@ -433,7 +433,10 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .unwrap_or_default();
 
     // Last list first: a value stays unless a source already taken has its key.
-    let mut taken: HashSet<String> = from_id3.iter().map(|(k, _)| k.clone()).collect();
+    let mut taken: HashSet<String> = from_id3
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
     let mut lists: Vec<Vec<(String, String)>> = Vec::new();
     for body in chunks
         .iter()

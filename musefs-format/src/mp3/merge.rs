@@ -882,6 +882,8 @@ mod tests {
                     "rating",
                     "playcount",
                     "musicbrainz_trackid",
+                    "musicbrainz_artistid",
+                    "MusicBrainz Artist Id",
                 ] {
                     add(&format!("TXXX {d}"), b"TXXX", format!("\0{d}\0").as_bytes());
                 }

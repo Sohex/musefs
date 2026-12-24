@@ -1058,9 +1058,11 @@ END;
 -- keys on it -- which is why it is AUTOINCREMENT and never handed back out
 -- (#678) -- and foreign keys do not protect it: a childless track has nothing
 -- referencing its old id, so it could be rekeyed freely, onto a deleted id
--- included. The WHEN guard is load-bearing, as it is for the reparent refusals.
+-- included. No `OF id`: that matches the column by name, and `rowid`, `_rowid_`
+-- and `oid` are names for the same value. The WHEN guard is load-bearing, since
+-- every update of a track fires this.
 CREATE TRIGGER tracks_reject_rekey
-BEFORE UPDATE OF id ON tracks
+BEFORE UPDATE ON tracks
 WHEN NEW.id <> OLD.id
 BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
@@ -5214,9 +5216,22 @@ mod track_id_immutability_tests {
         assert!(err.contains("track ids are immutable"), "{err}");
     }
 
-    /// The `WHEN` guard: `BEFORE UPDATE OF id` fires whenever the column is
-    /// named in a `SET` list, so a writer rewriting a row wholesale without
-    /// moving it must still get through.
+    /// An INTEGER PRIMARY KEY has three more names, and `UPDATE OF id` matches
+    /// none of them.
+    #[test]
+    fn a_rekey_through_a_rowid_alias_is_refused() {
+        let conn = migrated_with_track();
+        for alias in ["rowid", "_rowid_", "oid"] {
+            let err = conn
+                .execute(&format!("UPDATE tracks SET {alias} = 99 WHERE id = 1"), [])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("track ids are immutable"), "{alias}: {err}");
+        }
+    }
+
+    /// The `WHEN` guard: the trigger fires on every update, so a writer
+    /// rewriting a row wholesale without moving it must still get through.
     #[test]
     fn naming_id_without_changing_it_is_allowed() {
         let conn = migrated_with_track();

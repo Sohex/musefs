@@ -1063,9 +1063,11 @@ END;
 -- keys on it -- which is why it is AUTOINCREMENT and never handed back out
 -- (#678) -- and foreign keys do not protect it: a childless track has nothing
 -- referencing its old id, so it could be rekeyed freely, onto a deleted id
--- included. The WHEN guard is load-bearing, as it is for the reparent refusals.
+-- included. No `OF id`: that matches the column by name, and `rowid`, `_rowid_`
+-- and `oid` are names for the same value. The WHEN guard is load-bearing, since
+-- every update of a track fires this.
 CREATE TRIGGER tracks_reject_rekey
-BEFORE UPDATE OF id ON tracks
+BEFORE UPDATE ON tracks
 WHEN NEW.id <> OLD.id
 BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
