@@ -44,6 +44,8 @@ const MAX_OGG_HEADER_BYTES: usize = 282;
 /// magnitude more headroom than any real stream needs; past it the scan fails
 /// closed like every other file-derived value on this path.
 const MAX_CRC_CHECKS: usize = 64;
+/// How much of a page [`opens_page`] judges: the capture, the version and the flags.
+const PAGE_OPENING_BYTES: usize = 6;
 
 /// Positioned read that records serve-path pread metrics (count + bytes).
 /// Counts on the attempt, like `on_open` — a failed read is still a round-trip.
@@ -216,8 +218,8 @@ fn next_page_start(
 /// Does what follows a page's declared end, at `end`, agree that it ends there:
 /// another page? The caller has ruled out the end of the audio.
 fn page_ends_at(backing: &std::fs::File, end: u64, audio_end: u64) -> Result<bool> {
-    let mut capture = [0u8; 4];
-    let capture = &mut capture[..usize_from((audio_end - end).min(4))];
+    let mut capture = [0u8; PAGE_OPENING_BYTES];
+    let capture = &mut capture[..usize_from(audio_end - end).min(PAGE_OPENING_BYTES)];
     read_counted(backing, capture, end)?;
     Ok(opens_page(capture))
 }
@@ -227,7 +229,8 @@ fn page_ends_at(backing: &std::fs::File, end: u64, audio_end: u64) -> Result<boo
 /// with that, or what is served would depend on where a read starts.
 ///
 /// One limit is accepted. A page that lost exactly as many bytes as the pages after
-/// it are long ends well too, and a walk that comes through it serves those as its
+/// it are long ends well too, as does one whose end falls on bytes in a later page's
+/// payload that pass for the opening of one, and a walk that comes through it serves those as its
 /// payload, where a read starting in one finds it by its CRC. Only the CRC of every
 /// page walked would tell, which would read each in full however little is asked for.
 fn page_ends_well(backing: &std::fs::File, start: u64, audio_end: u64) -> Result<bool> {
@@ -248,7 +251,7 @@ fn page_ends_well(backing: &std::fs::File, start: u64, audio_end: u64) -> Result
 /// bring with it: none unless it reaches `page_end`, nor past the audio.
 fn capture_after(read_end: u64, page_end: u64, audio_length: u64) -> usize {
     if read_end == page_end {
-        usize_from((audio_length - page_end).min(4))
+        usize_from(audio_length - page_end).min(PAGE_OPENING_BYTES)
     } else {
         0
     }
@@ -1613,6 +1616,42 @@ mod tests {
         }
     }
 
+    /// A page that lost bytes ends inside the next, on a capture with the wrong version
+    /// or flags after it. That is no page, however the read comes to it.
+    #[test]
+    fn a_false_capture_does_not_end_a_damaged_page() {
+        for (false_opening, name) in [(b"OggS\xff\x00", "version"), (b"OggS\x00\xff", "flags")] {
+            let mut payload = [7u8; 300];
+            payload[100..106].copy_from_slice(false_opening);
+            let page = |seq, payload: &[u8]| lace_packet_pub(0xABCD, seq, false, 0, payload).0;
+            let next = page(6, &payload);
+            let lost = next.len() - payload.len() + 100;
+            let mut cut = page(5, &[7u8; 400]);
+            cut.drain(200..200 + lost);
+            let first = page(4, &[7u8; 50]);
+            let stored = [first, cut.clone(), next, page(7, &[7u8; 60])].concat();
+            // The cut page is served as it is, and the others renumbered.
+            let want = [
+                page(6, &[7u8; 50]),
+                cut,
+                page(8, &payload),
+                page(9, &[7u8; 60]),
+            ]
+            .concat();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.ogg");
+            std::fs::write(&path, &stored).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let len = stored.len() as u64;
+            for at in 0..len {
+                let [from, to] = [at, at + 1].map(usize_from);
+                let name = format!("{name}, at {at}");
+                assert!(cold_read(&file, at, len).unwrap() == want[from..], "{name}");
+                assert!(cold_read(&file, 0, at + 1).unwrap() == want[..to], "{name}");
+            }
+        }
+    }
+
     /// A header embedded in a page's payload, its length made to end where the audio
     /// does, passes for a damaged page. It must not be walked from.
     #[test]
@@ -1681,6 +1720,12 @@ mod tests {
     }
 
     proptest::proptest! {
+        // Shrinking a failure without a bound outlasts a mutant's timeout.
+        #![proptest_config(proptest::test_runner::Config {
+            max_shrink_iters: 64,
+            ..proptest::test_runner::Config::default()
+        })]
+
         /// What a read serves depends on the bytes it asks for and nothing else. One
         /// that cannot tell is refused, and only out of reach of the first page.
         #[test]

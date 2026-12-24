@@ -210,8 +210,10 @@ are served as they are: players skip them in the original too. Two reads there f
 (`EIO`) rather than guess where a page starts: one that meets more than 64 false page
 starts, and one that seeks to where damaged pages are in reach (65,307 bytes back) but
 no valid one is. Playing on through the same damage does not seek, and works. One
-limit is accepted: after a page that lost exactly as many bytes as the pages after it
-are long, those are served with their original sequence numbers.
+limit is accepted: a page that lost exactly as many bytes as the pages after it are
+long, or whose end now falls on bytes that pass for the opening of a page, seems to
+end where it should. What it seems to hold is then served with its original sequence
+numbers.
 
 A tail that exhausts the check's budget of whole-page CRC validations
 (`MAX_TAIL_CRC_CHECKS`, 64) proves nothing either: a crafted file can plant a length-to-EOF page
