@@ -9,6 +9,7 @@ import os
 import mutagen.flac
 import mutagen.id3
 import mutagen.mp4
+import mutagen.oggopus
 import mutagen.wave
 
 BASE = os.path.join(os.environ["MUSEFS_INTEROP_DIR"], "composition")
@@ -21,6 +22,7 @@ def _everything(path):
         ".flac": mutagen.flac.FLAC,
         ".mp3": mutagen.id3.ID3,
         ".m4a": mutagen.mp4.MP4,
+        ".opus": mutagen.oggopus.OggOpus,
         ".wav": mutagen.wave.WAVE,
     }[os.path.splitext(path)[1]]
     f = reader(path)
@@ -37,6 +39,7 @@ def test_only_the_edited_values_are_left():
         ".flac",
         ".m4a",
         ".mp3",
+        ".opus",
         ".wav",
     }
     for row in manifest:

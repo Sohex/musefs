@@ -124,6 +124,12 @@ lossy edge below).
   the audio bounds without reading the payload — but those trailing tag chunks
   are not read at scan time. Front-positioned metadata is unaffected.
 
+- **ID3v2 tags in front of the container are not served there**
+  ([#809](https://github.com/Sohex/musefs/issues/809)). They are ingested as a
+  fallback, merged by [the rule MP3 uses](mp3.md#which-tag-wins): the `id3 ` chunk
+  and the INFO lists win per key, and the pictures of the `id3 ` chunk as a whole.
+  What they add, binary frames included, is served from the `id3 ` chunk.
+
 ## How synthesis works
 
 `wav::synthesize_layout` (`musefs-format/src/wav.rs`) regenerates the entire

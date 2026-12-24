@@ -84,6 +84,14 @@ fn a_flac_past_the_probe_ceiling_keeps_its_whole_audio_region() {
     );
 }
 
+/// The end of a FLAC with an ID3v1 trailer: its last frame, and that.
+fn frame_and_trailer() -> Vec<u8> {
+    let mut end = musefs_format::fuzz_check::fixtures::flac_frame(500);
+    end.extend_from_slice(b"TAG");
+    end.extend([b' '; 125]);
+    end
+}
+
 /// The same file with a leading ID3v2 tag (#602), which makes an ID3v1 trailer
 /// plausible. Whether one is there is a question about the file's real last 128
 /// bytes, which the probe already reads; the whole-buffer fallback asked the
@@ -97,8 +105,7 @@ fn a_flac_past_the_probe_ceiling_trims_the_trailer_at_its_real_end() {
     let mut front = b"ID3\x04\x00\x00\x00\x00\x00\x0A".to_vec();
     front.extend_from_slice(&[0u8; 10]);
     front.extend(flac_front_with_pictures(5, 100 << 10));
-    let mut trailer = b"TAG".to_vec();
-    trailer.resize(128, b' ');
+    let trailer = frame_and_trailer();
     let len = 100 << 20;
     write_sparse(&path, &front, len, &trailer);
 
@@ -177,8 +184,7 @@ fn revalidate_leaves_a_correct_row_past_the_probe_ceiling_alone() {
     let mut front = b"ID3\x04\x00\x00\x00\x00\x00\x0A".to_vec();
     front.extend_from_slice(&[0u8; 10]);
     front.extend(flac_front_with_pictures(5, 100 << 10));
-    let mut trailer = b"TAG".to_vec();
-    trailer.resize(128, b' ');
+    let trailer = frame_and_trailer();
     write_sparse(&path, &front, 100 << 20, &trailer);
     let db = Db::open_in_memory().unwrap();
     scan_directory(&db, dir.path()).unwrap();

@@ -1,9 +1,9 @@
 //! Shared ID3v2 tag-boundary arithmetic.
 //!
-//! MP3 carries a leading ID3v2 tag by design. FLAC does not — but files that
-//! prepend one (or several) before the `fLaC` marker exist in the wild (#602),
-//! so both formats need the same question answered: where does the tag end?
-//! The header decode lives here so the two callers cannot drift apart.
+//! MP3 carries a leading ID3v2 tag by design. FLAC, Ogg and WAV do not, but files
+//! that prepend one (or several) exist in the wild (#602, #809), and an M4A may have
+//! one appended (#807), so all need the same question answered: where does the tag
+//! end? The header decode lives here so the callers cannot drift apart.
 //!
 //! Nothing here parses frames; see `mp3::read_tags` / `mp3::read_pictures` for
 //! the contents, which are gated separately by `mp3::id3v2_alloc_safe`.
@@ -30,7 +30,7 @@ const FOOTER_LEN: usize = 10;
 /// carry one, occasionally a handful; a longer run is a malformed file. Bounding
 /// the walk also keeps it structurally terminating rather than relying on
 /// `total_len` always reporting at least `HEADER_LEN` of progress.
-const MAX_LEADING_TAGS: usize = 64;
+pub(crate) const MAX_LEADING_TAGS: usize = 64;
 
 /// Does `data` begin with the `ID3` magic? A cheap pre-check for callers that
 /// want to skip work (an extra read, a fallback parse) on the common case of no
@@ -88,10 +88,15 @@ pub(crate) fn total_len(data: &[u8]) -> Result<Option<usize>> {
     let Some(end) = body_end(data)? else {
         return Ok(None);
     };
-    // Only ID3v2.4 defines a footer, so only there does that flag bit mean one
-    // is present. In an unknown version the flags are not ours to interpret.
-    let has_footer = data[3] == 4 && data[5] & 0x10 != 0;
-    Ok(Some(if has_footer { end + FOOTER_LEN } else { end }))
+    let footer = if has_footer(data) { FOOTER_LEN } else { 0 };
+    Ok(Some(end + footer))
+}
+
+/// Does `header` say that its tag ends in a footer? Only ID3v2.4 defines one, so only
+/// there does that flag bit mean it. In an unknown version the flags are not ours to
+/// interpret.
+pub(crate) fn has_footer(header: &[u8]) -> bool {
+    header[3] == 4 && header[5] & 0x10 != 0
 }
 
 /// Combined length of the run of consecutive ID3v2 tags at the front of `data`,
@@ -103,7 +108,8 @@ pub(crate) fn total_len(data: &[u8]) -> Result<Option<usize>> {
 /// `Malformed`.
 pub(crate) fn leading_tags_len(data: &[u8]) -> Result<Extent<usize>> {
     let mut off = 0usize;
-    for _ in 0..MAX_LEADING_TAGS {
+    // The last turn only sees that no tag follows as many as there may be.
+    for _ in 0..=MAX_LEADING_TAGS {
         let rest = &data[off..];
         if !starts_with_tag(rest) {
             return Ok(Extent::Complete(off));
@@ -156,10 +162,9 @@ pub(crate) fn appended_tag_start(
             up_to: file_len - footer_start,
         };
     };
-    if !is_footer(footer) {
+    let Some(tag_len) = len_from_footer(footer) else {
         return Extent::Complete(None);
-    }
-    let tag_len = (HEADER_LEN + FOOTER_LEN) as u64 + u64::from(synchsafe_decode(&footer[6..]));
+    };
     let Some(start) = end.checked_sub(tag_len) else {
         return Extent::Complete(None);
     };
@@ -168,8 +173,19 @@ pub(crate) fn appended_tag_start(
             up_to: file_len - start,
         };
     };
-    let copies_it = &header[..3] == b"ID3" && header[3..] == footer[3..];
-    Extent::Complete(copies_it.then_some(start))
+    Extent::Complete(are_a_pair(header, footer).then_some(start))
+}
+
+/// The length of the tag whose 10-byte footer is `footer`, both ends included.
+pub(crate) fn len_from_footer(footer: &[u8]) -> Option<u64> {
+    let both_ends = (HEADER_LEN + FOOTER_LEN) as u64;
+    is_footer(footer).then(|| both_ends + u64::from(synchsafe_decode(&footer[6..])))
+}
+
+/// Are these 10-byte blocks the two ends of one tag? The footer is a copy of the
+/// header, all but the identifier.
+pub(crate) fn are_a_pair(header: &[u8], footer: &[u8]) -> bool {
+    is_footer(footer) && &header[..3] == b"ID3" && header[3..] == footer[3..]
 }
 
 /// A footer's own fields, per §3.4: the `3DI` identifier, version `$04` and a
@@ -354,15 +370,15 @@ mod tests {
         f.extend_from_slice(b"fLaC");
         assert_eq!(leading_tags_len(&f).unwrap_err(), FormatError::Malformed);
 
-        // One below the cap still walks the whole run.
+        // At the cap, the walk still sees the whole run.
         let mut ok = Vec::new();
-        for _ in 0..MAX_LEADING_TAGS - 1 {
+        for _ in 0..MAX_LEADING_TAGS {
             ok.extend(tag(0, 0));
         }
         ok.extend_from_slice(b"fLaC");
         assert_eq!(
             leading_tags_len(&ok).unwrap(),
-            Extent::Complete((MAX_LEADING_TAGS - 1) * HEADER_LEN)
+            Extent::Complete(MAX_LEADING_TAGS * HEADER_LEN)
         );
     }
 

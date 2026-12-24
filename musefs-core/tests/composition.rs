@@ -18,7 +18,7 @@ use std::path::Path;
 
 use musefs_core::{HeaderCache, Mode, read_at, scan_directory};
 use musefs_db::{BinaryTag, Db, NewArt, Tag, TrackArt};
-use musefs_format::fuzz_check::fixtures::MP3_FIXTURE_AUDIO;
+use musefs_format::fuzz_check::fixtures::{MP3_FIXTURE_AUDIO, ape_tag};
 
 type Rows = Vec<(String, String)>;
 
@@ -186,8 +186,15 @@ fn check_served(f: &Fixture, db: &Db, id: i64, gone: &[Vec<u8>], step: &str) {
     let context = format!("{}: {step}", f.name);
     let served = serve(db, id);
     let (_dir, again, again_id) = scan(&served, f.ext, &context);
+    let mut scanned = contents(&again, again_id);
+    if f.ext == "opus" {
+        // Serving pads a description to suit the base64 after it.
+        for (_, description, _) in &mut scanned.pictures {
+            description.truncate(description.trim_end().len());
+        }
+    }
     assert_eq!(
-        contents(&again, again_id),
+        scanned,
         contents(db, id),
         "{context}: the served file scans back to the store"
     );
@@ -195,7 +202,18 @@ fn check_served(f: &Fixture, db: &Db, id: i64, gone: &[Vec<u8>], step: &str) {
     let bounds = again.list_tracks().unwrap()[0].bounds;
     let from = usize::try_from(bounds.audio_offset()).unwrap();
     let to = from + usize::try_from(bounds.audio_length()).unwrap();
-    assert_eq!(&served[from..to], &f.audio[..], "{context}: audio");
+    let audio = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        if f.ext == "opus" {
+            mask_renumbering(&mut bytes);
+        }
+        bytes
+    };
+    assert_eq!(
+        audio(&served[from..to]),
+        audio(&f.audio),
+        "{context}: audio"
+    );
     if f.ext == "m4a" {
         assert_eq!(
             chunk_targets(&served),
@@ -218,6 +236,19 @@ fn check_served(f: &Fixture, db: &Db, id: i64, gone: &[Vec<u8>], step: &str) {
             "{context}: stale {:?} is still in the served file",
             String::from_utf8_lossy(value)
         );
+    }
+}
+
+/// Blank what serving an Ogg page changes: its sequence number and CRC.
+fn mask_renumbering(pages: &mut [u8]) {
+    let mut at = 0;
+    while at < pages.len() {
+        assert!(pages[at..].starts_with(b"OggS"), "no page at {at}");
+        pages[at + 18..at + 26].fill(0);
+        let segments = usize::from(pages[at + 26]);
+        let table = &pages[at + 27..at + 27 + segments];
+        let payload: usize = table.iter().map(|&b| usize::from(b)).sum();
+        at += 27 + segments + payload;
     }
 }
 
@@ -525,6 +556,36 @@ fn mp3_fixtures() -> Vec<Fixture> {
     all
 }
 
+/// Two whole MPEG-1 layer III frames, 128 kbit/s at 44.1 kHz: 417 bytes each.
+fn mpeg_frames() -> Vec<u8> {
+    let frame = [&[0xFF, 0xFB, 0x90, 0x00][..], &[0xAB; 413]].concat();
+    frame.repeat(2)
+}
+
+/// Padding and an APE tag between two ID3 tags and the audio (#808).
+fn mp3_with_padding_and_an_ape_tag() -> Fixture {
+    let mut rows = torture_rows();
+    override_row(&mut rows, "title", "Second Title");
+    Fixture {
+        name: "mp3 (padding and an APE tag in front)".to_string(),
+        ext: "mp3",
+        file: [
+            id3(Id3::V24, &torture_frames()),
+            vec![0; 700],
+            ape_tag("Title", "Ape Title"),
+            id3(Id3::V23, &[text(b"TIT2", "Second Title")]),
+            vec![0; 5],
+            mpeg_frames(),
+        ]
+        .concat(),
+        audio: mpeg_frames(),
+        rows,
+        binary: vec!["PRIV"],
+        pictures: torture_pictures(),
+        losers: vec!["First Title", "Ape Title"],
+    }
+}
+
 /// `TXXX` frames named after keys a built-in frame owns, each ahead of that frame
 /// (#774), and one with no name at all.
 fn colliding_frames() -> Vec<Frame> {
@@ -582,6 +643,7 @@ fn txxx_named_after_built_in_frames() {
 
 #[test]
 fn mp3_id3_layouts() {
+    check(&mp3_with_padding_and_an_ape_tag());
     for f in mp3_fixtures() {
         check(&f);
     }
@@ -815,9 +877,142 @@ fn wav_fixture() -> Fixture {
     }
 }
 
+/// ID3 tags in front of a WAV (#809), and one behind it. The WAV's own metadata wins,
+/// and theirs fills in the rest, binary frames included.
+fn wav_with_leading_id3_tags() -> Fixture {
+    let audio = vec![7; 64];
+    let body = [
+        b"WAVE".to_vec(),
+        wav_format(),
+        info_list(&[(b"IART", "Info Artist")]),
+        riff_chunk(b"data", &audio),
+        riff_chunk(b"id3 ", &id3(Id3::V24, &[text(b"TIT2", "Chunk Title")])),
+    ]
+    .concat();
+    let mut rows = torture_rows();
+    override_row(&mut rows, "title", "Chunk Title");
+    override_row(&mut rows, "artist", "Info Artist");
+    override_row(&mut rows, "album", "Second Album");
+    let mut trailer = b"TAGId3v1 Title".to_vec();
+    trailer.resize(128, 0);
+    Fixture {
+        name: "wav (ID3 tags in front)".to_string(),
+        ext: "wav",
+        file: [
+            id3(Id3::V24, &torture_frames()),
+            id3(Id3::V23, &[text(b"TALB", "Second Album")]),
+            riff_chunk(b"RIFF", &body),
+            trailer,
+        ]
+        .concat(),
+        audio,
+        rows,
+        binary: vec!["PRIV"],
+        pictures: torture_pictures(),
+        losers: vec![
+            "First Title",
+            "Artist One",
+            "Artist Two",
+            "First Album",
+            "Id3v1 Title",
+        ],
+    }
+}
+
 #[test]
 fn wav_with_info_lists_and_an_id3_chunk() {
     check(&wav_fixture());
+    check(&wav_with_leading_id3_tags());
+}
+
+// ── Ogg ─────────────────────────────────────────────────────────────────────
+
+/// ID3 tags in front of an Opus stream (#809), and the ID3v1 tag that comes with them
+/// behind it. The rules are a FLAC's.
+fn opus_with_leading_id3_tags(native_picture: bool) -> Fixture {
+    use musefs_format::ogg::page_test_support::{
+        build_header_pub, lace_packet_pub, vorbis_body_with,
+    };
+    let mut comments = vec![("TITLE", "Native Title"), ("COMMENT", "Native Comment")];
+    let picture = base64(&flac_picture(3, "leaflet", &png("native image")));
+    if native_picture {
+        comments.push(("METADATA_BLOCK_PICTURE", &picture));
+    }
+    let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let tags = [&b"OpusTags"[..], &vorbis_body_with(&comments)].concat();
+    let (header, pages) = build_header_pub(0x1234, &[head, &tags]);
+    let audio = [
+        lace_packet_pub(0x1234, pages, false, 960, &[0xAB; 400]).0,
+        lace_packet_pub(0x1234, pages + 1, false, 1920, &[0xCD; 300]).0,
+    ]
+    .concat();
+    let mut trailer = b"TAGId3v1 Title".to_vec();
+    trailer.resize(128, 0);
+    let mut losers = vec!["Id3 Title", "First Fallback Artist", "Id3 Comment"];
+    losers.push("Id3v1 Title");
+    if native_picture {
+        losers.push("id3 picture");
+    }
+    Fixture {
+        name: format!("opus (ID3 tags in front, native picture {native_picture})"),
+        ext: "opus",
+        file: [
+            id3(
+                Id3::V23,
+                &[
+                    text(b"TIT2", "Id3 Title"),
+                    text(b"TPE1", "First Fallback Artist"),
+                    apic(4, "tag one", &png("id3 picture")),
+                ],
+            ),
+            id3(
+                Id3::V23,
+                &[
+                    text(b"TPE1", "Second Fallback Artist"),
+                    comm("eng", "", "Id3 Comment"),
+                ],
+            ),
+            header,
+            audio.clone(),
+            trailer,
+        ]
+        .concat(),
+        audio,
+        rows: rows(&[
+            ("title", "Native Title"),
+            ("comment", "Native Comment"),
+            ("artist", "Second Fallback Artist"),
+        ]),
+        binary: vec![],
+        pictures: if native_picture {
+            vec![(3, "leaflet", png("native image"))]
+        } else {
+            vec![(4, "tag one", png("id3 picture"))]
+        },
+        losers,
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = (0..3).fold(0, |w, i| w << 8 | u32::from(*chunk.get(i).unwrap_or(&0)));
+        for i in 0..4 {
+            out.push(if i > chunk.len() {
+                '='
+            } else {
+                char::from(ALPHABET[(word >> (18 - 6 * i) & 63) as usize])
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn opus_behind_id3_tags() {
+    check(&opus_with_leading_id3_tags(true));
+    check(&opus_with_leading_id3_tags(false));
 }
 
 // ── MP4 ─────────────────────────────────────────────────────────────────────
@@ -973,10 +1168,32 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
     }
 }
 
+/// Every kind of tag appended to an M4A (#807). None is read: a player takes an M4A's
+/// tags from its boxes.
+fn mp4_with_appended_tags(moov_first: bool) -> Fixture {
+    let mut f = mp4_fixture(moov_first);
+    let mut trailer = b"TAGId3v1 Title".to_vec();
+    trailer.resize(128, 0);
+    for tag in [
+        id3(Id3::V23, &[text(b"TIT2", "Id3 Title")]),
+        appended(id3(Id3::V24, &[text(b"TCOM", "Id3 Composer")])),
+        ape_tag("Title", "Ape Title"),
+        trailer,
+    ] {
+        f.file.extend(tag);
+    }
+    f.name = format!("m4a (tags appended, moov first {moov_first})");
+    f.losers
+        .extend(["Id3 Title", "Id3 Composer", "Ape Title", "Id3v1 Title"]);
+    f
+}
+
 #[test]
 fn mp4_with_keyed_metadata_and_chapters() {
-    check(&mp4_fixture(true));
-    check(&mp4_fixture(false));
+    for moov_first in [true, false] {
+        check(&mp4_fixture(moov_first));
+        check(&mp4_with_appended_tags(moov_first));
+    }
 }
 
 // ── mutagen ─────────────────────────────────────────────────────────────────
@@ -998,6 +1215,12 @@ fn emit_composition_fixtures() {
         wav_fixture(),
         mp4_fixture(true),
         mp4_fixture(false),
+        mp3_with_padding_and_an_ape_tag(),
+        wav_with_leading_id3_tags(),
+        opus_with_leading_id3_tags(true),
+        opus_with_leading_id3_tags(false),
+        mp4_with_appended_tags(true),
+        mp4_with_appended_tags(false),
     ]);
     for (n, f) in fixtures.enumerate() {
         let (_backing, db, id) = scan(&f.file, f.ext, &f.name);

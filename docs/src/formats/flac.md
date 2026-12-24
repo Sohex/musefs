@@ -59,8 +59,11 @@ a converter. musefs scans them rather than skipping them:
   language; one with a descriptor (`iTunNORM`) keeps its `id3:COMM:…` key.
 - A 128-byte trailing ID3v1 tag is trimmed from the audio length, so it is not
   served as audio. This check runs only for files that carry a leading ID3v2
-  tag: a stock FLAC pays no extra read, and audio that happens to spell `TAG`
-  128 bytes from the end is never mistaken for a trailer.
+  tag: a stock FLAC pays no extra read. An audio frame has to end right where the
+  tag starts, by the frame's own checksums, so audio that happens to spell `TAG`
+  128 bytes from the end is never mistaken for a trailer. A tag behind a last
+  frame that is damaged, or longer than 2 MiB or so (more than any frame stored
+  uncompressed), therefore stays, and is served as part of the audio.
 - Neither tag survives into the synthesized file — see the lossy edge below.
 
 ## Lossy edges

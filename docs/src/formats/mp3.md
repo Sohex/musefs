@@ -65,6 +65,14 @@ the tags at both ends of the file, and none of their bytes is served as audio
   shape in every version, and the spec's rule for a version you do not
   understand is to ignore the tag. A run of more than 64 tags is refused as
   malformed.
+- **APE tags and NUL padding in front of the audio**
+  ([#808](https://github.com/Sohex/musefs/issues/808)): stepped over unread, in any order
+  with ID3v2 tags, up to 1 MiB of padding in all. An APE tag needs a header and a
+  footer that agree on its length. Two bytes of frame sync prove little after a
+  search, so a file with either is only taken for an MP3 if a whole frame follows,
+  with another of the same version, layer and sample rate after it or the end of
+  the audio. (A free-format stream does not state its frames' length, and is
+  refused there.)
 - **Appended tags**: an appended tag is required to end in a 10-byte `3DI`
   footer (§3.4), so the locator looks for one at the end of the file and walks
   backwards from it. A footer counts only if every field agrees: the `3DI`
@@ -80,8 +88,7 @@ the tags at both ends of the file, and none of their bytes is served as audio
 
 An appended tag has to begin after the audio's frame sync. A footer whose tag
 would start inside the prepended tags, or on the sync itself, describes bytes
-that are not after the audio, so it is not taken as an appended tag. The
-MPEG frame-sync requirement at the start of the audio is unchanged.
+that are not after the audio, so it is not taken as an appended tag.
 
 The scan reads the file's last 138 bytes, enough for an ID3v1 trailer and the
 footer in front of it, and when a footer declares a tag it reads exactly the
@@ -97,10 +104,11 @@ Two things at the end of a file are not recognised:
   is found by the footer search regardless. §5 requires the prepended tag of
   that layout to have a `SEEK` frame, but its suggested search ends by looking
   for a footer from the back of the file, and that step is the one musefs takes.
-- **APEv2 tags.** An APEv2 tag at the end of an MP3 stays inside the audio
-  region, and so does an appended ID3v2 tag in front of it, because the footer
-  search starts at the end of the file and stops at the APE footer. An ID3v1
-  trailer after an APEv2 tag is still excluded.
+- **APEv2 tags.** An APEv2 tag at the end of an MP3 is not read and stays inside
+  the audio region, and so does an appended ID3v2 tag in front of it, because the
+  footer search starts at the end of the file and stops at the APE footer. An ID3v1
+  trailer after an APEv2 tag is still excluded. (One in front of the audio is not
+  read either, but is not served.)
 
 ## Which tag wins
 

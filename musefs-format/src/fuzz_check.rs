@@ -163,6 +163,19 @@ pub mod fixtures {
         out
     }
 
+    /// A FLAC frame whose CRCs hold, around `n` bytes that decode to nothing.
+    pub fn flac_frame(n: usize) -> Vec<u8> {
+        let header = vec![0xFF, 0xF8, 0xC9, 0x18, 0x00];
+        let mut frame = crate::flac::close_frame_header(header);
+        frame.extend(vec![0x55; n]);
+        crate::flac::close_frame(frame)
+    }
+
+    /// `frame`, a FLAC frame less its CRC-16, with that added.
+    pub fn close_flac_frame(frame: Vec<u8>) -> Vec<u8> {
+        crate::flac::close_frame(frame)
+    }
+
     /// FLAC = `fLaC` + STREAMINFO + VORBIS_COMMENT + `audio`.
     pub fn flac(audio: &[u8]) -> Vec<u8> {
         make_flac(
@@ -586,6 +599,39 @@ pub mod fixtures {
         let mut out = b"TAG".to_vec();
         out.extend_from_slice(&[0u8; 125]);
         out
+    }
+
+    /// An `APEv2` tag of one text item, with a header and a footer.
+    pub fn ape_tag(key: &str, value: &str) -> Vec<u8> {
+        let mut tag = ape_block(key, value, 0xA000_0000);
+        tag.extend(ape_items(key, value));
+        tag.extend(ape_block(key, value, 0x8000_0000));
+        tag
+    }
+
+    /// The same tag with no header, as `APEv1` always has it.
+    pub fn ape_tag_without_header(key: &str, value: &str) -> Vec<u8> {
+        let mut tag = ape_items(key, value);
+        tag.extend(ape_block(key, value, 0));
+        tag
+    }
+
+    fn ape_items(key: &str, value: &str) -> Vec<u8> {
+        let mut item = u32::try_from(value.len()).unwrap().to_le_bytes().to_vec();
+        item.extend([0; 4]);
+        item.extend(key.as_bytes());
+        item.push(0);
+        item.extend(value.as_bytes());
+        item
+    }
+
+    fn ape_block(key: &str, value: &str, flags: u32) -> Vec<u8> {
+        let size = u32::try_from(ape_items(key, value).len() + 32).unwrap();
+        let mut block = b"APETAGEX".to_vec();
+        for field in [2000, size, 1, flags, 0, 0] {
+            block.extend(field.to_le_bytes());
+        }
+        block
     }
 
     /// `[ID3v2.4][ID3v2.4][MPEG audio]`: a run of two prepended tags (#767).

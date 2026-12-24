@@ -246,8 +246,8 @@ anything is written. **A file that exceeds any of them fails — that file, not
 the scan.** It is logged with its path, what was too big, its size, and the
 limit (`RUST_LOG=warn`), and counted `failed`; the rest of the directory scans
 normally. Nothing partial is stored for it, so the mount never contains a track
-that is quietly missing a tag or its cover art. FLAC gets one extra check: tags
-merged from a leading ID3v2 tag (#602) can push the total past what a
+that is quietly missing a tag or its cover art. FLAC and Ogg FLAC get one extra check: tags
+merged from a leading ID3v2 tag (#602, #809) can push the total past what a
 `VORBIS_COMMENT` block can hold, which would scan clean and then serve `EIO` on
 every read, so that total is checked at scan time too. A supported-extension
 file that fails to parse, or errors mid-probe, is likewise logged with the

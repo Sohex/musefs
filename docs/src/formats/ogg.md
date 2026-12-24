@@ -80,6 +80,15 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
   up to two trailing spaces; this applies to Opus/Vorbis and OggFLAC alike,
   since both build the block body the same way.
 
+- **ID3v2 tags in front of the stream are not served**
+  ([#809](https://github.com/Sohex/musefs/issues/809)). Their text and pictures are
+  ingested as a fallback, by [the rules for a FLAC](flac.md#leading-id3-tags): the
+  stream's own comments win per key, and its pictures as a whole. An ID3v1 tag at
+  the end of such a file is dropped without being read, provided a page ends where
+  it starts: audio can hold `TAG` in the same place, and none of it is dropped.
+  Without an ID3v2 tag in front, or such a page, one is served as part of the audio,
+  like any other bytes in no page.
+
 ## How synthesis works
 
 `ogg::synthesize_layout` (`musefs-format/src/ogg/mod.rs`) produces:
@@ -204,7 +213,7 @@ served, and the scan refuses it instead: the file counts as `failed`, not
   file, rather than a walk over the whole audio region.
 
 A file whose final page does not end at its last byte — a truncated download, or a
-file with an ID3v1 or APE tag appended — proves nothing either way, and still
+file with an ID3v1 or APE tag appended (but for an ID3v1 tag dropped as above) — proves nothing either way, and still
 scans. Bytes that are in no page, there or in a damaged stretch between two pages,
 are served as they are: players skip them in the original too. Two reads there fail
 (`EIO`) rather than guess where a page starts: one that meets more than 64 false page

@@ -603,6 +603,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unique frames override. The scan reads each appended tag's declared extent from
   the end of the file, within the probe ceiling, never the audio.
 
+- **Files with a tag or padding where their format has no place for one are no longer
+  refused.** Each scans, and none of the stray bytes is served:
+  - an M4A with ID3v2, APE or ID3v1 tags appended, which are not read
+    ([#807](https://github.com/Sohex/musefs/issues/807));
+  - an MP3 with an APE tag, which is not read, or NUL padding before the audio
+    ([#808](https://github.com/Sohex/musefs/issues/808));
+  - an Ogg, Opus or WAV file with ID3v2 tags in front, which fill in what the file's
+    own tags lack, as for FLAC ([#809](https://github.com/Sohex/musefs/issues/809)).
+- **A FLAC with an ID3v2 tag in front no longer risks losing the last 128 bytes of its
+  audio** ([#602](https://github.com/Sohex/musefs/issues/602)). Audio that happened to
+  hold `TAG` just where an ID3v1 tag would start was taken for one. A frame now has to
+  end there first.
+- **A run of exactly 64 ID3v2 tags in front of a file is accepted**, as documented; the
+  limit stopped at 63.
 - **A FLAC's leading-ID3 fallback reads every tag in front of the `fLaC` marker**
   ([#773](https://github.com/Sohex/musefs/issues/773)). Text and pictures that
   only the second or a later tag carried were missed. The run is now merged as an
