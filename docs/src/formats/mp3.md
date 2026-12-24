@@ -66,7 +66,7 @@ the tags at both ends of the file, and none of their bytes is served as audio
   understand is to ignore the tag. A run of more than 64 tags is refused as
   malformed.
 - **APE tags and NUL padding in front of the audio**
-  ([#808](https://github.com/Sohex/musefs/issues/808)): stepped over, in any order
+  ([#808](https://github.com/Sohex/musefs/issues/808)): stepped over unread, in any order
   with ID3v2 tags, up to 1 MiB of padding in all. An APE tag needs a header and a
   footer that agree on its length. Two bytes of frame sync prove little after a
   search, so a file with either is only taken for an MP3 if a whole frame follows,
@@ -104,10 +104,11 @@ Two things at the end of a file are not recognised:
   is found by the footer search regardless. §5 requires the prepended tag of
   that layout to have a `SEEK` frame, but its suggested search ends by looking
   for a footer from the back of the file, and that step is the one musefs takes.
-- **APE tags are not read**, wherever they are. One at the end of an MP3 stays inside the audio
-  region, and so does an appended ID3v2 tag in front of it, because the footer
-  search starts at the end of the file and stops at the APE footer. An ID3v1
-  trailer after an APEv2 tag is still excluded.
+- **APEv2 tags.** An APEv2 tag at the end of an MP3 is not read and stays inside
+  the audio region, and so does an appended ID3v2 tag in front of it, because the
+  footer search starts at the end of the file and stops at the APE footer. An ID3v1
+  trailer after an APEv2 tag is still excluded. (One in front of the audio is not
+  read either, but is not served.)
 
 ## Which tag wins
 

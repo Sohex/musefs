@@ -111,7 +111,8 @@ pub fn read_leading(data: &[u8]) -> Mp3Metadata {
 }
 
 /// Merge the run of ID3v2 tags at the front of `data`, which another container
-/// carries: a FLAC's leading run (#773), or an Ogg file's (#809). The rules are [`read_metadata`]'s.
+/// carries: a FLAC's leading run (#773), or an Ogg file's (#809). The rules are
+/// [`read_metadata`]'s.
 ///
 /// Text and pictures only. `binary_tags` is empty and nothing is promoted into
 /// `tags`: neither format takes either from an ID3 tag. A tag that cannot be read is

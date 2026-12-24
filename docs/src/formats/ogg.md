@@ -211,7 +211,7 @@ served, and the scan refuses it instead: the file counts as `failed`, not
   file, rather than a walk over the whole audio region.
 
 A file whose final page does not end at its last byte — a truncated download, or a
-file with an ID3v1 or APE tag appended — proves nothing either way, and still
+file with an ID3v1 or APE tag appended (but for an ID3v1 tag dropped as above) — proves nothing either way, and still
 scans. Bytes that are in no page, there or in a damaged stretch between two pages,
 are served as they are: players skip them in the original too. Two reads there fail
 (`EIO`) rather than guess where a page starts: one that meets more than 64 false page

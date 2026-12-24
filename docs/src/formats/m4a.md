@@ -72,7 +72,9 @@ segment model these layouts plug into, see
   served ([#807](https://github.com/Sohex/musefs/issues/807)). An M4A's tags are
   in its boxes, and players look nowhere else. The tags have to account for every
   byte to the end of the file: one with anything else there, or whose last box is
-  cut short, is refused.
+  cut short, is refused. The exception is an `mdat` written with size 0, which
+  means it runs to the end of the file: a tag after it is part of it by the file's
+  own account, and is served with the audio.
 
 ## QuickTime keyed metadata
 

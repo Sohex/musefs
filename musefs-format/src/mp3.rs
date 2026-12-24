@@ -68,11 +68,12 @@ pub fn locate_audio(data: &[u8]) -> Result<Mp3Bounds> {
 /// The audio starts after the whole run of prepended ID3v2 tags (#767), and
 /// must open with an MPEG frame sync; the synthesized file prepends one fresh
 /// tag in their place. APE tags and NUL padding are stepped over too (#808), and
-/// then a whole frame has to follow, with another of its kind after it, since two
-/// bytes prove little about where a search ended up. It ends where the trailing tags begin (#768), counting
-/// only tags that start after that frame sync: a footer whose tag would begin
-/// inside the prepended run, or on the sync, is describing bytes that do not
-/// follow the audio.
+/// then a whole frame has to follow, with another of its kind or the end of the
+/// audio after it, since two bytes prove little about where a search ended up.
+///
+/// The audio ends where the trailing tags begin (#768), counting only tags that
+/// start after that frame sync: a footer whose tag would begin inside the prepended
+/// run, or on the sync, is describing bytes that do not follow the audio.
 ///
 /// `Malformed` when a prepended tag declares more than the file holds, `NotMp3`
 /// when no frame sync follows the run, and `NeedMore` when the run, the three

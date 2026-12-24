@@ -63,9 +63,9 @@ impl ByteOrder {
 /// Validate the RIFF/WAVE container header and return `(first_chunk_offset,
 /// form_end, byte_order)`, where `form_end = 8 + riff_size` is the byte just past
 /// the declared form. Both count from the start of `buf`: the container may stand
-/// behind a run of ID3v2 tags, which is stepped over (#809). Accepts `RIFF` and its big-endian twin `RIFX`; rejects
-/// RF64/BW64 (64-bit sizes in a `ds64` chunk, out of scope) and any non-`WAVE`
-/// form.
+/// behind a run of ID3v2 tags, which is stepped over (#809). Accepts `RIFF` and its
+/// big-endian twin `RIFX`; rejects RF64/BW64 (64-bit sizes in a `ds64` chunk, out of
+/// scope) and any non-`WAVE` form.
 fn riff_wave_start(buf: &[u8]) -> Result<(usize, u64, ByteOrder)> {
     let Extent::Complete(base) = id3v2::leading_tags_len(buf)? else {
         return Err(FormatError::NotWav);

@@ -1335,7 +1335,8 @@ fn probe_body(
     extend_window(file, &mut prefix, (window as u64).max(3).min(probe_cap))?;
     // Only the FLAC arm of probe_prefix consumes the 128-byte ID3v1 tail, for the
     // rare file that puts an ID3v2 tag in front of the `fLaC` marker (#602) — a
-    // stock .flac still pays no tail read (#67), and .ogg/.wav never do. The
+    // stock .flac still pays no tail read (#67). An Ogg file finds its own in the
+    // tail read for the chain check below, and a .wav never looks for one. The
     // `ID3` magic sits in the first 3 bytes, so this verdict does not change as
     // the window widens below.
     let tail = if has_ext(path, "flac") && flac::has_leading_id3(&prefix) {
@@ -1801,7 +1802,7 @@ fn check_storable(abs_path: &Path, probed: &Probed) -> Result<()> {
 /// looks. A stock FLAC cannot trip it: its whole `VORBIS_COMMENT` body is
 /// length-prefixed with 24 bits, so the comments inside can never sum past the
 /// ceiling they were read from. What breaks that arithmetic is a **second tag
-/// source merged into the first** — a FLAC carrying a leading ID3v2 tag (#602),
+/// source merged into the first** — a FLAC or Ogg FLAC carrying a leading ID3v2 tag (#602, #809),
 /// whose absent keys `fill_absent_keys` appends. ID3v2's synchsafe tag size is
 /// 256 MiB, so the merged set can exceed what a FLAC comment block can hold.
 ///
@@ -3284,8 +3285,8 @@ fn revalidate_in(
     })
 }
 
-/// The most a correct FLAC probe leaves between the end of the audio and the end
-/// of the file: an ID3v1 trailer. A correct Ogg probe leaves no more.
+/// The most a correct FLAC or Ogg probe leaves between the end of the audio and the
+/// end of the file: an ID3v1 trailer.
 const ID3V1_TRAILER_BYTES: u64 = 128;
 
 /// Does this stored row look like one an earlier scan cut short at the probe
@@ -3298,7 +3299,7 @@ const ID3V1_TRAILER_BYTES: u64 = 128;
 /// checksums and structural blocks all describe the file — so this does, as the
 /// FLAC structural backfill does, refreshing the bounds and leaving curated tags
 /// and art alone. A correct probe of those formats takes the audio to the end of
-/// the file, less at most an ID3v1 trailer on a FLAC, so a correct row never
+/// the file, less at most an ID3v1 trailer, so a correct row never
 /// matches and a re-probed one stops matching: each row is re-probed once. MP3
 /// is left out, since its bounds may legitimately leave out more than a
 /// trailer.
