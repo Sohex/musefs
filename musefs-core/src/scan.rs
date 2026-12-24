@@ -3298,25 +3298,48 @@ fn vanished_folder(
     Some((folder.to_path_buf(), needs))
 }
 
-/// Say which tracks a prune left, by folder, and what would delete them. Bounded, since
-/// every album of a library can have lost its own.
-fn log_kept(kept: &BTreeMap<PathBuf, (u64, PruneNeeds)>) {
-    const NAMED: usize = 10;
-    for (folder, (tracks, needs)) in kept.iter().take(NAMED) {
-        log::warn!(
-            "kept {tracks} track(s) whose files are gone, because {} is {}; if they were \
-             deleted for good, add {}",
-            folder.display(),
-            if needs.confirmed {
-                "empty, as when a drive is not mounted"
-            } else {
-                "gone too"
-            },
-            needs.flags()
-        );
+/// The tracks a prune left, counted by the folder [`vanished_folder`] names.
+#[derive(Default)]
+struct Kept(BTreeMap<PathBuf, (u64, PruneNeeds)>);
+
+impl Kept {
+    fn add(&mut self, folder: PathBuf, needs: PruneNeeds) {
+        // `confirmed` is the folder's own; `recursive` is each track's.
+        let (tracks, all) = self.0.entry(folder).or_insert((0, needs));
+        *tracks += 1;
+        all.recursive |= needs.recursive;
     }
-    if kept.len() > NAMED {
-        log::warn!("and in {} more folder(s)", kept.len() - NAMED);
+
+    fn tracks(&self) -> u64 {
+        self.0.values().map(|(tracks, _)| tracks).sum()
+    }
+
+    /// What to say of them, with what would delete them. Bounded, since every album
+    /// of a library can have lost its own folder.
+    fn report(&self) -> Vec<String> {
+        const NAMED: usize = 10;
+        let mut lines: Vec<String> = self
+            .0
+            .iter()
+            .take(NAMED)
+            .map(|(folder, (tracks, needs))| {
+                format!(
+                    "kept {tracks} track(s) whose files are gone, because {} is {}; if they \
+                     were deleted for good, add {}",
+                    folder.display(),
+                    if needs.confirmed {
+                        "empty, as when a drive is not mounted"
+                    } else {
+                        "gone too"
+                    },
+                    needs.flags()
+                )
+            })
+            .collect();
+        if self.0.len() > NAMED {
+            lines.push(format!("and in {} more folder(s)", self.0.len() - NAMED));
+        }
+        lines
     }
 }
 
@@ -3504,7 +3527,7 @@ fn revalidate_pass<M>(
     }
 
     let mut pruned = Vec::new();
-    let mut kept = BTreeMap::new();
+    let mut kept = Kept::default();
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
@@ -3552,10 +3575,7 @@ fn revalidate_pass<M>(
                 vanished_folder(&track.backing_path, root, &mut has_entries)
                 && !needs.met_by(opts)
             {
-                let (tracks, all) = kept.entry(folder).or_insert((0, PruneNeeds::default()));
-                *tracks += 1;
-                all.recursive |= needs.recursive;
-                all.confirmed |= needs.confirmed;
+                kept.add(folder, needs);
                 return false;
             }
             is_gone(&track.backing_path)
@@ -3614,13 +3634,15 @@ fn revalidate_pass<M>(
         );
     }
 
-    log_kept(&kept);
+    for line in kept.report() {
+        log::warn!("{line}");
+    }
     log_failure_summaries(&failures);
     let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
         pruned: pruned.len() as u64,
-        kept: kept.values().map(|(tracks, _)| tracks).sum(),
+        kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
     };

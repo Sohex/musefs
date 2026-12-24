@@ -1003,6 +1003,40 @@ fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
 }
 
 #[test]
+fn a_prune_reports_what_it_kept_by_folder() {
+    let needs = |recursive, confirmed| super::PruneNeeds {
+        recursive,
+        confirmed,
+    };
+    let mut kept = super::Kept::default();
+    assert!(kept.report().is_empty());
+    // One track of the drive lay in its top folder, one in an album.
+    kept.add("/m/drive".into(), needs(false, true));
+    kept.add("/m/drive".into(), needs(true, true));
+    kept.add("/m/drive".into(), needs(false, true));
+    for n in 0..9 {
+        kept.add(format!("/m/x{n}").into(), needs(true, false));
+    }
+    let lines = kept.report();
+    assert_eq!(
+        lines[0],
+        "kept 3 track(s) whose files are gone, because /m/drive is empty, as when a drive \
+         is not mounted; if they were deleted for good, add --recursive --confirm"
+    );
+    assert_eq!(
+        lines[1],
+        "kept 1 track(s) whose files are gone, because /m/x0 is gone too; if they were \
+         deleted for good, add --recursive"
+    );
+    assert_eq!(lines.len(), 10, "all ten folders, and no line for the rest");
+    kept.add("/m/y".into(), needs(true, false));
+    kept.add("/m/z".into(), needs(true, false));
+    assert_eq!(kept.report().len(), 11);
+    assert_eq!(kept.report()[10], "and in 2 more folder(s)");
+    assert_eq!(kept.tracks(), 14);
+}
+
+#[test]
 fn revalidate_buckets_unchanged_and_prunes_missing() {
     let dir = tempfile::tempdir().unwrap();
     let keep = dir.path().join("keep.flac");
