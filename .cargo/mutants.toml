@@ -308,7 +308,7 @@ exclude_re = [
     'replace \+= with \*= in next_page_start',
     # Pinned by line:col — the other `<` in this fn are not hangs.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:320:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:321:15: replace < with <= in serve_ogg_window',
 
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
@@ -334,15 +334,6 @@ exclude_re = [
     # all pinned by the classify_tail tests. The sole `-=` in its function, so
     # anchored line-agnostically.
     'musefs-format/src/ogg/mod\.rs:\d+:\d+: replace -= with /= in classify_tail',
-    # First-page fast-path bound `abs_target.saturating_sub(audio_offset) < 4`,
-    # `<`->`<=`: the only difference is at `delta == 4`, where `<=` shortcuts to
-    # `audio_offset` while `<` falls through to the backward scan — but a 4-byte
-    # window holds the `OggS` capture and CRC-validates the first page, so the scan
-    # also returns `audio_offset`. The served bytes are identical either way, so the
-    # mutant is equivalent and unkillable (#537). Pinned by line:col — the other `<`
-    # in this fn (the memo range check) IS caught.
-    # guard: op="<" fn="find_page_start" rows=1
-    'musefs-core/src/ogg_index\.rs:93:48: replace < with <= in find_page_start',
     # Overlap-emit guards `if hs < he` / `if ps < pe`, `<`->`<=`: when the bound is
     # equal the extra branch emits an empty `[a..b]` slice / reads 0 payload bytes —
     # a no-op, so the served output is byte-identical (verified: the ogg tests and the
@@ -350,27 +341,23 @@ exclude_re = [
     # were reported TIMEOUT under the parallel gate's load, not as a real hang. Pinned
     # by line:col — several `<` in this fn (the loop/length guards) ARE caught.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:390:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:391:15: replace < with <= in serve_ogg_window',
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:399:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:400:15: replace < with <= in serve_ogg_window',
 
     # The search loop's `start < until`, `<`->`<=`: one more window is read, whose
     # every candidate is at or past `until` and so refused inside it.
     # guard: op="<" fn="next_page_start" rows=1
     'musefs-core/src/ogg_index\.rs:\d+:\d+: replace < with <= in next_page_start',
 
-    # How the Ogg walk sees that a page ends where the next begins: brought along with
-    # its payload, read on its own, or known already. Each of these only makes it read
-    # again what it could have known, and the bytes served are the same. The read
-    # counts are pinned by tests/perf_counters.rs, which catches every one, but it
-    # needs the `metrics` feature that the in-diff gate does not build.
+    # `capture_after` lets a payload read bring the next page's capture with it. With
+    # none of it, or one byte, the walk reads the capture on its own and serves the
+    # same bytes. The read counts are pinned by tests/perf_counters.rs, which catches
+    # each of these, but it needs the `metrics` feature that the in-diff gate does
+    # not build. The other mutants of the function can change the bytes, and are
+    # caught.
     'replace capture_after -> usize with [01]',
-    'replace == with != in capture_after',
     'replace - with / in capture_after',
-    'replace page_ends_at -> Result<bool> with Ok\(false\)',
-    'replace - with / in page_ends_at',
-    # The sole `||` in its function.
-    'replace \|\| with && in serve_ogg_window',
 
     # Phase 4 poll debounce (#89) — equivalent `<`->`<=` on the two wall-clock
     # gates (`last_poll.elapsed() < poll_interval`, `last_failed.elapsed() <

@@ -55,7 +55,9 @@ fn read_counted(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Resu
 /// (the first audio page always starts there, validated at scan time).
 ///
 /// `None` when no valid page starts within a page's length before `abs_target`, so
-/// that it lies in no valid page: in a tag appended to the file, say.
+/// that it lies in no valid page: in a tag appended to the file, say. Where that
+/// reaches back to `audio_offset`, it is that instead, as a page starts there even
+/// if it is damaged.
 ///
 /// General case: reads the window `[max(audio_offset, abs_target−65307), abs_target)`
 /// in one `pread` and scans backwards for the rightmost OggS page start. Each
@@ -85,12 +87,10 @@ fn find_page_start(
     abs_target: u64,
     memo: Option<&LastPageMemo>,
 ) -> Result<Option<u64>> {
-    // The first audio page always starts at `audio_offset` (validated at scan
-    // time). A target within the first 4 bytes of the audio region provably lies
-    // in that first page, yet its backward-scan window `[audio_offset, abs_target)`
-    // is shorter than the 4-byte `OggS` capture, so the scan below would find no
-    // candidate and fail closed with EIO — resolve it directly (#537).
-    if abs_target.saturating_sub(audio_offset) < 4 {
+    // The first audio page always starts at `audio_offset` (validated at scan time),
+    // so there is nothing to search. A target just past it, closer than a capture is
+    // long, comes to the same answer below (#537).
+    if abs_target == audio_offset {
         return Ok(Some(audio_offset));
     }
     if let Some(m) = memo {
@@ -132,7 +132,8 @@ fn find_page_start(
         }
         i -= 1;
     }
-    Ok(None)
+    // The first page is where it is, damaged or not.
+    Ok((scan_start == audio_offset).then_some(audio_offset))
 }
 
 /// Could a page start with `bytes`? Judged on as much of the header as they hold:
@@ -1052,30 +1053,31 @@ mod tests {
         let path = dir.path().join("zeros.bin");
         std::fs::File::create(&path)
             .unwrap()
-            .write_all(&vec![0u8; 4096])
+            .write_all(&vec![0u8; 80_000])
             .unwrap();
         let backing = std::fs::File::open(&path).unwrap();
         let ao = 100u64;
-        // start = ao + 0 = 100; validated range [100, 1100).
-        let memo: LastPageMemo = std::sync::Mutex::new(Some((0u64, 1000u64, Vec::new())));
+        // Past a page's length from the start, which is itself a page start.
+        // start = ao + 70_000; validated range [70_100, 71_100).
+        let memo: LastPageMemo = std::sync::Mutex::new(Some((70_000u64, 1000u64, Vec::new())));
         // Strictly inside → short-circuit (kills `<=`->`>` on `start <= abs_target`
         // and `<`->`==` on `abs_target < start+total_len`, both of which would drop
         // to the empty scan here).
         assert_eq!(
-            find_page_start(&backing, ao, 500, Some(&memo)).unwrap(),
-            100
+            find_page_start(&backing, ao, 70_500, Some(&memo)).unwrap(),
+            70_100
         );
         // One byte below the end → still inside.
         assert_eq!(
-            find_page_start(&backing, ao, 1099, Some(&memo)).unwrap(),
-            100
+            find_page_start(&backing, ao, 71_099, Some(&memo)).unwrap(),
+            70_100
         );
         // Exactly at the end (half-open) → NOT inside → scan → none. Kills `<`->`<=`,
         // which would wrongly short-circuit at the boundary.
         let found = |target, memo| super::find_page_start(&backing, ao, target, memo).unwrap();
-        assert_eq!(found(1100, Some(&memo)), None);
+        assert_eq!(found(71_100, Some(&memo)), None);
         // Without the memo, not even an inside target has one.
-        assert_eq!(found(500, None), None);
+        assert_eq!(found(70_500, None), None);
     }
 
     #[test]
@@ -1294,7 +1296,8 @@ mod tests {
         assert_eq!(out, want);
     }
 
-    /// Serve `file` whole, then in every split of `step`, which must agree.
+    /// Serve `file` whole, then every `step` bytes: from there, up to there, and the
+    /// step itself, which must all agree with it.
     fn serve_damaged(file: &[u8], step: u64) -> Vec<u8> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.ogg");
@@ -1303,12 +1306,13 @@ mod tests {
         let whole = new_serve_range(&path, 0, len, 0, len);
         assert_eq!(whole.len(), file.len());
         for at in (0..len).step_by(usize_from(step)) {
-            let end = (at + step).min(len);
-            assert_eq!(
-                new_serve_range(&path, 0, len, at, end),
-                whole[usize_from(at)..usize_from(end)],
-                "{at}..{end}"
-            );
+            for (from, to) in [(0, at), (at, len), (at, (at + step).min(len))] {
+                assert!(
+                    new_serve_range(&path, 0, len, from, to)
+                        == whole[usize_from(from)..usize_from(to)],
+                    "{from}..{to} of {len}"
+                );
+            }
         }
         whole
     }
@@ -1345,7 +1349,12 @@ mod tests {
         for junk in [b"U", &long[..], b"OggS", FAKE_PAGE_HEADER] {
             let file = [&stored[0], junk, &stored[1], &stored[2]].concat();
             let want = [&served[0], junk, &served[1], &served[2]].concat();
-            assert_eq!(serve_damaged(&file, 97), want, "{} bytes", junk.len());
+            assert_eq!(
+                serve_damaged(&file, junk.len() as u64 / 90 + 1),
+                want,
+                "{} bytes",
+                junk.len()
+            );
         }
         // A flipped bit in a page's own capture, version, flags or serial.
         for at in [0, 4, 5, 14] {
@@ -1353,7 +1362,22 @@ mod tests {
             broken[at] ^= 0x10;
             let file = [&stored[0][..], &broken, &stored[2]].concat();
             let want = [&served[0][..], &broken, &served[2]].concat();
-            assert_eq!(serve_damaged(&file, 97), want, "byte {at}");
+            assert_eq!(serve_damaged(&file, 1), want, "byte {at}");
+        }
+    }
+
+    /// A page whose payload is damaged still ends where it says, so it is renumbered
+    /// as its neighbours are, wherever the read starts or stops and whichever it is.
+    #[test]
+    fn serve_ogg_window_renumbers_a_page_with_a_damaged_payload() {
+        let (stored, served) = stored_and_served(3, 300);
+        for broken in 0..3 {
+            let flip = |pages: &[Vec<u8>]| {
+                let mut pages = pages.to_vec();
+                pages[broken][200] ^= 0x10;
+                pages.concat()
+            };
+            assert_eq!(serve_damaged(&flip(&stored), 1), flip(&served), "{broken}");
         }
     }
 
@@ -1366,7 +1390,7 @@ mod tests {
             let cut = &stored[1][..stored[1].len() - lost];
             let file = [&stored[0][..], cut, &stored[2], &stored[3]].concat();
             let want = [&served[0][..], cut, &served[2], &served[3]].concat();
-            assert_eq!(serve_damaged(&file, 97), want, "{lost} bytes");
+            assert_eq!(serve_damaged(&file, 1), want, "{lost} bytes");
         }
     }
 
