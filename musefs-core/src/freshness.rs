@@ -451,6 +451,37 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     #[test]
+    fn at_ctime_of_answers_only_when_ctime_alone_moved() {
+        let row = BackingStamp {
+            size: 10,
+            mtime_ns: 2,
+            ctime_ns: 3,
+            ino: Some(4),
+        };
+        let moved = BackingStamp { ctime_ns: 9, ..row };
+        assert_eq!(row.at_ctime_of(&moved), Some(moved));
+        assert_eq!(row.at_ctime_of(&row), None, "nothing moved");
+        for other in [
+            BackingStamp { size: 11, ..moved },
+            BackingStamp {
+                mtime_ns: 5,
+                ..moved
+            },
+            BackingStamp {
+                ino: Some(5),
+                ..moved
+            },
+            BackingStamp { ino: None, ..moved },
+        ] {
+            assert_eq!(row.at_ctime_of(&other), None, "{other:?}");
+        }
+        // An inode the row never recorded decides nothing, and stays unrecorded.
+        let unrecorded = BackingStamp { ino: None, ..row };
+        let at = unrecorded.at_ctime_of(&moved).unwrap();
+        assert_eq!((at.ctime_ns, at.ino), (9, None));
+    }
+
+    #[test]
     fn from_metadata_captures_ns_and_display_secs() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f");

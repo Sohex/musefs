@@ -22,7 +22,7 @@ fn hard_linked(tier: ChecksumTier) -> Lib {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let (file, other) = (root.join("a.flac"), root.join("other"));
-    common::write_flac(&file, &["TITLE=T"], &[0xAB; 100_000]);
+    common::write_flac(&file, &["TITLE=T"], &vec![0xAB; 100_000]);
     std::fs::hard_link(&file, &other).unwrap();
     let db = Db::open_in_memory().unwrap();
     let mut opts = ScanOptions::default();

@@ -380,17 +380,6 @@ fn validate_opened_backing(file: &std::fs::File, resolved: &ResolvedFile) -> Res
     Ok(())
 }
 
-/// Whether ctime is all that differs between an open backing file and the stamp
-/// its layout names. A file that cannot be asked has not said so.
-fn only_ctime_moved(file: &std::fs::File, resolved: &ResolvedFile) -> bool {
-    file.metadata().is_ok_and(|meta| {
-        resolved
-            .stamp
-            .at_ctime_of(&BackingStamp::from_metadata(&meta))
-            .is_some()
-    })
-}
-
 /// The composed read-only filesystem: the store, the rendered tree, and the
 /// lazy synthesis cache. All methods take `&self`; the tree is swapped
 /// atomically on refresh, the cache is internally sharded (each shard mutex-guarded),
@@ -934,11 +923,11 @@ impl Musefs {
                     // `Handle::publish` drops the windows before a layout carrying
                     // the new stamp is served. The drift outranks whatever
                     // the read reported, since a rewrite can surface as a short read
-                    // first, and it is terminal — propagate, don't retry the loop.
-                    // Unless ctime is all that moved: then resolve again, which
-                    // vouches for the bytes or fails, and read afresh (#830).
+                    // first. Resolving again then decides: it fails, and so does
+                    // this read, unless ctime is all that moved and it vouches for
+                    // the bytes, or the row has been restamped since (#830).
                     if let Err(drift) = validate_opened_backing(&h.file, r) {
-                        if !only_ctime_moved(&h.file, r) {
+                        if !matches!(drift, CoreError::BackingChanged(_)) {
                             return Err(drift);
                         }
                         let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;

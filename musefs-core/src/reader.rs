@@ -30,7 +30,7 @@ pub struct ResolvedFile {
     pub backing_path: PathBuf,
     /// What the backing file has to match to be read through this layout: the
     /// row's stamp, or that stamp at a later ctime once
-    /// [`same_content`](crate::scan::same_content) vouched for the bytes (#830).
+    /// the file's fingerprint has vouched for the bytes (#830).
     pub stamp: BackingStamp,
     /// The row's own stamp, which says whether this entry still describes the row.
     pub row_stamp: BackingStamp,

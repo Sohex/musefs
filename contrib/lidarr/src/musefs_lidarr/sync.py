@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections import defaultdict
 from dataclasses import dataclass
 
 from musefs_common import (
@@ -272,29 +273,39 @@ def prune_superseded(
     try:
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
+        # Grouped up front: `--all` passes every album Lidarr has, and `tags` has no
+        # index to look one album up by.
+        rows_by_album = defaultdict(list)
+        for track_id, mbid in conn.execute(
+            "SELECT track_id, value FROM tags "
+            "WHERE key = 'musicbrainz_albumid' AND value_blob IS NULL"
+        ):
+            if track_id in managed:
+                rows_by_album[mbid].append(track_id)
+        keys_by_album = defaultdict(dict)
+        for track_file in track_files:
+            key = realpath_key(track_file["path"])
+            keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
+        mbids_by_file = defaultdict(set)
+        for track in tracks:
+            mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {
+                track.get("foreignRecordingId"),
+                track.get("foreignTrackId"),
+            }
+
         superseded = []
         for album_id, album in albums_by_id.items():
-            mbid = album.get("foreignAlbumId")
-            keys = {
-                int(track_file["id"]): realpath_key(track_file["path"])
-                for track_file in track_files
-                if _int_or_none(track_file.get("albumId")) == album_id
-            }
-            if not mbid or not keys:
-                continue
+            keys = keys_by_album[album_id]
             rows = track_ids_for_paths(conn, list(keys.values()))
             current = set(rows.values())
-            held = {file_id for file_id, key in keys.items() if key in rows}
-            present = {
-                track.get(field)
-                for track in tracks
-                if _int_or_none(track.get("trackFileId")) in held
-                for field in ("foreignRecordingId", "foreignTrackId")
-            }
-            for track_id in track_ids_by_tag(conn, "musicbrainz_albumid", mbid):
-                if track_id not in managed or track_id in current:
-                    continue
-                if any(ids and ids <= present for ids in _track_mbids(conn, track_id)):
+            present = set()
+            for file_id, key in keys.items():
+                if key in rows:
+                    present |= mbids_by_file[file_id]
+            for track_id in rows_by_album[album.get("foreignAlbumId")]:
+                if track_id not in current and any(
+                    ids and ids <= present for ids in _track_mbids(conn, track_id)
+                ):
                     superseded.append(track_id)
         for track_id in superseded:
             (raw,) = conn.execute(
