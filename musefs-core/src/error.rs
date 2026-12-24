@@ -29,6 +29,16 @@ pub enum CoreError {
         #[source]
         source: std::io::Error,
     },
+    /// A prune found no stored track's file under its root.
+    #[error(
+        "refusing to prune {root}: none of the {tracks} track(s) stored under it has its \
+         file there, as when a drive is not mounted. If they are gone for good, pass \
+         --prune-all as well. Nothing was deleted"
+    )]
+    LibraryMissing {
+        root: std::path::PathBuf,
+        tracks: u64,
+    },
     #[error("backing file changed since scan: {0}")]
     BackingChanged(std::path::PathBuf),
     /// Derived state this build had cached no longer describes the store, so
@@ -150,6 +160,10 @@ impl CoreError {
                 path: "a.flac".into(),
                 source: std::io::Error::from_raw_os_error(2),
             },
+            CoreError::LibraryMissing {
+                root: "/music".into(),
+                tracks: 1,
+            },
             CoreError::BackingChanged("a.flac".into()),
             CoreError::DerivedStateStale("stale".into()),
             CoreError::TrackFieldTooLarge {
@@ -198,7 +212,7 @@ mod variant_sample_tests {
     use super::CoreError;
 
     /// How many variants `CoreError` has.
-    const VARIANTS: usize = 20;
+    const VARIANTS: usize = 21;
 
     /// A variant's place in declaration order. Exhaustive, with no wildcard,
     /// so a new variant does not compile until it is given a place here; giving
@@ -213,19 +227,20 @@ mod variant_sample_tests {
             CoreError::Mp4MetadataTooLarge { .. } => 4,
             CoreError::Io(_) => 5,
             CoreError::BackingIo { .. } => 6,
-            CoreError::BackingChanged(_) => 7,
-            CoreError::DerivedStateStale(_) => 8,
-            CoreError::TrackFieldTooLarge { .. } => 9,
-            CoreError::TrackMetadataTooLarge { .. } => 10,
-            CoreError::OrphanedArt { .. } => 11,
-            CoreError::InvalidPictureType { .. } => 12,
-            CoreError::ArtTooLarge { .. } => 13,
-            CoreError::HeaderTooLarge { .. } => 14,
-            CoreError::TrackNotFound(_) => 15,
-            CoreError::NoEntry(_) => 16,
-            CoreError::IsDir(_) => 17,
-            CoreError::NotADir(_) => 18,
-            CoreError::HandleTableFull => 19,
+            CoreError::LibraryMissing { .. } => 7,
+            CoreError::BackingChanged(_) => 8,
+            CoreError::DerivedStateStale(_) => 9,
+            CoreError::TrackFieldTooLarge { .. } => 10,
+            CoreError::TrackMetadataTooLarge { .. } => 11,
+            CoreError::OrphanedArt { .. } => 12,
+            CoreError::InvalidPictureType { .. } => 13,
+            CoreError::ArtTooLarge { .. } => 14,
+            CoreError::HeaderTooLarge { .. } => 15,
+            CoreError::TrackNotFound(_) => 16,
+            CoreError::NoEntry(_) => 17,
+            CoreError::IsDir(_) => 18,
+            CoreError::NotADir(_) => 19,
+            CoreError::HandleTableFull => 20,
         }
     }
 

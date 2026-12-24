@@ -27,7 +27,8 @@ Enable the periodic re-scan too (edit the library path in
 which refreshes the rows of files that changed on disk, and deletes the rows of
 files that are gone or that this version refuses as unsupported (a chained Ogg
 an older musefs stored), taking their curated tags with them. It adds no new
-files; run `musefs scan` over the library for those.
+files; run `musefs scan` over the library for those. If the library is on a drive
+that is not mounted, the unit fails and deletes nothing.
 
 ```bash
 systemctl --user enable --now musefs-scan.timer

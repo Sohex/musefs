@@ -242,6 +242,7 @@ fn validate_moov(moov_payload: &[u8]) -> Result<()> {
             handlers.join(", ")
         )));
     }
+    synth::chunk_offset_tables(moov_payload)?;
     Ok(())
 }
 

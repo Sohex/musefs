@@ -1531,6 +1531,7 @@ enum WritePolicy {
 /// Knobs for a scan. `jobs == 0` means "use available parallelism".
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)] // independent scan toggles, not a state machine
 pub struct ScanOptions {
     pub jobs: usize,
     /// Initial probe read window in bytes; widened on `NeedMore`.
@@ -1553,6 +1554,10 @@ pub struct ScanOptions {
     /// whose file is present but refused as unsupported (#747), then GC
     /// orphaned art. Off by default.
     pub prune: bool,
+    /// With `prune`, delete the tracks even when none under the root has its file,
+    /// which otherwise fails as
+    /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
+    pub prune_all: bool,
 }
 
 impl Default for ScanOptions {
@@ -1567,6 +1572,7 @@ impl Default for ScanOptions {
             strictness: MatchStrictness::Auto,
             force: false,
             prune: false,
+            prune_all: false,
         }
     }
 }
@@ -1612,6 +1618,19 @@ fn payload_weight(p: &Probed) -> u64 {
 /// custom keys containing `=`/`:`/space.
 fn key_passes_floor(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b >= 0x20)
+}
+
+/// `key` as the store can hold it: each run of control characters is a space, or
+/// nothing at either end. `None` when that leaves no name.
+fn storable_key(key: String) -> Option<String> {
+    if key_passes_floor(&key) {
+        return Some(key);
+    }
+    let words: Vec<&str> = key
+        .split(|c: char| c.is_ascii_control() && c != '\x7f')
+        .filter(|word| !word.is_empty())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// Every store cap the scanner can trip on an honest read of a legal file,
@@ -1799,11 +1818,13 @@ fn storable_binary_tags(
 ) -> Vec<musefs_db::BinaryTag> {
     tags.into_iter()
         .filter(|b| !b.payload.is_empty())
-        .map(|b| musefs_db::BinaryTag {
-            // Evaluated before `key` is moved out of `b`.
-            ordinal: next_ordinal(ordinals, &b.key),
-            key: b.key,
-            payload: b.payload,
+        .filter_map(|b| {
+            let key = storable_key(b.key)?;
+            Some(musefs_db::BinaryTag {
+                ordinal: next_ordinal(ordinals, &key),
+                key,
+                payload: b.payload,
+            })
         })
         .collect()
 }
@@ -2114,9 +2135,10 @@ fn ingest_into(
     let mut ordinals: HashMap<String, u64> = HashMap::new();
     let mut tags = Vec::new();
     for (key, value) in probed.tags {
-        if !key_passes_floor(&key) {
+        let Some(key) = storable_key(key) else {
+            log::warn!("{}: skipping a tag with no name", abs_path.display());
             continue;
-        }
+        };
         let ordinal = next_ordinal(&mut ordinals, &key);
         tags.push(Tag::new(&key, &value, ordinal));
     }
@@ -2970,6 +2992,10 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// candidate during the skip pass is counted in `failed` (and the file is left
 /// for the next revalidation) rather than re-probed or pruned.
 ///
+/// With `prune`, a root under which every stored track's file is gone fails, and
+/// nothing is deleted, unless `prune_all` is set: that is what a library that is not
+/// mounted looks like.
+///
 /// With `prune`, a track whose file is present but refused as unsupported
 /// (chained Ogg an older binary stored) is deleted as well, provided the file
 /// is unchanged since the refusing probe (#747). It still counts in `failed`
@@ -3125,6 +3151,28 @@ fn revalidate_in(
     );
 
     if opts.prune {
+        let mut stored = 0u64;
+        let mut gone = Vec::new();
+        for track in db.list_tracks()? {
+            if !track.backing_path.starts_with(root) {
+                continue;
+            }
+            stored += 1;
+            if let Err(e) = std::fs::metadata(&track.backing_path)
+                && e.kind() == std::io::ErrorKind::NotFound
+            {
+                gone.push(track.id);
+            }
+        }
+        // An unmounted drive leaves its empty mount point behind, and every file
+        // under it reads as deleted. Before anything is.
+        if stored > 0 && gone.len() as u64 == stored && !opts.prune_all {
+            return Err(crate::error::CoreError::LibraryMissing {
+                root: root.to_path_buf(),
+                tracks: stored,
+            });
+        }
+
         // A stored file this build refuses to serve — a chained Ogg an older
         // binary accepted (#722) — can be neither re-probed nor rescanned into a
         // row, so it failed every revalidate for as long as it existed (#747).
@@ -3145,17 +3193,9 @@ fn revalidate_in(
                 pruned += 1;
             }
         }
-        let canon_root = root;
-        for track in db.list_tracks()? {
-            if !Path::new(&track.backing_path).starts_with(canon_root) {
-                continue;
-            }
-            if let Err(e) = std::fs::metadata(&track.backing_path)
-                && e.kind() == std::io::ErrorKind::NotFound
-            {
-                db.delete_track(track.id)?;
-                pruned += 1;
-            }
+        for id in gone {
+            db.delete_track(id)?;
+            pruned += 1;
         }
         db.gc_orphan_art()?;
     } else if !refused.is_empty() {

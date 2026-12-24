@@ -247,7 +247,18 @@ fn mp4_with_binary_freeform(mean: &str, name: &str, value: &[u8]) -> Vec<u8> {
     let mut hdlr_body = vec![0u8; 8];
     hdlr_body.extend_from_slice(b"soun");
     hdlr_body.extend_from_slice(&[0u8; 12]); // reserved(12) + empty name
-    let trak = bx(b"trak", &bx(b"mdia", &bx(b"hdlr", &hdlr_body)));
+    let trak = bx(
+        b"trak",
+        &bx(
+            b"mdia",
+            &[
+                bx(b"hdlr", &hdlr_body),
+                // No chunks, but a track must have the table.
+                bx(b"minf", &bx(b"stbl", &bx(b"stco", &[0; 8]))),
+            ]
+            .concat(),
+        ),
+    );
 
     // udta/meta/ilst with one binary `----` atom.
     let mut mean_body = 0u32.to_be_bytes().to_vec();
@@ -304,7 +315,18 @@ fn mp4_with_covr(type_code: u32, value: &[u8]) -> Vec<u8> {
     let mut hdlr_body = vec![0u8; 8];
     hdlr_body.extend_from_slice(b"soun");
     hdlr_body.extend_from_slice(&[0u8; 12]);
-    let trak = bx(b"trak", &bx(b"mdia", &bx(b"hdlr", &hdlr_body)));
+    let trak = bx(
+        b"trak",
+        &bx(
+            b"mdia",
+            &[
+                bx(b"hdlr", &hdlr_body),
+                // No chunks, but a track must have the table.
+                bx(b"minf", &bx(b"stbl", &bx(b"stco", &[0; 8]))),
+            ]
+            .concat(),
+        ),
+    );
 
     let mut data_body = type_code.to_be_bytes().to_vec();
     data_body.extend_from_slice(&0u32.to_be_bytes());

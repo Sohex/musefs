@@ -1088,6 +1088,20 @@ BEGIN
     SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
 END;
 
+-- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
+-- would start `content_version` again at 0, and it can climb back to a value a
+-- mount has cached the old row under. Start it past any the id can have had: every
+-- bump logs a change, so the sum grows faster than a version does. An insert has
+-- not yet moved `sqlite_sequence` when this runs, so a new id is above it.
+CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
+WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
+BEGIN
+    UPDATE tracks
+    SET content_version = CAST(strftime('%s','now') AS INTEGER)
+                        + (SELECT max(seq) FROM track_changes)
+    WHERE id = NEW.id;
+END;
+
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
 -- statement ends. A writer that lets SQLite pick the id never matches.

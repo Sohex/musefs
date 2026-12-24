@@ -46,6 +46,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Changed
 
+- **`prune_missing` refuses when every stored track's file is gone.** An unmounted
+  drive looks the same, and the pass deleted the whole store. It now deletes
+  nothing and raises the new `LibraryMissing`; `allow_all=True` overrides. A pass
+  given `track_ids` is unchanged. `beet musefs --revalidate` fails the same way,
+  from `musefs revalidate --prune`.
+
 - **`replace_track_art` takes a fourth element per row: the mime.** Rows are now
   `(art_id, picture_type, description, mime)`. From schema v4 the MIME type
   lives on the `track_art` link rather than on the deduplicated `art` row,

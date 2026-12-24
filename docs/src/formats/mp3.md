@@ -215,6 +215,9 @@ Three more points about the order and the tags merged:
 - Of several `TXXX` frames with one description, or `COMM`/`USLT` frames with one
   language and descriptor, only the last is scanned. ID3 forbids the repeat; a
   file should carry one frame with several values.
+- A control character in a `TXXX` description or a comment's descriptor, such as a
+  line break, is stored as a space. The same goes for the other formats' custom tag
+  names.
 - Many readers show only the first of several values in a comment or lyrics frame.
 - **ID3v1 is not read.** A file whose only tag is ID3v1 scans with no tags
   (populate the DB via beets/Picard instead). Its trailer is excluded from the

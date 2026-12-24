@@ -969,6 +969,7 @@ fn revalidate_buckets_unchanged_and_prunes_missing() {
         dir.path(),
         &ScanOptions {
             prune: true,
+            prune_all: true,
             ..Default::default()
         },
     )
@@ -1589,7 +1590,7 @@ fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
 }
 
 #[test]
-fn ingest_skips_empty_and_control_char_keys() {
+fn ingest_skips_empty_and_cleans_control_char_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.mp3");
     std::fs::write(&path, b"x").unwrap();
@@ -1602,10 +1603,10 @@ fn ingest_skips_empty_and_control_char_keys() {
         &meta,
         probed_with_text_tags(&[
             ("artist", "Alice"),
-            ("", "dropped"),        // empty key
-            ("a\u{7}b", "dropped"), // control char
-            ("a\u{0}b", "dropped"), // embedded NUL — DB CHECK can't see it, the floor can
-            ("a=b", "kept"),        // '=' is NOT a floor violation
+            ("", "dropped"),     // empty key
+            ("a\u{7}b", "kept"), // control char, stored as a space
+            ("a\u{0}b", "kept"), // embedded NUL — the DB CHECK can't see it
+            ("a=b", "kept"),     // '=' is NOT a floor violation
         ]),
     )
     .unwrap();
@@ -1617,12 +1618,12 @@ fn ingest_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    // get_tags is ORDER BY key, ordinal: '=' (0x3D) sorts before 'a' (0x61).
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    // get_tags is ORDER BY key, ordinal: ' ' (0x20) sorts before '=' (0x3D).
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 #[test]
-fn ingest_bulk_skips_empty_and_control_char_keys() {
+fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
     let db = Db::open_in_memory().unwrap();
     {
         let mut bw = db.bulk_writer().unwrap();
@@ -1638,8 +1639,8 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
             probed_with_text_tags(&[
                 ("artist", "Alice"),
                 ("", "dropped"),
-                ("a\u{7}b", "dropped"),
-                ("a\u{0}b", "dropped"), // embedded NUL — floor drops it
+                ("a\u{7}b", "kept"),
+                ("a\u{0}b", "kept"),
                 ("a=b", "kept"),
             ]),
         )
@@ -1653,7 +1654,7 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 /// Probed with two structural blocks of the SAME kind, to make the per-kind
@@ -2108,4 +2109,37 @@ fn only_constraint_violations_are_per_file_rejections() {
     // mistaken for one the scan can carry on past.
     let io = crate::error::CoreError::BackingChanged("/a.flac".into());
     assert!(!super::is_store_rejection(&io), "{io}");
+}
+
+/// The store takes no control character in a key, and the tag was dropped for one.
+#[test]
+fn a_tag_name_with_control_characters_is_kept() {
+    for (key, stored) in [
+        ("plain", Some("plain")),
+        ("del\u{7f} caf\u{e9}", Some("del\u{7f} caf\u{e9}")),
+        ("two\r\nlines", Some("two lines")),
+        ("\u{1}ends\n", Some("ends")),
+        ("\n", None),
+        ("", None),
+    ] {
+        assert_eq!(storable_key(key.into()).as_deref(), stored, "{key:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tag = id3::Tag::new();
+    use id3::TagLike;
+    tag.add_frame(id3::frame::ExtendedText {
+        description: "my\nkey".into(),
+        value: "kept".into(),
+    });
+    let mut mp3 = Vec::new();
+    tag.write_to(&mut mp3, id3::Version::Id3v24).unwrap();
+    mp3.extend_from_slice(b"\xff\xfb\x90\x00");
+    mp3.extend_from_slice(&[0; 413]);
+    std::fs::write(dir.path().join("a.mp3"), mp3).unwrap();
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    let id = db.list_tracks().unwrap()[0].id;
+    let tags = db.get_tags(id).unwrap();
+    assert_eq!((&*tags[0].key, &*tags[0].value), ("my key", "kept"));
 }

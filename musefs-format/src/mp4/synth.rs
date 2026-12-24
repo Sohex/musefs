@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::{
     ArtInput, BinaryTagInput, BoxRef, FormatError, Mp4Scan, RegionLayout, Result, Segment,
     TagInput, child_boxes, child_boxes_lenient, find_path, is_keyed_meta, read_box, read_u32_be,
@@ -401,36 +403,8 @@ fn without_keyed_meta(container: &[u8], b: BoxRef, descend: bool) -> Result<Vec<
 /// is rejected rather than skipped — `stbl` requires one, and silently leaving a
 /// track unpatched is corruption.
 pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
-    // Locate every table first: `find_path` borrows `kept` immutably, and the
-    // patch loop below needs it mutably.
-    let mut tables: Vec<(usize, usize, usize)> = Vec::new();
-    for t in child_boxes(kept)?
-        .into_iter()
-        .filter(|b| &b.kind == b"trak")
-    {
-        let base = t.payload_start();
-        let trak = t.payload(kept);
-        let (range, entry) = match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"])? {
-            Some(r) => (r, 4usize),
-            None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
-                Some(r) => (r, 8usize),
-                None => return Err(FormatError::Malformed),
-            },
-        };
-        let (start, len) = range;
-        tables.push((base + start, len, entry));
-    }
-    if tables.is_empty() {
-        return Err(FormatError::Malformed);
-    }
-
-    for (start, len, entry) in tables {
-        let count = read_u32_be(kept, start + 4)? as usize;
-        for i in 0..count {
-            let pos = start + 8 + i * entry;
-            if pos + entry > start + len {
-                return Err(FormatError::Malformed);
-            }
+    for (entries, entry) in chunk_offset_tables(kept)? {
+        for pos in entries.step_by(entry) {
             if entry == 4 {
                 let v = i64::from(read_u32_be(kept, pos)?) + delta;
                 let new_val = u32::try_from(v).map_err(|_| FormatError::TooLarge)?;
@@ -447,6 +421,39 @@ pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where each track's chunk offsets are in a `moov` payload, and how wide each is:
+/// 4 bytes in an `stco`, 8 in a `co64`. The scan asks too, so that it refuses a file synthesis could
+/// not serve.
+pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
+    let mut tables = Vec::new();
+    for t in child_boxes(kept)?
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+    {
+        let base = t.payload_start();
+        let trak = t.payload(kept);
+        let (range, entry) = match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"])? {
+            Some(r) => (r, 4usize),
+            None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
+                Some(r) => (r, 8usize),
+                None => return Err(FormatError::Malformed),
+            },
+        };
+        let (start, len) = range;
+        let count = read_u32_be(trak, start + 4)? as usize;
+        let entries_len = count.saturating_mul(entry);
+        if entries_len.saturating_add(8) > len {
+            return Err(FormatError::Malformed);
+        }
+        let entries = base + start + 8;
+        tables.push((entries..entries + entries_len, entry));
+    }
+    if tables.is_empty() {
+        return Err(FormatError::Malformed);
+    }
+    Ok(tables)
 }
 
 /// Regenerate a re-tagged `moov` and produce the serving layout

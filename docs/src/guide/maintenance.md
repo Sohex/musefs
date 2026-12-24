@@ -41,6 +41,12 @@ a file that fails to parse, or cannot be read, keeps its row. Without
 a track's curated metadata along with its row, so a transient mount blip or an
 unplugged drive can't silently drop your edits.
 
+When none of the tracks stored under a target has its file there, `--prune` deletes
+nothing and exits `1`: an unmounted drive leaves an empty directory, which looks
+just like a library deleted whole. If it was deleted, add `--prune-all`. A drive
+mounted *below* the target is not caught while any other track under the target is
+there, so give each such drive its own target.
+
 The scope is the track's stored path, which is always fully resolved. With
 `--follow-symlinks`, a track reached through a symlink is stored under the path
 it resolves to, so `revalidate --prune /music --follow-symlinks` never prunes a
@@ -344,7 +350,8 @@ never prunes. If the revalidate counts any file as failed, or leaves any track
 not re-probed because its file is not there, `migrate` exits `2` once it is done,
 even though the store is upgraded
 ([#750](https://github.com/Sohex/musefs/issues/750)). Mount the library, or
-remove the tracks of deleted files with `revalidate --prune`, and run
+remove the tracks of deleted files with `revalidate --prune` (and `--prune-all`, if
+that is all of them), and run
 `migrate --revalidate` again: on an upgraded store it runs only the revalidate,
 and only while a track is owed one. The
 [release notes](../release-notes.md#upgrading-from-v130) list what else the

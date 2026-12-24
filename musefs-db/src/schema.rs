@@ -1083,6 +1083,20 @@ BEGIN
     SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
 END;
 
+-- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
+-- would start `content_version` again at 0, and it can climb back to a value a
+-- mount has cached the old row under. Start it past any the id can have had: every
+-- bump logs a change, so the sum grows faster than a version does. An insert has
+-- not yet moved `sqlite_sequence` when this runs, so a new id is above it.
+CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
+WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
+BEGIN
+    UPDATE tracks
+    SET content_version = CAST(strftime('%s','now') AS INTEGER)
+                        + (SELECT max(seq) FROM track_changes)
+    WHERE id = NEW.id;
+END;
+
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
 -- statement ends. A writer that lets SQLite pick the id never matches.
@@ -4850,6 +4864,7 @@ mod constraint_tests {
             "tracks_changelog_au",
             "tracks_changelog_bi",
             "tracks_changelog_bu",
+            "tracks_reused_id_ai",
             "tracks_changelog_ad",
             "track_changes_prune",
             "art_reject_content_update",
@@ -4869,7 +4884,7 @@ mod constraint_tests {
                 "missing trigger on fresh DB: {expected}"
             );
         }
-        assert_eq!(names.len(), 23, "unexpected trigger count: {names:?}");
+        assert_eq!(names.len(), 24, "unexpected trigger count: {names:?}");
     }
 
     #[test]
@@ -5353,7 +5368,48 @@ mod track_id_immutability_tests {
             [],
         )
         .unwrap();
-        assert_eq!(logged(&conn), vec![3, 3], "by id");
+        assert_eq!(logged(&conn), vec![3, 3, 3], "by id, and its new version");
+    }
+
+    /// A row put back under an id a mount may have cached must not reach a version
+    /// the id has had, however it is put back. One under a new id starts at 0.
+    #[test]
+    fn a_reused_id_starts_past_every_version_it_had() {
+        const INSERT: &str = "INTO tracks (id, backing_path, format, audio_offset, \
+             audio_length, backing_size, backing_mtime_ns, updated_at) \
+             VALUES (1, CAST('/a' AS BLOB), 'flac', 0, 1, 1, 0, 0)";
+        let conn = migrated_with_track();
+        let version = |id: i64| -> i64 {
+            conn.query_row(
+                "SELECT content_version FROM tracks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(version(1), 0);
+        let mut last = 0;
+        for put_back in [
+            format!("INSERT OR REPLACE {INSERT}"),
+            format!("DELETE FROM tracks; INSERT {INSERT}"),
+            format!("INSERT OR REPLACE {INSERT}"),
+        ] {
+            conn.execute_batch(&put_back).unwrap();
+            assert!(version(1) > last, "{} after {last}: {put_back}", version(1));
+            conn.execute_batch(
+                "INSERT INTO tags (track_id, key, value, ordinal) VALUES (1, 'a', 'b', 0);
+                 UPDATE tags SET value = 'c'; UPDATE tags SET value = 'd';",
+            )
+            .unwrap();
+            last = version(1);
+        }
+        conn.execute_batch(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
+             backing_size, backing_mtime_ns, updated_at) \
+             VALUES (CAST('/b' AS BLOB), 'flac', 0, 1, 1, 0, 0)",
+        )
+        .unwrap();
+        assert_eq!(version(2), 0);
     }
 }
 

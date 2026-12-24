@@ -6,7 +6,7 @@ import struct
 from dataclasses import dataclass
 
 from .constants import EXPECTED_USER_VERSION
-from .errors import ArtDigestMismatch, SchemaMismatch
+from .errors import ArtDigestMismatch, LibraryMissing, SchemaMismatch
 
 # SQLite caps a statement's host parameters (SQLITE_MAX_VARIABLE_NUMBER: 999 on
 # the <3.32 floor). Chunk bulk IN-lists below it so large lookups never trip it.
@@ -233,7 +233,7 @@ def _backing_is_gone(track_id, path, unreadable):
     return False
 
 
-def prune_missing(conn, track_ids=None, *, unreadable=None):
+def prune_missing(conn, track_ids=None, *, unreadable=None, allow_all=False):
     """Delete track rows whose backing file is confirmed gone; return the count.
 
     "Confirmed" is the whole point: a path counts as missing only when
@@ -249,15 +249,19 @@ def prune_missing(conn, track_ids=None, *, unreadable=None):
     When ``track_ids`` is provided, only those tracks are checked and
     potentially pruned. Otherwise, every track in the database is checked.
 
+    A pass over every track that finds all of them gone deletes nothing and raises
+    ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
+    way. ``allow_all=True`` deletes them. Tracks named in ``track_ids`` are the
+    caller's to judge.
+
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
     message)`` for each row kept because its path could not be stat'd; a pass
     that pruned nothing can then tell an intact library from an unreachable one.
     """
-    gone = [
-        (track_id,)
-        for track_id, path in _rows_to_prune(conn, track_ids)
-        if _backing_is_gone(track_id, path, unreadable)
-    ]
+    rows = list(_rows_to_prune(conn, track_ids))
+    gone = [(track_id,) for track_id, path in rows if _backing_is_gone(track_id, path, unreadable)]
+    if track_ids is None and gone and len(gone) == len(rows) and not allow_all:
+        raise LibraryMissing(len(gone))
     conn.executemany("DELETE FROM tracks WHERE id = ?", gone)
     return len(gone)
 

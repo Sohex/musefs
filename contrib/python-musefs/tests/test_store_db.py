@@ -5,6 +5,7 @@ import pytest
 from conftest import insert_track
 
 from musefs_common import (
+    LibraryMissing,
     connect,
     path_param,
     path_value,
@@ -112,6 +113,22 @@ def test_prune_missing_removes_absent_backing_files(db_path, tmp_path):
         assert pruned == 1
         assert track_id_for_path(conn, str(present)) == keep
         assert conn.execute("SELECT COUNT(*) FROM tracks WHERE id=?", (gone,)).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_prune_missing_refuses_when_every_file_is_gone(db_path, tmp_path):
+    conn = connect(db_path)
+    try:
+        assert prune_missing(conn) == 0  # an empty store has nothing to lose
+        for name in ("a.flac", "b.flac"):
+            insert_track(conn, str(tmp_path / name))
+        conn.commit()
+        with pytest.raises(LibraryMissing) as exc:
+            prune_missing(conn)
+        assert exc.value.tracks == 2
+        assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 2
+        assert prune_missing(conn, allow_all=True) == 2
     finally:
         conn.close()
 

@@ -288,6 +288,11 @@ pub enum Command {
         /// their tags and art links; then GC orphaned art.
         #[arg(long, env = "MUSEFS_PRUNE", value_parser = clap::builder::BoolishValueParser::new())]
         prune: bool,
+        /// With `--prune`, delete the tracks even when none under a target has its
+        /// file there, which otherwise stops the prune: that is what an unmounted
+        /// drive looks like.
+        #[arg(long, requires = "prune")]
+        prune_all: bool,
         /// Probe worker threads (0 = available parallelism). 1 = sequential.
         #[arg(long, env = "MUSEFS_JOBS", default_value_t = 0)]
         jobs: usize,
@@ -449,10 +454,12 @@ fn warn_if_revalidate_owed(db: &Db, db_path: &Path) -> Result<()> {
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_revalidate(
     db_path: &Path,
     targets: &[PathBuf],
     prune: bool,
+    prune_all: bool,
     jobs: usize,
     follow_symlinks: bool,
     quiet: bool,
@@ -467,6 +474,7 @@ pub fn run_revalidate(
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune = prune;
+    opts.prune_all = prune_all;
     let mut total_failed = 0u64;
     for target in targets {
         reporter.start_target();
@@ -1017,6 +1025,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         &args.db,
         &[root.to_path_buf()],
         false,
+        false,
         args.jobs,
         false,
         false,
@@ -1027,7 +1036,8 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         println!(
             "the store is upgraded, but the revalidate counted {failed} failed file(s) and left \
              {owed} track(s) not re-probed; this run exits 2. If their files are gone for good, \
-             `musefs revalidate {} --db {} --prune` removes them.",
+             `musefs revalidate {} --db {} --prune` removes them, with --prune-all \
+             if it was all of them.",
             root.display(),
             args.db.display()
         );
@@ -1603,13 +1613,22 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             targets,
             db,
             prune,
+            prune_all,
             jobs,
             follow_symlinks,
             quiet,
             checksum,
         } => {
-            let failed =
-                run_revalidate(&db, &targets, prune, jobs, follow_symlinks, quiet, checksum)?;
+            let failed = run_revalidate(
+                &db,
+                &targets,
+                prune,
+                prune_all,
+                jobs,
+                follow_symlinks,
+                quiet,
+                checksum,
+            )?;
             Ok(if failed > 0 {
                 ExitCode::from(2)
             } else {
@@ -2267,6 +2286,11 @@ mod tests {
         use clap::Parser;
         let cli =
             Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
+        // It widens what `--prune` deletes, and asks for nothing alone.
+        assert!(
+            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune-all"])
+                .is_err()
+        );
         let Command::Revalidate { prune, targets, .. } = cli.command else {
             panic!("expected Revalidate");
         };

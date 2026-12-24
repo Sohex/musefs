@@ -1006,11 +1006,53 @@ fn revalidate_prunes_only_with_flag() {
     assert_eq!(stats.pruned, 0);
     assert_eq!(db.list_tracks().unwrap().len(), 1);
 
+    // An unmounted drive looks the same, so this takes the second flag too.
     let mut opts = musefs_core::ScanOptions::default();
     opts.prune = true;
+    let err = musefs_core::revalidate_with(&db, dir.path(), &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            musefs_core::CoreError::LibraryMissing { tracks: 1, .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
+
+    opts.prune_all = true;
     let stats = musefs_core::revalidate_with(&db, dir.path(), &opts).unwrap();
     assert_eq!(stats.pruned, 1);
     assert_eq!(db.list_tracks().unwrap().len(), 0);
+}
+
+/// What is stored elsewhere says nothing about a root, and a root with nothing
+/// stored under it has nothing to lose.
+#[test]
+fn a_prune_judges_only_the_tracks_under_its_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let [here, there, empty] = ["here", "there", "empty"].map(|name| dir.path().join(name));
+    for root in [&here, &there, &empty] {
+        std::fs::create_dir(root).unwrap();
+    }
+    for file in [
+        here.join("a.flac"),
+        there.join("b.flac"),
+        there.join("c.flac"),
+    ] {
+        common::write_flac(&file, &["TITLE=A"], &[0xAA; 30]);
+    }
+    scan_directory(&db, dir.path()).unwrap();
+    std::fs::remove_file(there.join("b.flac")).unwrap();
+    std::fs::remove_file(here.join("a.flac")).unwrap();
+
+    let mut opts = musefs_core::ScanOptions::default();
+    opts.prune = true;
+    let prune = |root: &std::path::Path| musefs_core::revalidate_with(&db, root, &opts);
+    assert!(prune(&here).is_err(), "c.flac is not under it");
+    assert_eq!(prune(&empty).unwrap().pruned, 0);
+    assert_eq!(prune(&there).unwrap().pruned, 1);
+    assert_eq!(prune(dir.path()).unwrap().pruned, 1);
 }
 
 #[test]

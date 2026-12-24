@@ -203,8 +203,11 @@ served, and the scan refuses it instead: the file counts as `failed`, not
   whose serial is not the header's (`ogg::classify_tail`). One bounded read per
   file, rather than a walk over the whole audio region.
 
-A file whose final page does not end at its last byte — a truncated download,
-say — proves nothing either way, and still scans and serves as before. Neither
+A file whose final page does not end at its last byte — a truncated download, or a
+file with an ID3v1 or APE tag appended — proves nothing either way, and still
+scans. Bytes that are in no page, there or in a damaged stretch between two pages,
+are served as they are: players skip them in the original too. Only a read that
+meets more than 64 false page starts fails (`EIO`). Neither
 does a tail that exhausts the check's budget of whole-page CRC validations
 (`MAX_TAIL_CRC_CHECKS`, 64): a crafted file can plant a length-to-EOF page
 candidate at every offset, and past the budget the scanner stops looking and

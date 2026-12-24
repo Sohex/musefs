@@ -406,7 +406,9 @@ before the upgrade does not have its id handed out after it.
 its way and inserts another, and SQLite fires no delete trigger for it. On
 `tracks` that gives the file a new id and drops the old row's tags and art with
 it; `tracks_changelog_bi` and `tracks_changelog_bu` log the old id, so a mount
-lets go of it. On `art`, `art_reject_replace` aborts one that would put other
+lets go of it. A row put back under an id used before starts its `content_version`
+past any the id has had (`tracks_reused_id_ai`), so nothing cached for the old row
+matches it. On `art`, `art_reject_replace` aborts one that would put other
 bytes under an existing id. With foreign keys off, one that gives the same image a
 new id leaves the links to the old id dangling.
 
@@ -502,7 +504,8 @@ revalidate --prune`; the plugin never prunes on its own (it exposes the
 revalidate pass via `beet musefs --revalidate`). The `prune_missing` helper in
 `musefs_common` implements the same by-existence delete for writers that prefer
 to own pruning themselves; like `revalidate --prune` it deletes only on a
-confirmed "not found" and keeps any row whose path it merely failed to stat. Link-tree writers (e.g. the Lidarr integration) never
+confirmed "not found", keeps any row whose path it merely failed to stat, and
+refuses when every file is gone. Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
 source-reported album/artist deletion removes the rows carrying the matching
 MusicBrainz id.
