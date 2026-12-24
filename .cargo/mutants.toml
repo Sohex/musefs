@@ -302,13 +302,15 @@ exclude_re = [
 
     # Same hang class, in the Ogg walk past bytes that are in no page. A search that
     # returns a position behind where it was asked to start sends the walk back to it
-    # for ever, and so does one whose own window never advances. The walk's bound
-    # `pos < abs_rend` -> `<=` asks for a page at the very end, where there is none.
+    # for ever. The walk's bound `pos < abs_rend` -> `<=` asks for a page at the very
+    # end, where there is none.
     'replace next_page_start -> Result<u64> with Ok\([01]\)',
-    'replace \+= with \*= in next_page_start',
+    # Not a hang but as slow as one: a window is read again for every byte searched
+    # in it. The sole `!` in its function.
+    'delete ! in Pages<.*>::index',
     # Pinned by line:col — the other `<` in this fn are not hangs.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:368:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:408:15: replace < with <= in serve_ogg_window',
 
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
@@ -322,18 +324,6 @@ exclude_re = [
     # guard: count=1
     'musefs-format/src/ogg/crc\.rs:\d+:\d+: replace \^ with \| in build_powers::poly_step',
 
-    # SP4 find_page_start loop mutant. Non-terminating (reported TIMEOUT, never a
-    # clean kill): `i -= 1` -> `i /= 1` leaves the backward-scan index unchanged
-    # (infinite loop). Like the SP2 tree.rs timeouts, it can only ever flag via the
-    # timeout budget. The sole `-=` in its function, so anchored line-agnostically.
-    'musefs-core/src/ogg_index\.rs:\d+:\d+: replace -= with /= in find_page_start',
-    # The chain check's tail scan is the same backward walk and the same hang
-    # class (#722): `i -= 1` -> `i /= 1` pins the index and spins forever, so it
-    # can only ever flag via the timeout budget. Its behavioral siblings stay in
-    # scope — the CRC budget, the window anchoring and the end-at-EOF filter are
-    # all pinned by the classify_tail tests. The sole `-=` in its function, so
-    # anchored line-agnostically.
-    'musefs-format/src/ogg/mod\.rs:\d+:\d+: replace -= with /= in classify_tail',
     # Overlap-emit guards `if hs < he` / `if ps < pe`, `<`->`<=`: when the bound is
     # equal the extra branch emits an empty `[a..b]` slice / reads 0 payload bytes —
     # a no-op, so the served output is byte-identical (verified: the ogg tests and the
@@ -341,14 +331,9 @@ exclude_re = [
     # were reported TIMEOUT under the parallel gate's load, not as a real hang. Pinned
     # by line:col — several `<` in this fn (the loop/length guards) ARE caught.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:441:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:480:15: replace < with <= in serve_ogg_window',
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:450:15: replace < with <= in serve_ogg_window',
-
-    # The search loop's `start < until`, `<`->`<=`: one more window is read, whose
-    # every candidate is at or past `until` and so refused inside it.
-    # guard: op="<" fn="next_page_start" rows=1
-    'musefs-core/src/ogg_index\.rs:\d+:\d+: replace < with <= in next_page_start',
+    'musefs-core/src/ogg_index\.rs:489:15: replace < with <= in serve_ogg_window',
 
     # `capture_after` lets a payload read bring the next page's capture with it. With
     # none of it, or one byte, the walk reads the capture on its own and serves the
@@ -670,11 +655,11 @@ exclude_re = [
     # `payload_pos`/`pages`/`seq`/`seg` advances at adjacent lines do not gate loop
     # termination and ARE caught.
     # guard: op="+=" fn="lace_packet" rows=1
-    'musefs-format/src/ogg/page\.rs:135:18: replace \+= with \*= in lace_packet',
+    'musefs-format/src/ogg/page\.rs:137:18: replace \+= with \*= in lace_packet',
     # guard: op="+=" fn="lace_chunks_to_segments" rows=1
-    'musefs-format/src/ogg/page\.rs:394:18: replace \+= with \*= in lace_chunks_to_segments',
+    'musefs-format/src/ogg/page\.rs:396:18: replace \+= with \*= in lace_chunks_to_segments',
     # guard: op="+=" fn="read_packets_while" rows=1
-    'musefs-format/src/ogg/page\.rs:220:13: replace \+= with \*= in read_packets_while',
+    'musefs-format/src/ogg/page\.rs:222:13: replace \+= with \*= in read_packets_while',
 
     # Equivalent mutants from #266.
     # push_block_header `(if is_last {0x80} else {0}) | (block_type & 0x7F)`,
@@ -696,7 +681,7 @@ exclude_re = [
     # any capacity is behavior-identical (the CACHE_ESTIMATED_ITEMS precedent). The
     # `lace_pos + seg_count` slice `+` elsewhere IS caught, so pinned by line:col.
     # guard: op="+" fn="lace_chunks_to_segments" rows=1
-    'musefs-format/src/ogg/page\.rs:375:29: replace \+ with \* in lace_chunks_to_segments',
+    'musefs-format/src/ogg/page\.rs:377:29: replace \+ with \* in lace_chunks_to_segments',
     # crc_feed_payload / emit_segments overlap guards `if os < oe`, `<`->`<=`: at
     # os==oe the overlap is empty, so the branch folds a zero-length slice / reads 0
     # art bytes — byte-identical CRC and segments (the serve_ogg_window empty-overlap

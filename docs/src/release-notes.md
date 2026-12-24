@@ -63,7 +63,9 @@ store upgrade is one-way without the snapshot `migrate` takes.
     remount, so a library on an SMB share or a FUSE mount does not go dark
     after one ([#757]);
   - chained Ogg is refused, and an old row for one is removable ([#722],
-    [#747]).
+    [#747]);
+  - a seek in an Ogg file whose audio holds a whole Ogg page serves that page
+    unchanged ([#812]).
 - **Directory handles share one listing** ([#675]). Handles open on the same
   directory at the same tree generation share a listing instead of each copying
   it, so a client holding many handles on a wide directory no longer pins memory
@@ -550,6 +552,7 @@ directly.
 [#807]: https://github.com/Sohex/musefs/issues/807
 [#808]: https://github.com/Sohex/musefs/issues/808
 [#809]: https://github.com/Sohex/musefs/issues/809
+[#812]: https://github.com/Sohex/musefs/issues/812
 
 ## v1.3.0
 

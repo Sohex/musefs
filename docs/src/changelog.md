@@ -1960,13 +1960,20 @@ see the [Release notes](release-notes.md).
   and their in-flight art bytes. The two state-mutex `unwrap()`s adopted the
   daemon's `lock_recover` policy at the same time, retiring the open note in
   `lock.rs`.
-- `find_page_start` bounds the number of candidate pages it CRC-validates per
-  call ([#619](https://github.com/Sohex/musefs/issues/619)). The header pre-filter almost never admits a false
-  `OggS` on real audio, but a file whose audio region is deliberately packed
-  with `OggS\x00\x00` cleared it at every offset, allowing up to ~65,000 CRC
-  validations — each with its own positioned reads — for a single seeking read.
-  Hardening rather than a live vulnerability: the attacker is whoever can place
-  a file in the scanned library.
+- Seeking in an Ogg file whose audio looks like Ogg pages works, and stays cheap
+  ([#619](https://github.com/Sohex/musefs/issues/619),
+  [#812](https://github.com/Sohex/musefs/issues/812)). `find_page_start` paid a
+  full-page CRC, with its own positioned reads, for every candidate that passed the
+  header pre-filter: up to ~65,000 for one seeking read into a file deliberately
+  packed with `OggS\x00\x00`. It now reads the stretch its candidates are in once and
+  takes the CRC of any of them from one pass over that (`ogg::PageCrcs`), as do the
+  forward search past damage and the scan's final-page check.
+
+  The CRC alone does not make a page, either. Uncompressed audio may hold a whole
+  valid one, and 1.3.0 took it for a page of the file: a seek that landed behind it
+  served its sequence number and checksum rewritten, where a read from the start
+  served the audio. A page inside another valid page is now audio to every search,
+  the scan's final-page check included.
 - `access` is implemented and replies `ok` ([#624](https://github.com/Sohex/musefs/issues/624)), so fuser's default
   no longer logs `[Not Implemented]` per mount. The mount carries `RO` and, with
   `allow_other`, `DefaultPermissions`, so the kernel already enforces the
