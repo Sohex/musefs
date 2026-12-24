@@ -295,7 +295,7 @@ def prune_superseded(
 
     - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
     - its path is not one of the files Lidarr has for that album;
-    - every track on it is on one of those files, and that file has a row.
+    - every track on it is on one of those files, which is there and has a row.
 
     The last part is what keeps a library tree that is not there from looking like
     an upgrade of everything: a link that cannot be followed resolves to a path
@@ -309,6 +309,10 @@ def prune_superseded(
     for track_file in track_files:
         key = realpath_key(track_file["path"])
         keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
+    # A row alone does not replace anything: the download behind it may be gone.
+    on_disk = {
+        key for keys in keys_by_album.values() for key in keys.values() if os.path.exists(key)
+    }
     mbids_by_file = defaultdict(set)
     for track in tracks:
         mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {
@@ -340,7 +344,7 @@ def prune_superseded(
             current = set(rows.values())
             present = set()
             for file_id, key in keys.items():
-                if key in rows:
+                if key in rows and key in on_disk:
                     present |= mbids_by_file[file_id]
             for track_id in rows_by_album[album.get("foreignAlbumId")]:
                 if track_id not in current and _all_replaced(conn, track_id, present):

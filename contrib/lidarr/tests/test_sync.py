@@ -1070,6 +1070,16 @@ def test_a_missing_library_tree_does_not_look_like_an_upgrade(upgrade):
     assert upgrade.names() == ["only.flac"]
 
 
+def test_a_replacement_whose_file_is_gone_replaces_nothing(upgrade):
+    """Its row outlives a deleted download, and the old file may still play."""
+    new = upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    new.unlink()
+    assert upgrade.prune() == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
+
+
 def test_an_album_lidarr_has_no_files_for_is_left_alone(upgrade):
     upgrade.sync("only.flac")
     assert upgrade.prune(track_files=[]) == 0

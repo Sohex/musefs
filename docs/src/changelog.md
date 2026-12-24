@@ -1327,7 +1327,8 @@ see the [Release notes](release-notes.md).
   deletes a track only when its file is gone from a folder that still has something
   in it, and otherwise keeps it, says so and exits `2`. `--recursive` also deletes the
   tracks of folders that are gone, and `--confirm` those where only an empty folder is
-  left. When every track under a target is gone it deletes nothing and exits `1`,
+  left, or one that cannot be listed. A track takes both when its folder is gone and
+  the one above is empty. When every track under a target is gone it deletes nothing and exits `1`,
   unless `--confirm` is given. `musefs_common.prune_missing` does the same over a whole
   store, with `recursive` and `confirm`, and raises `LibraryMissing`.
 

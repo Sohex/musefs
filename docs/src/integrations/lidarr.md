@@ -257,8 +257,8 @@ binary are importable/on `PATH`.
 - **An upgrade replaces the old track.** With symlinks the upgrade is a new
   download with a track of its own, so the sync removes the old download's: a row
   this plugin wrote, for the same album, that is not a file Lidarr has now, and
-  whose recordings are all on files it does have. The download itself is not
-  touched, but a later `musefs scan` over the downloads directory adds it back as a
+  whose recordings are all on files it does have. Those files must be there and in
+  the store. The download itself is not touched, but a later `musefs scan` over the downloads directory adds it back as a
   track of its own if it is still there. With hardlinks the new file takes the old
   one's name, and its track.
 - **One Lidarr to a store.** Two that share a store and have the same album would

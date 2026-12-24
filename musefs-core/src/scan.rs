@@ -3251,8 +3251,11 @@ fn is_gone(path: &Path) -> bool {
 struct PruneNeeds {
     /// `prune_recursive`: the track's folder is gone as well.
     recursive: bool,
-    /// `prune_confirmed`: what is left of its folders is an empty one.
+    /// `prune_confirmed`: what is left of its folders is an empty one, or one that
+    /// cannot be listed.
     confirmed: bool,
+    /// Which of the two, for the report.
+    unlistable: bool,
 }
 
 impl PruneNeeds {
@@ -3273,8 +3276,9 @@ impl PruneNeeds {
 /// every folder below it, and what deleting the track then needs. `None` when the
 /// folder `path` is in has something in it.
 ///
-/// `has_entries` remembers the folders already looked at. One that cannot be read
-/// has shown nothing, so it counts as empty.
+/// `has_entries` remembers the folders already looked at. One that cannot be listed
+/// has not shown that the storage is there, so it takes the same word for it as an
+/// empty one.
 fn vanished_folder(
     path: &Path,
     root: &Path,
@@ -3291,9 +3295,11 @@ fn vanished_folder(
             })
         })
         .last()?;
+    let confirmed = !is_gone(folder);
     let needs = PruneNeeds {
         recursive: path.parent().is_some_and(is_gone),
-        confirmed: !is_gone(folder),
+        confirmed,
+        unlistable: confirmed && std::fs::read_dir(folder).is_err(),
     };
     Some((folder.to_path_buf(), needs))
 }
@@ -3304,7 +3310,7 @@ struct Kept(BTreeMap<PathBuf, (u64, PruneNeeds)>);
 
 impl Kept {
     fn add(&mut self, folder: PathBuf, needs: PruneNeeds) {
-        // `confirmed` is the folder's own; `recursive` is each track's.
+        // `recursive` is each track's; the rest is the folder's own.
         let (tracks, all) = self.0.entry(folder).or_insert((0, needs));
         *tracks += 1;
         all.recursive |= needs.recursive;
@@ -3327,7 +3333,9 @@ impl Kept {
                     "kept {tracks} track(s) whose files are gone, because {} is {}; if they \
                      were deleted for good, add {}",
                     folder.display(),
-                    if needs.confirmed {
+                    if needs.unlistable {
+                        "there but cannot be listed"
+                    } else if needs.confirmed {
                         "empty, as when a drive is not mounted"
                     } else {
                         "gone too"

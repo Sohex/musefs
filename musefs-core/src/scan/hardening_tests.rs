@@ -1002,11 +1002,43 @@ fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
     );
 }
 
+/// A folder that can be entered but not listed shows a file is gone, and nothing about
+/// the storage. The report must not call it empty.
+#[test]
+fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("other.flac"), b"x").unwrap();
+    let set = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o300);
+    let listable = std::fs::read_dir(&locked).is_ok();
+    let found = super::vanished_folder(&locked.join("gone.flac"), dir.path(), &mut HashMap::new());
+    set(0o700);
+    if listable {
+        return; // root lists it anyway
+    }
+    let (folder, needs) = found.unwrap();
+    assert_eq!(folder, locked);
+    assert_eq!(needs.flags(), "--confirm");
+    let mut kept = super::Kept::default();
+    kept.add(folder, needs);
+    let line = &kept.report()[0];
+    assert!(
+        line.contains("locked is there but cannot be listed; if"),
+        "{line}"
+    );
+}
+
 #[test]
 fn a_prune_reports_what_it_kept_by_folder() {
     let needs = |recursive, confirmed| super::PruneNeeds {
         recursive,
         confirmed,
+        unlistable: false,
     };
     let mut kept = super::Kept::default();
     assert!(kept.report().is_empty());

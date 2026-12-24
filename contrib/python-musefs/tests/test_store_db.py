@@ -163,6 +163,28 @@ def test_prune_missing_keeps_the_tracks_of_a_folder_that_vanished(db_path, tmp_p
         conn.close()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list a 0o300 directory")
+def test_prune_missing_keeps_the_tracks_of_a_folder_it_cannot_list(db_path, tmp_path):
+    (tmp_path / "there.flac").write_bytes(b"x")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "other.flac").write_bytes(b"x")
+    conn = connect(db_path)
+    try:
+        insert_track(conn, str(tmp_path / "there.flac"))
+        insert_track(conn, str(locked / "gone.flac"))
+        conn.commit()
+        locked.chmod(0o300)
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 0
+        assert f"{locked} is there but cannot be listed (" in kept[0][2]
+        assert "pass confirm=True" in kept[0][2]
+        assert prune_missing(conn, confirm=True) == 1
+    finally:
+        locked.chmod(0o700)
+        conn.close()
+
+
 def test_prune_missing_keeps_a_row_pointed_elsewhere_meanwhile(db_path, monkeypatch):
     conn = connect(db_path)
     try:

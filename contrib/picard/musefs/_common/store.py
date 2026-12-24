@@ -236,10 +236,13 @@ def _backing_is_gone(track_id, path, unreadable):
     return False
 
 
+_GONE_TOO = "gone too"
+
+
 def _vanished_folder(path):
-    """``(highest, own_is_gone)`` where the folder of ``path`` is missing, empty or
-    unreadable, else None. ``highest`` is the highest folder above of which the same
-    holds, with everything below it."""
+    """``(highest, state, own_is_gone)`` where the folder of ``path`` is missing or
+    empty, or cannot be listed, else None. ``highest`` is the highest folder of which
+    that holds along with all below it, and ``state`` says which it is."""
     highest = None
     folder = os.path.dirname(path)
     while folder != os.path.dirname(folder):
@@ -247,13 +250,16 @@ def _vanished_folder(path):
             with os.scandir(folder) as entries:
                 if any(True for _ in entries):
                     break
-        except OSError:
-            pass
-        highest = folder
+            state = "empty, as when a drive is not mounted"
+        except FileNotFoundError:
+            state = _GONE_TOO
+        except OSError as exc:
+            state = f"there but cannot be listed ({exc.strerror})"
+        highest = folder, state
         folder = os.path.dirname(folder)
     if highest is None:
         return None
-    return highest, _is_absent(os.path.dirname(path))
+    return (*highest, _is_absent(os.path.dirname(path)))
 
 
 def _is_absent(path):
@@ -274,20 +280,19 @@ def _kept_with_its_folder(path, folders, recursive, confirm):
         folders[own] = _vanished_folder(path)
     if folders[own] is None:
         return None
-    highest, own_is_gone = folders[own]
-    # A folder left empty is what an unmounted drive leaves.
-    empty = not _is_absent(highest)
+    highest, state, own_is_gone = folders[own]
+    # An empty folder is what an unmounted drive leaves, and one that cannot be listed
+    # has not shown that the storage is there: both take the caller's word for it.
     needs = [
         flag
         for flag, needed, given in (
             ("recursive", own_is_gone, recursive),
-            ("confirm", empty, confirm),
+            ("confirm", state != _GONE_TOO, confirm),
         )
         if needed and not given
     ]
     if not needs:
         return None
-    state = "empty, as when a drive is not mounted" if empty else "gone too"
     flags = " and ".join(f"{flag}=True" for flag in needs)
     return f"{highest} is {state}; pass {flags} if it was deleted for good"
 
@@ -312,7 +317,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
     way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
     one whose folder is gone, and ``confirm=True`` says the storage has been seen to
-    be there, which deletes where only an empty folder is left, or nothing at all.
+    be there, which deletes where only an empty folder is
+    left, or one that cannot be listed, or nothing at all.
     Tracks named in ``track_ids`` are the caller's to judge.
 
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,

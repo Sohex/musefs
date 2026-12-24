@@ -58,10 +58,12 @@ it. Anything more takes a flag of its own:
 | an empty folder, whole folders deleted from it | `--prune --recursive --confirm` |
 
 `--confirm` says that you have checked the storage is there. An empty folder needs it
-because that is what an unmounted drive leaves behind. So does a target under which
-no stored track has its file, whatever is left there: without `--confirm` that is an
-error, which exits `1` and prunes nothing under that target. The other targets are
-still done.
+because that is what an unmounted drive leaves behind, and a folder that cannot be
+listed needs it because nothing shows what is in it.
+
+A target under which no stored track has its file needs `--confirm` too, whatever is
+left there. Without it that is an error, which exits `1` and prunes nothing under that
+target. The other targets are still done.
 
 This is clunky, and partly on purpose. Music collections overwhelmingly grow rather
 than shrink, so removing something from the store is rare, and the rough edges help to

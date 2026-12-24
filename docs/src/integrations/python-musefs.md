@@ -283,7 +283,8 @@ for a custom write loop)
   look. A pass over every track also keeps, and collects there, one whose folder went
   with its file, because an unmounted drive looks the same: `recursive=True` deletes
   those whose folder is gone, and `confirm=True` those where only an empty folder is
-  left. A pass that finds all of them gone raises `LibraryMissing` and deletes nothing
+  left, or one that cannot be listed. One whose folder is gone, and the folder above
+  empty, takes both. A pass that finds all of them gone raises `LibraryMissing` and deletes nothing
   without `confirm=True`. The flags do what `musefs revalidate`'s
   [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
   do. Tracks named in `track_ids` are yours to judge, and are not held to this.

@@ -50,7 +50,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   whole store deleted the row of every file it did not find. It now keeps a track
   whose folder is gone or empty too, and collects it in `unreadable`:
   `recursive=True` deletes those whose folder is gone, and `confirm=True` those where
-  only an empty folder is left. When every file is gone it deletes nothing and raises
+  only an empty folder is left, or one that cannot be listed. A track takes both when
+  its folder is gone and the one above is empty. When every file is gone it deletes nothing and raises
   the new `LibraryMissing`, unless `confirm=True`. A pass given `track_ids` is
   unchanged. `beet musefs --revalidate` keeps and reports the same tracks, through
   `musefs revalidate --prune`, and goes on with the sync; it fails when every file is
@@ -162,7 +163,7 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   mount** (musefs #829). The upgrade is a new download with a row of its own, so
   the mount showed the track twice. After each sync the plugin now deletes the rows
   it wrote for that album whose file Lidarr no longer has and whose recordings are
-  all on files it does have, and prints each path. Downloads are not touched. Two
+  all on files it does have and that are there, and prints each path. Downloads are not touched. Two
   Lidarrs must not share a store.
 
 - **A prune no longer races another writer.** `prune_missing` deleted by id after
