@@ -227,8 +227,9 @@ numbers.
 Audio may itself hold what looks like the start of a page, any number of times, or even
 a whole page with a valid CRC. A page counts only if its CRC is right and it is not
 inside another that is, both when a seek looks for the page it lands in and when the
-scan looks for the final one. A whole page inside a *damaged* page is beyond telling,
-and a seek may take it for a page. However many candidates there are, a search reads a
+scan looks for the final one. Two things are beyond telling, and a seek may take them
+for pages: a whole page inside a *damaged* one, and a run of pages forged so that the
+CRC of each covers part of the page after the one it is in. However many candidates there are, a search reads a
 stretch of the file once and works out all their CRCs from one pass over it
 (`ogg::PageCrcs`), so a crafted file cannot make one read cost thousands.
 

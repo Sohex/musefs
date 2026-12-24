@@ -305,12 +305,9 @@ exclude_re = [
     # for ever. The walk's bound `pos < abs_rend` -> `<=` asks for a page at the very
     # end, where there is none.
     'replace next_page_start -> Result<u64> with Ok\([01]\)',
-    # Not a hang but as slow as one: a window is read again for every byte searched
-    # in it. The sole `!` in its function.
-    'delete ! in Pages<.*>::index',
     # Pinned by line:col — the other `<` in this fn are not hangs.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:408:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:417:15: replace < with <= in serve_ogg_window',
 
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
@@ -331,9 +328,9 @@ exclude_re = [
     # were reported TIMEOUT under the parallel gate's load, not as a real hang. Pinned
     # by line:col — several `<` in this fn (the loop/length guards) ARE caught.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:480:15: replace < with <= in serve_ogg_window',
-    # guard: op="<" fn="serve_ogg_window" rows=1
     'musefs-core/src/ogg_index\.rs:489:15: replace < with <= in serve_ogg_window',
+    # guard: op="<" fn="serve_ogg_window" rows=1
+    'musefs-core/src/ogg_index\.rs:498:15: replace < with <= in serve_ogg_window',
 
     # `capture_after` lets a payload read bring the next page's capture with it. With
     # none of it, or one byte, the walk reads the capture on its own and serves the
