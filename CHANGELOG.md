@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
+  each track, with the reason: its file is gone, or is in a form musefs does not
+  serve. It writes nothing to the store. A prune printed only a total, and deletes the
+  tags edited in the store with the track.
+
 - Path templates take an optional zero-pad spec: `${tracknumber:02}` renders
   track `3` as `03`, so a folder sorts in track order. The spec is `0<width>`
   (up to 255) after the last `:` in a braced field; it pads the leading digits

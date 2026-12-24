@@ -644,23 +644,20 @@ fn is_decoded(id: &[u8]) -> bool {
 
 /// Decode one frame, by handing the `id3` crate a tag of that alone.
 fn decode_frame(major: u8, id: &[u8], body: &[u8]) -> std::result::Result<id3::Frame, String> {
-    // Neither can fail: the frame came out of a tag, whose own size is this one's bound.
+    // Neither length fails: the frame came out of a tag, whose own size bounds both.
     let len = u32::try_from(body.len()).map_err(|e| e.to_string())?;
-    let header_len = if major == 2 { 6 } else { 10 };
-    let mut tag = Vec::with_capacity(id3v2::HEADER_LEN + 10 + body.len());
-    tag.extend_from_slice(b"ID3");
-    tag.extend_from_slice(&[major, 0, 0]);
-    tag.extend_from_slice(&syncsafe(len + header_len));
-    tag.extend_from_slice(id);
+    let mut frame = id.to_vec();
     match major {
-        2 => tag.extend_from_slice(&len.to_be_bytes()[1..]),
-        3 => tag.extend_from_slice(&len.to_be_bytes()),
-        _ => tag.extend_from_slice(&syncsafe(len)),
+        2 => frame.extend_from_slice(&len.to_be_bytes()[1..]),
+        3 => frame.extend_from_slice(&len.to_be_bytes()),
+        _ => frame.extend_from_slice(&syncsafe(len)),
     }
     if major != 2 {
-        tag.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[0, 0]);
     }
-    tag.extend_from_slice(body);
+    frame.extend_from_slice(body);
+    let len = u32::try_from(frame.len()).map_err(|e| e.to_string())?;
+    let tag = [&b"ID3"[..], &[major, 0, 0], &syncsafe(len), &frame].concat();
     let tag = id3::Tag::read_from2(std::io::Cursor::new(tag)).map_err(|e| e.to_string())?;
     let frame = tag.frames().next().cloned();
     frame.ok_or_else(|| "it does not decode".to_string())
@@ -917,6 +914,31 @@ mod tests {
             read_tags(&bytes).is_empty(),
             "read_tags must return empty for unsafe tag"
         );
+    }
+
+    /// Each version sizes a frame its own way, and they part at 128 bytes. One byte of
+    /// body, the least there is, is text too: none.
+    #[test]
+    fn frames_of_any_length_decode_in_each_version() {
+        for (major, id) in [(2, &b"TT2"[..]), (3, b"TIT2"), (4, b"TIT2")] {
+            for len in [0, 1, 127, 128, 200, 70_000] {
+                let title = "t".repeat(len);
+                let body = [b"\0", title.as_bytes()].concat();
+                let frame = decode_frame(major, id, &body).unwrap();
+                let text = frame.content().text();
+                assert_eq!(text, Some(&*title), "v2.{major}, {len} bytes");
+            }
+        }
+    }
+
+    /// An id that is no frame's is said to be so, and nothing is kept of it.
+    #[test]
+    fn a_frame_with_an_impossible_id_is_reported() {
+        for id in [b"AB\x01D", b"AB D", b"AB\xE9D"] {
+            let (mut binary, mut text) = (Vec::new(), Vec::new());
+            assert!(classify_frame(3, id, b"x", &mut binary, &mut text).is_err());
+            assert!(binary.is_empty() && text.is_empty(), "{id:?}");
+        }
     }
 
     /// A buffer that does not start with "ID3" has no tag, whatever comes later in it.

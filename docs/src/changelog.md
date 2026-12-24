@@ -16,6 +16,13 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
+  each track, with the reason: its file is gone, or is in a form musefs does not
+  serve. It writes nothing to the store. A prune printed only a total, and deletes the
+  tags edited in the store with the track. `musefs_core::preview_prune` is
+  the same pass as `revalidate_with` over a read-only store, with no writer, so the
+  two cannot disagree. `-v` logs each track a prune deletes.
+
 - **Zero-padding in path templates**
   ([#799](https://github.com/Sohex/musefs/pull/799)). `${tracknumber:02}` renders
   track `3` as `03`. The spec is `0<width>`, up to 255, after the last `:` in a

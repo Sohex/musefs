@@ -499,6 +499,8 @@ struct Failure {
     /// still across it (`probe_file`'s fstat sandwich). `revalidate --prune`
     /// deletes a refused row only while its file still carries this (#747).
     stamp: Option<BackingStamp>,
+    /// Why, by itself, for a file refused as [`SkipReason::Unsupported`].
+    refusal: Option<String>,
 }
 
 impl Failure {
@@ -507,8 +509,25 @@ impl Failure {
             reason,
             message,
             stamp: None,
+            refusal: None,
         }
     }
+
+    /// The file at `path` is in a form musefs does not serve.
+    fn unsupported(path: &Path, why: String) -> Failure {
+        let message = format!("skipping {}: {why}", path.display());
+        Failure {
+            refusal: Some(why),
+            ..Failure::new(SkipReason::Unsupported, message)
+        }
+    }
+}
+
+/// A stored file the probe refused, and its stamp then.
+struct Refused {
+    path: PathBuf,
+    stamp: BackingStamp,
+    why: String,
 }
 
 /// The tallies threaded through the directory walk: the owned per-extension skip
@@ -529,6 +548,33 @@ pub struct RevalidateStats {
     pub pruned: u64,
     pub failed: u64,
     pub raced: u64,
+}
+
+/// A track a prune would delete: see [`preview_prune`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrunedTrack {
+    pub path: PathBuf,
+    pub reason: PruneReason,
+}
+
+/// Why a prune deletes a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PruneReason {
+    /// Its file is gone.
+    Gone,
+    /// Its file is there, in a form musefs does not serve: this says which.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for PruneReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PruneReason::Gone => f.write_str("the file is gone"),
+            PruneReason::Unsupported(why) => f.write_str(why),
+        }
+    }
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -1326,17 +1372,16 @@ fn probe_body(
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
             Err(e) => {
-                // 1.3.0 stored these, and no open of one can succeed.
-                let reason = match e {
+                return Ok(ProbeBody::Failed(match e {
+                    // 1.3.0 stored these, and no open of one can succeed.
                     mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
-                        SkipReason::Unsupported
+                        Failure::unsupported(path, e.to_string())
                     }
-                    _ => SkipReason::Unparseable,
-                };
-                return Ok(ProbeBody::Failed(Failure::new(
-                    reason,
-                    format!("skipping {}: {e}", path.display()),
-                )));
+                    _ => Failure::new(
+                        SkipReason::Unparseable,
+                        format!("skipping {}: {e}", path.display()),
+                    ),
+                }));
             }
         };
         let (pictures, art_drops) = mp4::read_pictures_reporting(&scan.moov, MAX_ART_BYTES);
@@ -1412,10 +1457,7 @@ fn probe_body(
                 )));
             }
             Probe::Unsupported(why) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unsupported,
-                    format!("skipping {}: {why}", path.display()),
-                )));
+                return Ok(ProbeBody::Failed(Failure::unsupported(path, why)));
             }
             Probe::NeedMore(up_to) => {
                 // Read everything we're willing to probe? Widening can't help.
@@ -1443,10 +1485,8 @@ fn probe_body(
         match wav::locate_audio_at_ceiling(&prefix, file_len) {
             Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
             Err(e) if e.is_unsupported() => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unsupported,
-                    format!("skipping {}: {e}", path.display()),
-                )));
+                let refusal = Failure::unsupported(path, e.to_string());
+                return Ok(ProbeBody::Failed(refusal));
             }
             Err(_) => {}
         }
@@ -2655,7 +2695,7 @@ fn scan_directory_in(
     }
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
     let mut stats = run_pipeline(
-        db,
+        Some(db),
         files,
         opts,
         WritePolicy::Full,
@@ -2722,13 +2762,16 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// counted, not fatal: every one of them is recorded in `failures` (which also
 /// caps their warns) so the reason breakdown its caller logs partitions
 /// `ScanStats::failed` exactly.
+///
+/// Without a `writer` nothing is written, and `scanned` counts the files that would
+/// have been. No checksum is computed either: there is nowhere to put one.
 fn run_pipeline(
-    db: &Db,
+    writer: Option<&Db>,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
     failures: &Arc<FailureTally>,
-    unsupported: &Arc<std::sync::Mutex<Vec<(PathBuf, BackingStamp)>>>,
+    unsupported: &Arc<std::sync::Mutex<Vec<Refused>>>,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<ScanStats> {
     use std::sync::atomic::AtomicUsize;
@@ -2737,7 +2780,7 @@ fn run_pipeline(
     let total = files.len() as u64;
     let progress = opts.progress.as_ref();
     let window = opts.window;
-    let tier = opts.checksum;
+    let tier = writer.map_or(ChecksumTier::None, |_| opts.checksum);
     let strictness = opts.strictness;
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));
@@ -2820,13 +2863,15 @@ fn run_pipeline(
                     Ok(ProbeOutcome::Failed(f)) => {
                         // A refusal of the file's shape, from a probe that held
                         // it still: what `revalidate --prune` may act on (#747).
-                        if f.reason == SkipReason::Unsupported
-                            && let Some(stamp) = f.stamp
-                        {
+                        if let (Some(why), Some(stamp)) = (f.refusal, f.stamp) {
                             unsupported
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push((abs_path.clone(), stamp));
+                                .push(Refused {
+                                    path: abs_path,
+                                    stamp,
+                                    why,
+                                });
                         }
                         failures.record(f.reason, format_args!("{}", f.message));
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -2875,7 +2920,7 @@ fn run_pipeline(
         if batch.is_empty() {
             return Ok(());
         }
-        let mut bw = db.bulk_writer()?;
+        let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes
         // the Probed — capture each unit's weight before the move (#68).
         let mut released = 0u64;
@@ -2890,7 +2935,11 @@ fn run_pipeline(
             // is discovered here, with the rest of the batch's rows already in
             // the transaction, so the offending file's writes have to be undone
             // without taking the batch down with them (#662).
-            match bw.item(|bw| ingest_unit(bw, unit, strictness, policy)) {
+            let written = match &mut bw {
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
+                None => Ok(()),
+            };
+            match written {
                 Ok(()) => committed.push(abs_path),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
@@ -2917,7 +2966,9 @@ fn run_pipeline(
                 }
             }
         }
-        bw.commit()?;
+        if let Some(bw) = bw {
+            bw.commit()?;
+        }
         for abs_path in committed {
             *scanned += 1;
             *finished += 1;
@@ -3128,6 +3179,24 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
     revalidate_in(db, root, opts, &Arc::default())
 }
 
+/// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
+/// the tracks it would delete, in the order it would. Writes nothing.
+///
+/// It is the same pass over the same files, so it takes about as long, fails where the
+/// prune would, and counts in `updated` and `pruned` what would have been. Only what
+/// the store itself would refuse to write is not foreseen.
+pub fn preview_prune<M>(
+    db: &Db<M>,
+    root: &Path,
+    opts: &ScanOptions,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
+    let opts = ScanOptions {
+        prune: true,
+        ..opts.clone()
+    };
+    revalidate_pass(db, None, root, &opts, &Arc::default())
+}
+
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
 /// through `inodes`, which a test can hold to see what the pass asked.
 fn revalidate_in(
@@ -3136,6 +3205,18 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
+    revalidate_pass(db, Some(db), root, opts, inodes).map(|(stats, _)| stats)
+}
+
+/// One revalidate of `root`, writing through `writer`, or a preview of it without one.
+/// Also returns the tracks pruned.
+fn revalidate_pass<M>(
+    db: &Db<M>,
+    writer: Option<&Db>,
+    root: &Path,
+    opts: &ScanOptions,
+    inodes: &Arc<InodeKeeping>,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
@@ -3155,7 +3236,9 @@ fn revalidate_in(
             &failures,
         )?;
     }
-    db.apply_bulk_pragmas_self()?;
+    if let Some(writer) = writer {
+        writer.apply_bulk_pragmas_self()?;
+    }
 
     /// What the skip pass needs to know about one stored row.
     #[derive(Clone, Copy)]
@@ -3257,10 +3340,10 @@ fn revalidate_in(
         });
     }
 
-    let mut pruned = 0u64;
-    let unsupported: Arc<std::sync::Mutex<Vec<(PathBuf, BackingStamp)>>> = Arc::default();
+    let mut pruned = Vec::new();
+    let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
-        db,
+        writer,
         changed,
         opts,
         WritePolicy::StructuralOnly,
@@ -3285,7 +3368,7 @@ fn revalidate_in(
             if let Err(e) = std::fs::metadata(&track.backing_path)
                 && e.kind() == std::io::ErrorKind::NotFound
             {
-                gone.push(track.id);
+                gone.push((track.id, track.backing_path));
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
@@ -3305,7 +3388,15 @@ fn revalidate_in(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        for (path, stamp) in refused {
+        let mut prune = |id: i64, path: PathBuf, reason: PruneReason| -> Result<()> {
+            if let Some(writer) = writer {
+                writer.delete_track(id)?;
+                log::info!("pruned {}: {reason}", path.display());
+            }
+            pruned.push(PrunedTrack { path, reason });
+            Ok(())
+        };
+        for Refused { path, stamp, why } in refused {
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.
@@ -3313,15 +3404,15 @@ fn revalidate_in(
                 BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
             });
             if as_refused && let Some(track) = db.get_track_by_path(&path)? {
-                db.delete_track(track.id)?;
-                pruned += 1;
+                prune(track.id, path, PruneReason::Unsupported(why))?;
             }
         }
-        for id in gone {
-            db.delete_track(id)?;
-            pruned += 1;
+        for (id, path) in gone {
+            prune(id, path, PruneReason::Gone)?;
         }
-        db.gc_orphan_art()?;
+        if let Some(writer) = writer {
+            writer.gc_orphan_art()?;
+        }
     } else if !refused.is_empty() {
         log::warn!(
             "{} stored track(s) are in a form this version refuses to serve and fail every \
@@ -3331,13 +3422,14 @@ fn revalidate_in(
     }
 
     log_failure_summaries(&failures);
-    Ok(RevalidateStats {
+    let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
-        pruned,
+        pruned: pruned.len() as u64,
         failed: scan.failed + skip_failed,
         raced: scan.raced,
-    })
+    };
+    Ok((stats, pruned))
 }
 
 /// The most a correct FLAC or Ogg probe leaves between the end of the audio and the

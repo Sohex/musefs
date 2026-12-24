@@ -62,7 +62,7 @@ case-insensitive boolish value — `true`/`false`, `yes`/`no`, `on`/`off`,
 `Environment=MUSEFS_QUIET=` in a systemd unit or `MUSEFS_QUIET=` in an env file
 blanks a variable, a boolean flag's variable counts as unset and the flag keeps
 its default. The repeatable `--fallback`,
-`mount --dry-run`, the `scan` and `revalidate` targets, and `migrate`'s
+`mount --dry-run`, `revalidate`'s `--prune-all` and `--dry-run`, the `scan` and `revalidate` targets, and `migrate`'s
 `--snapshot`, `--no-snapshot`, `--repair`, `--vacuum` and `--revalidate` are
 command-line only. See
 [`contrib/systemd/musefs.conf.example`](../../../contrib/systemd/musefs.conf.example)

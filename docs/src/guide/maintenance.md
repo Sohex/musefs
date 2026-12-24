@@ -28,6 +28,7 @@ schema v4 migration could not carry over
 ```bash
 musefs revalidate /path/to/music --db library.db          # refresh changed rows
 musefs revalidate /path/to/music --db library.db --prune  # also delete gone or refused tracks
+musefs revalidate /path/to/music --db library.db --prune --dry-run  # list what --prune would delete
 ```
 
 By default `revalidate` never deletes anything. Pass `--prune` to delete tracks
@@ -47,6 +48,20 @@ nothing and exits `1`: an unmounted drive leaves an empty directory, which looks
 just like a library deleted whole. If it was deleted, add `--prune-all`. A drive
 mounted *below* the target is not caught while any other track under the target is
 there, so give each such drive its own target. The other targets are still done.
+
+To see what a prune would delete first, add `--dry-run`. It prints a line for each
+track, with the reason, and a summary, and writes nothing to the store:
+
+```text
+would prune /path/to/music/a.wav: unsupported WAV: RF64/BW64 (64-bit sizes)
+would prune /path/to/music/b.flac: the file is gone
+dry run of /path/to/music: 3 would be updated, 940 unchanged, 2 would be pruned, 1 failed in 2 seconds; nothing was written
+```
+
+It reads the files the prune would, so it takes about as long. It is refused where the
+prune would be, and exits `2` where the prune would, which a refused file is enough
+for. `--quiet` leaves out only the summary. After a prune that was not previewed, `-v`
+has it log each track as it deletes it.
 
 The scope is the track's stored path, which is always fully resolved. With
 `--follow-symlinks`, a track reached through a symlink is stored under the path

@@ -294,7 +294,8 @@ A few files need more than that:
   files with the `fmt ` chunk after `data` ([#818]), and M4A files that locate data
   outside the `mdat` box ([#822]). They too count as `unsupported` in every
   `revalidate` until one with `--prune` removes them. Until then the AAC files still
-  play from the mount, and the others fail to open.
+  play from the mount, and the others fail to open. A prune deletes the tags you
+  edited along with the track: `--prune --dry-run` lists what would go, and why.
 - **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
   so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
   and `revalidate` exits `2` while any remain. Until they are removed, the mount

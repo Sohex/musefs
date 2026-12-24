@@ -102,7 +102,14 @@ fn a_file_of_a_kind_not_served_is_refused_by_name() {
             prune: true,
             ..ScanOptions::default()
         };
+        let (preview, tracks) = crate::preview_prune(&db, dir.path(), &prune).unwrap();
+        assert_eq!(db.list_tracks().unwrap().len(), 1, "{name}");
+        let path = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(tracks.len(), 1, "{name}");
+        assert_eq!(tracks[0].path, path, "{name}");
+        assert!(tracks[0].reason.to_string().contains(why), "{name}");
         let stats = crate::revalidate_with(&db, dir.path(), &prune).unwrap();
+        assert_eq!(preview, stats, "{name}");
         assert_eq!((stats.failed, stats.pruned), (1, 1), "{name}");
         let logged = log_capture::messages_containing(&format!("kind-{name}"));
         assert!(logged.iter().any(|m| m.contains(why)), "{name}: {logged:?}");

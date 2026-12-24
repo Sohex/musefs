@@ -293,6 +293,10 @@ pub enum Command {
         /// drive looks like.
         #[arg(long, requires = "prune")]
         prune_all: bool,
+        /// With `--prune`, list the tracks it would delete, and why, and write
+        /// nothing to the store: no refresh either. Takes about as long.
+        #[arg(long, requires = "prune")]
+        dry_run: bool,
         /// Probe worker threads (0 = available parallelism). 1 = sequential.
         #[arg(long, env = "MUSEFS_JOBS", default_value_t = 0)]
         jobs: usize,
@@ -431,7 +435,7 @@ pub fn run_scan(
 /// `migrate` reports the number once, but that line scrolls away and the gap
 /// does not: until a row is re-probed, a moved file is not recognised and a
 /// file replaced in place is caught on fewer fields.
-fn revalidate_owed_warning(db: &Db, db_path: &Path) -> Result<Option<String>> {
+fn revalidate_owed_warning<M>(db: &Db<M>, db_path: &Path) -> Result<Option<String>> {
     let owed = db.count_tracks_awaiting_revalidate()?;
     Ok((owed > 0).then(|| {
         format!(
@@ -445,7 +449,7 @@ fn revalidate_owed_warning(db: &Db, db_path: &Path) -> Result<Option<String>> {
     }))
 }
 
-fn warn_if_revalidate_owed(db: &Db, db_path: &Path) -> Result<()> {
+fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     if let Some(w) = revalidate_owed_warning(db, db_path)? {
         eprintln!("warning: {w}");
     }
@@ -509,6 +513,77 @@ pub fn run_revalidate(
     anyhow::ensure!(
         refused == 0,
         "refused to prune {refused} of {} targets, as reported above",
+        targets.len()
+    );
+    Ok(total_failed)
+}
+
+/// List what `run_revalidate` would prune, and write nothing. A `prune` it would
+/// refuse is refused here.
+pub fn run_prune_preview(
+    db_path: &Path,
+    targets: &[PathBuf],
+    prune_all: bool,
+    jobs: usize,
+    follow_symlinks: bool,
+    quiet: bool,
+    checksum: ChecksumMode,
+) -> Result<u64> {
+    // Opening would create it.
+    anyhow::ensure!(
+        db_path.exists(),
+        "database does not exist: {}",
+        db_path.display()
+    );
+    let db = Db::open(db_path)
+        .with_context(|| format!("opening database at {}", db_path.display()))?
+        .into_read_only();
+    let reporter = ScanReporter::new(quiet);
+    let mut opts = musefs_core::ScanOptions::default();
+    opts.jobs = jobs;
+    opts.follow_symlinks = follow_symlinks;
+    opts.progress = reporter.sink();
+    opts.checksum = checksum.into();
+    opts.prune_all = prune_all;
+    let mut total_failed = 0u64;
+    let mut refused = 0usize;
+    // A track under two targets is deleted once.
+    let mut listed = std::collections::HashSet::new();
+    for target in targets {
+        reporter.start_target();
+        let start = Instant::now();
+        let (stats, mut tracks) = match musefs_core::preview_prune(&db, target, &opts) {
+            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
+                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
+                refused += 1;
+                continue;
+            }
+            preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
+        };
+        total_failed += stats.failed;
+        tracks.retain(|track| listed.insert(track.path.clone()));
+        progress::suspend(|| {
+            for track in &tracks {
+                println!("would prune {}: {}", track.path.display(), track.reason);
+            }
+            if !quiet {
+                println!(
+                    "dry run of {}: {} would be updated, {} unchanged, {} would be pruned, \
+                     {} failed in {}; nothing was written",
+                    target.display(),
+                    stats.updated,
+                    stats.unchanged,
+                    tracks.len(),
+                    stats.failed,
+                    HumanDuration(start.elapsed()),
+                );
+            }
+        });
+    }
+    reporter.finish();
+    anyhow::ensure!(
+        refused == 0,
+        "would refuse to prune {refused} of {} targets, as reported above",
         targets.len()
     );
     Ok(total_failed)
@@ -1627,21 +1702,35 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             db,
             prune,
             prune_all,
+            dry_run,
             jobs,
             follow_symlinks,
             quiet,
             checksum,
         } => {
-            let failed = run_revalidate(
-                &db,
-                &targets,
-                prune,
-                prune_all,
-                jobs,
-                follow_symlinks,
-                quiet,
-                checksum,
-            )?;
+            // Whatever `prune` says: clap takes `MUSEFS_PRUNE=false` for a `--prune`.
+            let failed = if dry_run {
+                run_prune_preview(
+                    &db,
+                    &targets,
+                    prune_all,
+                    jobs,
+                    follow_symlinks,
+                    quiet,
+                    checksum,
+                )?
+            } else {
+                run_revalidate(
+                    &db,
+                    &targets,
+                    prune,
+                    prune_all,
+                    jobs,
+                    follow_symlinks,
+                    quiet,
+                    checksum,
+                )?
+            };
             Ok(if failed > 0 {
                 ExitCode::from(2)
             } else {
@@ -2299,11 +2388,13 @@ mod tests {
         use clap::Parser;
         let cli =
             Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
-        // It widens what `--prune` deletes, and asks for nothing alone.
-        assert!(
-            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune-all"])
-                .is_err()
-        );
+        // One widens what `--prune` deletes and one lists it: neither asks for anything
+        // alone.
+        for flag in ["--prune-all", "--dry-run"] {
+            assert!(
+                Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err()
+            );
+        }
         let Command::Revalidate { prune, targets, .. } = cli.command else {
             panic!("expected Revalidate");
         };
