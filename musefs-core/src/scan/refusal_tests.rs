@@ -116,6 +116,42 @@ fn a_file_of_a_kind_not_served_is_refused_by_name() {
     }
 }
 
+/// A file that does not parse may be a download in progress: a prune leaves its row, and
+/// only one whose file is gone is listed. The preview asks for a prune itself.
+#[test]
+fn a_file_that_only_fails_to_parse_is_not_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = riff(b"RIFF", &[fmt(), chunk(b"data", b"abcd")]);
+    let files = [
+        ("a.m4a", m4a(&bx(b"ftyp", b"M4A "), b"")),
+        ("big.wav", wav.clone()),
+        ("gone.wav", wav),
+    ];
+    for (name, bytes) in files {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    assert_eq!(crate::scan_directory(&db, dir.path()).unwrap().scanned, 3);
+
+    std::fs::remove_file(dir.path().join("gone.wav")).unwrap();
+    std::fs::write(dir.path().join("a.m4a"), b"half of a file").unwrap();
+    // Past the probe ceiling, where a WAV is judged by its front.
+    let big = std::fs::File::create(dir.path().join("big.wav")).unwrap();
+    big.set_len(MAX_PROBE_BYTES + 1).unwrap();
+
+    let opts = ScanOptions::default();
+    let (stats, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
+    assert_eq!((stats.failed, stats.pruned), (2, 1));
+    assert!(tracks[0].path.ends_with("gone.wav"));
+    assert_eq!(tracks[0].reason, crate::PruneReason::Gone);
+    let prune = ScanOptions {
+        prune: true,
+        ..opts
+    };
+    crate::revalidate_with(&db, dir.path(), &prune).unwrap();
+    assert_eq!(db.list_tracks().unwrap().len(), 2);
+}
+
 /// #815, #816, #820: one line for a file, and the rest of what it holds is stored.
 #[test]
 fn metadata_that_cannot_be_read_is_left_out_and_logged() {
