@@ -2820,8 +2820,8 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// `ScanStats::failed` exactly.
 ///
 /// Without a `writer` nothing is written, and `scanned` counts the files that would
-/// have been. Checksums are computed all the same: a file one cannot be computed for
-/// fails, and a preview has to fail where the pass would.
+/// have been. Checksums are computed all the same: a file that cannot be hashed counts
+/// as failed, and a preview has to count what the pass would.
 fn run_pipeline(
     writer: Option<&Db>,
     files: Vec<PathBuf>,
