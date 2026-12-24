@@ -1265,7 +1265,9 @@ fn probe_file(
         ProbeBody::Parsed(p) => {
             let checksums = checksums_of(&file, &p, tier);
             #[cfg(test)]
-            let checksums = checksum_fault(path).map_or(checksums, Err);
+            let checksums = checksum_fault(path)
+                .filter(|_| tier != ChecksumTier::None)
+                .map_or(checksums, Err);
             match checksums {
                 Ok(c) => Ok((p, c)),
                 Err(e) => Err(checksum_failure(path, &e)),
