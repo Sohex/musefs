@@ -252,7 +252,7 @@ def prune_superseded(
     track_files: list[dict],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
-    printer=print,
+    warning_printer=print,
 ) -> int:
     """Delete the rows an upgrade left behind; return how many (#829).
 
@@ -311,9 +311,11 @@ def prune_superseded(
             (raw,) = conn.execute(
                 "SELECT backing_path FROM tracks WHERE id = ?", (track_id,)
             ).fetchone()
-            printer(
+            # stderr, which escapes a path that is not valid UTF-8; stdout raises.
+            warning_printer(
                 f"musefs-lidarr-sync: removed store row for {path_value(raw)}: "
-                "Lidarr has another file for it now"
+                "Lidarr has another file for it now",
+                file=sys.stderr,
             )
         deleted = delete_tracks(conn, superseded)
         conn.commit()

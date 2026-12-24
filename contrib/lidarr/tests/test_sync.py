@@ -1,4 +1,6 @@
+import io
 import os
+import sys
 
 import pytest
 from musefs_common import (
@@ -889,7 +891,7 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
 
         def add_row(self, name):
             path = tmp_path / name
-            path.write_bytes(name.encode())
+            path.write_bytes(os.fsencode(name))
             conn = connect(db_path)
             try:
                 conn.execute(
@@ -939,7 +941,6 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
                 "track_files": self.files(),
                 "tracks": self.tracks,
                 "albums_by_id": self.albums,
-                "printer": lambda *a: None,
             }
             return prune_superseded(**{**args, **kw})
 
@@ -970,8 +971,26 @@ def test_an_upgrade_drops_the_old_downloads_row_and_keeps_its_file(upgrade, caps
 
     assert upgrade.names() == ["new.flac"]
     assert old.read_bytes() == b"old.flac"
-    out = capsys.readouterr().out
-    assert f"removed store row for {old}" in out
+    assert f"removed store row for {old}" in capsys.readouterr().err
+
+
+def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch):
+    upgrade.sync("new.flac")
+    name = os.fsdecode(b"old\xff.flac")
+    try:
+        upgrade.add_row(name)
+    except OSError as exc:
+        pytest.skip(f"filesystem will not accept a non-UTF-8 filename: {exc}")
+    upgrade.tag(name, [*OLD_TAGS, MANAGED])
+    raw = io.BytesIO()
+    monkeypatch.setattr(
+        "sys.stderr", io.TextIOWrapper(raw, encoding="utf-8", errors="backslashreplace")
+    )
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
+    assert upgrade.prune() == 1
+    sys.stderr.flush()
+    assert b"old\\udcff.flac" in raw.getvalue()
+    assert upgrade.names() == ["new.flac"]
 
 
 @pytest.mark.parametrize(
