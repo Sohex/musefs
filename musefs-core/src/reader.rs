@@ -28,7 +28,12 @@ pub struct ResolvedFile {
     pub track_id: i64,
     pub content_version: i64,
     pub backing_path: PathBuf,
+    /// What the backing file has to match to be read through this layout: the
+    /// row's stamp, or that stamp at a later ctime once
+    /// [`same_content`](crate::scan::same_content) vouched for the bytes (#830).
     pub stamp: BackingStamp,
+    /// The row's own stamp, which says whether this entry still describes the row.
+    pub row_stamp: BackingStamp,
     /// The timestamp this file reports, both halves derived together in
     /// `build`'s `match self.mode` so they cannot describe different things.
     pub mtime: crate::VirtualMtime,
@@ -126,10 +131,12 @@ impl HeaderCache {
         // Always validate the backing file first — a stale file is an error even
         // on a cache hit, because the audio region may have shifted.
         crate::metrics::on_stat();
-        let stamp = BackingStamp::from_track(&track);
+        let row_stamp = BackingStamp::from_track(&track);
         let meta = std::fs::metadata(&track.backing_path)
             .map_err(|e| CoreError::backing_io(&track.backing_path, e))?;
-        if !stamp.matches_live(&BackingStamp::from_metadata(&meta)) {
+        let live = BackingStamp::from_metadata(&meta);
+        let as_scanned = row_stamp.matches_live(&live);
+        if !as_scanned && row_stamp.at_ctime_of(&live).is_none() {
             return Err(CoreError::BackingChanged(track.backing_path.clone()));
         }
 
@@ -144,12 +151,24 @@ impl HeaderCache {
             // Stored against stored (the cache entry and the row it was built
             // from), so ordinary equality — see the note in `facade`'s
             // size-cache hit.
-            && hit.stamp == stamp
+            && hit.row_stamp == row_stamp
             && hit.backing_path.as_os_str() == std::ffi::OsStr::new(&track.backing_path)
+            // The entry's own stamp against the file: it may be one vouched for at
+            // a ctime the file has since moved on from.
+            && hit.stamp.matches_live(&live)
         {
             return Ok(hit);
         }
-        let resolved = self.build(db, &track, &meta)?;
+        // Only ctime moved. Removing the file's other hard link does that and
+        // leaves the bytes alone, so probe it once and serve it if it is still the
+        // file the row describes (#830). The answer lives in the entry.
+        let stamp = if as_scanned {
+            row_stamp
+        } else {
+            crate::scan::same_content(&track, &row_stamp)
+                .ok_or_else(|| CoreError::BackingChanged(track.backing_path.clone()))?
+        };
+        let resolved = self.build(db, &track, stamp, &meta)?;
         self.cache.insert(track_id, resolved.clone());
         Ok(resolved)
     }
@@ -158,6 +177,7 @@ impl HeaderCache {
         &self,
         db: &Db<M>,
         track: &musefs_db::Track,
+        stamp: BackingStamp,
         meta: &std::fs::Metadata,
     ) -> Result<Arc<ResolvedFile>> {
         let (layout, total_len, mtime) = match self.mode {
@@ -396,7 +416,8 @@ impl HeaderCache {
             // still holds — the served bytes are simply *some* file's, not a
             // guaranteed-intended one. Documented, not enforced (#551).
             backing_path: PathBuf::from(&track.backing_path),
-            stamp: BackingStamp::from_track(track),
+            stamp,
+            row_stamp: BackingStamp::from_track(track),
             mtime,
             last_page: Mutex::new(None),
             cache_bytes,
@@ -767,6 +788,7 @@ mod ogg_serve_tests {
             // Stamp the real file so the fallback's backing-fd re-validation
             // (#503) passes; a dummy stamp would now read as a changed backing.
             stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
+            row_stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
             mtime: crate::VirtualMtime {
                 secs: 0,
                 content_version: 0,
@@ -1135,6 +1157,12 @@ mod ogg_art_serve_tests {
                 ctime_ns: 0,
                 ino: None,
             },
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
             mtime: crate::VirtualMtime {
                 secs: 0,
                 content_version: 0,
@@ -1183,6 +1211,12 @@ mod ogg_art_serve_tests {
             content_version: 0,
             backing_path: std::path::PathBuf::from("/dev/null"),
             stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            row_stamp: BackingStamp {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
@@ -1263,6 +1297,12 @@ mod cache_bound_tests {
             content_version,
             backing_path: std::path::PathBuf::from("/nonexistent"),
             stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            row_stamp: BackingStamp {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
@@ -1718,6 +1758,12 @@ mod binary_tag_serve_tests {
                 ctime_ns: 0,
                 ino: None,
             },
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
             mtime: crate::VirtualMtime {
                 secs: 0,
                 content_version: 0,
@@ -1755,6 +1801,7 @@ mod binary_tag_serve_tests {
             content_version: 0,
             backing_path: path.clone(),
             stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
+            row_stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
             mtime: crate::VirtualMtime {
                 secs: 0,
                 content_version: 0,
@@ -1807,6 +1854,12 @@ mod binary_tag_serve_tests {
             content_version,
             backing_path: PathBuf::from("/y.mp3"),
             stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            row_stamp: BackingStamp {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,

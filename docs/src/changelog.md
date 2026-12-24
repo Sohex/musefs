@@ -971,6 +971,24 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **A file whose other hard link is removed keeps serving**
+  ([#830](https://github.com/Sohex/musefs/issues/830)). ctime is part of the
+  freshness stamp, and removing a link or a `chmod` moves it without touching the
+  bytes, so every `getattr`, `open` and read failed with `EIO` until a
+  `revalidate`: a hard-linked library lost each file as its download was deleted.
+  Where size, mtime and inode still agree, a resolve now probes the file once and
+  serves it if its fingerprint is the stored one, the proof `revalidate` already
+  keeps `content_version` by. A held handle recovers the same way. The stamp it
+  vouched for is kept in the cached layout (`ResolvedFile::stamp`, beside the new
+  `row_stamp`); the store is not written. A row with no fingerprint is still
+  refused.
+
+- **`scan` no longer stores the Lidarr plugin's ownership marker**
+  ([#829](https://github.com/Sohex/musefs/issues/829)). The plugin deletes rows by
+  its `musefs_lidarr_managed` tag, which is served like any other. A file copied
+  out of a mount carried it, so scanning the copy made its row look like the
+  plugin's, and a Lidarr album delete removed it.
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and
   the set of tracks with structural blocks (`revalidate`), so a run cost targets

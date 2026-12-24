@@ -1356,6 +1356,39 @@ fn probe_file_caught(
     }
 }
 
+/// The stamp to serve `track` at when ctime is all that has moved since it was
+/// scanned, or `None` when the file is no longer the one the row describes.
+///
+/// The proof is the one `revalidate` goes by when it keeps `content_version`
+/// across such a change: the fingerprint covers the audio bounds, the tags, the
+/// art and samples of the audio, so an equal one means the stored layout still
+/// fits the file. A rewrite between the samples, at the same size and with its
+/// mtime put back, passes here as it does there. A row with no fingerprint has
+/// nothing to be checked against.
+pub(crate) fn same_content(
+    track: &musefs_db::Track,
+    row_stamp: &BackingStamp,
+) -> Option<BackingStamp> {
+    let stored = track.fingerprint.as_deref()?;
+    let outcome = probe_file_caught(
+        &track.backing_path,
+        WINDOW,
+        ChecksumTier::Fingerprint,
+        &InodeKeeping::default(),
+    );
+    let Ok(ProbeOutcome::Probed(_, probed_at, checksums)) = outcome else {
+        return None;
+    };
+    // The probe's own stamp, not the caller's: it is the one the bytes just read
+    // were held to.
+    let moved = BackingStamp {
+        ctime_ns: probed_at.ctime_ns,
+        ..*row_stamp
+    };
+    let same = checksums.fingerprint.as_deref() == Some(stored) && moved.matches_live(&probed_at);
+    same.then_some(moved)
+}
+
 /// The per-format metadata dispatch for one already-opened backing file, over
 /// its first `file_len` bytes. Split out of `probe_file` so the fstat-sandwich
 /// wrapper stays legible. Never reads the audio payload (M4A uses the seek
@@ -1770,6 +1803,11 @@ fn payload_weight(p: &Probed) -> u64 {
 fn key_passes_floor(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b >= 0x20)
 }
+
+/// The tag the Lidarr plugin marks its own rows with, and deletes rows by. It is
+/// served like any other, so a file copied out of a mount carries it, and only the
+/// plugin may say a row is Lidarr's: a scan never stores it (#829).
+const LIDARR_MARKER: &str = "musefs_lidarr_managed";
 
 /// `key` as the store can hold it: each run of control characters is a space, or
 /// nothing at either end. `None` when that leaves no name.
@@ -2293,6 +2331,9 @@ fn ingest_into(
         let Some(key) = named_key(abs_path, &key) else {
             continue;
         };
+        if key.eq_ignore_ascii_case(LIDARR_MARKER) {
+            continue;
+        }
         let ordinal = next_ordinal(&mut ordinals, &key);
         tags.push(Tag::new(&key, &value, ordinal));
     }

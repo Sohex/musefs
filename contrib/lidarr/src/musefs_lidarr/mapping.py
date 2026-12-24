@@ -55,8 +55,10 @@ def _track_pairs(track: dict) -> list[tuple[str, str]]:
     _append(pairs, "title", track.get("title"))
     _append(pairs, "tracknumber", track.get("trackNumber") or track.get("absoluteTrackNumber"))
     _append(pairs, "discnumber", track.get("mediumNumber"))
-    _append(pairs, "musicbrainz_trackid", track.get("foreignTrackId"))
-    _append(pairs, "musicbrainz_releasetrackid", track.get("foreignRecordingId"))
+    # The tag called "trackid" holds the recording, and the track on a release is
+    # "releasetrackid": Picard's naming, which every reader follows.
+    _append(pairs, "musicbrainz_trackid", track.get("foreignRecordingId"))
+    _append(pairs, "musicbrainz_releasetrackid", track.get("foreignTrackId"))
     return pairs
 
 

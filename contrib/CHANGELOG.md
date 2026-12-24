@@ -141,6 +141,18 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Fixed
 
+- **Lidarr: the two MusicBrainz track ids are no longer swapped.** The recording id
+  was written as `musicbrainz_releasetrackid` and the release track's id as
+  `musicbrainz_trackid`, the reverse of what Picard, beets and every reader use.
+  `musefs-lidarr-sync --all` corrects the tracks already synced.
+
+- **Lidarr: an upgrade in symlink mode no longer leaves the old track in the
+  mount** (musefs #829). The upgrade is a new download with a row of its own, so
+  the mount showed the track twice. After each sync the plugin now deletes the rows
+  it wrote for that album whose file Lidarr no longer has and whose recordings are
+  all on files it does have, and prints each path. Downloads are not touched. Two
+  Lidarrs must not share a store.
+
 - **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
   `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A
   file saved in Picard and then synced, or one a Lidarr upgrade replaced under

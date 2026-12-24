@@ -396,6 +396,12 @@ the new one. The [contrib changelog](integrations/overview.md#contrib-changelog)
 has the package side. For anything writing to the store without them, this is
 what changed underneath:
 
+If you use the Lidarr plugin, run `musefs-lidarr-sync --all` once afterwards. It
+corrects two MusicBrainz ids that earlier versions wrote under each other's names,
+and removes tracks that upgrades left behind in symlink mode. Do this only if one
+Lidarr writes to the store: two sharing it would
+[remove each other's tracks](integrations/lidarr.md#notes).
+
 - `tracks.backing_path` is a `BLOB` holding the filesystem's bytes, not text
   ([#680]), of at most 64 KiB ([#758]). Bind paths as bytes; a text value is
   refused. The helpers'

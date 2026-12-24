@@ -210,26 +210,31 @@ binary are importable/on `PATH`.
   then the path the store holds, so after a rename the sync removes the row of
   the old path once its file is gone. With symlinks the stored path is the
   downloaded file, which a rename does not move.
-- **An upgrade in symlink mode leaves the old track behind.** The upgrade is a new
-  download and gets a track of its own, and Lidarr does not say which file it
-  replaced. The old download's track stays beside it while that file exists, so
-  the mount shows both, one of them with ` (2)` in its name. Delete the old
-  download, then run `musefs revalidate --prune` over the downloads directory.
-  In hardlink mode the new file takes the old one's name and its track.
-- **Deleting a finished download** tells the sync nothing. With symlinks the
-  audio itself is gone, and `musefs revalidate --prune` drops its track. With
-  hardlinks the audio is still there, but removing the other link changes the
-  file's ctime, so it fails to open until `musefs revalidate` re-probes it. If
-  your client deletes downloads by itself, run one on a schedule: the
-  [systemd timer](systemd.md) does.
+- **An upgrade replaces the old track.** With symlinks the upgrade is a new
+  download with a track of its own, so the sync removes the old download's: a row
+  this plugin wrote, for the same album, that is not a file Lidarr has now, and
+  whose recordings are all on files it does have. The download itself is not
+  touched, but a later `musefs scan` over the downloads directory adds it back as a
+  track of its own if it is still there. With hardlinks the new file takes the old
+  one's name, and its track.
+- **One Lidarr to a store.** Two that share a store and have the same album would
+  remove each other's tracks, on an upgrade as on an album delete. Give each its own
+  store. If you need two to share one,
+  [open an issue](https://github.com/Sohex/musefs/issues) and support for it can be
+  added.
+- **Deleting a finished download** tells the sync nothing. With hardlinks the
+  mount goes on serving the library's copy. With symlinks the audio itself is
+  gone, and `musefs revalidate --prune` drops its track; the
+  [systemd timer](systemd.md) runs one on a schedule.
 - **Ownership marker.** Every track the sync writes is stamped with a
-  `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
+  `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
   marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a
   `MUSEFS_LIDARR_MANAGED` Vorbis comment / a `TXXX` frame / an iTunes freeform
-  atom). A track imported under an older plugin version (before the marker
+  atom). A scan does not store it, so a file copied out of the mount and scanned
+  is not taken for one of the plugin's. A track imported under an older plugin version (before the marker
   existed) is treated as unmanaged and is left in place on delete — re-sync it to
   stamp the marker.
 - **CI coverage:** a fast smoke (real Lidarr exec path + mocked API) gates PRs,

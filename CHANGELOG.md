@@ -500,6 +500,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A file whose other hard link is removed keeps serving** (#830). That moves the
+  file's ctime, and the mount refused it until a `revalidate`. When ctime is all
+  that changed, the mount now checks the file's fingerprint and serves it if it
+  matches.
+
+- **`scan` no longer stores the Lidarr plugin's ownership marker** from a file
+  copied out of a mount, which let the plugin delete that file's row (#829).
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** A file named as a target now reads its own row, so a plugin syncing
   hundreds of files into a large store does not run into its time limit.

@@ -139,6 +139,21 @@ impl BackingStamp {
             }
     }
 
+    /// This stamp at `live`'s ctime, if ctime is all that has moved since it was
+    /// recorded.
+    ///
+    /// ctime moves without the bytes when a file's other hard link is removed, or
+    /// on a `chmod`. It also moves when a file is rewritten at the same size and
+    /// its mtime put back, so this alone vouches for nothing: see
+    /// [`same_content`](crate::scan::same_content).
+    pub(crate) fn at_ctime_of(&self, live: &BackingStamp) -> Option<BackingStamp> {
+        let moved = BackingStamp {
+            ctime_ns: live.ctime_ns,
+            ..*self
+        };
+        (self.ctime_ns != live.ctime_ns && moved.matches_live(live)).then_some(moved)
+    }
+
     /// Whole-second mtime for the FUSE `getattr` display surface (never the raw
     /// nanosecond value, which would advertise a ~10^18-second timestamp).
     ///

@@ -279,7 +279,8 @@ impl Handle {
     /// The read-ahead windows hold bytes read through `file`, keyed by backing
     /// offset alone, and a read's post-read check validates the fd only against
     /// the stamp its layout names. A backing file rewritten in place fails that
-    /// check until the row is restamped (`musefs revalidate`, `scan --force`);
+    /// check until the row is restamped (`musefs revalidate`, `scan --force`) or
+    /// a resolve vouches for it at its new ctime (#830);
     /// after that the held fd matches again, so a window cached before the
     /// rewrite would pass and be served behind the new header. A layout resolved
     /// against a different stamp therefore drops the windows first.
@@ -287,7 +288,7 @@ impl Handle {
     /// The stamp alone decides, not the path: the windows came through this
     /// handle's own fd, which a retarget does not reopen, and the stamp is what
     /// that fd's bytes are checked against. `!=` rather than `matches_live`,
-    /// since both sides are stored stamps.
+    /// since neither side is a live stat.
     ///
     /// The order is load-bearing. The epoch moves first, so a prefetch that read
     /// the old file and stores after the clear is refused by the epoch check it
@@ -336,7 +337,9 @@ struct SizeEntry {
     /// The timestamp the cached attrs report — both halves, so a hit cannot
     /// rebuild one from a stale copy of the other.
     mtime: VirtualMtime,
+    /// The stamp to hold the file to, and the row's own; see [`ResolvedFile`].
     stamp: BackingStamp,
+    row_stamp: BackingStamp,
 }
 
 // Runs between a read acquiring its backing bytes and validating the backing
@@ -375,6 +378,17 @@ fn validate_opened_backing(file: &std::fs::File, resolved: &ResolvedFile) -> Res
         return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
     }
     Ok(())
+}
+
+/// Whether ctime is all that differs between an open backing file and the stamp
+/// its layout names. A file that cannot be asked has not said so.
+fn only_ctime_moved(file: &std::fs::File, resolved: &ResolvedFile) -> bool {
+    file.metadata().is_ok_and(|meta| {
+        resolved
+            .stamp
+            .at_ctime_of(&BackingStamp::from_metadata(&meta))
+            .is_some()
+    })
 }
 
 /// The composed read-only filesystem: the store, the rendered tree, and the
@@ -623,7 +637,7 @@ impl Musefs {
                 // from this store, so an unrecorded inode on one is a real
                 // difference from a recorded one rather than a field with
                 // nothing to say. The sentinel rule is for stored-vs-live only.
-                && e.stamp == BackingStamp::from_identity(&identity)
+                && e.row_stamp == BackingStamp::from_identity(&identity)
             {
                 // Hit. `--trust-backing-mtime` takes the cached attrs as-is and
                 // skips the re-stat below, for backings where that stat is a
@@ -644,14 +658,18 @@ impl Musefs {
                 crate::metrics::on_stat();
                 let meta = std::fs::metadata(&identity.backing_path)
                     .map_err(|err| CoreError::backing_io(&identity.backing_path, err))?;
-                if !e.stamp.matches_live(&BackingStamp::from_metadata(&meta)) {
-                    // Proved wrong: drop it rather than re-stat and re-reject it
-                    // on every later call. The next `getattr` takes the miss
-                    // path, which resolves against the live file.
-                    self.size_cache.remove(&track_id);
+                let live = BackingStamp::from_metadata(&meta);
+                if e.stamp.matches_live(&live) {
+                    return Ok((e.total_len, e.mtime));
+                }
+                // Proved wrong: drop it rather than re-stat and re-reject it on
+                // every later call. The next `getattr` takes the miss path, which
+                // resolves against the live file — and so does this one when only
+                // ctime moved, since the resolve may vouch for the bytes (#830).
+                self.size_cache.remove(&track_id);
+                if e.stamp.at_ctime_of(&live).is_none() {
                     return Err(CoreError::BackingChanged(identity.backing_path));
                 }
-                return Ok((e.total_len, e.mtime));
             }
             // Miss: full resolve (validates via stat, builds + caches the layout).
             let resolved = self.cache.resolve(db, track_id)?;
@@ -662,6 +680,7 @@ impl Musefs {
                     total_len: resolved.total_len,
                     mtime: resolved.mtime,
                     stamp: resolved.stamp,
+                    row_stamp: resolved.row_stamp,
                 },
             );
             Ok((resolved.total_len, resolved.mtime))
@@ -916,7 +935,16 @@ impl Musefs {
                     // the new stamp is served. The drift outranks whatever
                     // the read reported, since a rewrite can surface as a short read
                     // first, and it is terminal — propagate, don't retry the loop.
-                    validate_opened_backing(&h.file, r)?;
+                    // Unless ctime is all that moved: then resolve again, which
+                    // vouches for the bytes or fails, and read afresh (#830).
+                    if let Err(drift) = validate_opened_backing(&h.file, r) {
+                        if !only_ctime_moved(&h.file, r) {
+                            return Err(drift);
+                        }
+                        let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
+                        h.publish(fresh);
+                        continue;
+                    }
                     if served?.is_some() {
                         return Ok(());
                     }

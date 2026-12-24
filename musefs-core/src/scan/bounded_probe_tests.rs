@@ -351,6 +351,41 @@ fn a_single_file_target_re_probes_what_changed_and_nothing_else() {
     assert_eq!(scan_directory(&db, &c).unwrap().scanned, 1);
 }
 
+/// The Lidarr plugin deletes rows by its marker, and the marker is served, so a
+/// file copied out of a mount has it. Scanning that copy must not make its row
+/// look like the plugin's (#829).
+#[test]
+fn a_scan_does_not_store_the_lidarr_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = std::fs::canonicalize(dir.path()).unwrap().join("a.mp3");
+    let mut tag = id3::Tag::new();
+    id3::TagLike::set_title(&mut tag, "T");
+    for key in ["musefs_lidarr_managed", "MUSEFS_LIDARR_MANAGED", "other"] {
+        id3::TagLike::add_frame(
+            &mut tag,
+            id3::frame::ExtendedText {
+                description: key.into(),
+                value: "1".into(),
+            },
+        );
+    }
+    let mut bytes = Vec::new();
+    tag.write_to(&mut bytes, id3::Version::Id3v24).unwrap();
+    bytes.extend_from_slice(&[0xFF, 0xFB, 1, 2, 3, 4]);
+    std::fs::write(&p, &bytes).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    scan_directory(&db, &p).unwrap();
+    let id = db.get_track_by_path(&p).unwrap().unwrap().id;
+    let mut keys: Vec<_> = db
+        .get_tags(id)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["other", "title"]);
+}
+
 /// An unchanged FLAC with no structural blocks is re-probed to fill them in, as a
 /// file target too.
 #[test]

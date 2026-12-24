@@ -100,7 +100,15 @@ it re-stats the live path and holds no locator anything opens
 Independently of the cache, **every**
 resolve re-stats the backing file and errors with `BackingChanged` if its
 size, mtime, ctime, or inode drifted from the scanned values, so a silently replaced
-backing file is never spliced at stale offsets. The per-handle read path
+backing file is never spliced at stale offsets. ctime alone gets a second look:
+removing the file's other hard link, or a `chmod`, moves it and leaves the bytes,
+so where size, mtime and inode still agree the resolve probes the file once and
+serves it if its fingerprint is the stored one
+([#830](https://github.com/Sohex/musefs/issues/830)). That is the proof
+`revalidate` keeps `content_version` by, with the same limit: audio rewritten
+between the fingerprint's samples, at the same size and with its mtime put back,
+passes. The answer is held in the cached entry and the row is not written. A row
+with no fingerprint (`--checksum=none`) is refused. The per-handle read path
 re-stats the held descriptor on every read it serves too — after acquiring the
 bytes, so a rewrite that lands mid-read fails that read — and this guarantee
 holds on the hot path and not only through `resolve()`.

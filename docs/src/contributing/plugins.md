@@ -42,8 +42,9 @@ Gotchas that have bitten before:
     import** of a real CC0 album as a `NewDownload`, firing `OnReleaseImport`,
     which execs the real musefs scripts; the served mount is then asserted to
     carry Lidarr-supplied metadata the backing file lacked, bytes unchanged. It
-    runs once per link mode (`LINK_MODE`); the hardlink run goes on to replace the
-    file with an upgrade and asserts the mount serves the new audio. This
+    then replaces the file with an upgrade and asserts the mount shows the track
+    once, with the new audio. It runs once per link mode (`LINK_MODE`); the hardlink
+    run also deletes the finished download and asserts the file still serves. This
     **gates the Python `py-v*` publish** and closes what used to be the manual
     download-client gap. The vendored CC0 fixture is `scripts/lidarr-e2e/fixtures/`.
 - `musefs_common/schema.py` is **generated** from `musefs-db/src/schema.rs`.

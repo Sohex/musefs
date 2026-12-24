@@ -27,8 +27,8 @@ def test_build_pairs_maps_core_tags(sample_artist, sample_album, sample_track):
         "date": ["1998-04-20"],
         "musicbrainz_artistid": ["artist-mbid"],
         "musicbrainz_albumid": ["release-group-mbid"],
-        "musicbrainz_trackid": ["track-mbid"],
-        "musicbrainz_releasetrackid": ["recording-mbid"],
+        "musicbrainz_trackid": ["recording-mbid"],
+        "musicbrainz_releasetrackid": ["track-mbid"],
         "genre": ["Electronic", "IDM"],
     }
 

@@ -32,6 +32,7 @@ fn validate_opened_backing_rejects_mismatched_descriptor_metadata() {
         content_version: 1,
         backing_path: expected_path,
         stamp: crate::freshness::BackingStamp::from_metadata(&expected_meta),
+        row_stamp: crate::freshness::BackingStamp::from_metadata(&expected_meta),
         mtime: crate::VirtualMtime {
             secs: crate::freshness::BackingStamp::from_metadata(&expected_meta).display_secs(),
             content_version: 0,
@@ -181,6 +182,85 @@ fn a_rewrite_during_a_handle_read_fails_that_read() {
         "{:?}",
         read.map(|b| b.len())
     );
+    fs.release_handle(fh);
+}
+
+/// #830: removing the backing file's other hard link moves its ctime and leaves
+/// its bytes. Every way in still serves it: attributes already cached, a handle
+/// already open, a read under way, and a new open.
+#[test]
+fn a_removed_hard_link_does_not_stop_a_file_serving() {
+    let (dir, fs, file_inode, backing) = mount_over_one_mp3();
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+    let other = dir.path().join("other");
+    let relink = move || {
+        tick();
+        std::fs::hard_link(&backing, &other).unwrap();
+        std::fs::remove_file(&other).unwrap();
+    };
+    let size = fs.getattr(file_inode).unwrap().size;
+    let fh = fs.open_handle(file_inode).unwrap();
+    let bytes = fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+
+    relink();
+    assert_eq!(fs.getattr(file_inode).unwrap().size, size);
+    assert_eq!(fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap(), bytes);
+    relink();
+    assert_eq!(fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap(), bytes);
+    relink();
+    assert_eq!(fs.read(file_inode, None, 0, 1 << 20).unwrap(), bytes);
+    relink();
+    let second = fs.open_handle(file_inode).unwrap();
+    assert_eq!(
+        fs.read(file_inode, Some(second), 0, 1 << 20).unwrap(),
+        bytes
+    );
+
+    let mut once = Some(relink);
+    set_after_backing_read_hook(move || {
+        if let Some(relink) = once.take() {
+            relink();
+        }
+    });
+    let during = fs.read(file_inode, Some(fh), 0, 1 << 20);
+    clear_after_backing_read_hook();
+    assert_eq!(during.unwrap(), bytes);
+    fs.release_handle(fh);
+    fs.release_handle(second);
+}
+
+/// #830: a rewrite that puts mtime back also moves nothing but ctime, and is
+/// refused on the same ways in.
+#[test]
+fn a_rewrite_with_its_mtime_put_back_is_refused_everywhere() {
+    use std::os::unix::fs::FileExt;
+    let (_dir, fs, file_inode, backing) = mount_over_one_mp3();
+    fs.getattr(file_inode).unwrap();
+    let fh = fs.open_handle(file_inode).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let meta = std::fs::metadata(&backing).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&backing)
+        .unwrap();
+    f.write_all_at(&[0x5A], meta.len() - 1).unwrap();
+    f.set_modified(meta.modified().unwrap()).unwrap();
+    drop(f);
+
+    let changed = |what: &str, r: std::result::Result<(), CoreError>| {
+        assert!(
+            matches!(r, Err(CoreError::BackingChanged(_))),
+            "{what}: {r:?}"
+        );
+    };
+    changed("getattr", fs.getattr(file_inode).map(drop));
+    changed("getattr again", fs.getattr(file_inode).map(drop));
+    changed(
+        "held handle",
+        fs.read(file_inode, Some(fh), 0, 64).map(drop),
+    );
+    changed("stateless", fs.read(file_inode, None, 0, 64).map(drop));
+    changed("open", fs.open_handle(file_inode).map(drop));
     fs.release_handle(fh);
 }
 

@@ -11,11 +11,13 @@ from musefs_common import (
     check_schema_version,
     connect,
     delete_tracks,
+    path_value,
     prune_missing,
     realpath_key,
     run_scan,
     sniff_mime,
     sync_files,
+    tags_for_track,
     track_id_for_path,
     track_ids_by_tag,
     track_ids_for_paths,
@@ -230,6 +232,88 @@ def sync_rename_prune(
         conn.close()
 
 
+def _track_mbids(conn, track_id: int) -> list[set[str]]:
+    """The row's recording ids and release-track ids, one set for each tag.
+
+    Versions before 2.0.0 wrote the two under each other's names, so the caller
+    must not care which set is which.
+    """
+    tags = tags_for_track(conn, track_id)
+    return [
+        {tag.value for tag in tags if tag.key == key}
+        for key in ("musicbrainz_trackid", "musicbrainz_releasetrackid")
+    ]
+
+
+def prune_superseded(
+    *,
+    config: SyncConfig,
+    track_files: list[dict],
+    tracks: list[dict],
+    albums_by_id: dict[int, dict],
+    printer=print,
+) -> int:
+    """Delete the rows an upgrade left behind; return how many (#829).
+
+    In symlink mode the store is keyed by the download, so an upgrade gets a row
+    of its own and the old one stays, and the mount shows the track twice. Lidarr
+    does not say what it replaced, but ``track_files`` is every file it has for
+    each album here, so a row goes when all of this holds:
+
+    - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
+    - its path is not one of the files Lidarr has for that album;
+    - every track on it is on one of those files, and that file has a row.
+
+    The last part is what keeps a library tree that is not there from looking like
+    an upgrade of everything: a link that cannot be followed resolves to a path
+    with no row, which stands in for nothing. Files are never touched.
+    """
+    conn = connect(config.db_path)
+    try:
+        check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
+        managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
+        superseded = []
+        for album_id, album in albums_by_id.items():
+            mbid = album.get("foreignAlbumId")
+            keys = {
+                int(track_file["id"]): realpath_key(track_file["path"])
+                for track_file in track_files
+                if _int_or_none(track_file.get("albumId")) == album_id
+            }
+            if not mbid or not keys:
+                continue
+            rows = track_ids_for_paths(conn, list(keys.values()))
+            current = set(rows.values())
+            held = {file_id for file_id, key in keys.items() if key in rows}
+            present = {
+                track.get(field)
+                for track in tracks
+                if _int_or_none(track.get("trackFileId")) in held
+                for field in ("foreignRecordingId", "foreignTrackId")
+            }
+            for track_id in track_ids_by_tag(conn, "musicbrainz_albumid", mbid):
+                if track_id not in managed or track_id in current:
+                    continue
+                if any(ids and ids <= present for ids in _track_mbids(conn, track_id)):
+                    superseded.append(track_id)
+        for track_id in superseded:
+            (raw,) = conn.execute(
+                "SELECT backing_path FROM tracks WHERE id = ?", (track_id,)
+            ).fetchone()
+            printer(
+                f"musefs-lidarr-sync: removed store row for {path_value(raw)}: "
+                "Lidarr has another file for it now"
+            )
+        deleted = delete_tracks(conn, superseded)
+        conn.commit()
+        return deleted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
     """Delete store rows for a Lidarr album/artist deletion, mapped by MusicBrainz id.
 
@@ -394,7 +478,8 @@ def sync_event_with_payloads(
     art_by_album_id: dict[int, ArtImage] | None = None,
     scanner=run_scan,
 ) -> SyncStats:
-    """Scan, write tags, then prune renames for one event; return its stats."""
+    """Scan, write tags, then prune what a rename or an upgrade left behind, for one
+    event; return its stats."""
     scan_if_enabled(config=config, paths=event.paths, runner=scanner)
     stats = sync_records(
         config=config,
@@ -406,4 +491,7 @@ def sync_event_with_payloads(
         art_by_album_id=art_by_album_id,
     )
     sync_rename_prune(config=config, previous_paths=event.previous_paths)
+    prune_superseded(
+        config=config, track_files=track_files, tracks=tracks, albums_by_id=albums_by_id
+    )
     return stats
