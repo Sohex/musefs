@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::convert::usize_from;
@@ -227,6 +228,9 @@ fn comm_like_key(frame: &str, lang: &str, description: &str, default_key: &str) 
     let lang = lang.replace(|c: char| c.is_ascii_control(), "");
     if description.is_empty() && is_placeholder_lang(&lang) {
         default_key.to_string()
+    } else if lang.is_empty() {
+        // As it is written, so that it is the key of a frame that says so.
+        format!("id3:{frame}:XXX:{description}")
     } else {
         format!("id3:{frame}:{lang}:{description}")
     }
@@ -269,14 +273,17 @@ fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
 
 /// The key a scan gives the frame that `key` is written to. Keys that share it
 /// (`title` and `TIT2`, `comment` and `id3:COMM:XXX:`) share the frame.
-pub(crate) fn frame_key(key: &str) -> &str {
+pub(crate) fn frame_key(key: &str) -> Cow<'_, str> {
     if is_id3_text_frame_id(key) {
-        return crate::tagmap::id3_text_to_key(key).unwrap_or(key);
+        return crate::tagmap::id3_text_to_key(key).unwrap_or(key).into();
     }
     match parse_comm_like_key(key) {
-        Some((b"COMM", lang, "")) if is_placeholder_lang(lang) => "comment",
-        Some((b"USLT", lang, "")) if is_placeholder_lang(lang) => "lyrics",
-        _ => crate::tagmap::id3_txxx_to_key(key).unwrap_or(key),
+        Some((b"COMM", lang, "")) if is_placeholder_lang(lang) => "comment".into(),
+        Some((b"USLT", lang, "")) if is_placeholder_lang(lang) => "lyrics".into(),
+        // An empty language is written as `XXX`.
+        Some((b"COMM", "", desc)) => format!("id3:COMM:XXX:{desc}").into(),
+        Some((b"USLT", "", desc)) => format!("id3:USLT:XXX:{desc}").into(),
+        _ => crate::tagmap::id3_txxx_to_key(key).unwrap_or(key).into(),
     }
 }
 
@@ -2756,6 +2763,20 @@ mod tests {
         assert_eq!(classify(b"mbid"), ["mbid"]);
         assert_eq!(classify(b"mbid\0\0"), ["mbid"]);
         assert_eq!(classify(b"mb\0id"), ["mb", "id"]);
+    }
+
+    /// An empty language is written as `XXX`, so its key shares the frame of the one
+    /// that says so, and a scan gives a NUL language that key.
+    #[test]
+    fn an_empty_language_shares_the_frame_it_is_written_as() {
+        for (frame, default) in [("COMM", "comment"), ("USLT", "lyrics")] {
+            let named = format!("id3:{frame}:XXX:note");
+            assert_eq!(comm_like_key(frame, "\0\0\0", "note", default), named);
+            assert_eq!(frame_key(&format!("id3:{frame}::note")), named);
+            assert_eq!(frame_key(&named), named);
+            let other = format!("id3:{frame}:eng:note");
+            assert_eq!(frame_key(&other), other);
+        }
     }
 
     /// A vocabulary key in two spellings is one field, so one frame, with the

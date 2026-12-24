@@ -476,11 +476,19 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_all = prune_all;
     let mut total_failed = 0u64;
+    let mut refused = 0usize;
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
-        let stats = musefs_core::revalidate_with(&db, target, &opts)
-            .with_context(|| format!("revalidating {}", target.display()))?;
+        let stats = match musefs_core::revalidate_with(&db, target, &opts) {
+            // One unmounted drive says nothing about the targets after it.
+            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
+                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
+                refused += 1;
+                continue;
+            }
+            stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
+        };
         total_failed += stats.failed;
         if !quiet {
             progress::suspend(|| {
@@ -498,6 +506,11 @@ pub fn run_revalidate(
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
+    anyhow::ensure!(
+        refused == 0,
+        "refused to prune {refused} of {} targets, as reported above",
+        targets.len()
+    );
     Ok(total_failed)
 }
 

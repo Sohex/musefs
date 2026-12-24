@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
 use musefs_db::{ChecksumWrite, Db, EmbeddedArt, Format, NewArt, NewTrack, Tag, TrackArt};
-use musefs_format::{EmbeddedBinaryTag, EmbeddedPicture, Extent, flac, mp3, mp4, ogg, wav};
+use musefs_format::{
+    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, flac, mp3, mp4, ogg, wav,
+};
 
 use crate::byte_budget::ByteBudget;
 use crate::error::Result;
@@ -891,8 +894,8 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     }
 }
 
-/// Append the `fallback` pairs whose key is absent from `tags`, comparing keys
-/// case-insensitively as the store does.
+/// Append the `fallback` pairs whose key is absent from `tags`, comparing keys as
+/// they are stored ([`storable_key`]) and case-insensitively, as the store does.
 ///
 /// All-or-nothing per key: a key already in `tags` keeps every one of its values
 /// and takes none from `fallback`, so two sources never interleave values for one
@@ -901,11 +904,12 @@ fn fill_absent_keys(tags: &mut Vec<(String, String)>, fallback: Vec<(String, Str
     if fallback.is_empty() {
         return;
     }
-    let present: HashSet<String> = tags.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let stored_as = |key: &str| storable_key(key).map(|k| k.to_ascii_lowercase());
+    let present: HashSet<_> = tags.iter().map(|(k, _)| stored_as(k)).collect();
     tags.extend(
         fallback
             .into_iter()
-            .filter(|(k, _)| !present.contains(&k.to_ascii_lowercase())),
+            .filter(|(k, _)| !present.contains(&stored_as(k))),
     );
 }
 
@@ -1240,8 +1244,15 @@ fn probe_body(
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
             Err(e) => {
+                // 1.3.0 stored these, and no open of one can succeed.
+                let reason = match e {
+                    mp4::Mp4ScanError::Format(FormatError::Mp4ChunkOffsets) => {
+                        SkipReason::Unsupported
+                    }
+                    _ => SkipReason::Unparseable,
+                };
                 return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unparseable,
+                    reason,
                     format!("skipping {}: {e}", path.display()),
                 )));
             }
@@ -1622,15 +1633,15 @@ fn key_passes_floor(key: &str) -> bool {
 
 /// `key` as the store can hold it: each run of control characters is a space, or
 /// nothing at either end. `None` when that leaves no name.
-fn storable_key(key: String) -> Option<String> {
-    if key_passes_floor(&key) {
-        return Some(key);
+fn storable_key(key: &str) -> Option<Cow<'_, str>> {
+    if key_passes_floor(key) {
+        return Some(key.into());
     }
     let words: Vec<&str> = key
         .split(|c: char| c.is_ascii_control() && c != '\x7f')
         .filter(|word| !word.is_empty())
         .collect();
-    (!words.is_empty()).then(|| words.join(" "))
+    (!words.is_empty()).then(|| words.join(" ").into())
 }
 
 /// Every store cap the scanner can trip on an honest read of a legal file,
@@ -1670,9 +1681,9 @@ fn check_storable(abs_path: &Path, probed: &Probed) -> Result<()> {
 
     for (key, value) in &probed.tags {
         // Skipped keys are not stored, so they cannot violate anything.
-        if !key_passes_floor(key) {
+        let Some(key) = storable_key(key) else {
             continue;
-        }
+        };
         let key_chars = key.chars().count();
         if i64::try_from(key_chars).unwrap_or(i64::MAX) > MAX_TAG_KEY_LEN {
             return Err(too_large(
@@ -1774,9 +1785,9 @@ fn check_metadata_fits_format(abs_path: &Path, probed: &Probed) -> Result<()> {
     // conservative, which is the safe direction.
     let mut total: u64 = 8;
     for (key, value) in &probed.tags {
-        if !key_passes_floor(key) {
+        let Some(key) = storable_key(key) else {
             continue;
-        }
+        };
         total = total.saturating_add(4 + key.len() as u64 + 1 + value.len() as u64);
     }
     if total > cap {
@@ -1806,6 +1817,15 @@ fn next_ordinal(ordinals: &mut HashMap<String, u64>, key: &str) -> u64 {
     assigned
 }
 
+/// [`storable_key`], logging a tag of `path` it leaves without a name.
+fn named_key(path: &Path, key: &str) -> Option<String> {
+    let stored = storable_key(key).map(Cow::into_owned);
+    if stored.is_none() {
+        log::warn!("{}: skipping a tag with no name", path.display());
+    }
+    stored
+}
+
 /// Assign storage ordinals to the binary tags worth keeping, continuing the
 /// per-key numbering `ordinals` already holds for the track's text tags (see
 /// [`next_ordinal`]). Empty payloads are dropped silently: they carry nothing
@@ -1813,13 +1833,14 @@ fn next_ordinal(ordinals: &mut HashMap<String, u64>, key: &str) -> u64 {
 /// nothing. Size is not decided here — that is [`check_storable`]'s job, and by
 /// the time this runs the file has passed it.
 fn storable_binary_tags(
+    path: &Path,
     tags: Vec<EmbeddedBinaryTag>,
     ordinals: &mut HashMap<String, u64>,
 ) -> Vec<musefs_db::BinaryTag> {
     tags.into_iter()
         .filter(|b| !b.payload.is_empty())
         .filter_map(|b| {
-            let key = storable_key(b.key)?;
+            let key = named_key(path, &b.key)?;
             Some(musefs_db::BinaryTag {
                 ordinal: next_ordinal(ordinals, &key),
                 key,
@@ -2135,8 +2156,7 @@ fn ingest_into(
     let mut ordinals: HashMap<String, u64> = HashMap::new();
     let mut tags = Vec::new();
     for (key, value) in probed.tags {
-        let Some(key) = storable_key(key) else {
-            log::warn!("{}: skipping a tag with no name", abs_path.display());
+        let Some(key) = named_key(abs_path, &key) else {
             continue;
         };
         let ordinal = next_ordinal(&mut ordinals, &key);
@@ -2144,7 +2164,7 @@ fn ingest_into(
     }
     w.replace_tags(track_id, &tags)?;
 
-    let binary_tags = storable_binary_tags(probed.binary_tags, &mut ordinals);
+    let binary_tags = storable_binary_tags(abs_path, probed.binary_tags, &mut ordinals);
     w.set_binary_tags(track_id, &binary_tags)?;
 
     let structural_blocks = structural_blocks_from(probed.structural_blocks);

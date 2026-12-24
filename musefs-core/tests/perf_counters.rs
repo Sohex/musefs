@@ -108,8 +108,8 @@ fn audio_only_read_emits_no_art_or_tag_chunks() {
 fn goldens(fmt: Format) -> (u64, u64, u64, u64) {
     match fmt {
         Format::Mp3 => (33, 4_194_306, 1, 131_072),
-        Format::Ogg => (194, 4_221_658, 9, 262_250),
-        Format::OggVorbis => (4_503, 4_829_368, 143, 215_911),
+        Format::Ogg => (225, 4_221_914, 10, 262_262),
+        Format::OggVorbis => (4_535, 4_838_244, 144, 216_191),
         Format::Flac | Format::M4aMoovFirst | Format::M4aMoovLast | Format::Wav => {
             (33, 4_194_304, 1, 131_072)
         }

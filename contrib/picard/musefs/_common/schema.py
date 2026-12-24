@@ -1091,14 +1091,16 @@ END;
 -- An insert that names an id handed out before, by `OR REPLACE` or after a delete,
 -- would start `content_version` again at 0, and it can climb back to a value a
 -- mount has cached the old row under. Start it past any the id can have had: every
--- bump logs a change, so the sum grows faster than a version does. An insert has
--- not yet moved `sqlite_sequence` when this runs, so a new id is above it.
+-- bump logs a change, so the sum grows faster than a version does. The count of
+-- changes outlives the rows, which may all be gone. An insert has not yet moved
+-- `sqlite_sequence` when this runs, so a new id is above it.
 CREATE TRIGGER tracks_reused_id_ai AFTER INSERT ON tracks
 WHEN NEW.id <= (SELECT seq FROM sqlite_sequence WHERE name = 'tracks')
 BEGIN
     UPDATE tracks
     SET content_version = CAST(strftime('%s','now') AS INTEGER)
-                        + (SELECT max(seq) FROM track_changes)
+                        + coalesce((SELECT seq FROM sqlite_sequence
+                                    WHERE name = 'track_changes'), 0)
     WHERE id = NEW.id;
 END;
 

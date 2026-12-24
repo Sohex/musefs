@@ -4,6 +4,7 @@
 //! synthesis (canonical -> native). Tags absent from the vocabulary are
 //! user-defined and round-trip verbatim through each format's extension slot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::input::TagInput;
@@ -261,15 +262,15 @@ pub(crate) fn key_to_mp4(key: &str) -> Option<Mp4Slot> {
 /// Any other key is its own field, exactly as spelled.
 pub(crate) fn group_by_field<'a>(
     tags: impl IntoIterator<Item = &'a TagInput>,
-    scanned: impl Fn(&'a str) -> &'a str,
-) -> Vec<(&'a str, Vec<&'a TagInput>)> {
-    let mut groups: Vec<(&str, Vec<&TagInput>)> = Vec::new();
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    scanned: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Vec<(Cow<'a, str>, Vec<&'a TagInput>)> {
+    let mut groups: Vec<(Cow<str>, Vec<&TagInput>)> = Vec::new();
+    let mut index: HashMap<Cow<str>, usize> = HashMap::new();
     for tag in tags {
         let key = scanned(&tag.key);
-        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(key));
-        let field = canonical.map_or(key, |e| e.key);
-        let at = *index.entry(field).or_insert_with(|| {
+        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(&key));
+        let field = canonical.map_or(key, |e| e.key.into());
+        let at = *index.entry(field.clone()).or_insert_with(|| {
             groups.push((field, Vec::new()));
             groups.len() - 1
         });

@@ -34,7 +34,8 @@ By default `revalidate` never deletes anything. Pass `--prune` to delete tracks
 whose backing file is gone from disk (scoped to the revalidated root) and
 garbage-collect any art left unreferenced. It also deletes a track whose file is
 still there but in a form this version refuses to serve — a chained Ogg stored
-by 1.3.0, which no scan can refresh and which otherwise fails every revalidate
+by 1.3.0, or an M4A whose chunk-offset table is missing or incomplete, which no
+scan can refresh and which otherwise fails every revalidate
 ([#747](https://github.com/Sohex/musefs/issues/747)). Only that refusal counts:
 a file that fails to parse, or cannot be read, keeps its row. Without
 `--prune`, a revalidate that meets one says so. Pruning is opt-in because it removes
@@ -45,7 +46,7 @@ When none of the tracks stored under a target has its file there, `--prune` dele
 nothing and exits `1`: an unmounted drive leaves an empty directory, which looks
 just like a library deleted whole. If it was deleted, add `--prune-all`. A drive
 mounted *below* the target is not caught while any other track under the target is
-there, so give each such drive its own target.
+there, so give each such drive its own target. The other targets are still done.
 
 The scope is the track's stored path, which is always fully resolved. With
 `--follow-symlinks`, a track reached through a symlink is stored under the path

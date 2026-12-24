@@ -194,7 +194,9 @@ pub(super) fn build_udta(
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
     let groups = crate::tagmap::group_by_field(tags, |key| {
-        crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key).unwrap_or(key)
+        crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key)
+            .unwrap_or(key)
+            .into()
     });
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
@@ -438,20 +440,20 @@ pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usiz
             Some(r) => (r, 4usize),
             None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
                 Some(r) => (r, 8usize),
-                None => return Err(FormatError::Malformed),
+                None => return Err(FormatError::Mp4ChunkOffsets),
             },
         };
         let (start, len) = range;
         let count = read_u32_be(trak, start + 4)? as usize;
         let entries_len = count.saturating_mul(entry);
         if entries_len.saturating_add(8) > len {
-            return Err(FormatError::Malformed);
+            return Err(FormatError::Mp4ChunkOffsets);
         }
         let entries = base + start + 8;
         tables.push((entries..entries + entries_len, entry));
     }
     if tables.is_empty() {
-        return Err(FormatError::Malformed);
+        return Err(FormatError::Mp4ChunkOffsets);
     }
     Ok(tables)
 }

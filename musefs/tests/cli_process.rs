@@ -396,6 +396,45 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
+/// A drive that is not mounted does not hold up the targets after it.
+#[test]
+fn a_refused_prune_goes_on_to_the_next_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let roots = ["away", "here"].map(|name| dir.path().join(name));
+    for root in &roots {
+        std::fs::create_dir(root).unwrap();
+        for file in ["a.flac", "b.flac"] {
+            std::fs::write(root.join(file), make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+        }
+    }
+    let run = |command: &str, targets: &[PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run("scan", &roots, &[]).0, Some(0));
+    std::fs::remove_file(roots[0].join("a.flac")).unwrap();
+    std::fs::remove_file(roots[0].join("b.flac")).unwrap();
+    std::fs::remove_file(roots[1].join("a.flac")).unwrap();
+
+    let (code, stderr) = run("revalidate", &roots, &["--prune"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("refused to prune 1 of 2 targets"),
+        "{stderr}"
+    );
+    assert_eq!(count(&db, "tracks"), 3, "only the one gone from `here`");
+
+    let (code, stderr) = run("revalidate", &roots, &["--prune", "--prune-all"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
 #[test]
 fn scan_missing_target_fails_with_nonzero_exit_and_stderr() {
     let dir = tempfile::tempdir().unwrap();

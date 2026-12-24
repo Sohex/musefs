@@ -190,6 +190,15 @@ fn next_page_start(
     Ok(until)
 }
 
+/// Does what follows a page's declared end, at `end`, agree that it ends there:
+/// another page? The caller has ruled out the end of the audio.
+fn page_ends_at(backing: &std::fs::File, end: u64, audio_end: u64) -> Result<bool> {
+    let mut capture = [0u8; 4];
+    let capture = &mut capture[..usize_from((audio_end - end).min(4))];
+    read_counted(backing, capture, end)?;
+    Ok(opens_page(capture))
+}
+
 /// The header and payload lengths of the page `header` opens, or `None` when it
 /// does not open one or does not hold its whole header.
 fn page_lengths(header: &[u8]) -> Option<(usize, usize)> {
@@ -338,6 +347,7 @@ pub fn serve_ogg_window(
         // other page is freshly patched. The header for a given page_rel is
         // deterministic for the life of the resolved file (immutable backing + fixed
         // seq_delta), so reusing it is always correct.
+        let memoized = carried.as_ref().is_some_and(|&(rel, _)| rel == page_rel);
         let patched_hdr = if let Some((_, h)) = carried.take_if(|(rel, _)| *rel == page_rel) {
             h
         } else {
@@ -358,6 +368,10 @@ pub fn serve_ogg_window(
             .checked_add(payload_len_u64)
             .ok_or(musefs_format::FormatError::Malformed)?;
 
+        // The memo holds only pages whose end has been seen to be one.
+        let mut ends = memoized || page_end == audio_length;
+        let out_before = out.len();
+
         // Header overlap.
         let hs = rstart.max(page_rel);
         let he = rend.min(hdr_end);
@@ -373,7 +387,30 @@ pub fn serve_ogg_window(
         if ps < pe {
             let within = ps - hdr_end;
             let n = usize_from(pe - ps);
-            backing.read_append(out, n, pos + header_len_u64 + within)?;
+            // The capture that should follow comes along with a payload read to its
+            // end, which spares it a read of its own.
+            let capture = if ends || pe != page_end {
+                0
+            } else {
+                usize_from((audio_length - page_end).min(4))
+            };
+            backing.read_append(out, n + capture, pos + header_len_u64 + within)?;
+            if capture > 0 {
+                let payload_end = out.len() - capture;
+                ends = opens_page(&out[payload_end..]);
+                out.truncate(payload_end);
+            }
+        }
+        // A page that lost bytes declares a length reaching into the next page, which
+        // would be served as its payload: what follows is then no page, and its CRC
+        // is wrong. It is passed over like any other damage.
+        if !ends
+            && !page_ends_at(backing.file(), audio_offset + page_end, audio_end)?
+            && !page_crc_ok(backing.file(), pos)?
+        {
+            out.truncate(out_before);
+            outside_pages = true;
+            continue;
         }
 
         let total_len = header_len_u64
@@ -1305,6 +1342,19 @@ mod tests {
             let file = [&stored[0][..], &broken, &stored[2]].concat();
             let want = [&served[0][..], &broken, &served[2]].concat();
             assert_eq!(serve_damaged(&file, 97), want, "byte {at}");
+        }
+    }
+
+    /// A page that lost bytes declares a length that runs over the next one, which is
+    /// served as the page it is wherever the read starts.
+    #[test]
+    fn serve_ogg_window_finds_the_page_after_one_cut_short() {
+        let (stored, served) = stored_and_served(4, 300);
+        for lost in [1, 40, 250, 299] {
+            let cut = &stored[1][..stored[1].len() - lost];
+            let file = [&stored[0][..], cut, &stored[2], &stored[3]].concat();
+            let want = [&served[0][..], cut, &served[2], &served[3]].concat();
+            assert_eq!(serve_damaged(&file, 97), want, "{lost} bytes");
         }
     }
 

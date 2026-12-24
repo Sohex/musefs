@@ -232,7 +232,7 @@ fn payload_weight_sums_all_buffered_payloads() {
 /// with a `udta/meta/ilst` carrying one binary `----` atom. `value` is the raw
 /// binary `data` payload (type code 0). Not synthesis-grade (no stco), but
 /// `probe_full` only locates audio + reads tags, never synthesizes.
-fn mp4_with_binary_freeform(mean: &str, name: &str, value: &[u8]) -> Vec<u8> {
+pub(super) fn mp4_with_binary_freeform(mean: &str, name: &str, value: &[u8]) -> Vec<u8> {
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = u32::try_from(8 + body.len())
             .unwrap()

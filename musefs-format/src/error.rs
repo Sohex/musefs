@@ -18,6 +18,12 @@ pub enum FormatError {
     /// rather than reporting a bare "unparseable" (#672).
     #[error("unsupported MP4 track layout: {0}")]
     Mp4Tracks(String),
+    /// A track of the `moov` has no chunk-offset table, or one longer than its box.
+    /// Synthesis moves the audio, so it could not say where. Distinct from
+    /// [`FormatError::Malformed`] so that `revalidate --prune` can remove a track
+    /// stored for such a file.
+    #[error("unsupported MP4: a track's chunk-offset table is missing or incomplete")]
+    Mp4ChunkOffsets,
     #[error("not a supported WAV/RIFF file")]
     NotWav,
     /// The WAVE waveform is a `LIST('wavl')` of `data`/`slnt` chunks instead of

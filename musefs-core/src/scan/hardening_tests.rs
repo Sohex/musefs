@@ -1911,6 +1911,7 @@ fn ingest_numbers_binary_tags_per_key() {
 fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     let mut ordinals = HashMap::new();
     let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
         vec![
             EmbeddedBinaryTag {
                 key: "PRIV".to_string(),
@@ -1925,6 +1926,22 @@ fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     );
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].ordinal, 0);
+}
+
+/// A binary tag's name is cleaned as a text tag's is, and numbered under the result.
+#[test]
+fn storable_binary_tags_cleans_its_keys() {
+    let tag = |key: &str| EmbeddedBinaryTag {
+        key: key.to_string(),
+        payload: vec![1],
+    };
+    let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
+        vec![tag("a b"), tag("a\nb"), tag("\n")],
+        &mut HashMap::new(),
+    );
+    let got: Vec<_> = got.iter().map(|t| (t.key.as_str(), t.ordinal)).collect();
+    assert_eq!(got, [("a b", 0), ("a b", 1)]);
 }
 
 // --- #655 / #651: mutation-gate survivors from PR #656 ---
@@ -2122,7 +2139,7 @@ fn a_tag_name_with_control_characters_is_kept() {
         ("\n", None),
         ("", None),
     ] {
-        assert_eq!(storable_key(key.into()).as_deref(), stored, "{key:?}");
+        assert_eq!(storable_key(key).as_deref(), stored, "{key:?}");
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -2142,4 +2159,68 @@ fn a_tag_name_with_control_characters_is_kept() {
     let id = db.list_tracks().unwrap()[0].id;
     let tags = db.get_tags(id).unwrap();
     assert_eq!((&*tags[0].key, &*tags[0].value), ("my key", "kept"));
+}
+
+/// A cleaned name is stored, so everything that judges a tag by its name must see
+/// the name it is stored under.
+#[test]
+fn a_cleaned_tag_name_is_judged_as_stored() {
+    let path = Path::new("/a.flac");
+    let long = "v".repeat(usize::try_from(MAX_TAG_VALUE_LEN).unwrap() + 1);
+    assert!(check_storable(path, &probed_with_text_tags(&[("my\nkey", &long)])).is_err());
+    // One with no name left is not stored at all.
+    check_storable(path, &probed_with_text_tags(&[("\n", &long)])).unwrap();
+
+    let half = "v".repeat(usize::try_from(musefs_format::flac::MAX_BLOCK_BODY / 2).unwrap());
+    let fits = |second| {
+        let mut probed = probed_with_text_tags(&[("a", &half), (second, &half)]);
+        probed.format = Format::Flac;
+        check_metadata_fits_format(path, &probed).is_ok()
+    };
+    assert!(!fits("my\nkey"));
+    assert!(fits("\n"));
+
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let mut tags = vec![pair("ARTIST", "A"), pair("al\nbum", "C")];
+    fill_absent_keys(
+        &mut tags,
+        vec![
+            pair("artist\n", "B"),
+            pair("al bum", "D"),
+            pair("new\n", "E"),
+        ],
+    );
+    assert_eq!(
+        tags,
+        [
+            pair("ARTIST", "A"),
+            pair("al\nbum", "C"),
+            pair("new\n", "E")
+        ]
+    );
+}
+
+/// 1.3.0 stored an M4A whose chunk-offset table it could not patch. No revalidate
+/// can refresh one and no open can serve it, so `--prune` must be able to remove it.
+#[test]
+fn an_m4a_with_a_bad_chunk_offset_table_is_unsupported_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.m4a");
+    let mut m4a = super::scan_unit_tests::mp4_with_binary_freeform("com.x", "Y", b"x");
+    let count = m4a.windows(4).position(|w| w == b"stco").unwrap() + 8;
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    std::fs::write(&path, &m4a).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
+
+    m4a[count..count + 4].copy_from_slice(&9u32.to_be_bytes());
+    m4a.push(0); // so that it is probed again
+    m4a.extend_from_slice(b"\0\0\x08free");
+    std::fs::write(&path, &m4a).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..Default::default()
+    };
+    let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+    assert_eq!((stats.failed, stats.pruned), (1, 1));
 }

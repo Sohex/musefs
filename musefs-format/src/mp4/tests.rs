@@ -769,7 +769,10 @@ fn a_track_with_no_chunk_offset_box_is_refused() {
         bx(b"mdat", b"X"),
     ]
     .concat();
-    assert_eq!(read_structure(&buf).err(), Some(FormatError::Malformed));
+    assert_eq!(
+        read_structure(&buf).err(),
+        Some(FormatError::Mp4ChunkOffsets)
+    );
     assert!(patch_chunk_offsets(&mut kept, 0).is_err());
 }
 
@@ -1690,7 +1693,7 @@ fn patch_chunk_offsets_rejects_count_past_table() {
     let mut kept = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
     assert!(matches!(
         patch_chunk_offsets(&mut kept, 0),
-        Err(FormatError::Malformed)
+        Err(FormatError::Mp4ChunkOffsets)
     ));
 }
 
@@ -3319,6 +3322,9 @@ fn a_chunk_offset_table_longer_than_its_box_is_refused_at_scan() {
     for entries in [3u32, u32::MAX] {
         let mut bad = file.clone();
         bad[count..count + 4].copy_from_slice(&entries.to_be_bytes());
-        assert_eq!(read_structure(&bad).err(), Some(FormatError::Malformed));
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets)
+        );
     }
 }

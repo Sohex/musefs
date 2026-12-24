@@ -249,7 +249,7 @@ fn build_info_payload(tags: &[TagInput], order: ByteOrder) -> Result<Option<Vec<
     let entries: Vec<(&'static [u8; 4], &str)> =
         crate::tagmap::group_by_field(tags, crate::mp3::frame_key)
             .into_iter()
-            .filter_map(|(key, tags)| Some((info_fourcc(key)?, tags[0].value.as_str())))
+            .filter_map(|(key, tags)| Some((info_fourcc(&key)?, tags[0].value.as_str())))
             .collect();
     if entries.is_empty() {
         return Ok(None);
