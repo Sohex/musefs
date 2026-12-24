@@ -199,6 +199,16 @@ fn page_ends_at(backing: &std::fs::File, end: u64, audio_end: u64) -> Result<boo
     Ok(opens_page(capture))
 }
 
+/// How many bytes of the next page's capture a payload read up to `read_end` can
+/// bring with it: none unless it reaches `page_end`, nor past the audio.
+fn capture_after(read_end: u64, page_end: u64, audio_length: u64) -> usize {
+    if read_end == page_end {
+        usize_from((audio_length - page_end).min(4))
+    } else {
+        0
+    }
+}
+
 /// The header and payload lengths of the page `header` opens, or `None` when it
 /// does not open one or does not hold its whole header.
 fn page_lengths(header: &[u8]) -> Option<(usize, usize)> {
@@ -348,8 +358,9 @@ pub fn serve_ogg_window(
         // other page is freshly patched. The header for a given page_rel is
         // deterministic for the life of the resolved file (immutable backing + fixed
         // seq_delta), so reusing it is always correct.
-        let memoized = carried.as_ref().is_some_and(|&(rel, _)| rel == page_rel);
-        let patched_hdr = if let Some((_, h)) = carried.take_if(|(rel, _)| *rel == page_rel) {
+        let reused = carried.take_if(|(rel, _)| *rel == page_rel);
+        let memoized = reused.is_some();
+        let patched_hdr = if let Some((_, h)) = reused {
             h
         } else {
             let old_seq = u32::from_le_bytes(hdr_buf[18..22].try_into().unwrap());
@@ -390,13 +401,13 @@ pub fn serve_ogg_window(
             let n = usize_from(pe - ps);
             // The capture that should follow comes along with a payload read to its
             // end, which spares it a read of its own.
-            let capture = if ends || pe != page_end {
+            let capture = if ends {
                 0
             } else {
-                usize_from((audio_length - page_end).min(4))
+                capture_after(pe, page_end, audio_length)
             };
             backing.read_append(out, n + capture, pos + header_len_u64 + within)?;
-            if capture > 0 {
+            if capture != 0 {
                 let payload_end = out.len() - capture;
                 ends = opens_page(&out[payload_end..]);
                 out.truncate(payload_end);
