@@ -6,7 +6,7 @@ use crate::size;
 
 mod frame;
 
-pub use frame::MAX_FRAME_LEN;
+pub use frame::FRAME_SEARCH_LEN;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) use frame::{close as close_frame, close_header as close_frame_header};
 
@@ -300,7 +300,7 @@ pub fn locate_audio(data: &[u8]) -> Result<FlacScan> {
 /// Bounded twin of [`locate_audio`]. `prefix` is a front window, `file_len` the
 /// true size, and `tail` the file's last bytes — needed only to spot an ID3v1
 /// trailer, so callers may pass `None` when [`has_leading_id3`] is false, or when `TAG`
-/// is not 128 bytes from the end. Otherwise it holds [`MAX_FRAME_LEN`] bytes in front of
+/// is not 128 bytes from the end. Otherwise it holds [`FRAME_SEARCH_LEN`] bytes in front of
 /// that, or the whole file.
 pub fn locate_audio_bounded(
     prefix: &[u8],

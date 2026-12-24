@@ -1079,7 +1079,7 @@ fn read_flac_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<Option
     if !read_tail_128(file, file_len)?.is_some_and(|tail| tail.starts_with(b"TAG")) {
         return Ok(None);
     }
-    let want = file_len.min(flac::MAX_FRAME_LEN + ID3V1_TRAILER_BYTES);
+    let want = file_len.min(flac::FRAME_SEARCH_LEN + ID3V1_TRAILER_BYTES);
     let mut bytes = vec![0; usize_from(want)];
     file.read_exact_at(&mut bytes, file_len - want)?;
     crate::metrics::on_scan_read(want);

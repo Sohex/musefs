@@ -75,7 +75,7 @@ fn read_tail_128_exact_128_bytes() {
 
 // kills scan L171 `<`→`<=` boundary the other way (127 bytes → None)
 /// The end of a FLAC is read for an ID3v1 trailer only where `TAG` says there may be
-/// one, and then with the longest frame there can be in front of it.
+/// one, and then with as much in front of it as is searched for a frame.
 #[test]
 fn read_flac_tail_takes_the_last_frame_with_a_trailer() {
     use std::os::unix::fs::FileExt;
@@ -87,7 +87,7 @@ fn read_flac_tail_takes_the_last_frame_with_a_trailer() {
             .unwrap()
             .map(|tail| tail.len() as u64)
     };
-    let most = flac::MAX_FRAME_LEN + 128;
+    let most = flac::FRAME_SEARCH_LEN + 128;
     assert_eq!(read(3 << 20, b"TAG"), Some(most));
     assert_eq!(read(most - 1, b"TAG"), Some(most - 1));
     assert_eq!(read(3 << 20, b"TAX"), None);

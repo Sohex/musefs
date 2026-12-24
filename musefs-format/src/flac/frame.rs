@@ -3,6 +3,8 @@
 //! A frame is `[header][subframes][CRC-16]` (RFC 9639 §9). Its header closes with a
 //! CRC-8 of itself, and the CRC-16 covers the whole frame.
 
+use crate::convert::usize_from;
+
 /// The table of a CRC whose polynomial fills the top of 16 bits. A CRC-8 is worked in
 /// the high byte.
 const fn table(poly: u16) -> [u16; 256] {
@@ -47,17 +49,24 @@ pub(crate) fn close_header(mut header: Vec<u8>) -> Vec<u8> {
     header
 }
 
-/// No frame is longer: 65,536 samples of 8 channels, stored verbatim at 33 bits (the
-/// side channel of 32-bit stereo has one more), and room for the headers.
-pub const MAX_FRAME_LEN: u64 = 65_536 * 33 + 128;
+/// How far back from its end a frame is searched for: 65,536 samples of 8 channels,
+/// stored verbatim at 33 bits (the side channel of 32-bit stereo has one more), and room
+/// for the headers.
+///
+/// The format sets no limit, since a badly chosen Rice parameter can make a frame of any
+/// length, but an encoder stores verbatim what it cannot make smaller. A longer frame
+/// is not found, however much of the file is at hand, so that every probe agrees.
+pub const FRAME_SEARCH_LEN: u64 = 65_536 * 33 + 128;
 
 /// Whole frames one search may checksum. A real file needs one or two, since a header
 /// in the middle of audio has to pass its own CRC first.
 const MAX_FRAME_CHECKS: usize = 64;
 
-/// Does a whole frame end at the last byte of `audio`?
+/// Does a whole frame, of at most [`FRAME_SEARCH_LEN`] bytes, end at the last byte of
+/// `audio`?
 pub(super) fn ends_in_a_frame(audio: &[u8]) -> bool {
-    (0..audio.len())
+    let first = audio.len().saturating_sub(usize_from(FRAME_SEARCH_LEN));
+    (first..audio.len())
         .rev()
         .map(|start| &audio[start..])
         .filter(|frame| opens_with_a_header(frame))
@@ -118,10 +127,15 @@ mod tests {
         assert_eq!(crc(&CRC16, b"123456789"), 0xFEE8);
     }
 
-    /// 65,536 samples of 8 channels at 33 bits are 2,162,688 bytes.
+    /// 65,536 samples of 8 channels at 33 bits are 2,162,688 bytes. More of the file
+    /// than that finds no more.
     #[test]
-    fn the_longest_frame_fits() {
-        assert_eq!(MAX_FRAME_LEN - 2_162_688, 128);
+    fn the_search_goes_as_far_back_as_a_verbatim_frame() {
+        assert_eq!(FRAME_SEARCH_LEN - 2_162_688, 128);
+        let longest = usize_from(FRAME_SEARCH_LEN);
+        let framing = flac_frame(0).len();
+        assert!(ends_in_a_frame(&flac_frame(longest - framing)));
+        assert!(!ends_in_a_frame(&flac_frame(longest - framing + 1)));
     }
 
     /// A frame ffmpeg wrote for silence, 44.1 kHz 16-bit stereo.

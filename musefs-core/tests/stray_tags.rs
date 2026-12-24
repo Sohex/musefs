@@ -187,6 +187,11 @@ fn a_flac_loses_an_id3v1_tag_and_no_audio() {
     let whole = Some((start, audio.len() as u64));
     assert_eq!(probe(&file, "flac"), whole);
     assert_eq!(probe(&[file, id3v1_trailer()].concat(), "flac"), whole);
+    // Behind a frame longer than is searched for, the tag stays, whichever probe looks.
+    let audio = flac_frame(3 << 20);
+    let file = [id3(), flac(&audio), id3v1_trailer()].concat();
+    let kept = Some((start, audio.len() as u64 + 128));
+    assert_eq!(probe(&file, "flac"), kept);
 }
 
 #[test]
