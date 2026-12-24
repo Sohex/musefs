@@ -130,7 +130,7 @@ pub(super) fn convert_chapter(major: u8, id: &[u8], body: &[u8]) -> Result<Vec<u
         out.extend_from_slice(&body[from..at]);
     }
     let frames = body.get(at..).ok_or_else(short)?;
-    let skipped = walk::walk_frames(frames, major, false, |id, body| {
+    let skipped = walk::walk_frames(frames, major, false, false, |id, body| {
         let id = id.try_into().map_err(|_| "it has no v2.4 name")?;
         push_frame_header(&mut out, id, body.len()).map_err(|e| e.to_string())?;
         out.extend_from_slice(body);
@@ -336,10 +336,22 @@ mod tests {
         }
         // A frame in it may ask to be dropped too.
         for (major, status) in [(3, 0x80), (4, 0x40)] {
-            for id in [b"XABC", b"WABC"] {
-                let frame = [&id[..], &[0, 0, 0, 1, status, 0, b'x']].concat();
-                let body = [bare, &frame].concat();
-                assert_eq!(convert_chapter(major, b"CHAP", &body).unwrap(), bare);
+            for (id, kept) in [
+                (b"XABC", false),
+                (b"WABC", false),
+                (b"TABC", false),
+                (b"TIT2", true),
+                (b"TXXX", true),
+                (b"WXXX", true),
+            ] {
+                let frame = |status| [&id[..], &[0, 0, 0, 1, status, 0, b'x']].concat();
+                let read = |status| {
+                    let body = [bare, &frame(status)].concat();
+                    convert_chapter(major, b"CHAP", &body).unwrap()
+                };
+                let whole = [bare, &frame(0)].concat();
+                assert_eq!(read(0), whole);
+                assert_eq!(read(status), if kept { &whole[..] } else { bare });
             }
         }
         // Nothing of it is served if a part would be missing.

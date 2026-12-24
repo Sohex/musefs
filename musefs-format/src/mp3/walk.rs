@@ -49,7 +49,7 @@ pub(super) fn walk(data: &[u8], visit: impl FnMut(&[u8], &[u8]) -> Result<(), St
     let Some(start) = frames_start(data, &body) else {
         return whole("its extended header is malformed");
     };
-    walk_frames(&body[start..], major, unsynchronised, visit)
+    walk_frames(&body[start..], major, unsynchronised, true, visit)
 }
 
 /// Where the frames begin in `body`, all that follows the header of `tag`.
@@ -74,10 +74,14 @@ fn frames_start(tag: &[u8], body: &[u8]) -> Option<usize> {
 
 /// Walk `frames`, laid end to end up to padding or the end. `unsynchronised` is the
 /// v2.4 tag's flag, which says that every frame is.
+///
+/// `reads_text` says that `visit` reads every `T***` frame as text, whatever it is
+/// called, and so knows it.
 pub(super) fn walk_frames(
     frames: &[u8],
     major: u8,
     unsynchronised: bool,
+    reads_text: bool,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
 ) -> Skipped {
     let mut skipped = Skipped::default();
@@ -116,7 +120,7 @@ pub(super) fn walk_frames(
             3 => header[8] & 0x80 != 0,
             _ => header[8] & 0x40 != 0,
         };
-        if discarded && !is_defined(id) {
+        if discarded && !(is_defined(id) || reads_text && id[0] == b'T') {
             continue;
         }
         let contents = if major == 2 {
@@ -157,6 +161,14 @@ fn len_v24(raw: &[u8], after: &[u8]) -> usize {
 
 /// Does ID3v2.3, v2.4 or its chapter addendum define a frame of this id?
 fn is_defined(id: &[u8]) -> bool {
+    const TEXTS: [&[u8; 4]; 52] = [
+        b"TALB", b"TBPM", b"TCOM", b"TCON", b"TCOP", b"TDAT", b"TDEN", b"TDLY", b"TDOR", b"TDRC",
+        b"TDRL", b"TDTG", b"TENC", b"TEXT", b"TFLT", b"TIME", b"TIPL", b"TIT1", b"TIT2", b"TIT3",
+        b"TKEY", b"TLAN", b"TLEN", b"TMCL", b"TMED", b"TMOO", b"TOAL", b"TOFN", b"TOLY", b"TOPE",
+        b"TORY", b"TOWN", b"TPE1", b"TPE2", b"TPE3", b"TPE4", b"TPOS", b"TPRO", b"TPUB", b"TRCK",
+        b"TRDA", b"TRSN", b"TRSO", b"TSIZ", b"TSOA", b"TSOP", b"TSOT", b"TSRC", b"TSSE", b"TSST",
+        b"TXXX", b"TYER",
+    ];
     const OTHERS: [&[u8; 4]; 42] = [
         b"AENC", b"APIC", b"ASPI", b"CHAP", b"COMM", b"COMR", b"CTOC", b"ENCR", b"EQU2", b"EQUA",
         b"ETCO", b"GEOB", b"GRID", b"IPLS", b"LINK", b"MCDI", b"MLLT", b"OWNE", b"PCNT", b"POPM",
@@ -164,8 +176,7 @@ fn is_defined(id: &[u8]) -> bool {
         b"UFID", b"USER", b"USLT", b"WCOM", b"WCOP", b"WOAF", b"WOAR", b"WOAS", b"WORS", b"WPAY",
         b"WPUB", b"WXXX",
     ];
-    // Every text frame counts: it is read as text, whatever it is called.
-    id[0] == b'T' || OTHERS.iter().any(|&other| id == other)
+    TEXTS.iter().chain(&OTHERS).any(|&defined| id == defined)
 }
 
 fn is_id_byte(b: u8) -> bool {
@@ -347,12 +358,12 @@ mod tests {
         };
         for (major, discard, others) in [(3, 0x80, 0x60), (4, 0x40, 0x30)] {
             for id in [
-                b"XABC", b"WABC", b"PRIV", b"USER", b"TIT2", b"WXXX", b"CHAP",
+                b"XABC", b"WABC", b"PRIV", b"USER", b"TIT2", b"TABC", b"WXXX", b"CHAP",
             ] {
                 let name = std::str::from_utf8(id).unwrap();
                 let read = |status| frames(&tag(major, 0, &with(v23(id, 0, b"ab"), status)));
                 assert_eq!(read(others), one(name, b"ab"), "{name}");
-                let left = if id.ends_with(b"ABC") {
+                let left = if matches!(id, b"XABC" | b"WABC") {
                     vec![]
                 } else {
                     one(name, b"ab")
