@@ -92,3 +92,43 @@ fn returns_empty_when_untagged() {
     assert!(read_tags(&wav).is_empty());
     assert!(read_pictures(&wav).is_empty());
 }
+
+fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+    tags.iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+/// #775: a `LIST` of another type ahead of the INFO list does not hide it.
+#[test]
+fn a_list_of_another_type_does_not_hide_the_info_list() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (b"LIST", b"adtllabl\x08\0\0\0\x01\0\0\0cue\0".to_vec()),
+        (b"LIST", info_payload(&[(b"INAM", "Info Title")])),
+        (b"data", vec![0u8; 4]),
+    ]);
+    assert_eq!(read_tags(&wav), pairs(&[("title", "Info Title")]));
+}
+
+/// #775: a later INFO list replaces every value of a key it carries, and leaves
+/// the keys it does not.
+#[test]
+fn a_later_info_list_replaces_the_keys_it_carries() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "One"), (b"IGNR", "Rock"), (b"IGNR", "Pop")]),
+        ),
+        (b"data", vec![0u8; 4]),
+        (
+            b"LIST",
+            info_payload(&[(b"IGNR", "Jazz"), (b"IART", "Two")]),
+        ),
+    ]);
+    assert_eq!(
+        read_tags(&wav),
+        pairs(&[("title", "One"), ("genre", "Jazz"), ("artist", "Two")])
+    );
+}

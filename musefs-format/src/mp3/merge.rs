@@ -75,11 +75,28 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
         let Some(contents) = Mp3Metadata::read(tag) else {
             continue;
         };
-        if updates_earlier(tag) {
-            merged.update_with(contents, tag[3]);
-        } else {
-            merged = contents;
-        }
+        merged.fold(tag, contents);
+    }
+    merged
+}
+
+/// Merge the run of ID3v2 tags at the front of `data`, which another container
+/// carries: a FLAC's leading run (#773). The rules are [`read_metadata`]'s.
+///
+/// Text and pictures only. `binary_tags` is empty and nothing is promoted into
+/// `tags`: a FLAC takes neither from an ID3 tag.
+pub fn read_leading_text(data: &[u8]) -> Mp3Metadata {
+    let mut merged = Mp3Metadata::default();
+    for extent in super::prepended_extents(data) {
+        let Some(tag) = within(data, 0, &extent).filter(|tag| id3v2_alloc_safe(tag)) else {
+            continue;
+        };
+        let contents = Mp3Metadata {
+            tags: read_tags(tag),
+            pictures: read_pictures(tag),
+            binary_tags: Vec::new(),
+        };
+        merged.fold(tag, contents);
     }
     merged
 }
@@ -114,6 +131,16 @@ impl Mp3Metadata {
             pictures: read_pictures(tag),
             binary_tags,
         })
+    }
+
+    /// Take `contents`, read from `tag`, the next tag in file order: as an update
+    /// of what is merged so far, or in its place, as `tag`'s version decides.
+    fn fold(&mut self, tag: &[u8], contents: Self) {
+        if updates_earlier(tag) {
+            self.update_with(contents, tag[3]);
+        } else {
+            *self = contents;
+        }
     }
 
     /// Fold in `later`, the contents of a tag of major version `version` that
@@ -687,5 +714,57 @@ mod tests {
         refused(&|t| t[13] = 5); // shorter than its own fixed part
         refused(&|t| t[13] = 0x7F); // longer than the tag body
         refused(&|t| t[20] = 0x7F); // the frame behind it claims more than the body
+    }
+
+    /// #773: a FLAC's leading run is merged by the same rule, text and pictures
+    /// only. A run cut short yields the whole tags before the cut, and a tag that
+    /// cannot be parsed replaces nothing.
+    #[test]
+    fn leading_text_merges_the_run_without_binary_or_promoted_frames() {
+        let first = tag(
+            &[
+                (b"TIT2", text("One")),
+                (b"TPE1", text("Artist")),
+                (b"POPM", b"\0\xC8".to_vec()),
+                (b"PRIV", b"owner\0x".to_vec()),
+            ],
+            false,
+        );
+        let second = tag(
+            &[(b"TIT2", text("Two")), (b"APIC", apic(3, "d", b"img"))],
+            true,
+        );
+        let run = [first.clone(), second.clone()].concat();
+        let got = read_leading_text(&[&run[..], b"fLaC"].concat());
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(got.tags, [pair("artist", "Artist"), pair("title", "Two")]);
+        assert_eq!(got.pictures.len(), 1);
+        assert!(got.binary_tags.is_empty());
+
+        let cut = read_leading_text(&run[..run.len() - 1]);
+        assert_eq!(cut, read_leading_text(&first));
+        assert_eq!(cut.tags, [pair("title", "One"), pair("artist", "Artist")]);
+
+        // Unsynchronisation, which the allocation guard refuses.
+        let mut unread = tag(&[(b"TIT2", text("Three"))], false);
+        unread[5] |= 0x80;
+        assert_eq!(read_leading_text(&[run, unread].concat()), got);
+        assert_eq!(read_leading_text(b"fLaC"), Mp3Metadata::default());
+    }
+
+    /// Outside ID3 a comment or lyrics is the file's one such field in any
+    /// language, unless a descriptor says it is something else.
+    #[test]
+    fn qualified_comments_fold_outside_id3() {
+        for (key, folded) in [
+            ("id3:COMM:eng:", "comment"),
+            ("id3:USLT:deu:", "lyrics"),
+            ("id3:COMM:eng:iTunNORM", "id3:COMM:eng:iTunNORM"),
+            ("id3:USLT:eng:Chorus", "id3:USLT:eng:Chorus"),
+            ("comment", "comment"),
+            ("LABEL", "LABEL"),
+        ] {
+            assert_eq!(crate::mp3::key_outside_id3(key.to_string()), folded);
+        }
     }
 }

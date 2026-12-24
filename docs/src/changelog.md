@@ -1170,6 +1170,19 @@ see the [Release notes](release-notes.md).
   tag. `SEEK` frames are not
   followed, and APEv2 tags remain out of scope.
 
+- **A FLAC's leading-ID3 fallback reads every tag in front of the `fLaC` marker**
+  ([#773](https://github.com/Sohex/musefs/issues/773)). Text and pictures that
+  only the second or a later tag carried were missed. The run is now merged as an
+  MP3's is, and an ID3 comment or lyrics frame with a language but no descriptor
+  becomes the FLAC's `comment` or `lyrics`: it was stored as `id3:COMM:eng:`,
+  beside any `COMMENT` the FLAC had of its own.
+
+- **A WAV's INFO tags are read wherever they stand**
+  ([#775](https://github.com/Sohex/musefs/issues/775)). A `LIST` of another type
+  before the INFO one, such as cue labels, hid it, and only the first of several
+  INFO lists was read. They are now merged, a later list replacing the keys it
+  carries.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, whose notice has to travel with the code; each
   crate now ships it, through a `LICENSE` symlink to the workspace root's, which

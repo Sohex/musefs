@@ -88,8 +88,21 @@ source's:
 ```bash
 pip install -r tests/interop/requirements.txt pytest
 MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test interop_emit -- --ignored emit_interop_fixtures
+MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test composition -- --ignored emit_composition_fixtures
 MUSEFS_INTEROP_DIR=/tmp/i python -m pytest tests/interop
 ```
+
+### Composition of metadata representations
+
+`musefs-core/tests/composition.rs` covers files that hold their metadata in
+several places at once: several ID3v2 tags, a FLAC behind ID3 tags, a WAV with
+INFO lists and an `id3 ` chunk, an MP4 with keyed metadata
+([#777](https://github.com/Sohex/musefs/issues/777)). A fixture declares the rows
+the store must hold and the values that lose. The shared oracle then edits each
+key and each class of metadata in turn, and after every edit requires that no
+superseded value is left anywhere in the served file, that the file scans back to
+the edited store, and that its audio is untouched. Add a fixture there for any new
+representation. The interop suite above has mutagen read the edited files too.
 
 ### External-writer contract round trip
 

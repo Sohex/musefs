@@ -13,7 +13,7 @@ use crate::size;
 mod merge;
 mod trailer;
 
-pub use merge::{Mp3Metadata, read_metadata};
+pub use merge::{Mp3Metadata, read_leading_text, read_metadata};
 pub use trailer::{Mp3Trailer, locate_trailer};
 
 /// Where an MP3's audio frames begin and end, and where its ID3v2 tags are.
@@ -215,6 +215,20 @@ fn comm_like_key(frame: &str, lang: &str, description: &str, default_key: &str) 
         default_key.to_string()
     } else {
         format!("id3:{frame}:{lang}:{description}")
+    }
+}
+
+/// The key an ID3 tag's `key` takes in a container that is not ID3, which has one
+/// comment and one lyrics field and nowhere to put a language: a `COMM`/`USLT`
+/// with no descriptor is that field, whatever its language. One with a
+/// descriptor is not the file's comment (`iTunNORM` is the usual case) and keeps
+/// its qualified key, as does every other key.
+#[must_use]
+pub fn key_outside_id3(key: String) -> String {
+    match parse_comm_like_key(&key) {
+        Some((b"COMM", _, "")) => "comment".to_string(),
+        Some((b"USLT", _, "")) => "lyrics".to_string(),
+        _ => key,
     }
 }
 

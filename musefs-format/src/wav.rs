@@ -420,6 +420,10 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
 /// Read WAV tags for scan-time seeding: an embedded `id3 ` chunk (full ID3v2) and a
 /// `LIST`/`INFO` chunk, merged per field with id3 taking precedence and INFO filling
 /// gaps. Walks chunk headers without reading the `data` payload.
+///
+/// Every `LIST` of type `INFO` is read, wherever other `LIST` types (`adtl` cue
+/// labels) stand, in file order: a later one replaces the values of each key it
+/// carries and leaves the rest, as ffmpeg reads them (#775).
 pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     let Ok((_, _, order)) = riff_wave_start(buf) else {
         return Vec::new();
@@ -430,13 +434,16 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .map(crate::mp3::read_tags)
         .unwrap_or_default();
 
-    let from_info = chunks
+    let mut from_info: Vec<(String, String)> = Vec::new();
+    for body in chunks
         .iter()
-        .find(|(id, _, _)| id == b"LIST")
-        .and_then(|&(_, off, len)| chunk_slice(buf, off, len))
-        .filter(|slice| slice.len() >= 4 && &slice[0..4] == b"INFO")
-        .map(|slice| read_info_tags(&slice[4..], order))
-        .unwrap_or_default();
+        .filter(|(id, _, _)| id == b"LIST")
+        .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
+    {
+        let later = read_info_tags(body, order);
+        from_info.retain(|(k, _)| !later.iter().any(|(l, _)| l == k));
+        from_info.extend(later);
+    }
 
     let id3_keys: HashSet<&str> = from_id3.iter().map(|(k, _)| k.as_str()).collect();
     let mut out = from_id3.clone();

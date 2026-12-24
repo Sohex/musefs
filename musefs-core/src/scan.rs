@@ -860,7 +860,8 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
 /// keeps what a FLAC-aware editor wrote, while a file whose tags live only in
 /// the ID3 header still lands in the store instead of being skipped. Pictures
 /// follow the same rule — `PICTURE` blocks win outright, ID3 `APIC` frames are
-/// the fallback.
+/// the fallback. Several leading tags are merged first, by MP3's rule (#773), and
+/// an ID3 comment or lyrics is the FLAC's `comment`/`lyrics` in any language.
 ///
 /// The ID3 tag itself is not preserved: like MP3's, it is metadata, and the
 /// synthesized file is regenerated metadata in front of untouched audio.
@@ -869,9 +870,14 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     let mut tags = flac::read_vorbis_comments(prefix).unwrap_or_default();
     let mut pictures = flac::read_pictures(prefix).unwrap_or_default();
     if flac::has_leading_id3(prefix) {
-        fill_absent_keys(&mut tags, mp3::read_tags(prefix));
+        let id3 = mp3::read_leading_text(prefix);
+        let text = id3.tags.into_iter();
+        fill_absent_keys(
+            &mut tags,
+            text.map(|(k, v)| (mp3::key_outside_id3(k), v)).collect(),
+        );
         if pictures.is_empty() {
-            pictures = mp3::read_pictures(prefix);
+            pictures = id3.pictures;
         }
     }
     Probed {
