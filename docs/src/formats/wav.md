@@ -111,7 +111,7 @@ lossy edge below).
   points (`cue `), broadcast-wave metadata (`bext`), sampler loops (`smpl`),
   and any other chunk from the original front are not reproduced.
 - The INFO chunk carries only the seven-field vocabulary above, and only the
-  first value of each key; readers that understand *only* INFO see just those.
+  first value of each key, the one the `id3 ` chunk serves first; readers that understand *only* INFO see just those.
   When no tag maps to an INFO field, the `LIST` chunk is omitted entirely.
   Everything still rides in the `id3 ` chunk.
 - All of MP3's ID3 lossy edges apply to the `id3 ` chunk: ID3v2.4-only

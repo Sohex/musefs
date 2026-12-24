@@ -670,6 +670,25 @@ fn migrate(db: &Path, extra: &[&str]) -> Output {
 
 /// Without `--yes` and without a terminal to ask on, `migrate` refuses, names the
 /// flag, and leaves the store and its directory as they were.
+/// A store already upgraded is not compacted by a rerun, which has to say so.
+#[test]
+fn migrate_says_when_an_explicit_vacuum_was_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    musefs_db::Db::open(&db).unwrap();
+    let run = |vacuum| {
+        let out = musefs()
+            .args(["migrate", vacuum, "--db"])
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run("--vacuum").contains("--vacuum was not run"));
+    assert!(!run("--vacuum=false").contains("--vacuum was not run"));
+}
+
 #[test]
 fn migrate_without_yes_or_a_terminal_refuses_and_names_the_flag() {
     let dir = tempfile::tempdir().unwrap();

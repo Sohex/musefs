@@ -1073,6 +1073,32 @@ BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
 END;
 
+-- `INSERT OR REPLACE` and `UPDATE OR REPLACE` delete the row in their way without
+-- firing its delete trigger (that takes PRAGMA recursive_triggers, which is off by
+-- default), so the refresh never saw the old id go. Log it before it does. An
+-- upsert gets here too, and spends one more ring slot on a row it keeps.
+CREATE TRIGGER tracks_changelog_bi BEFORE INSERT ON tracks BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE id = NEW.id OR backing_path = NEW.backing_path;
+END;
+CREATE TRIGGER tracks_changelog_bu BEFORE UPDATE ON tracks
+WHEN NEW.backing_path <> OLD.backing_path
+BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
+END;
+
+-- The same statement given an existing art id would put other bytes under it, past
+-- `art_reject_content_update`, and foreign keys allow it: the id is back before the
+-- statement ends. A writer that lets SQLite pick the id never matches.
+CREATE TRIGGER art_reject_replace
+BEFORE INSERT ON art
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+BEGIN
+    SELECT RAISE(ABORT,
+        'art rows are immutable; insert a new content-addressed row and relink via track_art');
+END;
+
 PRAGMA user_version = 4;
 """
 

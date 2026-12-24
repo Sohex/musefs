@@ -660,6 +660,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `comment` beside `id3:COMM:XXX:`, were written as two frames, of which readers
   keep one. They now share it.
 
+- **A track replaced with `INSERT OR REPLACE` leaves a running mount.** The mount
+  kept listing the old row beside the new one. The same statement can no longer
+  put other bytes under an existing art id.
+
+- **Comments and lyrics with a NUL language are scanned.** Some taggers write one,
+  and the frame was dropped. Rescan with `scan --force` to pick them up, which
+  replaces the tags in the store with the files' own.
+
+- **A built-in tag names the path ahead of a custom one of the same name.** With a
+  `TXXX` named `TITLE` beside the real title, `$title` took the custom value. WAV's
+  `INFO` chunk took it too.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, which has to travel with the code; each crate now
   ships it, and the crates that lacked them gained a README, keywords,

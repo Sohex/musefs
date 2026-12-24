@@ -166,10 +166,10 @@ impl Merge {
     /// which v2.3 and v2.4 state alike for all but the binary frames
     /// [`unique_by`] singles out, at the grain the store keeps:
     ///
-    /// - a text frame by its id, one "of its kind"; a `TXXX`, `COMM` or `USLT` by
-    ///   store key too, compared case-insensitively: one `TXXX` "with the same
+    /// - a text frame by its id, one "of its kind"; one `TXXX` "with the same
     ///   description", one `COMM`/`USLT` "with the same language and content
-    ///   descriptor". A blank frame overrides as any other does;
+    ///   descriptor", compared case-insensitively. A blank frame overrides as any
+    ///   other does;
     /// - a `POPM` whole, rating and play count, and a MusicBrainz `UFID`;
     /// - an `APIC` by description, "only one with the same content descriptor";
     /// - binary frames by key and [`unique_by`].
@@ -873,7 +873,11 @@ mod tests {
                 add("TSSE", b"TSSE", b"\0");
                 add("COMM", b"COMM", b"\0eng\0");
                 add("COMM of note", b"COMM", b"\0engnote\0");
+                add("COMM of no language", b"COMM", b"\0XXX\0");
+                add("COMM undetermined", b"COMM", b"\0und\0");
                 add("USLT", b"USLT", b"\0eng\0");
+                add("USLT of no language", b"USLT", b"\0XXX\0");
+                add("USLT undetermined", b"USLT", b"\0und\0");
                 add("UFID", b"UFID", b"http://musicbrainz.org\0");
                 add("TXXX", b"TXXX", b"\0\0");
                 for d in [

@@ -1088,6 +1088,12 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             db.display()
         );
         drop(pending);
+        if args.vacuum == Some(true) {
+            println!(
+                "  --vacuum was not run; to compact it: musefs vacuum --db {}",
+                db.display()
+            );
+        }
         if args.revalidate != Some(true) {
             return Ok(0);
         }

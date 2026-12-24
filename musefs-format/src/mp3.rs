@@ -186,13 +186,8 @@ fn txxx_frame_data(desc: &str, value: &str) -> Vec<u8> {
 /// [`comm_like_key`]), defaulting to `XXX` / empty for the shared `comment` /
 /// `lyrics` key.
 fn comm_like_frame_data(lang: &str, description: &str, value: &str) -> Vec<u8> {
-    let l = lang.as_bytes();
     let mut d = vec![ENC_UTF8];
-    d.extend_from_slice(&[
-        *l.first().unwrap_or(&b'X'),
-        *l.get(1).unwrap_or(&b'X'),
-        *l.get(2).unwrap_or(&b'X'),
-    ]);
+    d.extend_from_slice(&lang_field(lang).unwrap_or(*b"XXX"));
     d.extend_from_slice(description.as_bytes());
     d.push(0x00); // content descriptor terminator
     d.extend_from_slice(value.as_bytes());
@@ -202,7 +197,23 @@ fn comm_like_frame_data(lang: &str, description: &str, value: &str) -> Vec<u8> {
 /// ID3 languages treated as "no specific language": a COMM/USLT frame with one
 /// of these and an empty descriptor folds to the shared `comment`/`lyrics` key.
 fn is_placeholder_lang(lang: &str) -> bool {
-    matches!(lang.to_ascii_lowercase().as_str(), "" | "xxx" | "und")
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "" | "xxx" | "und"
+    )
+}
+
+/// The three-byte field for `lang`, `XXX` when it is empty, or `None` when it does
+/// not fit one. A shorter one is NUL-padded, as the taggers that write one do.
+fn lang_field(lang: &str) -> Option<[u8; 3]> {
+    if lang.is_empty() {
+        return Some(*b"XXX");
+    }
+    let mut field = [0; 3];
+    for (i, c) in lang.chars().enumerate() {
+        *field.get_mut(i)? = u8::try_from(c).ok()?;
+    }
+    Some(field)
 }
 
 /// Canonical key for a COMM/USLT frame. The common case (placeholder language,
@@ -211,7 +222,10 @@ fn is_placeholder_lang(lang: &str) -> bool {
 /// `id3:<FRAME>:<lang>:<descriptor>` so per-language / description-keyed frames
 /// stay distinct across a round-trip; only MP3/WAV re-emit that key.
 fn comm_like_key(frame: &str, lang: &str, description: &str, default_key: &str) -> String {
-    if description.is_empty() && is_placeholder_lang(lang) {
+    // Some taggers leave the language NUL. The store takes no control character in
+    // a key, so with one the frame would be lost.
+    let lang = lang.replace(|c: char| c.is_ascii_control(), "");
+    if description.is_empty() && is_placeholder_lang(&lang) {
         default_key.to_string()
     } else {
         format!("id3:{frame}:{lang}:{description}")
@@ -238,7 +252,8 @@ const UNNAMED_TXXX: &str = "id3:TXXX:";
 
 /// Inverse of [`comm_like_key`]: parse `id3:COMM:<lang>:<desc>` /
 /// `id3:USLT:<lang>:<desc>` into `(frame_id, lang, descriptor)`; the descriptor
-/// may itself contain `:`. None for any other key.
+/// may itself contain `:`. None for any other key, and for a language that does
+/// not fit the frame, whose key is then served as a `TXXX` like any custom one.
 fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
     let rest = key.strip_prefix("id3:")?;
     let (frame, langdesc) = rest.split_once(':')?;
@@ -248,12 +263,13 @@ fn parse_comm_like_key(key: &str) -> Option<(&'static [u8; 4], &str, &str)> {
         _ => return None,
     };
     let (lang, desc) = langdesc.split_once(':')?;
+    lang_field(lang)?;
     Some((frame_id, lang, desc))
 }
 
 /// The key a scan gives the frame that `key` is written to. Keys that share it
 /// (`title` and `TIT2`, `comment` and `id3:COMM:XXX:`) share the frame.
-fn frame_key(key: &str) -> &str {
+pub(crate) fn frame_key(key: &str) -> &str {
     if is_id3_text_frame_id(key) {
         return crate::tagmap::id3_text_to_key(key).unwrap_or(key);
     }
@@ -786,10 +802,13 @@ fn text_frames(tag: &id3::Tag) -> Vec<TextFrame> {
             Some(TextFrame::described("TXXX", description, key, &et.value))
         } else if let Some(c) = content.comment() {
             let key = comm_like_key("COMM", &c.lang, &c.description, "comment");
-            Some(TextFrame::described("COMM", &key, &key, &c.text))
+            // Not by key: `XXX` and `und` share one.
+            let by = format!("{}:{}", c.lang, c.description);
+            Some(TextFrame::described("COMM", &by, &key, &c.text))
         } else if let Some(l) = content.lyrics() {
             let key = comm_like_key("USLT", &l.lang, &l.description, "lyrics");
-            Some(TextFrame::described("USLT", &key, &key, &l.text))
+            let by = format!("{}:{}", l.lang, l.description);
+            Some(TextFrame::described("USLT", &by, &key, &l.text))
         } else {
             let text = content.text()?;
             let id = frame.id();
@@ -2629,6 +2648,53 @@ mod tests {
             ("id3:COMM:XXX:note", "three"),
         ];
         assert_served(&apart, &[], &apart);
+    }
+
+    /// A language that is not three characters. One too long for the field has no
+    /// frame to go in, and is served as the custom tag its key names.
+    #[test]
+    fn a_language_of_another_length_is_kept() {
+        for tags in [
+            &[("id3:COMM:eng:x", "one"), ("id3:COMM:english:x", "two")][..],
+            &[("comment", "one"), ("id3:COMM:XXXY:", "two")],
+            &[("id3:USLT:en:", "one")],
+            &[("id3:COMM:\u{e9}ng:", "one")],
+            &[("id3:COMM:\u{4e2d}:", "one")],
+        ] {
+            assert_served(tags, &[], tags);
+        }
+    }
+
+    /// Some taggers write NULs for the language. The store refuses a key with one.
+    #[test]
+    fn a_language_of_nuls_is_none() {
+        use id3::TagLike;
+        for (lang, comment, lyrics) in [
+            ("\0\0\0", "comment", "lyrics"),
+            ("   ", "comment", "lyrics"),
+            ("en\0", "id3:COMM:en:", "id3:USLT:en:"),
+        ] {
+            let mut tag = id3::Tag::new();
+            tag.add_frame(id3::frame::Comment {
+                lang: lang.into(),
+                description: String::new(),
+                text: "one".into(),
+            });
+            tag.add_frame(id3::frame::Lyrics {
+                lang: lang.into(),
+                description: String::new(),
+                text: "two".into(),
+            });
+            let mut buf = Vec::new();
+            tag.write_to(&mut buf, id3::Version::Id3v24).unwrap();
+            let read = read_tags(&buf);
+            let want = [(comment, "one"), (lyrics, "two")];
+            assert_eq!(
+                read,
+                want.map(|(k, v)| (k.to_string(), v.to_string())),
+                "{lang:?}"
+            );
+        }
     }
 
     /// ID3 allows one `TXXX` per description and one `COMM` per language and

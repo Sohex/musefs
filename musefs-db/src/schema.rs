@@ -1068,6 +1068,32 @@ BEGIN
     SELECT RAISE(ABORT, 'track ids are immutable; delete the row and insert a new one');
 END;
 
+-- `INSERT OR REPLACE` and `UPDATE OR REPLACE` delete the row in their way without
+-- firing its delete trigger (that takes PRAGMA recursive_triggers, which is off by
+-- default), so the refresh never saw the old id go. Log it before it does. An
+-- upsert gets here too, and spends one more ring slot on a row it keeps.
+CREATE TRIGGER tracks_changelog_bi BEFORE INSERT ON tracks BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE id = NEW.id OR backing_path = NEW.backing_path;
+END;
+CREATE TRIGGER tracks_changelog_bu BEFORE UPDATE ON tracks
+WHEN NEW.backing_path <> OLD.backing_path
+BEGIN
+    INSERT INTO track_changes (track_id)
+    SELECT id FROM tracks WHERE backing_path = NEW.backing_path;
+END;
+
+-- The same statement given an existing art id would put other bytes under it, past
+-- `art_reject_content_update`, and foreign keys allow it: the id is back before the
+-- statement ends. A writer that lets SQLite pick the id never matches.
+CREATE TRIGGER art_reject_replace
+BEFORE INSERT ON art
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+BEGIN
+    SELECT RAISE(ABORT,
+        'art rows are immutable; insert a new content-addressed row and relink via track_art');
+END;
+
 ";
 
 /// Ring capacity of the `track_changes` changelog. Must match the literal in
@@ -4822,9 +4848,12 @@ mod constraint_tests {
             "track_art_ad",
             "tracks_changelog_ai",
             "tracks_changelog_au",
+            "tracks_changelog_bi",
+            "tracks_changelog_bu",
             "tracks_changelog_ad",
             "track_changes_prune",
             "art_reject_content_update",
+            "art_reject_replace",
             "art_ad",
             "tracks_geometry_au",
             "structural_blocks_ai",
@@ -4840,7 +4869,7 @@ mod constraint_tests {
                 "missing trigger on fresh DB: {expected}"
             );
         }
-        assert_eq!(names.len(), 20, "unexpected trigger count: {names:?}");
+        assert_eq!(names.len(), 23, "unexpected trigger count: {names:?}");
     }
 
     #[test]
@@ -5120,6 +5149,31 @@ mod art_immutability_tests {
         );
     }
 
+    /// Foreign keys allow this one: the linked id is back before the statement ends.
+    #[test]
+    fn art_content_replace_is_rejected() {
+        let conn = migrated();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let track = insert_track(&conn, "/a.flac");
+        let art = insert_art(&conn, &"a".repeat(64), &[1, 2, 3]);
+        conn.execute(
+            "INSERT INTO track_art (track_id, art_id, ordinal) VALUES (?1, ?2, 0)",
+            [track, art],
+        )
+        .unwrap();
+        let replace = |sha: &str| {
+            conn.execute(
+                "INSERT OR REPLACE INTO art (id, sha256, byte_len, data) \
+                 VALUES (?1, ?2, 3, X'040506')",
+                params![art, sha],
+            )
+        };
+        let err = replace(&"b".repeat(64)).unwrap_err().to_string();
+        assert!(err.contains("art rows are immutable"), "{err}");
+        // The same content under its own id is no change.
+        replace(&"a".repeat(64)).unwrap();
+    }
+
     #[test]
     fn art_noop_update_is_allowed() {
         let conn = migrated();
@@ -5255,6 +5309,51 @@ mod track_id_immutability_tests {
         conn.execute("UPDATE tracks SET id = 99 WHERE id = 1", [])
             .unwrap();
         assert_eq!(logged(&conn), vec![1, 99]);
+    }
+
+    /// `OR REPLACE` deletes a row without firing its delete trigger.
+    #[test]
+    fn a_replaced_track_is_logged() {
+        const COLS: &str = "format, audio_offset, audio_length, backing_size, \
+                            backing_mtime_ns, updated_at";
+        let conn = migrated_with_track();
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO tracks (backing_path, {COLS}) \
+                 SELECT backing_path, {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![1, 2], "by path");
+
+        conn.execute(
+            &format!(
+                "INSERT INTO tracks (backing_path, {COLS}) \
+                 SELECT CAST('/other' AS BLOB), {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+        conn.execute(
+            "UPDATE OR REPLACE tracks \
+             SET backing_path = (SELECT backing_path FROM tracks WHERE id = 2) WHERE id = 3",
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![2, 3], "by an update");
+
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+        conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO tracks (id, backing_path, {COLS}) \
+                 SELECT id, CAST('/new' AS BLOB), {COLS} FROM tracks"
+            ),
+            [],
+        )
+        .unwrap();
+        assert_eq!(logged(&conn), vec![3, 3], "by id");
     }
 }
 

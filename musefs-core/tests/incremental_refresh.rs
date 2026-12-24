@@ -680,6 +680,38 @@ fn a_rekeyed_track_leaves_no_ghost_in_the_live_tree() {
     );
 }
 
+/// `INSERT OR REPLACE` gives the row a new id and fires no delete trigger for the
+/// old one, which stayed in the tree beside it.
+#[test]
+fn a_replaced_track_leaves_no_ghost_in_the_live_tree() {
+    const COLS: &str = "backing_path, format, audio_offset, audio_length, backing_size, \
+                        backing_mtime_ns, backing_ctime_ns, updated_at";
+    let target = small_corpus(2);
+    let db_path = target.db_path.clone();
+    let corpus = target.corpus_dir.clone();
+    let db = Db::open(&db_path).unwrap();
+    scan_directory(&db, &corpus).unwrap();
+    let fs = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.pragma_update(None, "foreign_keys", true).unwrap();
+    raw.execute(
+        &format!(
+            "INSERT OR REPLACE INTO tracks ({COLS}) \
+             SELECT {COLS} FROM tracks ORDER BY id LIMIT 1"
+        ),
+        [],
+    )
+    .unwrap();
+
+    assert!(fs.poll_refresh().unwrap());
+    let reference = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
+    assert_eq!(
+        tree_fingerprint(&fs).into_keys().collect::<Vec<_>>(),
+        tree_fingerprint(&reference).into_keys().collect::<Vec<_>>(),
+    );
+}
+
 /// A changelog row whose `track_id` is not an integer (#760), from a store
 /// written with its constraints off. It used to be a conversion error, and an
 /// error moves no watermark, so every later poll re-read the same window and

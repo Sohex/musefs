@@ -47,7 +47,8 @@ plugins under `contrib/` write tags and art here out-of-band.
   ctime** below), and `structural_blocks_ai`/`_ad`. From v4, `structural_blocks_au`
   joins those two, `tags_reject_reparent` and
   `track_art_reject_reparent` make row ownership immutable,
-  `tracks_reject_rekey` makes a track's id immutable, and
+  `tracks_reject_rekey` makes a track's id immutable, `art_reject_replace`
+  extends art's immutability to `INSERT OR REPLACE`, and
   `structural_blocks_reject_update` makes a structural block immutable, for the
   same reason art content is.
 
@@ -400,6 +401,14 @@ so a writer that drops the refusal still leaves the mount's refresh able to see
 the old id go. The upgrade to v4 starts the id sequence past the highest id the
 old changelog ring still names, so a track deleted from the top of the range
 before the upgrade does not have its id handed out after it.
+
+**Prefer `ON CONFLICT` to `OR REPLACE`.** `INSERT OR REPLACE` deletes the row in
+its way and inserts another, and SQLite fires no delete trigger for it. On
+`tracks` that gives the file a new id and drops the old row's tags and art with
+it; `tracks_changelog_bi` and `tracks_changelog_bu` log the old id, so a mount
+lets go of it. On `art`, `art_reject_replace` aborts one that would put other
+bytes under an existing id. With foreign keys off, one that gives the same image a
+new id leaves the links to the old id dangling.
 
 **And a structural block is replaced, never updated.** `structural_blocks` is
 scanner-owned, so no external writer should touch it at all, but SQL permits an
