@@ -1743,6 +1743,9 @@ mod tests {
             "--db",
             db.to_str().unwrap(),
             "--yes",
+            // Said outright, so a terminal is neither asked nor planned for.
+            "--vacuum=false",
+            "--revalidate=false",
             "--jobs",
             "1",
         ]);
@@ -1874,11 +1877,13 @@ mod tests {
     /// what keeps a script from ever being stuck on a prompt.
     #[test]
     fn an_explicit_answer_is_taken_as_given() {
-        assert!(prompt::decide(Some(true), "unused", false).unwrap());
-        assert!(!prompt::decide(Some(false), "unused", true).unwrap());
-        // No flag and no terminal (the shape a test runs in): decline, leaving
-        // the user something they can still run by hand.
-        assert!(!prompt::decide(None, "unused", true).unwrap());
+        for terminal in [false, true] {
+            assert!(prompt::decide_on(terminal, Some(true), "unused", false).unwrap());
+            assert!(!prompt::decide_on(terminal, Some(false), "unused", true).unwrap());
+        }
+        // No flag and no terminal: decline, leaving the user something they can
+        // still run by hand.
+        assert!(!prompt::decide_on(false, None, "unused", true).unwrap());
     }
 
     #[test]
