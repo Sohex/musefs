@@ -500,6 +500,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`scan` and `revalidate` of single files no longer read the whole store for
+  each one.** A file named as a target now reads its own row, so a plugin syncing
+  hundreds of files into a large store does not run into its time limit.
+
 - **A FLAC or Ogg file over 64 MiB is no longer stored with its audio cut
   short.** A file whose metadata ran the bounded probe out of retries — large
   blocks past the first window, several cover images — was probed again over

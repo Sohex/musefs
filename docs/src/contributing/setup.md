@@ -82,7 +82,7 @@ cargo build                              # build the workspace
 cargo test                               # all crates (excludes FUSE e2e)
 cargo test -p musefs-core                # one crate
 cargo test -p musefs-core read_at        # tests matching a substring
-cargo clippy --all-targets               # lint (policy: see below)
+cargo clippy --all-targets               # lint (policy: see Conventions)
 cargo fmt                                # format
 ```
 

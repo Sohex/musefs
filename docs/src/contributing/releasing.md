@@ -250,6 +250,9 @@ workspace and the `contrib/` packages cuts both tags, `vX.Y.Z` and
   `scripts/check_mutant_anchors.py`, the workflow), and the security audit
   (`audit.yml`: `**/Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`, the
   workflow).
+- A user-visible change adds an entry under `## [Unreleased]` in both changelogs:
+  a short one in `CHANGELOG.md`, and the full detail in `docs/src/changelog.md`.
+  `contrib/CHANGELOG.md` covers the Python packages.
 - Benchmark results, when a change warrants them, are recorded in
   [Benchmarks](../benchmarks.md).
 

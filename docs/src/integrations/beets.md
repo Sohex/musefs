@@ -9,8 +9,10 @@ a re-tagged view of your library without rewriting any audio.
 - The plugin owns the **tags** (and **cover art**, when beets has it) of each
   track, keyed by the file's canonical real path.
 - The structural columns (audio offsets, size, mtime) can only come from musefs
-  probing the file, so the plugin runs `musefs scan` for you (via the `bin`
-  config) before syncing — it never tries to compute those itself.
+  probing the file, so the plugin runs `musefs scan --force` for you (via the
+  `bin` config) before syncing — it never tries to compute those itself. That
+  re-seeds each file's row from its embedded metadata, so tags or art another
+  tool wrote to the store for those files are replaced.
 - `beet musefs` scans the library and then syncs; the import/write hooks scan
   just the touched file and then sync. musefs's auto-refresh shows changes live —
   no remount, and **no separate scan step**.
@@ -128,13 +130,15 @@ A few plugins ignore that gate or are redundant in this mode:
   tag already embedded in the file is preserved in the view.
 - **Deletions stick:** the plugin records the keys it manages per track in a
   `musefs_managed` beets flexattr (stored in the beets DB only — never in your
-  audio files or the musefs store). Remove a tag in beets and it is removed from
-  the view and stays gone across re-scans.
+  audio files or the musefs store). Remove a tag in beets and the next sync
+  removes it from the view, and every later one keeps it out, whether or not the
+  file was re-scanned.
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in
   beets, let the file's original embedded value reappear instead of disappearing.
-- **Caveat:** sticky deletion relies on `autoscan: yes` (the default), which
-  re-derives the file's embedded tags before each sync. With `autoscan: no`, a
-  deletion only takes effect after your next manual `musefs scan`.
+  It relies on `autoscan: yes` (the default), which reads the file's embedded
+  tags back in before the sync. With `autoscan: no`, or together with
+  `--revalidate`, which leaves the tags in the store as they are, run
+  `musefs scan --force` over the files first.
 - **Cover art:** taken from the album's `artpath` (beets' external cover file).
   beets art wins when present; otherwise any art `musefs scan` ingested from
   embedded pictures is preserved.

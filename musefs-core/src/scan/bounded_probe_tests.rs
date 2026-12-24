@@ -294,6 +294,85 @@ fn revalidate_accepts_a_single_file_target() {
     assert_eq!(db.list_tracks().unwrap().len(), 1);
 }
 
+/// A file target reads its own row rather than the store, and has to come to the
+/// same answers a directory does: what changed is re-probed, what did not is
+/// left, and an edited tag survives both.
+#[test]
+fn a_single_file_target_re_probes_what_changed_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |audio: &[u8]| {
+        let mut b = b"fLaC\x80\0\0\x22".to_vec();
+        b.extend(std::iter::repeat_n(0u8, 34));
+        b.extend_from_slice(audio);
+        b
+    };
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (a, b) = (root.join("a.flac"), root.join("b.flac"));
+    std::fs::write(&a, mk(b"AUDIO")).unwrap();
+    std::fs::write(&b, mk(b"OTHER")).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    scan_directory(&db, &root).unwrap();
+    let id = db.get_track_by_path(&a).unwrap().unwrap().id;
+    db.replace_tags(id, &[musefs_db::Tag::new("title", "Edited", 0)])
+        .unwrap();
+    let len = |p: &std::path::Path| {
+        usize_from(
+            db.get_track_by_path(p)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .audio_length(),
+        )
+    };
+
+    std::fs::write(&a, mk(b"LONGER-AUDIO")).unwrap();
+    std::fs::write(&b, mk(b"LONGER-OTHER")).unwrap();
+    // A scan finds the row, changed or not, and leaves it.
+    let scanned = scan_directory(&db, &a).unwrap();
+    assert_eq!((scanned.scanned, scanned.already_present), (0, 1));
+    assert_eq!(len(&a), b"AUDIO".len());
+
+    let first = revalidate(&db, &a).unwrap();
+    assert_eq!((first.updated, first.unchanged), (1, 0));
+    assert_eq!(len(&a), b"LONGER-AUDIO".len());
+    assert_eq!(len(&b), b"OTHER".len(), "not a target");
+    let second = revalidate(&db, &a).unwrap();
+    assert_eq!((second.updated, second.unchanged), (0, 1));
+    let tags = db.get_tags(id).unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].value, "Edited");
+
+    // A file with no row is left to `scan`.
+    let c = root.join("c.flac");
+    std::fs::write(&c, mk(b"NEW")).unwrap();
+    let stats = revalidate(&db, &c).unwrap();
+    assert_eq!((stats.updated, stats.unchanged, stats.failed), (0, 0, 0));
+    assert!(db.get_track_by_path(&c).unwrap().is_none());
+    assert_eq!(scan_directory(&db, &c).unwrap().scanned, 1);
+}
+
+/// An unchanged FLAC with no structural blocks is re-probed to fill them in, as a
+/// file target too.
+#[test]
+fn a_single_file_target_backfills_missing_structural_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = std::fs::canonicalize(dir.path()).unwrap().join("a.flac");
+    let mut bytes = b"fLaC\x80\0\0\x22".to_vec();
+    bytes.extend(std::iter::repeat_n(0u8, 34));
+    bytes.extend_from_slice(b"AUDIO");
+    std::fs::write(&p, &bytes).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    scan_directory(&db, &p).unwrap();
+    let id = db.get_track_by_path(&p).unwrap().unwrap().id;
+    assert!(db.has_structural_blocks(id).unwrap());
+    db.set_structural_blocks(id, &[]).unwrap();
+    assert!(!db.has_structural_blocks(id).unwrap());
+
+    assert_eq!(revalidate(&db, &p).unwrap().updated, 1);
+    assert!(db.has_structural_blocks(id).unwrap());
+    assert_eq!(revalidate(&db, &p).unwrap().unchanged, 1);
+}
+
 #[test]
 fn jobs1_and_jobs_n_produce_equivalent_state() {
     let dir = tempfile::tempdir().unwrap();

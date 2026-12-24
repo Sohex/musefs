@@ -27,7 +27,8 @@ https://sohex.github.io/musefs/contributing/setup.html
       (`python contrib/python-musefs/vendor_to_picard.py`).
       ([Python plugins](https://sohex.github.io/musefs/contributing/plugins.html))
 - [ ] **Changelog entry** added under `## [Unreleased]` in `CHANGELOG.md` for
-      anything user-visible (`contrib/` has its own changelog).
+      anything user-visible, and in `docs/src/changelog.md`, which has the full
+      detail (`contrib/` has its own changelog).
 - [ ] **Docs updated** under `docs/src/` if behaviour, flags, or the store
       contract changed.
 - [ ] Commit subjects follow **conventional commits** (`fix(cli): ...`,

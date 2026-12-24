@@ -28,6 +28,7 @@ pub struct WavScan {
 }
 
 /// The byte order of a WAVE file's integers, fixed by its container magic.
+/// Deliberately not `#[non_exhaustive]`: there is no third.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteOrder {
     /// `RIFF`: every size field and `fmt ` field is little-endian.

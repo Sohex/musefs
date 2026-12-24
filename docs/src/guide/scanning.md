@@ -13,60 +13,65 @@ musefs scan /path/to/music --db library.db --force     # reseed existing rows
 `scan` probes each audio file (FLAC, MP3, M4A/M4B, Ogg, WAV), recording its
 audio byte range, tags, and embedded art in the store. Bare `scan` is
 additive: it leaves already tracked rows alone, while `--force` re-seeds
-existing rows from disk. (Refreshing already-tracked files and pruning gone
-ones is the job of `musefs revalidate` — see
-[Maintenance](maintenance.md#refreshing-the-store-musefs-revalidate).) It takes
-one or more files or directories, and `--jobs N` controls probe parallelism. `--follow-symlinks` walks symlinked
-files and directories (off by default, so symlinks are logged and skipped).
+existing rows from disk, replacing their curated tags and art. (Refreshing
+already-tracked files and pruning gone ones is the job of `musefs revalidate` —
+see [Maintenance](maintenance.md#refreshing-the-store-musefs-revalidate).) It
+takes one or more files or directories, and `--jobs N` controls probe
+parallelism.
+
+`--follow-symlinks` walks symlinked files and directories (off by default, so
+symlinks are logged and skipped).
 A followed link is judged by the file it points at, not by its own name: a link
 named `track` or `notes.txt` that points at a FLAC is scanned as that FLAC, and
 one named `song.flac` that points at a text file counts as skipped. It is stored
 under the path it resolves to.
-`--quiet` (`-q`) suppresses the per-target summary for scripting; scan
-failures still surface on stderr (raise detail with `-v`/`-vv`, or
-`RUST_LOG=info`).
 
 `scan` (with or without `--force`) shows a live progress indicator: on an
 interactive terminal, a discovery spinner followed by a determinate bar
 (position, percent, ETA, current file); on a non-interactive stderr (piped or
 logged), throttled `processed N/M (P%)` lines. `--quiet` (`-q`) suppresses the
-progress indicator and the per-target summary. Each summary line ends with the
-elapsed time. Anything logged during the scan (skip warnings, per-file
+progress indicator and the per-target summary, for scripting; scan failures
+still surface on stderr (raise detail with `-v`/`-vv`, or `RUST_LOG=info`).
+Anything logged during the scan (skip warnings, per-file
 failures) is printed above the bar, which is lifted out of the way and redrawn
 underneath, so warnings stay readable and scroll back intact.
 
-The per-target summary reads
-`scanned <target>: N file(s), Z already present, skipped X, failed Y in <elapsed>`,
-where `N` counts the files stored or refreshed.
-`already present` counts files bare `scan` skipped because they were already
-tracked. `skipped`
-counts every file that isn't a supported audio format — cover art, `.cue` /
-`.log` / `.nfo` sidecars, and anything else non-audio — so a large `skipped`
-number (hundreds or thousands on a big library) is expected, not an error.
-A per-extension breakdown of the skip count is logged at end of scan at
-`info` (e.g. `skipped 42: jpg=20, cue=10, log=8, <none>=4`, so it needs `-v` or
-`RUST_LOG=info`), letting you tell expected sidecars from anything genuinely
-unexpected. `failed` is the one to watch: those are audio files musefs
-recognised by extension but could not parse, or could not store. Its own
-breakdown by reason is logged at end of scan too —
-`failed 38: unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is
-visible without `-v`; a further `walk errors N: unreadable=9, symlink=3` line
-accounts for directories and entries the walk itself could not read (those are
-counted in neither `skipped` nor `failed`, since no file was ever queued for
-them).
+The per-target summary reads `scanned <target>: N file(s), Z already present,
+skipped X, failed Y in <elapsed>`, where `N` counts the files stored or
+refreshed. `already present` counts files bare `scan` skipped because they were
+already tracked. `skipped` counts every file that isn't a supported audio format
+— cover art, `.cue` / `.log` / `.nfo` sidecars, and anything else non-audio — so
+a large `skipped` number (hundreds or thousands on a big library) is expected,
+not an error. A per-extension breakdown of the skip count is logged at end of
+scan at `info` (e.g. `skipped 42: jpg=20, cue=10, log=8, <none>=4`, so it needs
+`-v` or `RUST_LOG=info`), letting you tell expected sidecars from anything
+genuinely unexpected. `failed` is the one to watch: those are audio files musefs
+recognised by extension but could not parse, does not serve, or could not store.
+Its own breakdown by reason is logged at end of scan too — `failed 38:
+unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is visible
+without `-v`; a further `walk errors N: unreadable=9, symlink=3` line accounts
+for directories and entries the walk itself could not read (those are counted in
+neither `skipped` nor `failed`, since no file was ever queued for them).
 
-A `rejected` bucket in that breakdown means the store refused a file's rows on
-a constraint — the tag, art or track values it parsed were not something the
-schema accepts. Each one is logged with its path and the constraint text, and
-the rest of the library scans normally; nothing partial is stored for a rejected
-file, so the mount never shows a track quietly missing its tags. These are worth
-reporting: unlike `oversize`, which names a documented limit, a `rejected` file
-is a shape musefs did not anticipate.
+The reasons are:
 
-Two more buckets are new in 2.0.0. `unsupported` counts files of a kind musefs knows
-and does not serve ([below](#files-musefs-does-not-serve)). `checksum-failed` counts files whose checksum, at the tier `--checksum` asks
-for, could not be computed; such a file is failed rather than stored one tier
-lower.
+| Reason | Meaning |
+| ------ | ------- |
+| `unparseable` | The contents did not parse as the format the extension names. |
+| `unsupported` | A kind of file musefs knows and does not serve ([below](#files-musefs-does-not-serve)). |
+| `oversize` | A tag, picture or binary tag is over a [store limit](../architecture/store.md#the-external-writer-contract). |
+| `rejected` | The store refused the file's rows on a constraint. |
+| `io` | The file could not be opened or read. |
+| `checksum-failed` | The full-file hash `--checksum=full` asks for could not be computed. |
+| `panicked` | A bug in a parser, caught. The rest of the scan goes on. |
+
+Nothing partial is stored for a failed file, so the mount never shows a track
+quietly missing its tags. `rejected` and `panicked` are worth reporting: unlike
+`oversize`, which names a documented limit, they are shapes musefs did not
+anticipate.
+
+A file that changes while it is being read is in none of these counts. It is
+logged and nothing is stored; the next scan picks it up.
 
 A file whose tags or pictures could only be read in part is stored without the parts
 that could not, and is not a failure. The scan logs a line saying what is missing, and
@@ -83,11 +88,13 @@ to the wrong parser, fails, and is counted here rather than retried. Renaming
 files across formats makes them vanish from the mount; fix the extension and
 rescan.
 
-Non-standard containers are tolerated where the audio is still recoverable: a
-FLAC that carries one or more ID3 tags in front of the `fLaC` marker parses,
-and any tags or cover art in that ID3 header are ingested as a fallback for
-what the FLAC itself does not carry — see
-[Leading ID3 tags](../formats/flac.md#leading-id3-tags).
+Tags and padding where a format has no place for them do not stop a scan. ID3v2
+tags in front of a FLAC, Ogg or WAV file are stepped over, and their tags and
+cover art fill in what the file itself does not carry (see
+[Leading ID3 tags](../formats/flac.md#leading-id3-tags)). APE tags and padding in
+front of an [MP3](../formats/mp3.md#where-the-tags-are), and tags appended to an
+[M4A](../formats/m4a.md#lossy-edges), are stepped over unread. None of them is
+served.
 
 If any file fails (`failed Y` with `Y > 0`), `scan` exits **2** even though the
 batch otherwise completes and the parseable files are ingested — so a pipeline
@@ -190,6 +197,7 @@ or a `--match=fast` retarget that confirms nothing — clears the column rather 
 leaving the previous bytes' hash standing. A `revalidate --checksum=full`
 restores it. A pass over a file that has not changed keeps the hash it already
 has, so a cheap pass never undoes an expensive one.
+
 Run `scan` after a move and ideally **before** any `revalidate` — `revalidate`
 only refreshes already tracked rows, so a moved file must be re-seeded before
 the maintenance pass can see it. Use `revalidate --prune` only when you are

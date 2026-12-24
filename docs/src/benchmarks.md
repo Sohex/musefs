@@ -1072,14 +1072,10 @@ tmpfs/RAM). Single-threaded scan (`jobs: 1`). Criterion, 20 samples.
 
 **Delta:** +60.6 ms / 200 files = **+303 µs/file overhead (+129%)**.
 
-**Interpretation:** The 129% overhead on this synthetic RAM-backed bench exceeds the plan's ≤15%
-threshold. The overhead is dominated by the extra `UPDATE tracks SET fingerprint = …` SQLite
+**Interpretation:** The 129% on this synthetic RAM-backed bench is a worst case. The overhead is dominated by the extra `UPDATE tracks SET fingerprint = …` SQLite
 execution per file inside the batch transaction — not by SHA-256 hashing cost (SHA-256 of a few
 hundred bytes is sub-microsecond). On a real HDD-backed library the probe I/O (tens-of-ms per file)
-is the bottleneck, making both the hash and the DB write negligible. See plan Task E2 step 3 decision
-note: the decision to keep SHA-256 and add the length CHECK was escalated to the controller because
-the raw percentage exceeded the stated threshold, even though the absolute overhead (303 µs/file) is
-operationally negligible at disk I/O rates.
+is the bottleneck, making both the hash and the DB write negligible.
 
 ---
 
@@ -1097,7 +1093,7 @@ FUSE mount. Default thread count (`jobs: 0`). 3 runs each, median reported.
 **Delta:** +19 ms / 200 files = **+95 µs/file overhead (+8.6%)**.
 
 **Interpretation:** Under an SSD latency profile the I/O dominates and the fingerprint overhead drops to
-+8.6% (+95 µs/file), well within the plan's ≤15% threshold. The RAM bench's +129% (+303 µs/file) was
++8.6% (+95 µs/file). The RAM bench's +129% (+303 µs/file) was
 an artefact of RAM eliminating the I/O that would normally dwarf the extra SHA-256 hash and DB write.
 At real SSD rates the fingerprint cost is operationally negligible.
 

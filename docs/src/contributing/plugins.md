@@ -41,7 +41,9 @@ Gotchas that have bitten before:
     metadata/indexer/qBittorrent mocks, performs a genuine **download-client
     import** of a real CC0 album as a `NewDownload`, firing `OnReleaseImport`,
     which execs the real musefs scripts; the served mount is then asserted to
-    carry Lidarr-supplied metadata the backing file lacked, bytes unchanged. This
+    carry Lidarr-supplied metadata the backing file lacked, bytes unchanged. It
+    runs once per link mode (`LINK_MODE`); the hardlink run goes on to replace the
+    file with an upgrade and asserts the mount serves the new audio. This
     **gates the Python `py-v*` publish** and closes what used to be the manual
     download-client gap. The vendored CC0 fixture is `scripts/lidarr-e2e/fixtures/`.
 - `musefs_common/schema.py` is **generated** from `musefs-db/src/schema.rs`.
@@ -51,5 +53,6 @@ Gotchas that have bitten before:
   `python contrib/python-musefs/vendor_to_picard.py`. Drift is enforced by a
   `musefs-db` unit test and the Picard vendor-sync test.
 - `MAX_ART_BYTES` in `contrib/python-musefs/src/musefs_common/constants.py`
-  is **hand-mirrored** from `musefs-core/src/scan.rs` — update both sides
-  together.
+  is **hand-mirrored** from `musefs-db/src/limits.rs` and
+  `musefs-core/src/scan.rs` — update all three together. Tests on both sides
+  fail if they part.

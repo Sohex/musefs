@@ -284,7 +284,7 @@ pub enum Command {
         #[arg(long, env = "MUSEFS_DB")]
         db: PathBuf,
         /// Delete tracks whose backing file is gone, or whose file this build
-        /// refuses as unsupported (a chained Ogg an older musefs stored), with
+        /// refuses as unsupported (such as a chained Ogg an older musefs stored), with
         /// their tags and art links; then GC orphaned art.
         #[arg(long, env = "MUSEFS_PRUNE", value_parser = clap::builder::BoolishValueParser::new())]
         prune: bool,
@@ -713,10 +713,10 @@ pub fn parse_mount_config(args: &MountArgs) -> (MountConfig, musefs_fuse::FuseCo
 }
 
 /// Actionable hint appended to a permission-denied mount failure. Covers the
-/// common AppArmor case (Ubuntu 24.04+ / libfuse >= 3.17 restrict unprivileged
+/// common AppArmor case (Ubuntu 25.04 and later restrict unprivileged
 /// FUSE mounts to whitelisted prefixes); mirrors `ALLOW_OTHER_HELP`'s role for
 /// the `user_allow_other` denial. See `docs/src/guide/mounting.md`.
-const MOUNT_DENIED_HELP: &str = "the mount was denied; on Ubuntu 24.04+ / libfuse >= 3.17 the fusermount3 \
+const MOUNT_DENIED_HELP: &str = "the mount was denied; on Ubuntu 25.04 and later the fusermount3 \
 AppArmor profile only permits unprivileged FUSE mounts under whitelisted prefixes ($HOME, /mnt, /media, /tmp, ...). \
 Mount under a permitted prefix, or whitelist yours in /etc/apparmor.d/local/fusermount3 (check the kernel audit \
 log for an apparmor=\"DENIED\" ... profile=\"fusermount3\" line). See the mounting guide for details.";

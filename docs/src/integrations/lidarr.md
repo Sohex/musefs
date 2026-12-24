@@ -22,8 +22,9 @@ The package installs two console scripts that plug into Lidarr's hooks:
   import or rename: it queries Lidarr's API for the affected tracks' metadata
   (title, artist/albumartist, album, track/disc numbers, release date,
   MusicBrainz ids, genres) plus each album's cover art, runs `musefs scan` on
-  the files to create/refresh their track rows (the structural columns only
-  musefs can compute), and writes the tags and art into the store. Transient
+  the files to create the track rows they lack (the structural columns only
+  musefs can compute) and `musefs revalidate` to re-probe any that were
+  replaced, and writes the tags and art into the store. Transient
   API failures (network errors, timeouts, 5xx) are retried with backoff so a
   blip or a Lidarr restart mid-import doesn't silently drop the sync.
 
@@ -52,7 +53,7 @@ pip install -e contrib/lidarr
 
 You also need the `musefs` binary reachable by the sync script (see
 `MUSEFS_BIN` below) and a musefs store/mount of your own — see the
-[main README](../introduction.md).
+[quick start](../guide/quick-start.md).
 
 ## Required Lidarr settings
 
@@ -102,7 +103,7 @@ MUSEFS_DB=/path/to/musefs.db      # the musefs SQLite store (required)
 MUSEFS_BIN=musefs                 # musefs executable; full path if not on PATH
 MUSEFS_LIDARR_URL=http://localhost:8686
 MUSEFS_LIDARR_API_KEY=your-api-key
-MUSEFS_LIDARR_AUTOSCAN=1          # default; runs `musefs scan` before each sync
+MUSEFS_LIDARR_AUTOSCAN=1          # default; runs `musefs scan` and `musefs revalidate` before each sync
 ```
 
 API keys are redacted from logs and errors.
@@ -205,6 +206,22 @@ binary are importable/on `PATH`.
   them. The backing audio is never touched — pruning only drops the store rows,
   not the files Lidarr keeps in the backing directory. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
+- **Renames prune the old path, in hardlink mode only.** The destination entry is
+  then the path the store holds, so after a rename the sync removes the row of
+  the old path once its file is gone. With symlinks the stored path is the
+  downloaded file, which a rename does not move.
+- **An upgrade in symlink mode leaves the old track behind.** The upgrade is a new
+  download and gets a track of its own, and Lidarr does not say which file it
+  replaced. The old download's track stays beside it while that file exists, so
+  the mount shows both, one of them with ` (2)` in its name. Delete the old
+  download, then run `musefs revalidate --prune` over the downloads directory.
+  In hardlink mode the new file takes the old one's name and its track.
+- **Deleting a finished download** tells the sync nothing. With symlinks the
+  audio itself is gone, and `musefs revalidate --prune` drops its track. With
+  hardlinks the audio is still there, but removing the other link changes the
+  file's ctime, so it fails to open until `musefs revalidate` re-probes it. If
+  your client deletes downloads by itself, run one on a schedule: the
+  [systemd timer](systemd.md) does.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
   marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's

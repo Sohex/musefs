@@ -51,18 +51,18 @@ Measured on Linux, release build, 64 workers (32 CPUs):
 | Library | RSS at mount | After full enumeration | Per track |
 | ------- | ------------ | ---------------------- | --------- |
 | 200,000 tracks / 22,000 directories (v1.3.0) | 451 MB steady / 475 MB peak | not measured | ~2.4 KB |
-| same corpus, current | 376 MB | 621 MB | ~3.1 KB |
+| same corpus, 2.0.0 | 376 MB | 621 MB | ~3.1 KB |
 
 Size a host against the **post-enumeration steady state** — **~3 KB of RAM per
 track** at this worker count, so ~310 MB at 100,000 tracks and ~3.1 GB at a
-million — on top of the read-ahead budget (64 MiB by default). The tree-build
-peak, the previous sizing figure, no longer exceeds the post-build steady state;
-what an operator actually observes over time is the higher post-walk plateau.
+million — on top of the read-ahead budget (64 MiB by default). The peak
+while the tree is built is no higher than the steady state after it, so the
+plateau after the first full walk is the figure that matters.
 The tree's own cost is dominated by rendered names and paths rather than by
 audio, so a deeply nested `--template` (more path components, longer names)
 raises it and a flatter one lowers it.
 
-The current row was measured on a host with transparent hugepages set to
+The 2.0.0 row was measured on a host with transparent hugepages set to
 `always`, which inflates it: khugepaged collapses the allocator's sparsely-used
 ranges into fully-resident 2 MB pages, worth about **+130 MB** on this corpus.
 On such a host (check `/sys/kernel/mm/transparent_hugepage/enabled`), starting
@@ -70,7 +70,7 @@ the daemon with `_RJEM_MALLOC_CONF=thp:never` in the environment — or setting
 the system policy to `madvise` — brought the post-enumeration figure down to
 **477 MB (~2.4 KB per track)** with no measured cost.
 
-Since v1.3.0 the tree stores each name once and shares that one allocation with every
+From 2.0.0 the tree stores each name once and shares that one allocation with every
 index keyed on it, which cut the tree's own resident cost from 1.71 KB to 1.28 KB per
 track (−25%) on a 200,000-track build. Rendered paths are now shared the same way:
 the inode allocator's key and the refresh snapshot's entry for a track are one

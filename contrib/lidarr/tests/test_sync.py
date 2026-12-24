@@ -113,28 +113,34 @@ def test_scan_if_enabled_calls_runner(tmp_path):
     scan_if_enabled(
         config=config,
         paths=["/music/a.flac"],
-        runner=lambda binary, db_path, targets, *, timeout=None: calls.append(
-            (binary, db_path, targets)
+        runner=lambda binary, db_path, targets, *, revalidate, timeout=None: calls.append(
+            (binary, db_path, targets, revalidate)
         ),
     )
 
-    assert calls == [("musefs-dev", str(tmp_path / "m.db"), ["/music/a.flac"])]
+    # `scan` adds what is missing and leaves the rest; `revalidate` then re-probes
+    # a file an upgrade replaced.
+    db = str(tmp_path / "m.db")
+    assert calls == [
+        ("musefs-dev", db, ["/music/a.flac"], False),
+        ("musefs-dev", db, ["/music/a.flac"], True),
+    ]
 
 
 def test_scan_if_enabled_passes_shared_timeout(tmp_path):
-    captured = {}
+    timeouts = []
     config = SyncConfig(
         db_path=str(tmp_path / "m.db"),
         link_mode=LinkMode.SYMLINK,
         autoscan=True,
     )
 
-    def fake_runner(binary, db_path, targets, *, timeout=None):
-        captured["timeout"] = timeout
+    def fake_runner(binary, db_path, targets, *, revalidate, timeout=None):
+        timeouts.append(timeout)
 
     scan_if_enabled(config=config, paths=["/music/a.flac"], runner=fake_runner)
 
-    assert captured["timeout"] == SCAN_TIMEOUT_SECONDS == 120
+    assert timeouts == [SCAN_TIMEOUT_SECONDS] * 2 == [120, 120]
 
 
 def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
@@ -157,13 +163,40 @@ def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
     scan_if_enabled(
         config=config,
         paths=["/music/a.flac"],
-        runner=lambda *a, **kw: partial,
+        runner=lambda *a, revalidate, **kw: None if revalidate else partial,
         warning_printer=lambda message, **kw: warnings.append(message),
     )
 
     assert len(warnings) == 1
     assert "musefs-lidarr-sync:" in warnings[0]
     assert "no parseable audio metadata" in warnings[0]
+
+
+def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path):
+    warnings = []
+    config = SyncConfig(
+        db_path=str(tmp_path / "m.db"),
+        link_mode=LinkMode.HARDLINK,
+        autoscan=True,
+    )
+    partial = ScanResult(
+        binary="musefs",
+        target="/music/a.flac",
+        verb="revalidate",
+        returncode=2,
+        partial=True,
+        stderr="skipping /music/a.flac: no parseable audio metadata",
+    )
+
+    scan_if_enabled(
+        config=config,
+        paths=["/music/a.flac"],
+        runner=lambda *a, revalidate, **kw: partial if revalidate else None,
+        warning_printer=lambda message, **kw: warnings.append(message),
+    )
+
+    assert len(warnings) == 1
+    assert "musefs revalidate" in warnings[0]
 
 
 def test_scan_if_enabled_is_quiet_on_a_clean_scan(tmp_path):
@@ -412,8 +445,8 @@ def test_sync_event_with_payloads_scans_then_syncs(
     )
     calls = []
 
-    def fake_scan(binary, db_path_arg, targets, *, timeout=None):
-        calls.append(("scan", binary, db_path_arg, targets))
+    def fake_scan(binary, db_path_arg, targets, *, revalidate, timeout=None):
+        calls.append(("revalidate" if revalidate else "scan", binary, db_path_arg, targets))
 
     def fake_prune(*, config, previous_paths):
         calls.append(("prune", config, previous_paths))
@@ -433,7 +466,8 @@ def test_sync_event_with_payloads_scans_then_syncs(
 
     assert stats.synced == 1
     assert calls[0] == ("scan", "musefs-dev", db_path, [sample_track_file["path"]])
-    assert calls[1] == ("prune", config, ["/old/01 - Wildlife Analysis.flac"])
+    assert calls[1] == ("revalidate", "musefs-dev", db_path, [sample_track_file["path"]])
+    assert calls[2] == ("prune", config, ["/old/01 - Wildlife Analysis.flac"])
 
 
 def test_collect_event_payloads_queries_by_album_when_available(

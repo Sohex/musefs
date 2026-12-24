@@ -46,6 +46,7 @@
   which a new public type or a change of mind updates:
   - matched variant by variant in another crate: `Segment`, `Extent`,
     `ogg::Codec`, `ogg::Chaining`, `Mp4ScanError`, `WarnDecision`;
+  - an enum that cannot grow: `wav::ByteOrder`;
   - the store's write inputs: `NewTrack`, `NewArt`, `TrackArt`, `EmbeddedArt`,
     `BinaryTag`, `StructuralBlock`;
   - the synthesis inputs: `ArtInput`, `BinaryTagInput`, `TagInput`,

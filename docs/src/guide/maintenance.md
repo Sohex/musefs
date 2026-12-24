@@ -39,8 +39,8 @@ by 1.3.0, say, or [another on the list](scanning.md#files-musefs-does-not-serve)
 which no scan can refresh and which otherwise fails every revalidate
 ([#747](https://github.com/Sohex/musefs/issues/747)). Only that refusal counts:
 a file that fails to parse, or cannot be read, keeps its row. Without
-`--prune`, a revalidate that meets one says so. Pruning is opt-in because it removes
-a track's curated metadata along with its row, so a transient mount blip or an
+`--prune`, a revalidate that meets one says so. Pruning is opt-in because it
+removes a track's curated metadata along with its row, so a transient mount blip or an
 unplugged drive can't silently drop your edits.
 
 When none of the tracks stored under a target has its file there, `--prune` deletes

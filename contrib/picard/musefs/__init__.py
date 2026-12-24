@@ -1,8 +1,9 @@
 """musefs Picard plugin: sync Picard metadata into the musefs SQLite store.
 
 Right-click selected files/albums/clusters → "Sync to musefs". The plugin
-runs `musefs scan` on each file (autoscan) to create/refresh its track row,
-then writes Picard's tags + cover images into the store keyed by realpath. The
+runs `musefs scan` and `musefs revalidate` on the files (autoscan) to create or
+refresh their track rows, then writes Picard's tags + cover images into the
+store keyed by realpath. The
 audio file is never saved by Picard, preserving musefs's no-rewrite invariant.
 
 All logic lives in musefs._core (unit-tested); this module is a thin Picard
@@ -94,7 +95,7 @@ if _PICARD:
                     )
         return seen
 
-    def _scan_error(exc):
+    def _scan_error(exc, verb="scan"):
         """Translate a python-musefs ScanError to MusefsError, preserving the
         plugin's historical message text."""
         if exc.kind == "not_found":
@@ -103,12 +104,12 @@ if _PICARD:
             )
         if exc.kind == "timeout":
             return MusefsError(
-                f"`{exc.binary} scan` for {exc.target} timed out after "
+                f"`{exc.binary} {verb}` for {exc.target} timed out after "
                 f"{SCAN_TIMEOUT_SECONDS}s; the scan may be stuck — check the "
                 f"binary and DB."
             )
         return MusefsError(
-            f"`{exc.binary} scan` failed for {exc.target} (exit {exc.returncode}): {exc.stderr}"
+            f"`{exc.binary} {verb}` failed for {exc.target} (exit {exc.returncode}): {exc.stderr}"
         )
 
     def _do_sync(opts, files):
@@ -118,20 +119,25 @@ if _PICARD:
         if not opts.db:
             raise MusefsError("no musefs DB configured; set the DB path in Options → musefs sync")
         if opts.autoscan:
-            try:
-                result = run_scan(
-                    opts.bin,
-                    opts.db,
-                    [f.filename for f in files.values()],
-                    timeout=SCAN_TIMEOUT_SECONDS,
-                )
-            except ScanError as exc:
-                raise _scan_error(exc)
-            # A partial scan (exit 2) means some file could not be ingested while
-            # the batch still committed. Warn and sync the rest rather than
-            # dropping every file's tags and art over one bad file (#647).
-            if result is not None and result.partial:
-                log.warning("musefs: %s", result.warning())
+            # `scan` adds the files the store does not have and leaves the rest
+            # alone, so one Picard has saved since would fail to open in the
+            # mount; `revalidate` re-probes those.
+            for revalidate in (False, True):
+                try:
+                    result = run_scan(
+                        opts.bin,
+                        opts.db,
+                        [f.filename for f in files.values()],
+                        revalidate=revalidate,
+                        timeout=SCAN_TIMEOUT_SECONDS,
+                    )
+                except ScanError as exc:
+                    raise _scan_error(exc, "revalidate" if revalidate else "scan")
+                # A partial scan (exit 2) means some file could not be ingested
+                # while the batch still committed. Warn and sync the rest rather
+                # than dropping every file's tags and art over one bad file (#647).
+                if result is not None and result.partial:
+                    log.warning("musefs: %s", result.warning())
         elif not os.path.exists(opts.db):
             raise MusefsError(
                 f"musefs DB not found at {opts.db}; enable autoscan or run `musefs scan` first"
@@ -213,7 +219,9 @@ if _PICARD:
             layout = QtWidgets.QFormLayout(self)
             self._db = QtWidgets.QLineEdit(self)
             self._bin = QtWidgets.QLineEdit(self)
-            self._autoscan = QtWidgets.QCheckBox("Run `musefs scan` before syncing", self)
+            self._autoscan = QtWidgets.QCheckBox(
+                "Run `musefs scan` and `musefs revalidate` before syncing", self
+            )
             self._fields = QtWidgets.QLineEdit(self)
             self._fields.setPlaceholderText("extra map, one per line, e.g. comment=comment")
             layout.addRow("musefs DB path", self._db)

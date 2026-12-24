@@ -166,7 +166,7 @@ the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
 feature-gated `musefs-core/src/metrics.rs`, and, in `musefs-fuse`,
 `src/lib.rs` and `src/platform/**`. The rest of `musefs-fuse` —
 `src/convert.rs`'s pure helpers — is mutated. `musefs-latencyfs` carries real
-logic and needs `/dev/fuse` to kill its mutants, so its leg installs libfuse and
+logic and needs `/dev/fuse` to kill its mutants, so its leg installs `fuse3` and
 runs the mounted `#[ignore]`d tests.
 
 The CI parity check for a branch is the **in-diff gate** — mutate only the
@@ -293,8 +293,8 @@ default to a sanitizer-friendly 24 per thread;
 
 CI runs the core test under **AddressSanitizer** as a required gate (`asan` job)
 and both tests under **ThreadSanitizer** as a non-required best-effort signal
-(`tsan` job, `continue-on-error`). TSan cannot instrument the system C libraries
-(libfuse, libsqlite3), so it is a signal, not a gate. ASan is ABI-compatible with
+(`tsan` job, `continue-on-error`). TSan cannot instrument the C code linked in
+(the bundled SQLite), so it is a signal, not a gate. ASan is ABI-compatible with
 an uninstrumented std, but TSan is not — so the TSan command needs `-Zbuild-std`
 (and the `rust-src` component) to rebuild std with the sanitizer. Reproduce
 locally with:

@@ -86,7 +86,6 @@ store upgrade is one-way without the snapshot `migrate` takes.
 - **No tag value is dropped for not fitting its built-in field** ([#774], [#776]).
   A second rating, or an M4A `bpm` of `119.98`, is served as a custom tag of the
   same name.
-
 - **Every format checked against its specification.** Dates in ID3v2.3 tags fill
   `$date` ([#814]), numbered genres get their names ([#824]), ID3 tags that were passed
   over whole are read ([#815]), and one bad tag or picture no longer costs a file the

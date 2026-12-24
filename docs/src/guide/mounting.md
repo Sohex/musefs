@@ -28,7 +28,7 @@ Ctrl-C).
 > of tracks still waiting.
 
 > **Mounting at an arbitrary path may be denied by AppArmor.** On distros that
-> ship an AppArmor profile for `fusermount3` (Ubuntu 24.04+ / libfuse ≥ 3.17),
+> ship an AppArmor profile for `fusermount3` (Ubuntu 25.04 and later),
 > unprivileged FUSE mounts are only allowed when the mountpoint is under a
 > whitelisted prefix — the shipped profile permits `$HOME/**`, `/mnt`, `/media`,
 > `/tmp`, `/cvmfs`, `$XDG_RUNTIME_DIR`, plus flatpak dirs. Mounting elsewhere
