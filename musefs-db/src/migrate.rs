@@ -785,9 +785,11 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// `renameat2` checks `AT_RENAME_NOREPLACE` before a filesystem's own rename,
 /// which may relock and reopen the window, so it is not atomic everywhere.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_replace(_: &Path, _: &Path) -> std::io::Result<()> {
+fn no_replacing_rename_here(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+use no_replacing_rename_here as rename_no_replace;
 
 /// The snapshot cannot be named without risking a file someone else creates
 /// under its name, since neither operation that refuses one is available.
@@ -1046,9 +1048,42 @@ mod snapshot_tests {
             .unwrap()
             .snapshot_via(&dest, racing, |_| Ok(()))
             .unwrap_err();
-        assert!(matches!(err, crate::DbError::Snapshot { .. }), "{err:?}");
+        let crate::DbError::Snapshot { source, .. } = &err else {
+            panic!("{err:?}");
+        };
+        // On Linux and Apple platforms the rename itself finds the name taken, and
+        // the refusal says so in the same words as the hard link's.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        assert_eq!(source.to_string(), super::snapshot_exists().to_string());
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        assert_eq!(source.kind(), std::io::ErrorKind::Unsupported);
         assert_eq!(std::fs::read(&dest).unwrap(), b"a racing writer");
         assert!(partials(dir.path()).is_empty());
+    }
+
+    /// A fallback that fails for a reason of its own, here a full disk, reports
+    /// that reason, not that the filesystem has no safe way to name the copy.
+    #[test]
+    fn a_fallback_that_fails_reports_its_own_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at_v3(dir.path());
+        let dest = dir.path().join("s.db.v3.bak");
+        let ops = super::PublishOps {
+            link: no_hard_links,
+            rename: |_, _| Err(std::io::ErrorKind::StorageFull.into()),
+        };
+
+        let err = PendingMigration::open(&store)
+            .unwrap()
+            .snapshot_via(&dest, ops, |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::DbError::Snapshot { source, .. }
+                if source.kind() == std::io::ErrorKind::StorageFull),
+            "{err:?}"
+        );
+        assert!(!dest.exists(), "nothing is published");
+        assert!(partials(dir.path()).is_empty(), "nor left beside it");
     }
 
     /// A name the hard link finds taken is refused there and then. Nothing else

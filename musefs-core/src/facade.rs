@@ -873,7 +873,7 @@ impl Musefs {
                                 #[cfg(test)]
                                 let forced = self
                                     .force_version_mismatch
-                                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                         n.checked_sub(1)
                                     })
                                     .is_ok();
@@ -951,7 +951,7 @@ impl Musefs {
             #[cfg(test)]
             let forced = self
                 .force_version_mismatch
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_ok();
             #[cfg(not(test))]
             let forced = false;

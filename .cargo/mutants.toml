@@ -704,4 +704,11 @@ exclude_re = [
     # `off_linux_the_filesystem_name_decides`.
     'musefs-core/src/freshness\.rs:\d+:\d+: replace fs_name -> Option<Vec<u8>> with',
     'musefs-core/src/freshness\.rs:\d+:\d+: replace != with == in fs_name',
+
+    # migrate::no_replacing_rename_here stands in for `rename_no_replace` where no
+    # rename refuses an existing name. It is `#[cfg(not(any(target_os = "linux",
+    # ..)))]`, so it is not compiled on the Linux mutation runner: the same class
+    # as fs_name above. It has a name of its own so that this entry cannot also
+    # hide the Linux body's mutant, which the tests kill.
+    'musefs-db/src/migrate\.rs:\d+:\d+: replace no_replacing_rename_here -> ',
 ]

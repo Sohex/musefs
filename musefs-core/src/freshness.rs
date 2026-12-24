@@ -239,7 +239,7 @@ pub(crate) fn keeps_inodes(file: &std::fs::File) -> bool {
     }
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
-        fs_name(rustix::fs::fstatfs(file)).is_some_and(|name| fs_name_keeps_inodes(&name))
+        fs_name(&rustix::fs::fstatfs(file)).is_some_and(|name| fs_name_keeps_inodes(&name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
@@ -261,7 +261,7 @@ pub(crate) fn keeps_inodes_at(path: &Path) -> bool {
     }
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
-        fs_name(rustix::fs::statfs(path)).is_some_and(|name| fs_name_keeps_inodes(&name))
+        fs_name(&rustix::fs::statfs(path)).is_some_and(|name| fs_name_keeps_inodes(&name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
@@ -279,8 +279,8 @@ fn fs_type(stat: rustix::io::Result<rustix::fs::StatFs>) -> Option<u64> {
 /// The filesystem type name a BSD-family `statfs` reported (`f_fstypename`, up
 /// to its NUL), or `None` when it could not say.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-fn fs_name(stat: rustix::io::Result<rustix::fs::StatFs>) -> Option<Vec<u8>> {
-    let stat = stat.ok()?;
+fn fs_name(stat: &rustix::io::Result<rustix::fs::StatFs>) -> Option<Vec<u8>> {
+    let stat = stat.as_ref().ok()?;
     Some(
         stat.f_fstypename
             .iter()
@@ -394,7 +394,7 @@ pub fn filesystem_keeps_inodes_for_test(path: &Path) -> bool {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
         let stat = rustix::fs::statfs(path).unwrap_or_else(|e| unanswerable(e));
-        fs_name(Ok(stat)).is_some_and(|name| fs_name_keeps_inodes(&name))
+        fs_name(&Ok(stat)).is_some_and(|name| fs_name_keeps_inodes(&name))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
