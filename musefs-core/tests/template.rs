@@ -519,14 +519,14 @@ fn trailing_colon_escapes_a_tag_key_containing_a_colon() {
     ));
 }
 
-/// One spec covers a whole chain. Repeated on an earlier candidate it would
-/// become part of that candidate's name and never match, so it is refused.
+/// One spec covers a whole chain, so one on an earlier candidate is refused.
 #[test]
 fn a_spec_on_an_earlier_candidate_is_refused() {
     for (t, bad) in [
         ("${track:02|trackno:02}", "track:02"),
-        ("${track:02|trackno:}", "track:02"),
+        ("${track:02|trackno}", "track:02"),
         ("${a|track:03|trackno:02}", "track:03"),
+        ("$!{a:02|b}", "a:02"),
     ] {
         assert!(
             matches!(
@@ -536,14 +536,32 @@ fn a_spec_on_an_earlier_candidate_is_refused() {
             "{t}"
         );
     }
-    // A colon that starts no spec is part of the key, in any position.
-    let f = fields(&[("a:b", "4")]);
-    let path = parse("${a:b|trackno:02}").render(&f, &BTreeMap::new(), "Unknown", "flac");
-    assert_eq!(path, "04.flac");
-    // As is one ending an earlier key.
-    let f = fields(&[("id3:comm:eng:", "val")]);
-    let path = parse("${id3:COMM:eng:|comment:}").render(&f, &BTreeMap::new(), "Unknown", "flac");
-    assert_eq!(path, "val.flac");
+}
+
+/// A key with a colon in it takes one more, wherever it stands in a chain and
+/// whatever follows its last colon: nothing, plain text, or what looks like a spec
+/// (an MP3 comment described as "02").
+#[test]
+fn a_key_with_a_colon_is_escaped_the_same_way_anywhere_in_a_chain() {
+    for key in ["a:b", "id3:comm:eng:", "id3:comm:eng:02"] {
+        let f = fields(&[(key, "4")]);
+        for (t, want) in [
+            (format!("${{{key}:}}"), "4.flac"),
+            (format!("${{{key}:|other}}"), "4.flac"),
+            (format!("${{other|{key}:}}"), "4.flac"),
+            (format!("${{{key}:|other:02}}"), "04.flac"),
+            (format!("$!{{{key}:|other}}"), "4.flac"),
+            (format!("$!{{other|{key}:}}"), "4.flac"),
+        ] {
+            let path = parse(&t).render(&f, &BTreeMap::new(), "Unknown", "flac");
+            assert_eq!(path, want, "{t}");
+        }
+    }
+    // Unescaped, an earlier candidate is refused like the last one is.
+    assert!(matches!(
+        Template::parse("${a:b|trackno:02}"),
+        Err(TemplateError::InvalidFormatSpec { spec }) if spec == "b"
+    ));
 }
 
 /// An MP3 comment with a language and no description is stored under a key that
@@ -561,7 +579,7 @@ fn a_key_ending_in_a_colon_takes_a_second_one() {
 #[test]
 fn malformed_specs_are_rejected() {
     for bad in [
-        "2", "0", "0N", "02x", "-2", "+2", " 2", "02 ", ">02", "x", "02|n", "2.0", "0.2",
+        "2", "0", "0N", "02x", "-2", "+2", " 2", "02 ", ">02", "x", "2.0", "0.2",
     ] {
         let t = format!("${{n:{bad}}}");
         assert!(

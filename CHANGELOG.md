@@ -22,9 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of the value and never truncates, so an `N/M` track number becomes `03_12`.
   It applies to whichever field of a `${a|b:02}` fallback chain wins. Existing
   templates are unaffected unless a braced field already contains a `:` — a
-  tag key with a colon is reached by ending the braces with an empty spec,
-  `${my:key:}`. A malformed spec, or a spec on a `$!{…}` path field, is
-  rejected when the template is parsed.
+  tag key with a colon takes one more after it, an empty spec: `${my:key:}`.
+  A malformed spec, or a spec on a `$!{…}` path field or on an earlier field of a
+  chain, is rejected when the template is parsed.
 
 - **Big-endian RIFX WAV files scan and serve**
   ([#770](https://github.com/Sohex/musefs/issues/770)). A `RIFX` file was refused

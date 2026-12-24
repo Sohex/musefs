@@ -55,7 +55,7 @@ pub enum TemplateError {
     FormatWidthTooLarge { width: String, limit: usize },
     /// A candidate before the last in a `${a|b}` chain carries its own format
     /// spec, e.g. `${track:02|trackno:02}`. One spec, after the last candidate,
-    /// covers the chain; read as part of the name it would never match a tag.
+    /// covers the chain. A key that really ends that way takes a `:` after it.
     #[error(
         "template has a format spec inside a fallback chain, in {candidate:?} (write it once, \
          after the last field, e.g. ${{track|trackno:02}})"
@@ -313,12 +313,13 @@ fn push_literal(parts: &mut Vec<Part>, literal: &mut String) {
     }
 }
 
-/// Consume up to the next `}`. The text after the *last* `:` is the format spec
-/// (`${tracknumber:02}`); the rest is split on `|` into the candidate name list,
-/// lowercased for case-insensitive lookup, so one spec applies to whichever
-/// fallback wins. A trailing bare `:` is an empty spec (no formatting), the
-/// escape for a tag key that contains a colon. Reaching end of input before
-/// the closing `}` is a [`TemplateError::UnterminatedField`].
+/// Consume up to the next `}` and split on `|` into the candidate name list,
+/// lowercased for case-insensitive lookup. In each candidate the text after the
+/// last `:` is a format spec. Only the last candidate may carry a non-empty one
+/// (`${track|trackno:02}`), and it applies to whichever candidate wins. An empty
+/// spec, a trailing bare `:`, means no formatting, and is how any candidate names
+/// a tag key that contains a colon. Reaching end of input before the closing `}`
+/// is a [`TemplateError::UnterminatedField`].
 fn parse_braced_field(
     chars: &mut Peekable<Chars>,
 ) -> Result<(Vec<String>, Option<FormatSpec>), TemplateError> {
@@ -334,25 +335,24 @@ fn parse_braced_field(
     if !closed {
         return Err(TemplateError::UnterminatedField);
     }
-    let (names, spec) = match content.rsplit_once(':') {
-        Some((names, spec)) => (names, FormatSpec::parse(spec)?),
-        None => (content.as_str(), None),
-    };
-    if let Some((earlier, _last)) = names.rsplit_once('|') {
-        for candidate in earlier.split('|') {
-            if let Some((_, suffix)) = candidate.rsplit_once(':')
-                && matches!(FormatSpec::parse(suffix), Ok(Some(_)))
-            {
-                return Err(TemplateError::FormatSpecInsideChain {
-                    candidate: candidate.to_string(),
-                });
-            }
+    let last = content.split('|').count() - 1;
+    let mut names = Vec::with_capacity(last + 1);
+    let mut chain_spec = None;
+    for (i, candidate) in content.split('|').enumerate() {
+        let (name, spec) = match candidate.rsplit_once(':') {
+            Some((name, spec)) => (name, FormatSpec::parse(spec)?),
+            None => (candidate, None),
+        };
+        if i == last {
+            chain_spec = spec;
+        } else if spec.is_some() {
+            return Err(TemplateError::FormatSpecInsideChain {
+                candidate: candidate.to_string(),
+            });
         }
+        names.push(name.to_ascii_lowercase());
     }
-    Ok((
-        names.split('|').map(str::to_ascii_lowercase).collect(),
-        spec,
-    ))
+    Ok((names, chain_spec))
 }
 
 fn parse_unbraced_name(chars: &mut Peekable<Chars>) -> String {

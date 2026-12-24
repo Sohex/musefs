@@ -20,8 +20,8 @@ see the [Release notes](release-notes.md).
   ([#799](https://github.com/Sohex/musefs/pull/799)). `${tracknumber:02}` renders
   track `3` as `03`. The spec is `0<width>`, up to 255, after the last `:` in a
   braced field, and pads the leading digits of whichever field of a fallback
-  chain wins. A braced key that itself contains a colon now needs one more before
-  the closing brace; see the
+  chain wins. A braced key that itself contains a colon now needs one more after
+  it; see the
   [upgrade steps](release-notes.md#upgrading-from-v130).
 
 - **Big-endian RIFX WAV files scan and serve**
