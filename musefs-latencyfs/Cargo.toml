@@ -16,7 +16,7 @@ rustix = { version = "1", features = ["process", "fs"] }
 tempfile = "3"
 
 [dev-dependencies]
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [lints]
 workspace = true
