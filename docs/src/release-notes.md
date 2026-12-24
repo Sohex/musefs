@@ -331,6 +331,18 @@ switching it off. An empty value is treated as unset. `mount` does not read
 these variables and is unaffected, so an environment file shared by the mount
 and scan units only matters to the scan.
 
+**Templates naming a tag key that contains a colon need one more.** In
+`${field:02}` the text after the last `:` is now a format spec, so in a braced
+field, add a `:` after each key that has a colon in it: `${my:key}` becomes
+`${my:key:}`, and `${my:key|title}` becomes `${my:key:|title}`. Most such
+templates are refused at mount with an error naming the spec. Two kinds are not,
+and look up the wrong key instead:
+
+- a key that ends in a colon, as an MP3 comment with a language and no
+  description does: `${id3:COMM:eng:}` becomes `${id3:COMM:eng::}`;
+- a last or only key that ends like a spec, such as `${id3:COMM:eng:02}`, which
+  becomes `${id3:COMM:eng:02:}`.
+
 **`vacuum` refuses a store that is in use.** It always said it did, but it only
 noticed a mount that was actively reading, and compacted the store underneath
 one sitting idle. It now refuses while any mount or scan has the store open

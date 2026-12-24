@@ -16,6 +16,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Path templates take an optional zero-pad spec: `${tracknumber:02}` renders
+  track `3` as `03`, so a folder sorts in track order. The spec is `0<width>`
+  (up to 255) after the last `:` in a braced field; it pads the leading digits
+  of the value and never truncates, so an `N/M` track number becomes `03_12`.
+  It applies to whichever field of a `${a|b:02}` fallback chain wins. Existing
+  templates are unaffected unless a braced field already contains a `:` — a
+  tag key with a colon takes one more after it, an empty spec: `${my:key:}`.
+  A malformed spec, or a spec on a `$!{…}` path field or on an earlier field of a
+  chain, is rejected when the template is parsed.
+
 - **Big-endian RIFX WAV files scan and serve**
   ([#770](https://github.com/Sohex/musefs/issues/770)). A `RIFX` file was refused
   as not a WAV. It is now read with big-endian sizes and served as RIFX, with
