@@ -2678,9 +2678,19 @@ fn scan_directory_in(
     }
     let mut already_present = 0u64;
     if !opts.force {
-        // Projected to the one column this set needs: a full `list_tracks` would
-        // materialize every row's checksum strings just to drop them (#621).
-        let existing: HashSet<PathBuf> = db.list_backing_paths()?.into_iter().collect();
+        // A file target asks about one row, so it reads one: a plugin passes every
+        // file it synced as its own target, and a pass over the store for each
+        // would cost files times tracks. For a directory, projected to the one
+        // column this set needs: a full `list_tracks` would materialize every row's
+        // checksum strings just to drop them (#621).
+        let existing: HashSet<PathBuf> = if root.is_file() {
+            db.get_track_by_path(root)?
+                .map(|t| t.backing_path)
+                .into_iter()
+                .collect()
+        } else {
+            db.list_backing_paths()?.into_iter().collect()
+        };
         let before = files.len();
         // Walked paths are canonical, followed or not, so each is its own key.
         files.retain(|path| !existing.contains(path));
@@ -3260,8 +3270,14 @@ fn revalidate_pass<M>(
 
     // Main-thread pre-dispatch skip pass: load each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    let existing: HashMap<PathBuf, Stored> = db
-        .list_tracks()?
+    // A file target reads its one row, as in `scan_directory_in`.
+    let single = root.is_file();
+    let rows = if single {
+        db.get_track_by_path(root)?.into_iter().collect()
+    } else {
+        db.list_tracks()?
+    };
+    let existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
         .filter(|t| !already.contains(&t.backing_path))
         .map(|t| {
@@ -3282,7 +3298,17 @@ fn revalidate_pass<M>(
     // Legacy backfill (spec §1): FLAC tracks scanned under V1 have no structural
     // blocks. Re-scan them even when the backing file is unchanged so the V2
     // structural store + binary tags get populated by the ingest path.
-    let have_structural = db.track_ids_with_structural_blocks()?;
+    let have_structural = if single {
+        let mut have = HashSet::new();
+        for row in existing.values() {
+            if db.has_structural_blocks(row.id)? {
+                have.insert(row.id);
+            }
+        }
+        have
+    } else {
+        db.track_ids_with_structural_blocks()?
+    };
 
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;

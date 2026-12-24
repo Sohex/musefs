@@ -14,11 +14,16 @@
 # Deterministic and network-free (the metadata server is mocked too). Needs
 # docker/podman + /dev/fuse + ffmpeg/ffprobe + fuse3 + a built musefs binary.
 #
-# Usage: scripts/lidarr-e2e/run-e2e.sh /path/to/musefs
+# LINK_MODE=hardlink runs the other link mode, and goes on to replace the file
+# with an upgrade: the sync then scans for itself (autoscan), and the mount must
+# serve the new audio under the name the store already has.
+#
+# Usage: [LINK_MODE=symlink|hardlink] scripts/lidarr-e2e/run-e2e.sh /path/to/musefs
 set -uo pipefail
 MUSEFS="${1:?usage: run-e2e.sh /path/to/musefs}"
 : "${DOCKER:=docker}"
 : "${LIDARR_HOST_PORT:=8686}"
+: "${LINK_MODE:=symlink}"
 : "${LIDARR_IMAGE:?set LIDARR_IMAGE to a pinned linuxserver/lidarr@sha256:... digest}"
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/../.." && pwd)"
 KEY="musefse2e000000000000000000000000"; MBID=fca800c1-6fc3-4bfb-a5de-8c2398c27bc0
@@ -56,12 +61,25 @@ SHA_BEFORE="$(sha256sum "$BACKING" | awk '{print $1}')" || fail "sha256 of backi
 
 # wrappers + env into the bind dir
 cp "$HERE/import_wrapper.sh" "$HERE/sync_wrapper.sh" "$W/bin/"; chmod +x "$W/bin/"*.sh
-printf 'export MUSEFS_LIDARR_API_KEY=%s\n' "$KEY" > "$W/bin/env.sh"
+printf 'export MUSEFS_LIDARR_API_KEY=%s\nexport MUSEFS_LIDARR_LINK_MODE=%s\n' "$KEY" "$LINK_MODE" > "$W/bin/env.sh"
 
-# Host pre-registers the backing track so the in-container sync (autoscan off)
-# finds it by realpath; downloads are bind-mounted at the same path in-container.
-"$MUSEFS" scan "$W/downloads" --db "$W/store/store.db" >/dev/null 2>&1 || fail "host scan"
+if [ "$LINK_MODE" = symlink ]; then
+  # Host pre-registers the backing track so the in-container sync (autoscan off)
+  # finds it by realpath; downloads are bind-mounted at the same path in-container.
+  "$MUSEFS" scan "$W/downloads" --db "$W/store/store.db" >/dev/null 2>&1 || fail "host scan"
+else
+  # The sync runs the binary itself. It is linked against the host's glibc and the
+  # container is musl, so it goes in with its loader and libraries.
+  mkdir "$W/bin/lib"; cp "$MUSEFS" "$W/bin/lib/musefs"
+  for l in $(ldd "$MUSEFS" | grep -o '/[^ ]*'); do cp -L "$l" "$W/bin/lib/"; done
+  LOADER="$(basename "$(ldd "$MUSEFS" | grep -o '/[^ ]*ld-linux[^ ]*' | head -n1)")"
+  [ -n "$LOADER" ] || fail "no glibc loader in ldd $MUSEFS"
+  printf '#!/bin/sh\nexec /musefs/bin/lib/%s --library-path /musefs/bin/lib /musefs/bin/lib/musefs "$@"\n' "$LOADER" > "$W/bin/musefs"
+  chmod +x "$W/bin/musefs"
+  printf 'export MUSEFS_LIDARR_AUTOSCAN=1\nexport MUSEFS_BIN=/musefs/bin/musefs\n' >> "$W/bin/env.sh"
+fi
 
+# One mount holds the downloads and the library: a hard link cannot cross two.
 echo "=== mocks ==="
 python3 "$HERE/mock_metadata.py" --port 9701 >/tmp/m1.log 2>&1 & M1=$!
 python3 "$HERE/mock_indexer.py"  --port 9702 >/tmp/m2.log 2>&1 & M2=$!
@@ -72,7 +90,7 @@ echo "=== boot Lidarr ==="
 "$DOCKER" run -d --name "$CID" -e PUID=0 -e PGID=0 -e TZ=UTC -e LIDARR__AUTH__APIKEY="$KEY" \
   --add-host=host.containers.internal:host-gateway \
   -p "${LIDARR_HOST_PORT}:8686" -v "$W/config":/config \
-  -v "$W/downloads":"$W/downloads" -v "$LIB":"$LIB" -v "$W/store":/musefs/store -v "$W/bin":/musefs/bin \
+  -v "$W":"$W" -v "$W/store":/musefs/store -v "$W/bin":/musefs/bin \
   -v "$REPO/contrib/lidarr/src":/musefs/lidarr-src:ro -v "$REPO/contrib/python-musefs/src":/musefs/common-src:ro \
   "$LIDARR_IMAGE" >/dev/null || fail "docker run"
 for _ in $(seq 1 90); do curl -fsS -H "X-Api-Key: $KEY" "$B/system/status" >/dev/null 2>&1 && break; sleep 2; done
@@ -115,11 +133,18 @@ done
 # read in-container, so chowning it would bump its ctime after the store recorded
 # its freshness stamp — tripping the (size, mtime, ctime) backing-changed guard
 # (musefs-core freshness, #276) and failing the serve with an I/O error.
-reown "$W/store" "$LIB" "$W/config"
+# Hard links share that ctime, so there the library keeps its owner too.
+reown "$W/store" "$W/config"
+[ "$LINK_MODE" = symlink ] && reown "$LIB"
 echo "=== assertions ==="
 LIBFILE="$LIB/Komiku/01 - The calling.flac"
-[ -L "$LIBFILE" ] || fail "library entry is not a symlink (import script didn't run): $(ls -l "$LIBFILE")"
-echo "  [ok] library entry is a symlink -> $(readlink "$LIBFILE")"
+if [ "$LINK_MODE" = symlink ]; then
+  [ -L "$LIBFILE" ] || fail "library entry is not a symlink (import script didn't run): $(ls -l "$LIBFILE")"
+  echo "  [ok] library entry is a symlink -> $(readlink "$LIBFILE")"
+else
+  { [ ! -L "$LIBFILE" ] && [ "$LIBFILE" -ef "$BACKING" ]; } || fail "library entry is not a hard link to the download: $(ls -li "$LIBFILE" "$BACKING")"
+  echo "  [ok] library entry is a hard link to the download"
+fi
 # store got Lidarr's artist (the sync wrote Lidarr's API metadata)
 python3 - "$W/store/store.db" <<'PY' || fail "store does not carry Lidarr artist=Komiku"
 import sqlite3,sys
@@ -172,4 +197,34 @@ streams=json.load(open(sys.argv[1])).get("streams",[])
 assert any(s.get("disposition",{}).get("attached_pic") for s in streams), "no attached_pic stream"
 print("  [ok] served file carries embedded cover art")
 PY
-echo "lidarr-e2e: PASS"
+if [ "$LINK_MODE" = hardlink ]; then
+  echo "=== upgrade ==="
+  audio(){ ffmpeg -hide_banner -loglevel error -i "$1" -map 0:a -f md5 -; }
+  fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""
+  # The same track with different audio, imported over the first the way Lidarr's
+  # own download handling does it: replacing what the album has.
+  NEW="$W/downloads/Komiku-upgrade/01 - The calling.flac"; mkdir -p "$(dirname "$NEW")"
+  ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af volume=0.5 -map_metadata 0 "$NEW" || fail "ffmpeg upgrade"
+  [ "$(audio "$BACKING")" != "$(audio "$NEW")" ] || fail "the upgrade has the same audio"
+  CMD=$(curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$(dirname "$NEW")" \
+    --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" |
+    jq1 "json.dumps({'name':'ManualImport','importMode':'copy','replaceExistingFiles':True,'files':[{'path':x['path'],'artistId':x['artist']['id'],'albumId':x['album']['id'],'albumReleaseId':x['albumReleaseId'],'trackIds':[t['id'] for t in x['tracks']],'quality':x['quality']} for x in d]})")
+  STAMP="$(stat -c %i "$LIBFILE")"
+  api -X POST "$B/command" -d "$CMD" >/dev/null
+  synced(){ python3 - "$W/store/store.db" "$LIBFILE" <<'PY'
+import os,sqlite3,sys
+rows=sqlite3.connect(sys.argv[1]).execute("SELECT backing_ino FROM tracks").fetchall()
+sys.exit(0 if [r[0] % 2**64 for r in rows]==[os.stat(sys.argv[2]).st_ino] else 1)
+PY
+  }
+  for _ in $(seq 1 30); do [ -e "$LIBFILE" ] && [ "$(stat -c %i "$LIBFILE")" != "$STAMP" ] && synced && break; sleep 1; done
+  [ "$LIBFILE" -ef "$NEW" ] || fail "Lidarr did not replace the library entry"
+  synced || fail "the sync did not re-probe the replaced file"
+  reown "$W/store"
+  "$MUSEFS" mount "$W/mnt" --db "$W/store/store.db" & MOUNT_PID=$!
+  for _ in $(seq 1 30); do mountpoint -q "$W/mnt" && break; sleep 1; done
+  SERVED="$(find "$W/mnt" -name '*.flac')"; [ "$(printf '%s\n' "$SERVED" | grep -c .)" = 1 ] || fail "expected one served file: $SERVED"
+  [ "$(audio "$SERVED")" = "$(audio "$NEW")" ] || fail "the mount does not serve the upgraded audio"
+  echo "  [ok] the mount serves the upgraded file under the same name"
+fi
+echo "lidarr-e2e ($LINK_MODE): PASS"

@@ -971,6 +971,14 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **`scan` and `revalidate` of single files no longer read the whole store for
+  each one.** Every target loaded each stored path (`scan`) or each full row and
+  the set of tracks with structural blocks (`revalidate`), so a run cost targets
+  times tracks. The Picard and Lidarr plugins pass each file they sync as its own
+  target and give up after 120 seconds. A file target now reads its one row with
+  `get_track_by_path`, and the new `Db::has_structural_blocks` answers the
+  backfill question for it. `--prune` still reads the store once per target.
+
 - **A FLAC or Ogg file over 64 MiB is no longer stored with its audio cut
   short.** The bounded probe widened at most eight times, each to exactly what
   the format asked for, then fell back to probing the whole buffer up to the

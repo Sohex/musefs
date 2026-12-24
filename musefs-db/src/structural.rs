@@ -14,6 +14,16 @@ impl<M> Db<M> {
         Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<i64>>>()?)
     }
 
+    /// Whether one track has a structural block row: the question
+    /// [`track_ids_with_structural_blocks`](Self::track_ids_with_structural_blocks)
+    /// answers for the whole store, for a `revalidate` of a single file.
+    pub fn has_structural_blocks(&self, track_id: i64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM structural_blocks WHERE track_id = ?1)",
+        )?;
+        Ok(stmt.query_row(params![track_id], |r| r.get(0))?)
+    }
+
     /// Structural blocks for a track, ordered by (kind, ordinal). Empty when a
     /// FLAC track has not been (re)scanned under V2 — callers fall back to a
     /// front read in that case.

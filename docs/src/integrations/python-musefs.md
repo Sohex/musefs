@@ -71,7 +71,10 @@ def sync(db_path, files, *, musefs_bin="musefs"):
 
 The scan adds rows for files the store does not have and leaves the others alone.
 Pass `force=True` to re-seed them from the files first, as the beets plugin does,
-which replaces every tag and picture the store holds for them.
+which replaces every tag and picture the store holds for them. To keep those and
+only re-probe the files that changed on disk, follow the scan with a second call
+passing `revalidate=True`, as the Picard and Lidarr integrations do. The mount
+refuses a changed file until one or the other has run.
 
 Pruning is not part of a sync. Deleting the rows of files that are gone takes
 their tags and art along, and storage that is briefly missing looks the same, so

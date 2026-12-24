@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 from musefs_common import connect, realpath_key, track_id_for_path
 
+from musefs_lidarr.import_link import LinkMode
+from musefs_lidarr.sync import SyncConfig, scan_if_enabled
+
 pytestmark = pytest.mark.musefs_bin
 
 
@@ -22,15 +25,7 @@ def _newest_rs_mtime(repo_root):
     return newest
 
 
-@pytest.mark.parametrize("link", ["symlink", "hardlink"])
-def test_linked_scan_matches_real_backing_path(tmp_path, link):
-    """What the scanner stores for each `MUSEFS_LIDARR_LINK_MODE` is the key the
-    plugin looks the track up by.
-
-    A symlink resolves to its target, so the key is the download's path. A
-    hardlink is a second name for the same inode, so it resolves to itself —
-    and the inode, which is what makes the two names one file, is stored too.
-    """
+def _musefs_bin():
     repo_root = Path(__file__).resolve().parents[3]
     env_bin = os.environ.get("MUSEFS_BIN")
     if env_bin:
@@ -55,26 +50,43 @@ def test_linked_scan_matches_real_backing_path(tmp_path, link):
         )
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg not installed")
+    return musefs_bin
 
-    source = tmp_path / "download.flac"
-    destination = tmp_path / "library" / "Artist" / "download.flac"
-    db_path = tmp_path / "musefs.db"
-    destination.parent.mkdir(parents=True)
 
+def _write_flac(path, frequency):
     subprocess.run(
         [
             "ffmpeg",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=0.2",
+            f"sine=frequency={frequency}:duration=0.2",
             "-y",
-            str(source),
+            str(path),
         ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_linked_scan_matches_real_backing_path(tmp_path, link):
+    """What the scanner stores for each `MUSEFS_LIDARR_LINK_MODE` is the key the
+    plugin looks the track up by.
+
+    A symlink resolves to its target, so the key is the download's path. A
+    hardlink is a second name for the same inode, so it resolves to itself —
+    and the inode, which is what makes the two names one file, is stored too.
+    """
+    musefs_bin = _musefs_bin()
+
+    source = tmp_path / "download.flac"
+    destination = tmp_path / "library" / "Artist" / "download.flac"
+    db_path = tmp_path / "musefs.db"
+    destination.parent.mkdir(parents=True)
+
+    _write_flac(source, 440)
     if link == "symlink":
         destination.symlink_to(source)
         expected = realpath_key(source)
@@ -99,3 +111,41 @@ def test_linked_scan_matches_real_backing_path(tmp_path, link):
         conn.close()
     # Stored as the two's-complement bit pattern of `st_ino` (#674).
     assert ino % 2**64 == source.stat().st_ino
+
+
+def test_autoscan_re_probes_a_file_an_upgrade_replaced(tmp_path):
+    """In hardlink mode an upgrade puts a new file under a path the store has.
+    A plain ``scan`` leaves the row alone, and the mount refuses a file that no
+    longer matches it, so the sync has to re-probe it."""
+    config = SyncConfig(
+        db_path=str(tmp_path / "musefs.db"),
+        link_mode=LinkMode.HARDLINK,
+        musefs_bin=str(_musefs_bin()),
+    )
+    entry = tmp_path / "library" / "01.flac"
+    entry.parent.mkdir()
+
+    def stored():
+        conn = connect(config.db_path)
+        try:
+            return conn.execute(
+                "SELECT id, backing_mtime_ns, backing_ctime_ns, backing_ino FROM tracks"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def on_disk():
+        st = entry.stat()
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+    ids = []
+    for name, frequency in (("first.flac", 440), ("second.flac", 880)):
+        download = tmp_path / name
+        _write_flac(download, frequency)
+        entry.unlink(missing_ok=True)
+        os.link(download, entry)
+        scan_if_enabled(config=config, paths=[str(entry)])
+        ((track_id, mtime, ctime, ino),) = stored()
+        assert (mtime, ctime, ino % 2**64) == on_disk()
+        ids.append(track_id)
+    assert ids[0] == ids[1], "the row, and the tags on it, are kept"

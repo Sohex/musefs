@@ -141,6 +141,13 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Fixed
 
+- **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
+  `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A
+  file saved in Picard and then synced, or one a Lidarr upgrade replaced under
+  the same name in hardlink mode, was synced without a warning and failed to open
+  in the mount until someone ran `musefs revalidate`. The sync now runs that too,
+  on the same files, when autoscan is on. Tags and art in the store are kept.
+
 - **`upsert_art` refuses an `art` row whose digest names other bytes**
   (musefs #724). On a `sha256` conflict it returned the row already filed under
   the digest without looking at it, so a crafted or corrupt store holding a row

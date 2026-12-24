@@ -11,8 +11,9 @@ Picard has no way to redirect its Save to a database, so this plugin adds a
 **context-menu action** instead: match/edit as usual, then right-click your
 selection → **"Sync to musefs"** *instead of* pressing Save. The plugin:
 
-1. runs `musefs scan` on each selected file to create its track row and
-   structural columns (the offsets only musefs can compute) if it has none, then
+1. runs `musefs scan` on the selected files, to create the track rows they lack
+   with their structural columns (the offsets only musefs can compute), and
+   `musefs revalidate`, to re-probe any that changed on disk, then
 2. writes Picard's tags and cover art into the store, keyed by the file's
    canonical real path.
 
@@ -44,8 +45,9 @@ Options → musefs sync:
 - **musefs DB path** — path to the musefs SQLite store (required).
 - **musefs binary** — the `musefs` executable (PATH name or full path), used to
   auto-create rows. Default `musefs`.
-- **Run `musefs scan` before syncing** — autoscan toggle (default on). With it
-  off, run `musefs scan` yourself first or the sync errors on a missing DB.
+- **Run `musefs scan` and `musefs revalidate` before syncing** — autoscan toggle
+  (default on). With it off, run `musefs scan` yourself first or the sync errors
+  on a missing DB, and `musefs revalidate` after a file changes on disk.
 - **Extra field map** — optional `key=value` list mapping additional or custom
   Picard tag names to musefs store keys (applied verbatim, last-wins, on top of
   the automatic full-tag-set sync), e.g. `mymood=mood`.
@@ -69,9 +71,8 @@ settings (handy for testing).
   store already holds for the file is left as it is. To go back to the file's own
   embedded picture, run `musefs scan --force` on it, then sync again.
 - **Saving a file in Picard changes it on disk**, and the mount refuses a file
-  that changed since it was probed. A sync does not re-probe it: its scan leaves
-  a file already in the store alone. Run `musefs revalidate` over the saved files,
-  or only sync and leave them unsaved.
+  that changed since it was probed. Sync it after saving, which re-probes it, or
+  run `musefs revalidate` over it.
 - **Tags are fully replaced** with Picard's view on every sync.
 - **Field coverage:** every populated Picard tag is synced under its canonical
   musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,
