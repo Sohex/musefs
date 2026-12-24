@@ -14,11 +14,11 @@
 #   /dev/kvm for acceleration (works without it, just far slower)
 #
 # Usage:  sh scripts/freebsd-vm/run-local.sh
-# Env overrides: FREEBSD_REL (default 14.3-RELEASE), VM_MEM (4096), VM_SMP (4),
+# Env overrides: FREEBSD_REL (default 14.5-RELEASE), VM_MEM (4096), VM_SMP (4),
 #   VM_DISK (30G), HTTP_PORT (18080), RUN_TIMEOUT (2700 seconds).
 set -eu
 
-REL="${FREEBSD_REL:-14.3-RELEASE}"
+REL="${FREEBSD_REL:-14.5-RELEASE}"
 MEM="${VM_MEM:-4096}"
 SMP="${VM_SMP:-4}"
 DISK_SIZE="${VM_DISK:-30G}"

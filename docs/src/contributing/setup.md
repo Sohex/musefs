@@ -14,7 +14,7 @@ Map of this document:
   testing, sanitizers, coverage.
 - [Code conventions](conventions.md#code-conventions) — errors, integer casts, lints,
   `unsafe`, layering.
-- [Adding a format](conventions.md#adding-a-format) — the four-step recipe.
+- [Adding a format](conventions.md#adding-a-format) — the five-step recipe.
 - [Python plugins (contrib)](plugins.md#python-plugins-contrib) — per-suite commands and
   the gotchas.
 - [Releasing](releasing.md#releasing-the-python-packages) — the Python (`py-v*`) and
@@ -27,11 +27,17 @@ Map of this document:
 Prerequisites:
 
 - **Rust** — stable (edition 2024) with `rustfmt` and `clippy`.
+- **A C compiler and `make`** — rusqlite's bundled SQLite and the default
+  `jemalloc` feature compile C sources. No libfuse headers or `pkg-config`:
+  `fuser` is built without its `libfuse` feature and mounts in pure Rust.
 - **FUSE** (to mount, or to run the FUSE end-to-end tests) — Linux with
-  `/dev/fuse` and libfuse (`libfuse3-dev` / `libfuse3` plus `pkg-config`), or
+  `/dev/fuse` and the `fuse3` runtime (for the `fusermount3` helper), or
   FreeBSD with `/dev/fuse` and the `fusefs` kernel module (no libfuse — see
   [FreeBSD e2e](#freebsd-e2e) for the in-tree VM harness).
-- **Python 3** with `ruff` and `pytest` — only for the Python plugin suites.
+- **Python 3** with `ruff` — needed for every commit: the pre-commit hook's
+  ruff leg runs unconditionally (docs-only commits included) and fails rather
+  than skipping when `ruff` is absent. `pytest` is needed only for the Python
+  suites.
 - **`shellcheck` and `yamllint`** — optional; the pre-commit hook's shell and
   YAML lint legs each skip with a notice if not installed.
 
@@ -76,7 +82,7 @@ cargo build                              # build the workspace
 cargo test                               # all crates (excludes FUSE e2e)
 cargo test -p musefs-core                # one crate
 cargo test -p musefs-core read_at        # tests matching a substring
-cargo clippy --all-targets               # lint (policy: see below)
+cargo clippy --all-targets               # lint (policy: see Conventions)
 cargo fmt                                # format
 ```
 
@@ -88,7 +94,7 @@ allocator + background purge thread). Build the system-allocator variant with
 The FUSE end-to-end tests perform real mounts and are `#[ignore]`d:
 
 ```bash
-cargo test -p musefs-fuse -- --ignored   # needs /dev/fuse + libfuse
+cargo test -p musefs-fuse -- --ignored   # needs /dev/fuse + fusermount3
 ```
 
 The kernel-passthrough e2e additionally needs `CAP_SYS_ADMIN`. Don't run
@@ -116,9 +122,11 @@ truth — CI and local runs invoke the same scripts, so they can't drift:
 - `run-local.sh` — host-side orchestrator: creates and boots a FreeBSD VM under
   qemu/KVM and runs the suite in it. All artifacts go under the gitignored
   `.scratch/freebsd/`.
-- `provision.sh` — in-guest: installs `git`, `ffmpeg`, and the current stable
-  Rust toolchain via `rustup` (FreeBSD's packaged `rust` lags and is too old for
-  some deps), and loads the `fusefs` kernel module. Run by `run-local.sh` and CI.
+- `provision.sh` — in-guest: installs `git`, `ffmpeg`, `gmake` (the default
+  `jemalloc` feature's `tikv-jemalloc-sys` build invokes `gmake`, not base
+  `make`), and the current stable Rust toolchain via `rustup` (FreeBSD's
+  packaged `rust` lags and is too old for some deps), and loads the `fusefs`
+  kernel module. Run by `run-local.sh` and CI.
 - `run-e2e.sh` — in-guest: `cargo test --workspace` then the `--ignored` FUSE
   e2e suite (guards that `ffmpeg` is present so the decode/encode tests don't
   silently skip).
@@ -155,7 +163,7 @@ What it does, end to end:
 5. Runs `provision.sh` + `run-e2e.sh` over the console and propagates the exit
    code, then powers the VM off.
 
-Tunable via env: `FREEBSD_REL` (default `14.3-RELEASE`), `VM_MEM`, `VM_SMP`,
+Tunable via env: `FREEBSD_REL` (default `14.5-RELEASE`), `VM_MEM`, `VM_SMP`,
 `VM_DISK`, `HTTP_PORT`, `RUN_TIMEOUT`.
 
 To drive your own VM instead, boot any FreeBSD image and, from the repo root

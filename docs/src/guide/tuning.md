@@ -14,12 +14,12 @@ and numbers).
 | `--poll-interval-ms` | `1000` | Debounce window for detecting external DB edits. |
 | `--read-ahead-budget-mib` | `64` | Per-mount RAM budget (MiB) for **backing read-ahead**: the daemon coalesces a stream's small FUSE reads into one large positioned read, so the backing client can pipeline/parallelize them. **The biggest lever for slow/high-latency backing** — ~5–6× single-stream throughput over a 200 ms-RTT NFS mount; neutral on local disk. Shared across all active streams with LRU eviction; `0` disables it. |
 | `--read-ahead-prefetch` | disabled | Advanced: add background prefetch threads on top of read amplification. Worth enabling on **high-latency network backing** — over NFS at 200 ms round-trip it reads a single stream ~30% faster than amplification alone (6.3 → 8.2 MB/s) and finishes four concurrent streams ~5% sooner. Off by default because that is the only backing where it pays: on local disk and low-latency storage it reads the stream a second time speculatively (about 2x the backing bytes) for no gain. |
-| `--keep-cache <true\|false>` | `true` | Keep the kernel page cache across opens. **On by default** — it is the one measured storage win: repeat opens of a file are served from cache instead of re-read over slow storage (~3× faster reopen on HDD/NFS in our benches). External re-tags auto-invalidate the affected files, so cached bytes never go stale. Disable with `--keep-cache false` (e.g. on a memory-constrained host where the page cache is contended). |
+| `--keep-cache <true\|false>` | `true` | Keep the kernel page cache across opens. **On by default** — it is the one measured storage win: repeat opens of a file are served from cache instead of re-read over slow storage (~3× faster reopen on HDD/NFS in our benches). A re-tag recorded in the store drops the affected files' cached pages at the mount's next refresh. An in-place rewrite of a *backing* file writes nothing to the store, so a file that is already open can keep serving its cached bytes; the next open fails with `EIO` if the rewrite changed the file's size, mtime, ctime or inode (a same-size rewrite in place on a filesystem with coarse timestamps can change none of them). Disable with `--keep-cache false` (e.g. on a memory-constrained host where the page cache is contended). |
 | `--attr-ttl-ms` | `1000` | How long the kernel may trust cached entry/attr lookups. Higher cuts `lookup`/`getattr` traffic — useful for metadata-heavy clients (library scanners) over high-latency backing — but bounds how fast external edits become visible. |
-| `--trust-backing-mtime` | disabled | Serve `getattr` from the metadata cache without re-statting the backing file. Worth setting only where a `stat` is expensive — NFS, SMB, a spun-down array — since the cache hit otherwise pays one synchronous round trip per track on every traversal after the first. `open` and the read paths keep validating, so no stale bytes are served; what goes stale is the size/mtime a `stat` reports for a backing file changed without a corresponding store update. See [freshness](../architecture/tree-scanning.md#freshness-two-version-counters). |
+| `--trust-backing-mtime` | disabled | Serve `getattr` from the metadata cache without re-statting the backing file. Worth setting only where a `stat` is expensive — NFS, SMB, a spun-down array — since the cache hit otherwise pays one synchronous round trip per track on every traversal after the first. `open` and every read that reaches musefs keep validating, so the flag lets no byte of a changed backing file through musefs; what goes stale is the size/mtime a `stat` reports for a backing file changed without a corresponding store update, until the next `open`. It has no bearing on pages the kernel already cached under `--keep-cache` (see that row). See [freshness](../architecture/tree-scanning.md#freshness-two-version-counters). |
 | `--max-readahead-kib` | `512` | *Kernel* read-ahead window (clamped to the kernel maximum). Distinct from `--read-ahead-budget-mib` (the daemon-level read-ahead, which is the effective one): this kernel knob does **not** speed up musefs streaming, since reads reach the daemon in fixed FUSE-sized chunks regardless. On HDD, values well above the default can even hurt. Leave at the default unless your own profiling shows otherwise. |
 | `--max-background` | `64` | Max outstanding background (read-ahead/async) requests the kernel keeps in flight. Does **not** bound foreground reads (those scale with client concurrency), so it has little effect on read throughput; left for completeness. |
-| `--workers` | `0` (auto: 2× CPUs) | Worker threads for offloaded FUSE ops (reads, metadata synthesis). The auto default oversizes the pool because the work is I/O-bound. Each worker lazily opens its own read-only SQLite connection, so **steady-state memory scales with this** (see [Memory footprint](#memory-footprint)); lower it on memory-constrained or many-core hosts. |
+| `--workers` | `0` (auto: 2× CPUs) | Worker threads for offloaded FUSE ops (reads, metadata synthesis). The auto default oversizes the pool because the work is I/O-bound. Each worker lazily opens its own read-only SQLite connection, so **steady-state memory scales with this** (see [Memory footprint](#memory-footprint)); lower it on memory-constrained or many-core hosts. A saturated pool slows metadata ops rather than failing them: over the 4096-job admission cap a `lookup`, `getattr` or `open` runs on the thread that submitted it, and `musefs_pool_over_cap_total` counts the jobs that met the cap. Reads are gated separately and are refused with `EAGAIN` once 1024 are in flight (see [Admission to the worker pool](../architecture/serving.md#admission-to-the-worker-pool)). |
 
 Filename case-folding (`--case-insensitive`) is platform behaviour rather than
 a performance knob — see [Platform support](installation.md#platform-support).
@@ -51,18 +51,18 @@ Measured on Linux, release build, 64 workers (32 CPUs):
 | Library | RSS at mount | After full enumeration | Per track |
 | ------- | ------------ | ---------------------- | --------- |
 | 200,000 tracks / 22,000 directories (v1.3.0) | 451 MB steady / 475 MB peak | not measured | ~2.4 KB |
-| same corpus, current | 376 MB | 621 MB | ~3.1 KB |
+| same corpus, 2.0.0 | 376 MB | 621 MB | ~3.1 KB |
 
 Size a host against the **post-enumeration steady state** — **~3 KB of RAM per
 track** at this worker count, so ~310 MB at 100,000 tracks and ~3.1 GB at a
-million — on top of the read-ahead budget (64 MiB by default). The tree-build
-peak, the previous sizing figure, no longer exceeds the post-build steady state;
-what an operator actually observes over time is the higher post-walk plateau.
+million — on top of the read-ahead budget (64 MiB by default). The peak
+while the tree is built is no higher than the steady state after it, so the
+plateau after the first full walk is the figure that matters.
 The tree's own cost is dominated by rendered names and paths rather than by
 audio, so a deeply nested `--template` (more path components, longer names)
 raises it and a flatter one lowers it.
 
-The current row was measured on a host with transparent hugepages set to
+The 2.0.0 row was measured on a host with transparent hugepages set to
 `always`, which inflates it: khugepaged collapses the allocator's sparsely-used
 ranges into fully-resident 2 MB pages, worth about **+130 MB** on this corpus.
 On such a host (check `/sys/kernel/mm/transparent_hugepage/enabled`), starting
@@ -70,7 +70,7 @@ the daemon with `_RJEM_MALLOC_CONF=thp:never` in the environment — or setting
 the system policy to `madvise` — brought the post-enumeration figure down to
 **477 MB (~2.4 KB per track)** with no measured cost.
 
-Since v1.3.0 the tree stores each name once and shares that one allocation with every
+From 2.0.0 the tree stores each name once and shares that one allocation with every
 index keyed on it, which cut the tree's own resident cost from 1.71 KB to 1.28 KB per
 track (−25%) on a 200,000-track build. Rendered paths are now shared the same way:
 the inode allocator's key and the refresh snapshot's entry for a track are one

@@ -11,16 +11,21 @@ model these layouts plug into, see
   `date`, `tracknumber`, …) map to their conventional Vorbis field names via
   the shared vocabulary (`musefs-format/src/tagmap.rs`); any other field
   round-trips verbatim by its own name. Multi-value fields keep their order.
-  User-defined keys that are not legal Vorbis field names (empty, containing `=`,
-  control characters, or non-ASCII bytes — i.e. outside ASCII `0x20`–`0x7D` minus
-  `=`) are dropped on synthesis and logged; they cannot round-trip by name.
+  User-defined keys that are not legal FLAC field names (empty, containing `=`,
+  control characters, or non-ASCII bytes — i.e. outside ASCII `0x20`–`0x7E` minus
+  `=`) are dropped on synthesis and logged; they cannot round-trip by name. (FLAC
+  allows `~`, which Ogg Vorbis and Opus do not: RFC 9639 §8.6,
+  [#825](https://github.com/Sohex/musefs/issues/825).)
 - **Binary metadata blocks.** `APPLICATION` and `CUESHEET` blocks are
   captured at scan time as binary tags (an `APPLICATION` payload includes its
   4-byte application id) and re-emitted on synthesis, streamed from the DB
   rather than held in memory.
 - **Embedded pictures.** Each `PICTURE` block round-trips with its MIME type,
-  picture type, description, and dimensions; image bytes are stored
-  content-addressed and streamed at read time.
+  picture type, description, dimensions, colour depth, and indexed-colour
+  count (the last two since 2.0.0,
+  [#716](https://github.com/Sohex/musefs/issues/716)). These per-file values
+  live on the `track_art` link; the image bytes are stored content-addressed in
+  `art` and streamed at read time.
 - **Structural blocks.** `STREAMINFO` and `SEEKTABLE` are preserved
   bit-exact. They are captured into the read-only `structural_blocks` store
   at scan time (external tools must not edit them) and re-emitted on
@@ -50,10 +55,17 @@ a converter. musefs scans them rather than skipping them:
   supplies keys the FLAC does not define. The rule is all-or-nothing per key, so
   a multi-value field never mixes values from both sources. A file whose tags
   live *only* in the ID3 header is therefore still ingested with its tags.
+  Several leading tags are merged first, by
+  [the rule MP3 uses](mp3.md#which-tag-wins). An ID3 comment or lyrics
+  frame with no descriptor is the FLAC's `comment`/`lyrics` whatever its
+  language; one with a descriptor (`iTunNORM`) keeps its `id3:COMM:…` key.
 - A 128-byte trailing ID3v1 tag is trimmed from the audio length, so it is not
   served as audio. This check runs only for files that carry a leading ID3v2
-  tag: a stock FLAC pays no extra read, and audio that happens to spell `TAG`
-  128 bytes from the end is never mistaken for a trailer.
+  tag: a stock FLAC pays no extra read. An audio frame has to end right where the
+  tag starts, by the frame's own checksums, so audio that happens to spell `TAG`
+  128 bytes from the end is never mistaken for a trailer. A tag behind a last
+  frame that is damaged, or longer than 2 MiB or so (more than any frame stored
+  uncompressed), therefore stays, and is served as part of the audio.
 - Neither tag survives into the synthesized file — see the lossy edge below.
 
 ## Lossy edges
@@ -67,6 +79,10 @@ a converter. musefs scans them rather than skipping them:
   tag, its fields are never parsed into tags — it is only excluded from the
   audio length so its 128 bytes are not served as audio. This mirrors MP3, where
   ID3v1 is likewise not read; populate those tags through the store instead.
+- **A comment that is not UTF-8, or a malformed `PICTURE` block, is left out by
+  itself** ([#816](https://github.com/Sohex/musefs/issues/816)). The rest of the file's tags and pictures are stored,
+  and the scan logs what is missing. Before 2.0.0 one of them cost the file all its
+  tags, or all its pictures.
 - `PADDING` blocks are dropped — the synthesized file carries no padding.
 - Metadata blocks of unknown/reserved types are dropped at scan time.
 - A `PICTURE` block whose picture type falls outside the standard `0`–`20`
@@ -113,8 +129,11 @@ Structural blocks normally come from the `structural_blocks` store. A
 database scanned before that store existed has no rows there; synthesis then
 falls back to re-reading the file's front for every preserved block
 (carrying `APPLICATION`/`CUESHEET` inline and suppressing the streamed
-binary tags so nothing is emitted twice). A re-scan upgrades the track to
-the streamed path.
+binary tags so nothing is emitted twice). `musefs revalidate` upgrades the
+track to the streamed path: it re-probes a FLAC track with no structural rows
+even when the file is unchanged, and keeps the track's curated tags and art. A
+plain `scan` leaves an already-tracked file alone, and `scan --force` would
+replace its curated tags with the file's own.
 
 ## Quirks & invariants
 

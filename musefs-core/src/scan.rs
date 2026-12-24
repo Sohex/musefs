@@ -1,13 +1,17 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
-use musefs_db::{Db, Format, NewArt, NewTrack, Tag, TrackArt};
-use musefs_format::{EmbeddedBinaryTag, EmbeddedPicture, Extent, flac, mp3, mp4, ogg, wav};
+use musefs_db::{ChecksumWrite, Db, EmbeddedArt, Format, NewArt, NewTrack, Tag, TrackArt};
+use musefs_format::{
+    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, Skipped, flac, id3v2, mp3, mp4, ogg,
+    wav,
+};
 
 use crate::byte_budget::ByteBudget;
 use crate::error::Result;
-use crate::freshness::BackingStamp;
+use crate::freshness::{BackingStamp, InodeKeeping};
 use musefs_db::limits::{
     MAX_ART_DESCRIPTION_LEN, MAX_ART_MIME_LEN, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN,
 };
@@ -20,10 +24,12 @@ const BATCH_FILES: usize = 256;
 const BATCH_BYTES: u64 = 64 << 20; // 64 MiB
 
 /// Initial bounded-read window. Sized to cover most files' metadata in one read;
-/// larger metadata (e.g. embedded cover art) triggers a precise `NeedMore` widen.
+/// larger metadata (e.g. embedded cover art) triggers a `NeedMore` widen.
 const WINDOW: usize = 1 << 16; // 64 KiB
-/// Cap on widen iterations before falling back to a full-buffer read.
-const MAX_WIDEN_RETRIES: usize = 8;
+/// A bound the widening loop in [`probe_body`] cannot outrun, not a budget a
+/// file spends: every step at least doubles the window (see [`widened`]), so
+/// reaching [`MAX_PROBE_BYTES`] from a one-byte window takes 27 of them.
+const MAX_WIDEN_STEPS: usize = 64;
 /// Hard ceiling on bytes read to probe one file. Real audio metadata fits far
 /// below this, so a file still unparsed past the cap is treated as malformed
 /// rather than read whole into RAM. Guards against a multi-GB file misnamed with
@@ -40,7 +46,7 @@ pub(crate) const MAX_ART_BYTES: usize = 16 * 1024 * 1024 - 64 * 1024;
 
 /// Per-frame cap for opaque binary tags, mirroring `MAX_ART_BYTES`. A file with
 /// an oversize payload (e.g. a GEOB embedding a multi-MB file) fails.
-const MAX_BINARY_TAG_BYTES: usize = MAX_ART_BYTES;
+pub(crate) const MAX_BINARY_TAG_BYTES: usize = MAX_ART_BYTES;
 
 /// Outcome of probing one backing file. `Failed` carries the reason and the
 /// line to log for a file that was supported and then lost — unparseable bytes,
@@ -51,9 +57,19 @@ const MAX_BINARY_TAG_BYTES: usize = MAX_ART_BYTES;
 /// for it (#276).
 #[derive(Debug)]
 enum ProbeOutcome {
-    Probed(Probed, BackingStamp),
+    Probed(Probed, BackingStamp, Checksums),
     Failed(Failure),
     Raced,
+}
+
+/// The content identities one probe derived for one file. Both are produced
+/// from the probe's own descriptor inside its fstat sandwich, so neither can
+/// describe a generation of the file that the stamp, geometry and tags stored
+/// beside it do not (#690).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Checksums {
+    fingerprint: Option<String>,
+    content_hash: Option<String>,
 }
 
 #[cfg(test)]
@@ -78,11 +94,66 @@ fn clear_after_s1_hook() {
     AFTER_S1_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
+/// A hook that runs on a scan worker before it probes a path the walk resolved,
+/// for the one resolved path it names (#684, #766). Process-wide rather
+/// than `thread_local!` like the one above, because the workers are threads the
+/// test never touches; keyed by path so a scan in a parallel test cannot fire it.
+#[cfg(test)]
+type ResolveHook = (PathBuf, Box<dyn FnMut() + Send>);
+#[cfg(test)]
+static AFTER_RESOLVE_HOOK: std::sync::Mutex<Option<ResolveHook>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+fn fire_after_resolve(walked: &Path) {
+    let mut hook = AFTER_RESOLVE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((path, f)) = hook.as_mut()
+        && path == walked
+    {
+        f();
+    }
+}
+#[cfg(test)]
+fn set_after_resolve_hook(walked: PathBuf, f: impl FnMut() + Send + 'static) {
+    *AFTER_RESOLVE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((walked, Box::new(f)));
+}
+#[cfg(test)]
+fn clear_after_resolve_hook() {
+    *AFTER_RESOLVE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// A checksum I/O error injected into one probed path's checksum reads (#690),
+/// standing in for a read that fails partway through a file that parsed — which
+/// the suite cannot provoke on a real filesystem. Process-wide and keyed by path
+/// for the same reason as the resolve hook above.
+#[cfg(test)]
+static CHECKSUM_FAULT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+fn checksum_fault(probed: &Path) -> Option<std::io::Error> {
+    CHECKSUM_FAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_deref()
+        .is_some_and(|p| p == probed)
+        .then(|| std::io::Error::other("injected checksum read failure"))
+}
+#[cfg(test)]
+fn set_checksum_fault(path: Option<PathBuf>) {
+    *CHECKSUM_FAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
 /// A progress event emitted during a scan or revalidate. Borrows the current
 /// path to avoid a per-file allocation in the writer; the saved allocation is
 /// negligible next to the existing per-file `to_string_lossy` + DB write, so do
 /// not contort the API to preserve the borrow.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum ScanProgress<'a> {
     /// A supported-audio file was found during the walk; `found` is the running
     /// count of collected files.
@@ -94,7 +165,7 @@ pub enum ScanProgress<'a> {
     Ingested {
         done: u64,
         total: u64,
-        path: &'a str,
+        path: &'a Path,
     },
     /// A dispatched file finished without being committed — it failed to probe
     /// or raced. `done` shares the same 1..=total sequence as [`Self::Ingested`],
@@ -130,6 +201,7 @@ impl fmt::Debug for ProgressSink {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScanStats {
     pub scanned: u64,
     pub skipped: u64,
@@ -196,6 +268,10 @@ const SCAN_WARN_BURST: u64 = 10;
 enum SkipReason {
     /// Supported extension, but the bytes did not parse.
     Unparseable,
+    /// Understood, but in a shape musefs refuses to serve, such as a chained Ogg
+    /// (#722): see [`FormatError::is_unsupported`]. A property of the file rather
+    /// than of the attempt, which is what lets `revalidate --prune` act on it (#747).
+    Unsupported,
     /// Metadata over a storage cap — art, tag field, or binary frame (#644).
     Oversize,
     /// The store refused this file's rows on a constraint the scanner does not
@@ -206,36 +282,47 @@ enum SkipReason {
     Io,
     /// A parser panic caught by [`probe_file_caught`] (#425).
     Panicked,
+    /// `--checksum=full` could not hash the file, so the row would have
+    /// committed without the identity the tier promises (#690).
+    Checksum,
     /// The file changed under the probe, so nothing was committed (#276).
     Raced,
     /// A directory or directory entry the walk could not read or classify.
     WalkUnreadable,
     /// A symlink the walk could not resolve, or one closing a cycle.
     WalkSymlink,
+    /// Not a file passed over but part of one: it is stored without the tags or
+    /// pictures that could not be read (#815, #816).
+    PartialMetadata,
 }
 
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 8] = [
+    const ALL: [SkipReason; 11] = [
         SkipReason::Unparseable,
+        SkipReason::Unsupported,
         SkipReason::Oversize,
         SkipReason::Rejected,
         SkipReason::Io,
         SkipReason::Panicked,
+        SkipReason::Checksum,
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::PartialMetadata,
     ];
 
     /// The reasons that increment `ScanStats::failed`. They partition it
     /// exactly, which is what makes the `failed N: ...` breakdown trustworthy.
-    const FAILED: [SkipReason; 5] = [
+    const FAILED: [SkipReason; 7] = [
         SkipReason::Unparseable,
+        SkipReason::Unsupported,
         SkipReason::Oversize,
         SkipReason::Rejected,
         SkipReason::Io,
         SkipReason::Panicked,
+        SkipReason::Checksum,
     ];
 
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
@@ -243,16 +330,22 @@ impl SkipReason {
     /// tally) nor `failed` (a probe or ingest that ran and lost).
     const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
 
+    /// Counted in no `ScanStats` field either: the file itself was stored.
+    const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
+
     fn label(self) -> &'static str {
         match self {
             SkipReason::Unparseable => "unparseable",
+            SkipReason::Unsupported => "unsupported",
             SkipReason::Oversize => "oversize",
             SkipReason::Rejected => "rejected",
             SkipReason::Io => "io",
             SkipReason::Panicked => "panicked",
+            SkipReason::Checksum => "checksum-failed",
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
 
@@ -354,6 +447,11 @@ impl FailureTally {
         self.summary("walk errors", &SkipReason::WALK)
     }
 
+    /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
+    fn stored_summary(&self) -> Option<String> {
+        self.summary("stored with problems", &SkipReason::STORED)
+    }
+
     /// One summary line over `group`: `<label> <total>: reason=n, ...`, buckets
     /// ordered by descending count with ties broken by reason name (matching
     /// [`SkipTally::summary`]) and empty buckets omitted. `None` when the group
@@ -398,12 +496,39 @@ enum ProbeBody {
 struct Failure {
     reason: SkipReason,
     message: String,
+    /// The file's stamp, when the verdict came from a probe that held the file
+    /// still across it (`probe_file`'s fstat sandwich). `revalidate --prune`
+    /// deletes a refused row only while its file still carries this (#747).
+    stamp: Option<BackingStamp>,
+    /// Why, by itself, for a file refused as [`SkipReason::Unsupported`].
+    refusal: Option<String>,
 }
 
 impl Failure {
     fn new(reason: SkipReason, message: String) -> Failure {
-        Failure { reason, message }
+        Failure {
+            reason,
+            message,
+            stamp: None,
+            refusal: None,
+        }
     }
+
+    /// The file at `path` is in a form musefs does not serve.
+    fn unsupported(path: &Path, why: String) -> Failure {
+        let message = format!("skipping {}: {why}", path.display());
+        Failure {
+            refusal: Some(why),
+            ..Failure::new(SkipReason::Unsupported, message)
+        }
+    }
+}
+
+/// A stored file the probe refused, and its stamp then.
+struct Refused {
+    path: PathBuf,
+    stamp: BackingStamp,
+    why: String,
 }
 
 /// The tallies threaded through the directory walk: the owned per-extension skip
@@ -417,12 +542,43 @@ struct WalkTally<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RevalidateStats {
     pub updated: u64,
     pub unchanged: u64,
     pub pruned: u64,
+    /// Tracks a prune left although their file is gone, because its folder is
+    /// missing or empty too. See [`revalidate_with`].
+    pub kept: u64,
     pub failed: u64,
     pub raced: u64,
+}
+
+/// A track a prune would delete: see [`preview_prune`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrunedTrack {
+    pub path: PathBuf,
+    pub reason: PruneReason,
+}
+
+/// Why a prune deletes a track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PruneReason {
+    /// Its file is gone.
+    Gone,
+    /// Its file is there, in a form musefs does not serve: this says which.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for PruneReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PruneReason::Gone => f.write_str("the file is gone"),
+            PruneReason::Unsupported(why) => f.write_str(why),
+        }
+    }
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -431,20 +587,24 @@ fn has_ext(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// True if `path` has one of the extensions carrying an Ogg bitstream.
+fn has_ogg_ext(path: &Path) -> bool {
+    has_ext(path, "ogg") || has_ext(path, "oga") || has_ext(path, "opus")
+}
+
 /// True if `path` has an extension for a format the scanner can probe.
 fn is_supported_audio(path: &Path) -> bool {
     has_ext(path, "flac")
         || has_ext(path, "mp3")
         || has_ext(path, "m4a")
         || has_ext(path, "m4b")
-        || has_ext(path, "ogg")
-        || has_ext(path, "oga")
-        || has_ext(path, "opus")
+        || has_ogg_ext(path)
         || has_ext(path, "wav")
 }
 
 /// Walk `root` with a throwaway failure tally — the callers that do not
 /// aggregate walk errors (the legacy oracle scan, unit tests).
+#[cfg(any(test, feature = "test-support"))]
 fn collect_audio(
     root: &Path,
     out: &mut Vec<PathBuf>,
@@ -555,10 +715,20 @@ fn collect_audio_inner(
                 );
                 continue;
             }
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => {
+            // Resolved once, here, and the resolved path carried onward: the
+            // target's name decides eligibility, the skip tally buckets it, dedup
+            // and the already-present filter key on it, and the worker probes
+            // and stores it (#766). The link's own name decides nothing, so a
+            // link is ingested the same whether walked or passed as the root. A
+            // directory is descended by its resolved path too, which keeps every
+            // path under it canonical: nothing downstream resolves again, so the
+            // probe reads exactly what was resolved (#684).
+            let resolved = std::fs::canonicalize(&path)
+                .and_then(|target| std::fs::metadata(&target).map(|meta| (target, meta)));
+            match resolved {
+                Ok((target, meta)) if meta.is_dir() => {
                     descend(
-                        &path,
+                        &target,
                         out,
                         follow_symlinks,
                         visited,
@@ -567,10 +737,10 @@ fn collect_audio_inner(
                         progress,
                     )?;
                 }
-                Ok(meta) if meta.is_file() => {
-                    if is_supported_audio(&path) {
+                Ok((target, meta)) if meta.is_file() => {
+                    if is_supported_audio(&target) {
                         push_file(
-                            &path,
+                            &target,
                             out,
                             follow_symlinks,
                             files_visited,
@@ -578,7 +748,7 @@ fn collect_audio_inner(
                             progress,
                         );
                     } else {
-                        tally.skips.record(&path);
+                        tally.skips.record(&target);
                     }
                 }
                 Ok(_) => {}
@@ -711,22 +881,57 @@ pub(crate) struct Probed {
     binary_tags: Vec<EmbeddedBinaryTag>,
     /// FLAC STREAMINFO/SEEKTABLE as (kind, body) pairs; empty for other formats.
     structural_blocks: Vec<(String, Vec<u8>)>,
+    /// The tags and pictures that could not be read, and so are not among these.
+    skipped: Skipped,
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
 /// from `prefix`. Shared by the bounded, full-buffer, and ceiling probe paths.
+///
+/// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
+/// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
 fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    let (binary_tags, promoted) = wav::read_binary_tags(prefix);
-    let mut tags = wav::read_tags(prefix);
-    tags.extend(promoted);
+    let own = wav::read_metadata(prefix);
+    let (mut tags, mut pictures) = (own.tags, own.pictures);
+    let (mut binary_tags, mut skipped) = (own.binary_tags, own.skipped);
+    if id3v2::starts_with_tag(prefix) {
+        let id3 = mp3::read_leading(prefix);
+        fill_absent_keys(&mut tags, id3.tags);
+        if pictures.is_empty() {
+            pictures = id3.pictures;
+        }
+        let present: HashSet<_> = binary_tags.iter().map(|t| t.key.clone()).collect();
+        skipped.extend(id3.skipped);
+        let absent = id3.binary_tags.into_iter();
+        binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
+    }
     Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
         tags,
-        pictures: wav::read_pictures(prefix),
+        pictures,
         binary_tags,
         structural_blocks: Vec::new(),
+        skipped,
+    }
+}
+
+/// Assemble an MP3 [`Probed`] from located audio bounds, merging every ID3v2 tag
+/// the locator found at either end of the file (#767, #768). `front` holds the
+/// file from offset 0 and `tail` its last bytes, of a file `file_len` long.
+/// Shared by the bounded and full-buffer probe paths.
+fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds) -> Probed {
+    let metadata = mp3::read_metadata(front, tail, file_len, bounds);
+    Probed {
+        format: Format::Mp3,
+        audio_offset: bounds.audio_offset,
+        audio_length: bounds.audio_length,
+        tags: metadata.tags,
+        pictures: metadata.pictures,
+        binary_tags: metadata.binary_tags,
+        structural_blocks: Vec::new(),
+        skipped: metadata.skipped,
     }
 }
 
@@ -739,20 +944,19 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
 /// keeps what a FLAC-aware editor wrote, while a file whose tags live only in
 /// the ID3 header still lands in the store instead of being skipped. Pictures
 /// follow the same rule — `PICTURE` blocks win outright, ID3 `APIC` frames are
-/// the fallback.
+/// the fallback. Several leading tags are merged first, by MP3's rule (#773), and
+/// an ID3 comment or lyrics is the FLAC's `comment`/`lyrics` in any language.
 ///
 /// The ID3 tag itself is not preserved: like MP3's, it is metadata, and the
 /// synthesized file is regenerated metadata in front of untouched audio.
 fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     let (structural_blocks, binary_tags) = flac::split_preserved(&scan.preserved);
-    let mut tags = flac::read_vorbis_comments(prefix).unwrap_or_default();
-    let mut pictures = flac::read_pictures(prefix).unwrap_or_default();
-    if flac::has_leading_id3(prefix) {
-        fill_absent_keys(&mut tags, mp3::read_tags(prefix));
-        if pictures.is_empty() {
-            pictures = mp3::read_pictures(prefix);
-        }
-    }
+    // Neither fails here: the audio was located past every block they walk.
+    let comments = flac::read_vorbis_comments_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = flac::read_pictures_reporting(prefix).unwrap_or_default();
+    skipped.extend(bad);
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: Format::Flac,
         audio_offset: scan.audio_offset,
@@ -761,11 +965,62 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         pictures,
         binary_tags,
         structural_blocks,
+        skipped,
     }
 }
 
-/// Append the `fallback` pairs whose key is absent from `tags`, comparing keys
-/// case-insensitively as the store does.
+/// Assemble the Ogg `Probed`, reading tags and pictures out of `prefix`, with any
+/// ID3v2 tags in front of the stream (#809) as the fallback they are for a FLAC
+/// (see [`flac_probed`]).
+fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length: u64) -> Probed {
+    let comments = ogg::read_tags_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
+    for d in bad {
+        skipped.add(|| format!("a picture ({} bytes): {}", d.bytes, d.reason));
+    }
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
+    Probed {
+        format: match codec {
+            ogg::Codec::Opus => Format::Opus,
+            ogg::Codec::Vorbis => Format::Vorbis,
+            ogg::Codec::OggFlac => Format::OggFlac,
+        },
+        audio_offset,
+        audio_length,
+        tags,
+        pictures,
+        binary_tags: Vec::new(),
+        structural_blocks: Vec::new(),
+        skipped,
+    }
+}
+
+/// Add what the ID3v2 tags in front of a FLAC or Ogg stream hold and the stream's
+/// own metadata does not.
+fn fill_from_leading_id3(
+    prefix: &[u8],
+    tags: &mut Vec<(String, String)>,
+    pictures: &mut Vec<EmbeddedPicture>,
+    skipped: &mut Skipped,
+) {
+    if !id3v2::starts_with_tag(prefix) {
+        return;
+    }
+    let id3 = mp3::read_leading_text(prefix);
+    skipped.extend(id3.skipped);
+    let text = id3.tags.into_iter();
+    fill_absent_keys(
+        tags,
+        text.map(|(k, v)| (mp3::key_outside_id3(k), v)).collect(),
+    );
+    if pictures.is_empty() {
+        *pictures = id3.pictures;
+    }
+}
+
+/// Append the `fallback` pairs whose key is absent from `tags`, comparing keys as
+/// they are stored ([`storable_key`]) and case-insensitively, as the store does.
 ///
 /// All-or-nothing per key: a key already in `tags` keeps every one of its values
 /// and takes none from `fallback`, so two sources never interleave values for one
@@ -774,36 +1029,30 @@ fn fill_absent_keys(tags: &mut Vec<(String, String)>, fallback: Vec<(String, Str
     if fallback.is_empty() {
         return;
     }
-    let present: HashSet<String> = tags.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let stored_as = |key: &str| storable_key(key).map(|k| k.to_ascii_lowercase());
+    let present: HashSet<_> = tags.iter().map(|(k, _)| stored_as(k)).collect();
     tags.extend(
         fallback
             .into_iter()
-            .filter(|(k, _)| !present.contains(&k.to_ascii_lowercase())),
+            .filter(|(k, _)| !present.contains(&stored_as(k))),
     );
 }
 
 /// Full-buffer probe (legacy path). Retained as the reference implementation the
-/// bounded path is checked against (see the equivalence property test).
+/// bounded path is checked against (see the equivalence property test); the
+/// bounded probe no longer falls back on it, since over a prefix cut short at
+/// the probe ceiling it takes the prefix's end for the file's.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
     if has_ext(path, "flac") {
         Some(flac_probed(bytes, &flac::locate_audio(bytes).ok()?))
     } else if has_ext(path, "mp3") {
         let bounds = mp3::locate_audio(bytes).ok()?;
-        let (binary_tags, promoted) = mp3::read_binary_tags(bytes);
-        let mut tags = mp3::read_tags(bytes);
-        tags.extend(promoted);
-        Some(Probed {
-            format: Format::Mp3,
-            audio_offset: bounds.audio_offset,
-            audio_length: bounds.audio_length,
-            tags,
-            pictures: mp3::read_pictures(bytes),
-            binary_tags,
-            structural_blocks: Vec::new(),
-        })
+        Some(mp3_probed(bytes, bytes, bytes.len() as u64, &bounds))
     } else if has_ext(path, "m4a") || has_ext(path, "m4b") {
         let bounds = mp4::locate_audio(bytes).ok()?;
         let (pictures, art_drops) = mp4::read_pictures_reporting(bytes, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(bytes);
         let (binary_tags, bin_drops) = mp4::read_binary_tags_reporting(bytes, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). This oracle path
         // has no error channel, so it reports the same verdict as `None` — which
@@ -816,29 +1065,20 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             format: Format::M4a,
             audio_offset: bounds.audio_offset,
             audio_length: bounds.audio_length,
-            tags: mp4::read_tags(bytes),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped,
         })
-    } else if has_ext(path, "ogg") || has_ext(path, "oga") || has_ext(path, "opus") {
+    } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
-        let format = match scan.codec {
-            ogg::Codec::Opus => Format::Opus,
-            ogg::Codec::Vorbis => Format::Vorbis,
-            ogg::Codec::OggFlac => Format::OggFlac,
-        };
-        let (pictures, art_drops) = ogg::read_pictures_reporting(bytes).unwrap_or_default();
-        log_ogg_art_drops(path, &art_drops);
-        Some(Probed {
-            format,
-            audio_offset: scan.audio_offset,
-            audio_length: scan.audio_length,
-            tags: ogg::read_tags(bytes).unwrap_or_default(),
-            pictures,
-            binary_tags: Vec::new(),
-            structural_blocks: Vec::new(),
-        })
+        Some(ogg_probed(
+            bytes,
+            scan.codec,
+            scan.audio_offset,
+            scan.audio_length,
+        ))
     } else if has_ext(path, "wav") {
         let bounds = wav::locate_audio(bytes).ok()?;
         Some(wav_probed(bytes, &bounds))
@@ -847,18 +1087,78 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
     }
 }
 
-/// Read `[0, len)` of `path` into a buffer, counting the read. A short read at
-/// EOF is fine (`len` may exceed the file size).
-fn read_window(file: &std::fs::File, len: usize) -> std::io::Result<Vec<u8>> {
+/// Grow `prefix`, the file's bytes from offset 0, toward `len` bytes, reading
+/// only the part it does not hold yet, and counting the read. A short read is
+/// fine: the probe sees a shorter prefix, asks for more, and the next widening
+/// reads on from wherever this one stopped. `len` must not be below
+/// `prefix.len()`.
+fn extend_window(file: &std::fs::File, prefix: &mut Vec<u8>, len: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
-    let mut buf = vec![0u8; len];
-    let n = file.read_at(&mut buf, 0)?;
-    buf.truncate(n);
+    let start = prefix.len();
+    prefix.resize(usize_from(len), 0);
+    let n = file.read_at(&mut prefix[start..], start as u64)?;
+    prefix.truncate(start + n);
     crate::metrics::on_scan_read(n as u64);
-    Ok(buf)
+    Ok(())
 }
 
-/// Read the file's last 128 bytes (for the MP3 ID3v1 trailer check), or `None`
+/// The window to read after a probe over `have` bytes answered
+/// `NeedMore { up_to }`: what it asked for, but at least twice what it had, and
+/// never past `cap`.
+///
+/// The doubling is what keeps a file with large metadata out of trouble. FLAC
+/// asks for exactly the end of the next block header or body, so growing to
+/// `up_to` alone cost two reads per block past the first window; a few large
+/// cover scans used up the eight retries the probe allowed, and the
+/// whole-buffer fallback behind them took its 64 MiB buffer's length for the
+/// file's, storing the audio region of any larger file cut short at the
+/// ceiling. Doubling covers any metadata below the ceiling in a few dozen
+/// steps at most, each read only what the window lacks, so the probe needs no
+/// fallback at all.
+fn widened(have: u64, up_to: u64, cap: u64) -> u64 {
+    up_to.max(have.saturating_mul(2)).min(cap)
+}
+
+/// Append exactly `len` bytes read at `offset` to `out`, counting the read.
+///
+/// `read_exact_at` rather than a tolerated short read (which is what
+/// `extend_window` wants for a probe prefix that may run past EOF): the only
+/// caller feeds this to a content fingerprint, which has to be deterministic,
+/// so a window that cannot be filled is an error rather than a shorter sample.
+/// Every window asked for lies inside the declared audio region, which the
+/// store's geometry `CHECK` in turn requires to lie inside the file — so a
+/// short one means a torn or mis-declared file, and failing it is the honest
+/// answer.
+fn read_into(
+    file: &std::fs::File,
+    offset: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let base = out.len();
+    out.resize(base + len, 0);
+    file.read_exact_at(&mut out[base..], offset)?;
+    crate::metrics::on_scan_read(len as u64);
+    Ok(())
+}
+
+/// The file's end, for [`flac::locate_audio_bounded`] to look for an ID3v1 trailer in:
+/// `None` where no `TAG` says there may be one, and the last frame of the audio with it
+/// where one does.
+fn read_flac_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::FileExt;
+    if !read_tail_128(file, file_len)?.is_some_and(|tail| tail.starts_with(b"TAG")) {
+        return Ok(None);
+    }
+    let want = file_len.min(flac::FRAME_SEARCH_LEN + ID3V1_TRAILER_BYTES);
+    let mut bytes = vec![0; usize_from(want)];
+    file.read_exact_at(&mut bytes, file_len - want)?;
+    crate::metrics::on_scan_read(want);
+    Ok(Some(bytes))
+}
+
+/// Read the file's last 128 bytes, where an ID3v1 trailer would be, or `None`
 /// if the file is shorter than 128 bytes.
 fn read_tail_128(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<[u8; 128]>> {
     if file_len < 128 {
@@ -871,38 +1171,160 @@ fn read_tail_128(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<
     Ok(Some(buf))
 }
 
+/// The first window an MP3's tail read takes: an ID3v1 trailer, and the ID3v2.4
+/// footer of a tag appended in front of it.
+const MP3_TAIL_WINDOW: u64 = 138;
+
+/// Most reads [`read_mp3_tail`] makes: the first window, one per appended tag the
+/// format layer walks (it stops at 64), and one spare.
+const MAX_MP3_TAIL_READS: usize = 66;
+
+/// An MP3's trailing tags, and the window on the end of the file that holds them.
+struct Mp3Tail {
+    bytes: Vec<u8>,
+    trailer: mp3::Mp3Trailer,
+}
+
+/// Read the end of an MP3 until every tag trailing its audio lies inside the
+/// window (#768): [`MP3_TAIL_WINDOW`] bytes first, then back to wherever the
+/// footers say the appended tags begin, plus one first window more for a further
+/// footer or an ID3v1 trailer in front of them. The MPEG payload is never read.
+///
+/// Held to the probe ceiling, like the front of the file: `Ok(None)` when the
+/// trailing tags reach further back than it, or do not walk, which the MP3 arm
+/// of [`probe_prefix`] reports as unparseable.
+fn read_mp3_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<Mp3Tail>> {
+    use std::os::unix::fs::FileExt;
+    let cap = file_len.min(MAX_PROBE_BYTES);
+    let mut want = MP3_TAIL_WINDOW.min(cap);
+    // The file's last `bytes.len()` bytes. `locate_trailer` only asks for more
+    // than it was given, so each pass under the ceiling reads further back than
+    // the last, and only the bytes in front of what it already holds: the whole
+    // tail is read once, not once per widening.
+    let mut bytes = Vec::new();
+    for _ in 0..MAX_MP3_TAIL_READS {
+        let fresh = want - bytes.len() as u64;
+        let mut widened = vec![0u8; usize_from(want)];
+        let (front, held) = widened.split_at_mut(usize_from(fresh));
+        file.read_exact_at(front, file_len - want)?;
+        crate::metrics::on_scan_read(fresh);
+        held.copy_from_slice(&bytes);
+        bytes = widened;
+        match mp3::locate_trailer(&bytes, file_len) {
+            Ok(Extent::Complete(trailer)) => return Ok(Some(Mp3Tail { bytes, trailer })),
+            Ok(Extent::NeedMore { up_to }) => {
+                let next = (up_to + MP3_TAIL_WINDOW).min(cap);
+                // Short of what was asked for only when the ceiling cut it off.
+                if up_to > next {
+                    return Ok(None);
+                }
+                want = next;
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Bounded probe of one backing file: open once, fstat before and after the
 /// probe, and report `Raced` when the file moved mid-probe — so the stored
-/// stamp and the probed bytes provably share one inode held still across the
-/// probe. Never reads the audio payload (M4A uses the seek reader;
-/// front-anchored formats read only the metadata extent).
+/// stamp, the probed bytes and the derived checksums provably share one inode
+/// held still across the whole probe. Reads no more of the audio payload than
+/// `tier` asks for (M4A uses the seek reader; front-anchored formats read only
+/// the metadata extent, plus the fingerprint's bounded audio samples).
+///
+/// `tier`'s checksums are computed *here*, not by the caller, and from this
+/// descriptor rather than by reopening the pathname. Both used to sit outside
+/// the sandwich, which let a row pair one generation's stamp, geometry and tags
+/// with another generation's hash (#690).
 ///
 /// Returns `ProbeOutcome::Failed` for a supported-extension file that does not
-/// parse or cannot be stored (counted as `failed`) and `ProbeOutcome::Raced` if
-/// the file changed under us — a race outranks a failure, since a torn probe
-/// says nothing about whether the settled file would parse.
-fn probe_file(path: &Path, window: usize) -> std::io::Result<ProbeOutcome> {
+/// parse, cannot be stored, or (at `--checksum=full`) cannot be hashed — all
+/// counted as `failed` — and `ProbeOutcome::Raced` if the file changed under us.
+/// A race outranks a failure, since a torn probe says nothing about whether the
+/// settled file would parse or hash.
+fn probe_file(
+    path: &Path,
+    window: usize,
+    tier: ChecksumTier,
+    inodes: &InodeKeeping,
+) -> std::io::Result<ProbeOutcome> {
     let file = std::fs::File::open(path)?;
     crate::metrics::on_scan_open();
-    let s1 = BackingStamp::from_metadata(&file.metadata()?);
+    let meta = file.metadata()?;
+    // Asked once per filesystem per pass: both stats below read this
+    // descriptor, so the filesystem cannot change between them, and where it
+    // renumbers files neither may record an inode the next remount changes
+    // (#757).
+    let keeps_inodes = inodes.of_file(&file, &meta);
+    let s1 = BackingStamp::from_metadata(&meta).recordable(keeps_inodes);
     #[cfg(test)]
     fire_after_s1();
 
     let probed = probe_body(path, &file, s1.size, window)?;
+    // Inside the sandwich: the s2 check below covers the checksum reads too.
+    let settled = match probed {
+        ProbeBody::Failed(f) => Err(f),
+        ProbeBody::Parsed(p) => {
+            let checksums = checksums_of(&file, &p, tier);
+            #[cfg(test)]
+            let checksums = checksum_fault(path)
+                .filter(|_| tier != ChecksumTier::None)
+                .map_or(checksums, Err);
+            match checksums {
+                Ok(c) => Ok((p, c)),
+                Err(e) => Err(checksum_failure(path, &e)),
+            }
+        }
+    };
 
-    let s2 = BackingStamp::from_metadata(&file.metadata()?);
+    let s2 = BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes);
     if s1 != s2 {
         return Ok(ProbeOutcome::Raced);
     }
-    Ok(match probed {
-        ProbeBody::Parsed(p) => ProbeOutcome::Probed(p, s1),
-        ProbeBody::Failed(f) => ProbeOutcome::Failed(f),
+    Ok(match settled {
+        Ok((p, c)) => ProbeOutcome::Probed(p, s1, c),
+        Err(f) => ProbeOutcome::Failed(Failure {
+            stamp: Some(s1),
+            ..f
+        }),
+    })
+}
+
+/// The failure a file gets when the checksum its tier asked for could not be
+/// produced. Its own reason, so it lands in `ScanStats::failed` and in the
+/// end-of-scan breakdown: a `--checksum=full` run that cannot hash a file used
+/// to commit the row anyway, one tier below what the flag promised, behind a
+/// warn nothing counted (#690).
+fn checksum_failure(path: &Path, e: &std::io::Error) -> Failure {
+    Failure::new(
+        SkipReason::Checksum,
+        format!("skipping {}: checksum failed: {e}", path.display()),
+    )
+}
+
+/// The checksums `tier` asks for, read from the probe's own descriptor.
+fn checksums_of(
+    file: &std::fs::File,
+    p: &Probed,
+    tier: ChecksumTier,
+) -> std::io::Result<Checksums> {
+    Ok(match tier {
+        ChecksumTier::None => Checksums::default(),
+        ChecksumTier::Fingerprint => Checksums {
+            fingerprint: Some(fingerprint_of(p, &audio_sample(file, p)?)),
+            content_hash: None,
+        },
+        ChecksumTier::Full => Checksums {
+            fingerprint: Some(fingerprint_of(p, &audio_sample(file, p)?)),
+            content_hash: Some(full_file_hash(file)?),
+        },
     })
 }
 
 /// Run [`probe_file`] under a panic boundary so a residual parser panic — one
-/// the format-layer alloc guards (`id3v2_alloc_safe` and friends) don't catch —
-/// drops just that file instead of unwinding the scan worker thread. An unwound
+/// the format layer's own bounds don't catch — drops just that file instead of
+/// unwinding the scan worker thread. An unwound
 /// worker would skip its `failed.fetch_add`, and a crafted directory could kill
 /// every worker, closing the channel so the writer reports success while
 /// silently truncating the rest of the library (#425). A caught panic is folded
@@ -910,8 +1332,15 @@ fn probe_file(path: &Path, window: usize) -> std::io::Result<ProbeOutcome> {
 /// `failed` — and which keeps its `error` level when the caller logs it, since a
 /// panic is a musefs bug rather than a property of the library being scanned.
 /// Mirrors the read path's `read_outcome` boundary (#359).
-fn probe_file_caught(path: &Path, window: usize) -> std::io::Result<ProbeOutcome> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe_file(path, window))) {
+fn probe_file_caught(
+    path: &Path,
+    window: usize,
+    tier: ChecksumTier,
+    inodes: &InodeKeeping,
+) -> std::io::Result<ProbeOutcome> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        probe_file(path, window, tier, inodes)
+    })) {
         Ok(res) => res,
         Err(payload) => {
             let msg = payload
@@ -928,6 +1357,39 @@ fn probe_file_caught(path: &Path, window: usize) -> std::io::Result<ProbeOutcome
             )))
         }
     }
+}
+
+/// The stamp to serve `track` at when ctime is all that has moved since it was
+/// scanned, or `None` when the file is no longer the one the row describes.
+///
+/// The proof is the one `revalidate` goes by when it keeps `content_version`
+/// across such a change: the fingerprint covers the audio bounds, the tags, the
+/// art and samples of the audio, so an equal one means the stored layout still
+/// fits the file. A rewrite between the samples, at the same size and with its
+/// mtime put back, passes here as it does there. A row with no fingerprint has
+/// nothing to be checked against.
+pub(crate) fn same_content(
+    track: &musefs_db::Track,
+    row_stamp: &BackingStamp,
+) -> Option<BackingStamp> {
+    let stored = track.fingerprint.as_deref()?;
+    let outcome = probe_file_caught(
+        &track.backing_path,
+        WINDOW,
+        ChecksumTier::Fingerprint,
+        &InodeKeeping::default(),
+    );
+    let Ok(ProbeOutcome::Probed(_, probed_at, checksums)) = outcome else {
+        return None;
+    };
+    // The probe's own stamp, not the caller's: it is the one the bytes just read
+    // were held to.
+    let moved = BackingStamp {
+        ctime_ns: probed_at.ctime_ns,
+        ..*row_stamp
+    };
+    let same = checksums.fingerprint.as_deref() == Some(stored) && moved.matches_live(&probed_at);
+    same.then_some(moved)
 }
 
 /// The per-format metadata dispatch for one already-opened backing file, over
@@ -949,13 +1411,20 @@ fn probe_body(
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unparseable,
-                    format!("skipping {}: {e}", path.display()),
-                )));
+                return Ok(ProbeBody::Failed(match e {
+                    // 1.3.0 stored these, and no open of one can succeed.
+                    mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
+                        Failure::unsupported(path, e.to_string())
+                    }
+                    _ => Failure::new(
+                        SkipReason::Unparseable,
+                        format!("skipping {}: {e}", path.display()),
+                    ),
+                }));
             }
         };
         let (pictures, art_drops) = mp4::read_pictures_reporting(&scan.moov, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(&scan.moov);
         let (binary_tags, bin_drops) =
             mp4::read_binary_tags_reporting(&scan.moov, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). Reported as
@@ -972,10 +1441,11 @@ fn probe_body(
             format: Format::M4a,
             audio_offset: scan.mdat_payload_offset,
             audio_length: scan.mdat_payload_len,
-            tags: mp4::read_tags(&scan.moov),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped,
         }));
     }
 
@@ -983,58 +1453,83 @@ fn probe_body(
     // Never read past the probe ceiling, however large the file or whatever a
     // (possibly corrupt) header asks for via `NeedMore`.
     let probe_cap = file_len.min(MAX_PROBE_BYTES);
-    let mut want = usize_from((window as u64).min(probe_cap));
-    let mut prefix = read_window(file, want)?;
-    // Only the MP3 arm of probe_prefix consumes the ID3v1 tail, plus the FLAC arm
-    // for the rare file that puts an ID3v2 tag in front of the `fLaC` marker
-    // (#602) — a stock .flac still pays no tail read (#67), and .ogg/.wav never
-    // do. The `ID3` magic sits in the first 3 bytes, so this verdict does not
-    // change as the window widens below.
-    let tail = if has_ext(path, "mp3") || (has_ext(path, "flac") && flac::has_leading_id3(&prefix))
-    {
-        read_tail_128(file, file_len)?
+    let mut prefix = Vec::new();
+    // At least the `ID3` magic, which decides below what to read of the file's end.
+    extend_window(file, &mut prefix, (window as u64).max(3).min(probe_cap))?;
+    // Only the FLAC arm of probe_prefix consumes the 128-byte ID3v1 tail, for the
+    // rare file that puts an ID3v2 tag in front of the `fLaC` marker (#602) — a
+    // stock .flac still pays no tail read (#67). An Ogg file finds its own in the
+    // tail read for the chain check below, and a .wav never looks for one. The
+    // `ID3` magic sits in the first 3 bytes, so this verdict does not change as
+    // the window widens below.
+    let tail = if has_ext(path, "flac") && flac::has_leading_id3(&prefix) {
+        read_flac_tail(file, file_len)?
     } else {
         None
     };
-    for _ in 0..MAX_WIDEN_RETRIES {
-        match probe_prefix(path, &prefix, file_len, tail.as_ref()) {
+    // An MP3 reads its trailing tags whole, as far back as their footers say.
+    let mp3_tail = if has_ext(path, "mp3") {
+        read_mp3_tail(file, file_len)?
+    } else {
+        None
+    };
+    // Ogg's chain check reads the file's final page; nothing else needs a tail
+    // that wide, and no other format reads one at all.
+    let ogg_tail = if has_ogg_ext(path) {
+        Some(read_ogg_tail(file, file_len, &prefix)?)
+    } else {
+        None
+    };
+    for _ in 0..MAX_WIDEN_STEPS {
+        match probe_prefix(
+            path,
+            &prefix,
+            file_len,
+            tail.as_deref(),
+            mp3_tail.as_ref(),
+            ogg_tail.as_ref(),
+        ) {
             Probe::Done(p) => return Ok(ProbeBody::Parsed(p)),
-            Probe::Skip => {
+            Probe::Skip(why) => {
                 return Ok(ProbeBody::Failed(Failure::new(
                     SkipReason::Unparseable,
-                    format!("skipping {}: no parseable audio metadata", path.display()),
+                    format!("skipping {}: {why}", path.display()),
                 )));
+            }
+            Probe::Unsupported(why) => {
+                return Ok(ProbeBody::Failed(Failure::unsupported(path, why)));
             }
             Probe::NeedMore(up_to) => {
                 // Read everything we're willing to probe? Widening can't help.
-                if want as u64 >= probe_cap {
+                let have = prefix.len() as u64;
+                if have >= probe_cap {
                     break;
                 }
-                // Grow to at least `up_to` (capped at `probe_cap`), always making
-                // progress (`+1`), then retry.
-                want = usize_from(up_to.min(probe_cap))
-                    .max(want + 1)
-                    .min(usize_from(probe_cap));
-                prefix = read_window(file, want)?;
+                extend_window(file, &mut prefix, widened(have, up_to, probe_cap))?;
             }
         }
     }
-    // Fallback: full-buffer probe over the bytes we were willing to read.
-    if (prefix.len() as u64) < probe_cap {
-        prefix = read_window(file, usize_from(probe_cap))?;
-    }
-    if let Some(p) = probe_full(path, &prefix) {
-        return Ok(ProbeBody::Parsed(p));
-    }
+    // Nothing parsed within the ceiling. There is no whole-buffer re-parse to
+    // fall back on: the dispatch above has already judged every byte up to the
+    // ceiling, against the real file length and the real tails, and a re-parse
+    // of the same prefix could only agree with it — or, for a file longer than
+    // the ceiling, mistake the prefix's end for the file's, which stored the
+    // audio region cut short and ran the Ogg chain check mid-file.
     // A WAV whose `data` payload runs past the probe ceiling fails the strict
     // full-buffer parse (the payload isn't present to bound), yet its `fmt `/`data`
     // headers sit at the front: trust the declared bounds and serve the audio,
     // accepting the loss of any tag chunks trailing the payload.
-    if has_ext(path, "wav")
-        && file_len > MAX_PROBE_BYTES
-        && let Ok(bounds) = wav::locate_audio_at_ceiling(&prefix, file_len)
-    {
-        return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds)));
+    // A `LIST('wavl')` waveform is refused here by name too, as the bounded path
+    // refuses it for a file under the ceiling (#769).
+    if has_ext(path, "wav") && file_len > MAX_PROBE_BYTES {
+        match wav::locate_audio_at_ceiling(&prefix, file_len) {
+            Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
+            Err(e) if e.is_unsupported() => {
+                let refusal = Failure::unsupported(path, e.to_string());
+                return Ok(ProbeBody::Failed(refusal));
+            }
+            Err(_) => {}
+        }
     }
     Ok(ProbeBody::Failed(unparseable(path, file_len)))
 }
@@ -1057,84 +1552,145 @@ fn unparseable(path: &Path, file_len: u64) -> Failure {
 enum Probe {
     Done(Probed),
     NeedMore(u64),
-    Skip,
+    /// The file is not servable, for the reason named — which reaches the user as
+    /// `skipping <path>: <reason>`.
+    Skip(&'static str),
+    /// The file parsed, but is in a shape musefs refuses to serve. Reported the
+    /// same way as [`Probe::Skip`], under its own reason (#747).
+    Unsupported(String),
+}
+
+/// What [`Probe::Skip`] says when nothing about a file parsed at all.
+const UNPARSEABLE: &str = "no parseable audio metadata";
+
+/// The verdict on a file whose format-layer probe failed: one musefs knows and does
+/// not serve is refused by name.
+fn refused(e: &FormatError) -> Probe {
+    if e.is_unsupported() {
+        Probe::Unsupported(e.to_string())
+    } else {
+        Probe::Skip(UNPARSEABLE)
+    }
+}
+
+/// The last page-sized window of a file, for the Ogg final-page check (#722).
+struct OggTail {
+    bytes: Vec<u8>,
+    start: u64,
+}
+
+/// Read the last [`ogg::MAX_PAGE_BYTES`] of the file (or all of it, if shorter),
+/// which is wide enough to hold the final page whole whatever its size. `front` is the
+/// start of the file: where [`ogg::classify_end`] will look for a trailer, there is
+/// room for one too.
+fn read_ogg_tail(file: &std::fs::File, file_len: u64, front: &[u8]) -> std::io::Result<OggTail> {
+    use std::os::unix::fs::FileExt;
+    let trailer = if id3v2::starts_with_tag(front) {
+        ID3V1_TRAILER_BYTES
+    } else {
+        0
+    };
+    let want = file_len.min(ogg::MAX_PAGE_BYTES + trailer);
+    let start = file_len - want;
+    let mut bytes = vec![0u8; usize_from(want)];
+    file.read_exact_at(&mut bytes, start)?;
+    crate::metrics::on_scan_read(want);
+    Ok(OggTail { bytes, start })
 }
 
 /// Dispatch the front-anchored formats against `prefix` + `file_len`.
-fn probe_prefix(path: &Path, prefix: &[u8], file_len: u64, tail: Option<&[u8; 128]>) -> Probe {
+fn probe_prefix(
+    path: &Path,
+    prefix: &[u8],
+    file_len: u64,
+    tail: Option<&[u8]>,
+    mp3_tail: Option<&Mp3Tail>,
+    ogg_tail: Option<&OggTail>,
+) -> Probe {
     if has_ext(path, "flac") {
         match flac::locate_audio_bounded(prefix, file_len, tail) {
             Ok(Extent::Complete(scan)) => Probe::Done(flac_probed(prefix, &scan)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip,
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "mp3") {
-        match mp3::locate_audio_bounded(prefix, file_len, tail) {
+        // No tail: its trailing tags reach past the probe ceiling, or do not walk.
+        let Some(mp3_tail) = mp3_tail else {
+            return Probe::Skip(UNPARSEABLE);
+        };
+        match mp3::locate_audio_bounded(prefix, file_len, &mp3_tail.trailer) {
             Ok(Extent::Complete(b)) => {
-                let (binary_tags, promoted) = mp3::read_binary_tags(prefix);
-                let mut tags = mp3::read_tags(prefix);
-                tags.extend(promoted);
-                Probe::Done(Probed {
-                    format: Format::Mp3,
-                    audio_offset: b.audio_offset,
-                    audio_length: b.audio_length,
-                    tags,
-                    pictures: mp3::read_pictures(prefix),
-                    binary_tags,
-                    structural_blocks: Vec::new(),
-                })
+                Probe::Done(mp3_probed(prefix, &mp3_tail.bytes, file_len, &b))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip,
+            Err(e) => refused(&e),
         }
-    } else if has_ext(path, "ogg") || has_ext(path, "oga") || has_ext(path, "opus") {
+    } else if has_ogg_ext(path) {
         match ogg::read_metadata_bounded(prefix, file_len) {
             Ok(Extent::Complete(header)) => {
-                let format = match header.codec {
-                    ogg::Codec::Opus => Format::Opus,
-                    ogg::Codec::Vorbis => Format::Vorbis,
-                    ogg::Codec::OggFlac => Format::OggFlac,
+                let (audio_end, chaining) = ogg_tail
+                    .map_or((file_len, ogg::Chaining::Unknown), |t| {
+                        ogg::classify_end(prefix, &t.bytes, t.start, header.serial)
+                    });
+                let Some(audio_length) = audio_end.checked_sub(header.audio_offset) else {
+                    return Probe::Skip(UNPARSEABLE);
                 };
-                let (pictures, art_drops) =
-                    ogg::read_pictures_reporting(prefix).unwrap_or_default();
-                log_ogg_art_drops(path, &art_drops);
-                Probe::Done(Probed {
-                    format,
-                    audio_offset: header.audio_offset,
-                    audio_length: file_len - header.audio_offset,
-                    tags: ogg::read_tags(prefix).unwrap_or_default(),
-                    pictures,
-                    binary_tags: Vec::new(),
-                    structural_blocks: Vec::new(),
-                })
+                // The header region only proves the file is not multiplexed. A
+                // chain's second bitstream begins after the first one's audio, so
+                // it is the *final* page that gives it away (#722).
+                //
+                // Matched exhaustively rather than compared with `==`: `Chaining`
+                // stays exhaustive so that a verdict added to it has to be placed
+                // here, as refused or served, instead of being served by default.
+                match chaining {
+                    ogg::Chaining::Chained => {
+                        return Probe::Unsupported(
+                            "chained Ogg (more than one logical bitstream)".to_string(),
+                        );
+                    }
+                    ogg::Chaining::Single | ogg::Chaining::Unknown => {}
+                }
+                Probe::Done(ogg_probed(
+                    prefix,
+                    header.codec,
+                    header.audio_offset,
+                    audio_length,
+                ))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip,
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "wav") {
         match wav::locate_audio_bounded(prefix, file_len) {
             Ok(Extent::Complete(b)) => Probe::Done(wav_probed(prefix, &b)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip,
+            Err(e) => refused(&e),
         }
     } else {
-        Probe::Skip
+        Probe::Skip(UNPARSEABLE)
     }
 }
 
 /// How much checksum work a scan does per file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChecksumTier {
     /// No checksums (legacy behavior).
     None,
-    /// Compute the cheap fingerprint only (rides the probe).
+    /// Compute the cheap fingerprint only. Rides the probe: the hash covers its
+    /// parsed output plus three bounded audio windows read from the descriptor
+    /// the probe already holds (see `audio_sample`), so the extra I/O is a
+    /// per-file constant rather than a pass over the file.
     Fingerprint,
-    /// Fingerprint plus an eager full-file SHA-256.
+    /// Fingerprint plus an eager full-file SHA-256. A file this tier cannot
+    /// hash is failed under `SkipReason::Checksum` rather than ingested one
+    /// tier lower (#690).
     Full,
 }
 
 /// How a fingerprint match is confirmed before a retarget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MatchStrictness {
     /// Confirm with the full hash when the candidate has one; else trust the
     /// fingerprint.
@@ -1159,6 +1715,8 @@ enum WritePolicy {
 
 /// Knobs for a scan. `jobs == 0` means "use available parallelism".
 #[derive(Debug, Clone)]
+#[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)] // independent scan toggles, not a state machine
 pub struct ScanOptions {
     pub jobs: usize,
     /// Initial probe read window in bytes; widened on `NeedMore`.
@@ -1177,9 +1735,17 @@ pub struct ScanOptions {
     /// Scan only: re-ingest files already present in the DB, overwriting
     /// curated metadata. Off by default; bare scan is additive.
     pub force: bool,
-    /// Revalidate only: delete tracks whose backing file is gone and GC
+    /// Revalidate only: delete tracks whose backing file is gone, and tracks
+    /// whose file is present but refused as unsupported (#747), then GC
     /// orphaned art. Off by default.
     pub prune: bool,
+    /// With `prune`, also delete the tracks whose folder is gone along with the file.
+    pub prune_recursive: bool,
+    /// With `prune`, the caller has seen to it that the storage is there: also delete
+    /// the tracks that went with a folder now empty, and those of a root where no
+    /// track has its file, which otherwise fails as
+    /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
+    pub prune_confirmed: bool,
 }
 
 impl Default for ScanOptions {
@@ -1194,6 +1760,8 @@ impl Default for ScanOptions {
             strictness: MatchStrictness::Auto,
             force: false,
             prune: false,
+            prune_recursive: false,
+            prune_confirmed: false,
         }
     }
 }
@@ -1207,12 +1775,14 @@ fn effective_jobs(jobs: usize) -> usize {
 
 /// One probed file ready to write, plus its art-byte weight for backpressure.
 struct Unit {
-    abs_path: String,
+    abs_path: PathBuf,
     stamp: BackingStamp,
     probed: Probed,
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
+    /// The line to log of it once stored: see [`partial_metadata`].
+    partial: Option<String>,
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -1241,6 +1811,24 @@ fn key_passes_floor(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b >= 0x20)
 }
 
+/// The tag the Lidarr plugin marks its own rows with, and deletes rows by. It is
+/// served like any other, so a file copied out of a mount carries it, and only the
+/// plugin may say a row is Lidarr's: a scan never stores it (#829).
+const LIDARR_MARKER: &str = "musefs_lidarr_managed";
+
+/// `key` as the store can hold it: each run of control characters is a space, or
+/// nothing at either end. `None` when that leaves no name.
+fn storable_key(key: &str) -> Option<Cow<'_, str>> {
+    if key_passes_floor(key) {
+        return Some(key.into());
+    }
+    let words: Vec<&str> = key
+        .split(|c: char| c.is_ascii_control() && c != '\x7f')
+        .filter(|word| !word.is_empty())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" ").into())
+}
+
 /// Every store cap the scanner can trip on an honest read of a legal file,
 /// checked in one place before anything is written (#644).
 ///
@@ -1260,7 +1848,7 @@ fn key_passes_floor(key: &str) -> bool {
 /// counts **characters** on a TEXT column but **bytes** on a blob, and the
 /// schema deliberately uses `length(CAST(value AS BLOB))` for `tags.value` so
 /// its cap is a real memory bound (#505).
-fn check_storable(abs_path: &str, probed: &Probed) -> Result<()> {
+fn check_storable(abs_path: &Path, probed: &Probed) -> Result<()> {
     // The two scanner-owned caps are `usize` consts; the DB's are `i64` because
     // they are compared against SQLite `length()`. Convert once here so the
     // per-field checks below all read the same way.
@@ -1268,7 +1856,7 @@ fn check_storable(abs_path: &str, probed: &Probed) -> Result<()> {
     let binary_cap = i64::try_from(MAX_BINARY_TAG_BYTES).expect("binary tag cap fits i64");
     let too_large = |item: String, len: usize, cap: i64, unit: &'static str| {
         crate::error::CoreError::TrackFieldTooLarge {
-            path: abs_path.to_string(),
+            path: abs_path.to_path_buf(),
             item,
             len: len as u64,
             cap: cap.unsigned_abs(),
@@ -1278,9 +1866,9 @@ fn check_storable(abs_path: &str, probed: &Probed) -> Result<()> {
 
     for (key, value) in &probed.tags {
         // Skipped keys are not stored, so they cannot violate anything.
-        if !key_passes_floor(key) {
+        let Some(key) = storable_key(key) else {
             continue;
-        }
+        };
         let key_chars = key.chars().count();
         if i64::try_from(key_chars).unwrap_or(i64::MAX) > MAX_TAG_KEY_LEN {
             return Err(too_large(
@@ -1350,7 +1938,7 @@ fn check_storable(abs_path: &str, probed: &Probed) -> Result<()> {
 /// looks. A stock FLAC cannot trip it: its whole `VORBIS_COMMENT` body is
 /// length-prefixed with 24 bits, so the comments inside can never sum past the
 /// ceiling they were read from. What breaks that arithmetic is a **second tag
-/// source merged into the first** — a FLAC carrying a leading ID3v2 tag (#602),
+/// source merged into the first** — a FLAC or Ogg FLAC carrying a leading ID3v2 tag (#602, #809),
 /// whose absent keys `fill_absent_keys` appends. ID3v2's synchsafe tag size is
 /// 256 MiB, so the merged set can exceed what a FLAC comment block can hold.
 ///
@@ -1370,7 +1958,7 @@ fn check_storable(abs_path: &str, probed: &Probed) -> Result<()> {
 /// carry 32-bit lengths and span pages, so they have no ceiling worth checking;
 /// MP4 and WAV use 32-bit box/chunk lengths; and MP3 synthesizes back into the
 /// same 256 MiB ID3v2 container it was read from.
-fn check_metadata_fits_format(abs_path: &str, probed: &Probed) -> Result<()> {
+fn check_metadata_fits_format(abs_path: &Path, probed: &Probed) -> Result<()> {
     let (format_name, cap) = match probed.format {
         Format::Flac => ("FLAC", musefs_format::flac::MAX_BLOCK_BODY),
         Format::OggFlac => ("Ogg FLAC", musefs_format::flac::MAX_BLOCK_BODY),
@@ -1382,14 +1970,14 @@ fn check_metadata_fits_format(abs_path: &str, probed: &Probed) -> Result<()> {
     // conservative, which is the safe direction.
     let mut total: u64 = 8;
     for (key, value) in &probed.tags {
-        if !key_passes_floor(key) {
+        let Some(key) = storable_key(key) else {
             continue;
-        }
+        };
         total = total.saturating_add(4 + key.len() as u64 + 1 + value.len() as u64);
     }
     if total > cap {
         return Err(crate::error::CoreError::TrackMetadataTooLarge {
-            path: abs_path.to_string(),
+            path: abs_path.to_path_buf(),
             format: format_name,
             len: total,
             cap,
@@ -1414,6 +2002,15 @@ fn next_ordinal(ordinals: &mut HashMap<String, u64>, key: &str) -> u64 {
     assigned
 }
 
+/// [`storable_key`], logging a tag of `path` it leaves without a name.
+fn named_key(path: &Path, key: &str) -> Option<String> {
+    let stored = storable_key(key).map(Cow::into_owned);
+    if stored.is_none() {
+        log::warn!("{}: skipping a tag with no name", path.display());
+    }
+    stored
+}
+
 /// Assign storage ordinals to the binary tags worth keeping, continuing the
 /// per-key numbering `ordinals` already holds for the track's text tags (see
 /// [`next_ordinal`]). Empty payloads are dropped silently: they carry nothing
@@ -1421,36 +2018,33 @@ fn next_ordinal(ordinals: &mut HashMap<String, u64>, key: &str) -> u64 {
 /// nothing. Size is not decided here — that is [`check_storable`]'s job, and by
 /// the time this runs the file has passed it.
 fn storable_binary_tags(
+    path: &Path,
     tags: Vec<EmbeddedBinaryTag>,
     ordinals: &mut HashMap<String, u64>,
 ) -> Vec<musefs_db::BinaryTag> {
     tags.into_iter()
         .filter(|b| !b.payload.is_empty())
-        .map(|b| musefs_db::BinaryTag {
-            // Evaluated before `key` is moved out of `b`.
-            ordinal: next_ordinal(ordinals, &b.key),
-            key: b.key,
-            payload: b.payload,
+        .filter_map(|b| {
+            let key = named_key(path, &b.key)?;
+            Some(musefs_db::BinaryTag {
+                ordinal: next_ordinal(ordinals, &key),
+                key,
+                payload: b.payload,
+            })
         })
         .collect()
 }
 
-/// Log every embedded picture the Ogg reader skipped as undecodable (#673).
-///
-/// Unlike the MP4 oversize drops these do not fail the file: one bad
-/// `METADATA_BLOCK_PICTURE` costs that picture alone, and the rest of the file
-/// ingests normally. What they must not be is silent — the scan path swallows
-/// the reader's error, so without this line an operator sees a track appear with
-/// no art and no explanation.
-fn log_ogg_art_drops(path: &Path, drops: &[ogg::PictureDrop]) {
-    for d in drops {
-        log::warn!(
-            "{}: skipping undecodable embedded art ({}, {} bytes)",
-            path.display(),
-            d.reason,
-            d.bytes
-        );
-    }
+/// The line that says what of a file's metadata could not be read, or `None` when all
+/// of it was. Without it, a track appears with tags or art missing and no explanation
+/// (#673, #815, #816).
+fn partial_metadata(path: &Path, skipped: &Skipped) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "{}: stored without what could not be read of its metadata: {skipped}",
+            path.display()
+        )
+    })
 }
 
 /// Build the [`CoreError`](crate::error::CoreError) for an mp4 payload the
@@ -1482,7 +2076,7 @@ fn mp4_oversize_error(
         )
     };
     Some(crate::error::CoreError::TrackFieldTooLarge {
-        path: path.display().to_string(),
+        path: path.to_path_buf(),
         item,
         len: bytes as u64,
         cap: cap as u64,
@@ -1513,7 +2107,16 @@ fn structural_blocks_from(blocks: Vec<(String, Vec<u8>)>) -> Vec<musefs_db::Stru
 /// concrete type path (`Db::`/`BulkWriter::`), which names the inherent method
 /// unambiguously so the same-named trait method can't recurse into itself.
 trait TrackSink {
-    fn upsert_track(&mut self, t: &NewTrack) -> musefs_db::Result<i64>;
+    /// Write the track row and its checksums in one statement. One statement is
+    /// the point: the store bumps `content_version` for a changed ctime unless a
+    /// checksum written by the same statement vouches for the bytes, and a
+    /// trigger sees only the statement that fired it.
+    fn upsert_track_with_checksums(
+        &mut self,
+        t: &NewTrack,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
+    ) -> musefs_db::Result<i64>;
     fn replace_tags(&mut self, track_id: i64, tags: &[Tag]) -> musefs_db::Result<()>;
     fn set_binary_tags(
         &mut self,
@@ -1527,30 +2130,37 @@ trait TrackSink {
     ) -> musefs_db::Result<()>;
     fn upsert_art(&mut self, a: &NewArt) -> musefs_db::Result<i64>;
     fn set_track_art(&mut self, track_id: i64, items: &[TrackArt]) -> musefs_db::Result<()>;
-    fn set_track_checksums(
+    fn refresh_embedded_art(
         &mut self,
         track_id: i64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
-    ) -> musefs_db::Result<()>;
-    fn track_exists_at(&mut self, path: &str) -> musefs_db::Result<bool>;
+        pictures: &[EmbeddedArt],
+    ) -> musefs_db::Result<usize>;
+    /// The row already stored at `path`, if any. Returns the whole row rather
+    /// than a bool because the ingest paths decide their [`ChecksumWrite`]
+    /// intents by comparing the stored stamp and geometry against the probe's.
+    fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>>;
     fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>>;
     #[allow(clippy::too_many_arguments)]
     fn retarget_track(
         &mut self,
         id: i64,
-        new_backing_path: &str,
+        new_backing_path: &Path,
         stamp: BackingStamp,
         audio_offset: u64,
         audio_length: u64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
     ) -> musefs_db::Result<()>;
 }
 
 impl TrackSink for &Db {
-    fn upsert_track(&mut self, t: &NewTrack) -> musefs_db::Result<i64> {
-        Db::upsert_track(self, t)
+    fn upsert_track_with_checksums(
+        &mut self,
+        t: &NewTrack,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
+    ) -> musefs_db::Result<i64> {
+        Db::upsert_track_with_checksums(self, t, fingerprint, content_hash)
     }
     fn replace_tags(&mut self, track_id: i64, tags: &[Tag]) -> musefs_db::Result<()> {
         Db::replace_tags(self, track_id, tags)
@@ -1575,16 +2185,15 @@ impl TrackSink for &Db {
     fn set_track_art(&mut self, track_id: i64, items: &[TrackArt]) -> musefs_db::Result<()> {
         Db::set_track_art(self, track_id, items)
     }
-    fn set_track_checksums(
+    fn refresh_embedded_art(
         &mut self,
         track_id: i64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
-    ) -> musefs_db::Result<()> {
-        Db::set_track_checksums(self, track_id, fingerprint, content_hash)
+        pictures: &[EmbeddedArt],
+    ) -> musefs_db::Result<usize> {
+        Db::refresh_embedded_art(self, track_id, pictures)
     }
-    fn track_exists_at(&mut self, path: &str) -> musefs_db::Result<bool> {
-        Ok(Db::get_track_by_path(self, path)?.is_some())
+    fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>> {
+        Db::get_track_by_path(self, path)
     }
     fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>> {
         Db::tracks_by_fingerprint(self, fp)
@@ -1592,12 +2201,12 @@ impl TrackSink for &Db {
     fn retarget_track(
         &mut self,
         id: i64,
-        new_backing_path: &str,
+        new_backing_path: &Path,
         stamp: BackingStamp,
         audio_offset: u64,
         audio_length: u64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
     ) -> musefs_db::Result<()> {
         Db::retarget_track(
             self,
@@ -1606,6 +2215,7 @@ impl TrackSink for &Db {
             stamp.size,
             stamp.mtime_ns,
             stamp.ctime_ns,
+            stamp.ino,
             audio_offset,
             audio_length,
             fingerprint,
@@ -1615,8 +2225,13 @@ impl TrackSink for &Db {
 }
 
 impl TrackSink for &mut musefs_db::BulkWriter<'_> {
-    fn upsert_track(&mut self, t: &NewTrack) -> musefs_db::Result<i64> {
-        musefs_db::BulkWriter::upsert_track(self, t)
+    fn upsert_track_with_checksums(
+        &mut self,
+        t: &NewTrack,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
+    ) -> musefs_db::Result<i64> {
+        musefs_db::BulkWriter::upsert_track_with_checksums(self, t, fingerprint, content_hash)
     }
     fn replace_tags(&mut self, track_id: i64, tags: &[Tag]) -> musefs_db::Result<()> {
         musefs_db::BulkWriter::replace_tags(self, track_id, tags)
@@ -1641,16 +2256,15 @@ impl TrackSink for &mut musefs_db::BulkWriter<'_> {
     fn set_track_art(&mut self, track_id: i64, items: &[TrackArt]) -> musefs_db::Result<()> {
         musefs_db::BulkWriter::set_track_art(self, track_id, items)
     }
-    fn set_track_checksums(
+    fn refresh_embedded_art(
         &mut self,
         track_id: i64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
-    ) -> musefs_db::Result<()> {
-        musefs_db::BulkWriter::set_track_checksums(self, track_id, fingerprint, content_hash)
+        pictures: &[EmbeddedArt],
+    ) -> musefs_db::Result<usize> {
+        musefs_db::BulkWriter::refresh_embedded_art(self, track_id, pictures)
     }
-    fn track_exists_at(&mut self, path: &str) -> musefs_db::Result<bool> {
-        Ok(musefs_db::BulkWriter::get_track_by_path(self, path)?.is_some())
+    fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>> {
+        musefs_db::BulkWriter::get_track_by_path(self, path)
     }
     fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>> {
         musefs_db::BulkWriter::tracks_by_fingerprint(self, fp)
@@ -1658,12 +2272,12 @@ impl TrackSink for &mut musefs_db::BulkWriter<'_> {
     fn retarget_track(
         &mut self,
         id: i64,
-        new_backing_path: &str,
+        new_backing_path: &Path,
         stamp: BackingStamp,
         audio_offset: u64,
         audio_length: u64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
     ) -> musefs_db::Result<()> {
         musefs_db::BulkWriter::retarget_track(
             self,
@@ -1672,6 +2286,7 @@ impl TrackSink for &mut musefs_db::BulkWriter<'_> {
             stamp.size,
             stamp.mtime_ns,
             stamp.ctime_ns,
+            stamp.ino,
             audio_offset,
             audio_length,
             fingerprint,
@@ -1688,11 +2303,11 @@ impl TrackSink for &mut musefs_db::BulkWriter<'_> {
 /// picture/binary-tag/structural-block bytes are moved, not cloned (#68).
 fn ingest_into(
     mut w: impl TrackSink,
-    abs_path: &str,
+    abs_path: &Path,
     stamp: BackingStamp,
     probed: Probed,
-    fingerprint: Option<&str>,
-    content_hash: Option<&str>,
+    fingerprint: ChecksumWrite<'_>,
+    content_hash: ChecksumWrite<'_>,
 ) -> Result<()> {
     // The pipeline already rejected an over-cap file in the worker, before the
     // payload was ever buffered. Re-checking here is what makes the direct
@@ -1700,23 +2315,30 @@ fn ingest_into(
     // writing a row the `CHECK` will reject mid-transaction.
     check_storable(abs_path, &probed)?;
 
-    let track_id = w.upsert_track(&NewTrack {
-        backing_path: abs_path.to_string(),
-        format: probed.format,
-        audio_offset: probed.audio_offset,
-        audio_length: probed.audio_length,
-        backing_size: stamp.size,
-        backing_mtime_ns: stamp.mtime_ns,
-        backing_ctime_ns: stamp.ctime_ns,
-    })?;
-    w.set_track_checksums(track_id, fingerprint, content_hash)?;
+    let track_id = w.upsert_track_with_checksums(
+        &NewTrack {
+            backing_path: abs_path.to_path_buf(),
+            format: probed.format,
+            audio_offset: probed.audio_offset,
+            audio_length: probed.audio_length,
+            backing_size: stamp.size,
+            backing_mtime_ns: stamp.mtime_ns,
+            backing_ctime_ns: stamp.ctime_ns,
+            backing_ino: stamp.ino,
+        },
+        fingerprint,
+        content_hash,
+    )?;
 
     // Text rows first, then binary rows continuing the same per-key counters —
     // the `tags` primary key spans both classes (see `next_ordinal`).
     let mut ordinals: HashMap<String, u64> = HashMap::new();
     let mut tags = Vec::new();
     for (key, value) in probed.tags {
-        if !key_passes_floor(&key) {
+        let Some(key) = named_key(abs_path, &key) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case(LIDARR_MARKER) {
             continue;
         }
         let ordinal = next_ordinal(&mut ordinals, &key);
@@ -1724,25 +2346,26 @@ fn ingest_into(
     }
     w.replace_tags(track_id, &tags)?;
 
-    let binary_tags = storable_binary_tags(probed.binary_tags, &mut ordinals);
+    let binary_tags = storable_binary_tags(abs_path, probed.binary_tags, &mut ordinals);
     w.set_binary_tags(track_id, &binary_tags)?;
 
     let structural_blocks = structural_blocks_from(probed.structural_blocks);
     w.set_structural_blocks(track_id, &structural_blocks)?;
 
     let mut track_arts = Vec::new();
-    for (ordinal, pic) in probed.pictures.into_iter().enumerate() {
-        let art_id = w.upsert_art(&NewArt {
-            mime: pic.mime,
-            width: (pic.width != 0).then_some(pic.width),
-            height: (pic.height != 0).then_some(pic.height),
-            data: pic.data,
-        })?;
-        let picture_type = pic.picture_type.get();
+    for (ordinal, pic) in probed.pictures.into_iter().map(embedded_art).enumerate() {
+        let art_id = w.upsert_art(&NewArt { data: pic.data })?;
+        // The picture metadata goes on the link, where it describes this file's
+        // block rather than the bytes every file sharing the blob holds (#716).
         track_arts.push(TrackArt {
             art_id,
-            picture_type,
+            picture_type: pic.picture_type,
             description: pic.description,
+            mime: pic.mime,
+            width: pic.width,
+            height: pic.height,
+            depth: pic.depth,
+            colors: pic.colors,
             ordinal: ordinal as u64,
         });
     }
@@ -1750,28 +2373,61 @@ fn ingest_into(
     Ok(())
 }
 
-/// Refresh only the structural serving facts for an already-probed file.
-/// Leaves curated tags, binary tags, and art untouched.
+/// What a file's embedded picture declares, in the store's terms. The one
+/// conversion both ingest and the structural refresh use, so a link a scan
+/// wrote is one the refresh recognises as the file's (#746).
+fn embedded_art(pic: EmbeddedPicture) -> EmbeddedArt {
+    // Zero stays the "not declared" sentinel the formats themselves use: `None`
+    // for the dimensions, which the model makes nullable, and 0 for depth and
+    // colours, which the FLAC block spells that way.
+    EmbeddedArt {
+        picture_type: pic.picture_type.get(),
+        description: pic.description,
+        mime: pic.mime,
+        width: (pic.width != 0).then_some(pic.width),
+        height: (pic.height != 0).then_some(pic.height),
+        depth: pic.depth,
+        colors: pic.colors,
+        data: pic.data,
+    }
+}
+
+/// Refresh only the structural serving facts for an already-probed file, plus
+/// what the file declares about its own embedded pictures. Leaves curated tags,
+/// binary tags, and art untouched: a picture link is restored only where it is
+/// the file's own (see `Db::refresh_embedded_art`).
 fn refresh_structural_into(
     mut w: impl TrackSink,
-    abs_path: &str,
+    abs_path: &Path,
     stamp: BackingStamp,
     probed: Probed,
-    fingerprint: Option<&str>,
-    content_hash: Option<&str>,
+    fingerprint: ChecksumWrite<'_>,
+    content_hash: ChecksumWrite<'_>,
 ) -> Result<()> {
-    let track_id = w.upsert_track(&NewTrack {
-        backing_path: abs_path.to_string(),
-        format: probed.format,
-        audio_offset: probed.audio_offset,
-        audio_length: probed.audio_length,
-        backing_size: stamp.size,
-        backing_mtime_ns: stamp.mtime_ns,
-        backing_ctime_ns: stamp.ctime_ns,
-    })?;
-    w.set_track_checksums(track_id, fingerprint, content_hash)?;
+    // One statement for the stamp and its checksums, as in `ingest_into`: a
+    // re-probe of a file whose ctime moved bumps `content_version` exactly when no
+    // checksum written with the new stamp vouches for the bytes.
+    let track_id = w.upsert_track_with_checksums(
+        &NewTrack {
+            backing_path: abs_path.to_path_buf(),
+            format: probed.format,
+            audio_offset: probed.audio_offset,
+            audio_length: probed.audio_length,
+            backing_size: stamp.size,
+            backing_mtime_ns: stamp.mtime_ns,
+            backing_ctime_ns: stamp.ctime_ns,
+            backing_ino: stamp.ino,
+        },
+        fingerprint,
+        content_hash,
+    )?;
     let structural_blocks = structural_blocks_from(probed.structural_blocks);
     w.set_structural_blocks(track_id, &structural_blocks)?;
+    // The V4 migration could only copy each blob's shared metadata onto every
+    // link, with FLAC's depth and colours at 0; this pass is the one `migrate`
+    // offers afterwards, so it is where the file's own values come back (#746).
+    let pictures: Vec<EmbeddedArt> = probed.pictures.into_iter().map(embedded_art).collect();
+    w.refresh_embedded_art(track_id, &pictures)?;
     Ok(())
 }
 
@@ -1789,7 +2445,53 @@ fn refresh_structural_into(
 /// for, and adding one pre-check per newly discovered constraint does not
 /// converge.
 fn is_store_rejection(e: &crate::error::CoreError) -> bool {
-    matches!(e, crate::error::CoreError::Db(db) if db.is_constraint_violation())
+    // A digest mismatch is the store refusing this file's picture too (#724): the
+    // row it would link holds another image's bytes, and only this file's rows
+    // are affected, so it fails the file like a constraint rather than the scan.
+    matches!(
+        e,
+        crate::error::CoreError::Db(db)
+            if db.is_constraint_violation()
+                || matches!(db, musefs_db::DbError::ArtDigestMismatch { .. })
+    )
+}
+
+/// Do the bytes this unit records look like the ones a stored row already
+/// describes?
+///
+/// Keyed on the freshness stamp — size, nanosecond mtime, ctime and inode, the
+/// same identity serving fails closed on, compared the same sentinel-aware way
+/// — widened with the parsed geometry, so a re-parse that moves the audio
+/// region also counts as new content.
+///
+/// A `false` here is what turns an uncomputed checksum into `Clear` rather than
+/// `Keep`: a pass below the `full` tier must not leave the previous bytes'
+/// `content_hash` sitting beside the new ones (#689).
+///
+/// The stored row must record an inode exactly when the probe did. The probe
+/// records one only where the filesystem's inode numbers are kept (#757), so
+/// there an unrecorded stored inode is not proof: `matches_live` lets it match
+/// any live inode, which is right for "is this row still safe to serve" and too
+/// weak for "have these bytes been proved the same". Every row an upgraded store
+/// starts with has none, and a stamp agreeing on the other three fields cannot
+/// vouch for a hash an older musefs may have left stale, so such a row's
+/// uncomputed checksums are cleared.
+///
+/// Where the filesystem's inode numbers are not recorded, neither side has one
+/// and the other fields decide. Demanding one there cleared the checksums of
+/// every unchanged file on every cheap pass — a `--checksum none` rescan even
+/// took the fingerprint that move recovery needs — and it guarded against
+/// nothing: the V4 migration clears every stored hash and fingerprint, so no
+/// value an older musefs wrote survives to be vouched for.
+fn records_same_bytes(unit: &Unit, existing: Option<&musefs_db::Track>) -> bool {
+    existing.is_some_and(|t| {
+        let stored = BackingStamp::from_track(t);
+        stored.ino.is_some() == unit.stamp.ino.is_some()
+            && stored.matches_live(&unit.stamp)
+            && t.format == unit.probed.format
+            && t.bounds.audio_offset() == unit.probed.audio_offset
+            && t.bounds.audio_length() == unit.probed.audio_length
+    })
 }
 
 /// Decide how to ingest one probed unit: retarget a relocated row when a unique
@@ -1802,25 +2504,34 @@ fn ingest_unit(
     strictness: MatchStrictness,
     policy: WritePolicy,
 ) -> Result<()> {
+    let existing = w.existing_track(&unit.abs_path)?;
+    // One decision serves both columns and every write path below: `Set` what
+    // this pass computed, and for what it did not, `Keep` only where the row's
+    // bytes are provably the same ones. Tier alone cannot make that call — it
+    // was the old `COALESCE`'s mistake (#689).
+    let unchanged = records_same_bytes(&unit, existing.as_ref());
+    let fp_write = ChecksumWrite::from_computed(unit.fingerprint.as_deref(), unchanged);
+    let hash_write = ChecksumWrite::from_computed(unit.content_hash.as_deref(), unchanged);
+
     if policy == WritePolicy::StructuralOnly {
         return refresh_structural_into(
             w,
             &unit.abs_path,
             unit.stamp,
             unit.probed,
-            unit.fingerprint.as_deref(),
-            unit.content_hash.as_deref(),
+            fp_write,
+            hash_write,
         );
     }
     // Known path => ordinary upsert (re-scan of an in-place file).
-    if w.track_exists_at(&unit.abs_path)? {
+    if existing.is_some() {
         return ingest_into(
             w,
             &unit.abs_path,
             unit.stamp,
             unit.probed,
-            unit.fingerprint.as_deref(),
-            unit.content_hash.as_deref(),
+            fp_write,
+            hash_write,
         );
     }
     if let Some(fp) = unit.fingerprint.as_deref() {
@@ -1833,7 +2544,7 @@ fn ingest_unit(
                 Err(e) => {
                     log::warn!(
                         "skipping retarget candidate {}: cannot stat backing path ({e})",
-                        t.backing_path
+                        t.backing_path.display()
                     );
                     false
                 }
@@ -1852,12 +2563,22 @@ fn ingest_unit(
             // which fails the confirm and inserts this unit fresh.
             let new_hash: Option<String> = match (&unit.content_hash, needs_full) {
                 (Some(h), _) => Some(h.clone()),
-                (None, true) => match full_file_hash(std::path::Path::new(&unit.abs_path)) {
-                    Ok(h) => Some(h),
+                (None, true) => match hash_confirm(Path::new(&unit.abs_path), unit.stamp) {
+                    Ok(Some(h)) => Some(h),
+                    // Hashed a file that is no longer the one the probe
+                    // stamped, so the comparison below would decide an identity
+                    // question on torn bytes (#690). Refuse to answer.
+                    Ok(None) => {
+                        log::warn!(
+                            "hash confirm for {} saw the file change under it; inserting fresh",
+                            unit.abs_path.display()
+                        );
+                        None
+                    }
                     Err(e) => {
                         log::warn!(
                             "hash confirm failed for {}: {e}; inserting fresh",
-                            unit.abs_path
+                            unit.abs_path.display()
                         );
                         None
                     }
@@ -1872,29 +2593,36 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            if confirmed && !w.track_exists_at(&unit.abs_path)? {
+            // `existing` is None here (the known-path arm returned above), so
+            // the retarget cannot collide with a row already at this path.
+            if confirmed {
                 w.retarget_track(
                     cand.id,
                     &unit.abs_path,
                     unit.stamp,
                     unit.probed.audio_offset,
                     unit.probed.audio_length,
-                    unit.fingerprint.as_deref(),
-                    new_hash.as_deref(),
+                    ChecksumWrite::Set(fp),
+                    // The candidate's stored hash described the file that left
+                    // this row, so unless this retarget produced one for the
+                    // file arriving, the column has to go — never `Keep`.
+                    // `--match=fast` confirms nothing by design and so inherits
+                    // nothing either (#689).
+                    ChecksumWrite::from_computed(new_hash.as_deref(), false),
                 )?;
                 return Ok(());
             }
             if !confirmed {
                 log::warn!(
                     "fingerprint match for {} not confirmed (strictness {:?}); inserting fresh",
-                    unit.abs_path,
+                    unit.abs_path.display(),
                     strictness,
                 );
             }
         } else if candidates.len() > 1 {
             log::warn!(
                 "ambiguous fingerprint match for {} ({} missing candidates); inserting fresh",
-                unit.abs_path,
+                unit.abs_path.display(),
                 candidates.len(),
             );
         }
@@ -1904,21 +2632,23 @@ fn ingest_unit(
         &unit.abs_path,
         unit.stamp,
         unit.probed,
-        unit.fingerprint.as_deref(),
-        unit.content_hash.as_deref(),
+        fp_write,
+        hash_write,
     )
 }
 
 /// Upsert a track from a probed backing file through a direct `&Db`. Thin
-/// wrapper over [`ingest_into`]; the `oracle`/non-bulk scan path.
-fn ingest(db: &Db, abs_path: &str, meta: &std::fs::Metadata, probed: Probed) -> Result<()> {
+/// wrapper over [`ingest_into`]; the `oracle`/non-bulk scan path. Computes no
+/// checksums, so both columns are left exactly as they are.
+#[cfg(any(test, feature = "test-support"))]
+fn ingest(db: &Db, abs_path: &Path, meta: &std::fs::Metadata, probed: Probed) -> Result<()> {
     ingest_into(
         db,
         abs_path,
         BackingStamp::from_metadata(meta),
         probed,
-        None,
-        None,
+        ChecksumWrite::Keep,
+        ChecksumWrite::Keep,
     )
 }
 
@@ -1929,11 +2659,18 @@ fn ingest(db: &Db, abs_path: &str, meta: &std::fs::Metadata, probed: Probed) -> 
 #[cfg(test)]
 fn ingest_bulk(
     bw: &mut musefs_db::BulkWriter<'_>,
-    abs_path: &str,
+    abs_path: &Path,
     stamp: BackingStamp,
     probed: Probed,
 ) -> Result<()> {
-    ingest_into(bw, abs_path, stamp, probed, None, None)
+    ingest_into(
+        bw,
+        abs_path,
+        stamp,
+        probed,
+        ChecksumWrite::Keep,
+        ChecksumWrite::Keep,
+    )
 }
 
 /// Public entry: parallel-probe / single-writer scan of `root`.
@@ -1950,9 +2687,23 @@ fn ingest_bulk(
 /// (#651), and their per-file warns are capped per reason so a whole unreadable
 /// subtree cannot scale the log with the library.
 pub fn scan_directory_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<ScanStats> {
-    // Canonicalize the root once. With symlinks unfollowed (the default) every
-    // path the walk yields is then already absolute and symlink-free — i.e.
-    // canonical — so the workers need not canonicalize each probed file (#440).
+    scan_directory_in(db, root, opts, &Arc::default())
+}
+
+/// [`scan_directory_with`], asking whether each filesystem keeps inode numbers
+/// through `inodes`, which a test can hold to see what the pass asked.
+fn scan_directory_in(
+    db: &Db,
+    root: &Path,
+    opts: &ScanOptions,
+    inodes: &Arc<InodeKeeping>,
+) -> Result<ScanStats> {
+    // Canonicalize the root once. Every path the walk yields is then already
+    // absolute and symlink-free — i.e. canonical — so the workers need not
+    // canonicalize each probed file (#440). With symlinks followed that holds
+    // too: the walk resolves each link it follows and yields the resolved path
+    // (#766), so a link's target decides its eligibility here exactly as it
+    // does for a link passed as the root.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
     let mut files = Vec::new();
@@ -1975,21 +2726,22 @@ pub fn scan_directory_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<S
     }
     let mut already_present = 0u64;
     if !opts.force {
-        // Projected to the one column this set needs: a full `list_tracks` would
-        // materialize every row's checksum strings just to drop them (#621).
-        let existing: HashSet<String> = db.list_backing_paths()?.into_iter().collect();
+        // A file target asks about one row, so it reads one: a plugin passes every
+        // file it synced as its own target, and a pass over the store for each
+        // would cost files times tracks. For a directory, projected to the one
+        // column this set needs: a full `list_tracks` would materialize every row's
+        // checksum strings just to drop them (#621).
+        let existing: HashSet<PathBuf> = if root.is_file() {
+            db.get_track_by_path(root)?
+                .map(|t| t.backing_path)
+                .into_iter()
+                .collect()
+        } else {
+            db.list_backing_paths()?.into_iter().collect()
+        };
         let before = files.len();
-        files.retain(|path| {
-            let key = if opts.follow_symlinks {
-                match std::fs::canonicalize(path) {
-                    Ok(abs) => abs.to_string_lossy().into_owned(),
-                    Err(_) => return true,
-                }
-            } else {
-                path.to_string_lossy().into_owned()
-            };
-            !existing.contains(&key)
-        });
+        // Walked paths are canonical, followed or not, so each is its own key.
+        files.retain(|path| !existing.contains(path));
         already_present = (before - files.len()) as u64;
     }
     if let Some(p) = &opts.progress {
@@ -1998,7 +2750,15 @@ pub fn scan_directory_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<S
         });
     }
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
-    let mut stats = run_pipeline(db, files, opts, WritePolicy::Full, &failures)?;
+    let mut stats = run_pipeline(
+        Some(db),
+        files,
+        opts,
+        WritePolicy::Full,
+        &failures,
+        &Arc::default(),
+        inodes,
+    )?;
     // skipped is tallied during the walk, not the pipeline
     stats.skipped = tally.total;
     stats.already_present = already_present;
@@ -2028,6 +2788,9 @@ fn log_failure_summaries(failures: &FailureTally) {
     if let Some(summary) = failures.walk_summary() {
         log::warn!("{summary}");
     }
+    if let Some(summary) = failures.stored_summary() {
+        log::warn!("{summary}");
+    }
 }
 
 /// Dispatched files that finished without being committed: probe failures plus
@@ -2043,7 +2806,9 @@ fn uncommitted_total(failed: u64, raced: u64) -> u64 {
     failed + raced
 }
 
-/// Back-compat shim used by the CLI and existing tests.
+/// [`scan_directory_with`] at the default options. Test scaffolding, behind
+/// `test-support` (#710): the CLI builds its options.
+#[cfg(any(test, feature = "test-support"))]
 pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
     scan_directory_with(db, root, &ScanOptions::default())
 }
@@ -2053,12 +2818,18 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// counted, not fatal: every one of them is recorded in `failures` (which also
 /// caps their warns) so the reason breakdown its caller logs partitions
 /// `ScanStats::failed` exactly.
+///
+/// Without a `writer` nothing is written, and `scanned` counts the files that would
+/// have been. Checksums are computed all the same: a file that cannot be hashed counts
+/// as failed, and a preview has to count what the pass would.
 fn run_pipeline(
-    db: &Db,
+    writer: Option<&Db>,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
     failures: &Arc<FailureTally>,
+    unsupported: &Arc<std::sync::Mutex<Vec<Refused>>>,
+    inodes: &Arc<InodeKeeping>,
 ) -> Result<ScanStats> {
     use std::sync::atomic::AtomicUsize;
 
@@ -2066,7 +2837,6 @@ fn run_pipeline(
     let total = files.len() as u64;
     let progress = opts.progress.as_ref();
     let window = opts.window;
-    let follow_symlinks = opts.follow_symlinks;
     let tier = opts.checksum;
     let strictness = opts.strictness;
     let cap = opts.batch_bytes;
@@ -2090,37 +2860,33 @@ fn run_pipeline(
         let failed = Arc::clone(&failed);
         let raced = Arc::clone(&raced);
         let failures = Arc::clone(failures);
+        let unsupported = Arc::clone(unsupported);
+        let inodes = Arc::clone(inodes);
         workers.push(std::thread::spawn(move || {
             loop {
                 let i = cursor.fetch_add(1, Ordering::Relaxed);
                 let Some(path) = files.get(i) else { break };
-                match probe_file_caught(path, window) {
-                    Ok(ProbeOutcome::Probed(probed, stamp)) => {
-                        // No-follow paths are canonical by construction (the root
-                        // was canonicalized up front); only the opt-in symlink walk
-                        // can yield a path with a symlink component to resolve (#440).
-                        let abs_path = if follow_symlinks {
-                            match std::fs::canonicalize(path) {
-                                Ok(abs) => abs.to_string_lossy().into_owned(),
-                                Err(e) => {
-                                    failures.record(
-                                        SkipReason::Io,
-                                        format_args!("skipping {}: {e}", path.display()),
-                                    );
-                                    failed.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            path.to_string_lossy().into_owned()
-                        };
+                // Every path here is canonical: the root was canonicalized up
+                // front (#440), and the symlink walk resolved each link it
+                // followed once and handed on the resolved path (#766). The probe
+                // reads that path and nothing resolves it again: probing a link's
+                // name and canonicalizing it separately were two lookups, and a
+                // retarget between them stored one target's geometry and stamp
+                // against another's path (#684).
+                let abs_path = path.clone();
+                #[cfg(test)]
+                fire_after_resolve(path);
+                match probe_file_caught(&abs_path, window, tier, &inodes) {
+                    Ok(ProbeOutcome::Probed(probed, stamp, checksums)) => {
                         // Reject an over-cap file here, before its payload is
                         // charged to the budget and buffered into a batch: a
                         // `CHECK` violation discovered at commit time is fatal
                         // to the whole scan and has lost the path by then
                         // (#644). Full-write policy only — `StructuralOnly`
-                        // (revalidate) writes neither tags nor art, so failing
-                        // a stored track for them would be inventing a failure.
+                        // (revalidate) writes no tags and links no art, so
+                        // failing a stored track for them would be inventing a
+                        // failure. It only restores metadata onto links the file
+                        // already supplied (#746), which the store still checks.
                         if policy == WritePolicy::Full
                             && let Err(e) = check_storable(&abs_path, &probed)
                         {
@@ -2128,33 +2894,22 @@ fn run_pipeline(
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        let partial = (policy == WritePolicy::Full)
+                            .then(|| partial_metadata(&abs_path, &probed.skipped))
+                            .flatten();
                         let weight = payload_weight(&probed);
                         budget.acquire(weight); // backpressure on in-flight art bytes
-                        let fingerprint = match tier {
-                            ChecksumTier::None => None,
-                            ChecksumTier::Fingerprint | ChecksumTier::Full => {
-                                Some(fingerprint_of(&probed))
-                            }
-                        };
-                        let content_hash = match tier {
-                            ChecksumTier::Full => {
-                                match full_file_hash(std::path::Path::new(&abs_path)) {
-                                    Ok(h) => Some(h),
-                                    Err(e) => {
-                                        log::warn!("content hash failed for {abs_path}: {e}");
-                                        None
-                                    }
-                                }
-                            }
-                            _ => None,
-                        };
+                        // Both checksums came back from the probe, derived from
+                        // its descriptor inside its fstat sandwich — computing
+                        // them here reopened the pathname outside it (#690).
                         let unit = Unit {
                             abs_path,
                             stamp,
                             probed,
                             weight,
-                            fingerprint,
-                            content_hash,
+                            fingerprint: checksums.fingerprint,
+                            content_hash: checksums.content_hash,
+                            partial,
                         };
                         if tx.send(unit).is_err() {
                             budget.release(weight);
@@ -2162,6 +2917,18 @@ fn run_pipeline(
                         }
                     }
                     Ok(ProbeOutcome::Failed(f)) => {
+                        // A refusal of the file's shape, from a probe that held
+                        // it still: what `revalidate --prune` may act on (#747).
+                        if let (Some(why), Some(stamp)) = (f.refusal, f.stamp) {
+                            unsupported
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(Refused {
+                                    path: abs_path,
+                                    stamp,
+                                    why,
+                                });
+                        }
                         failures.record(f.reason, format_args!("{}", f.message));
                         failed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2209,23 +2976,28 @@ fn run_pipeline(
         if batch.is_empty() {
             return Ok(());
         }
-        let mut bw = db.bulk_writer()?;
+        let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes
         // the Probed — capture each unit's weight before the move (#68).
         let mut released = 0u64;
         // `Ingested` reports committed files, so buffer the paths and emit only
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
-        let mut committed: Vec<String> = Vec::new();
-        for unit in batch.drain(..) {
+        let mut committed: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for mut unit in batch.drain(..) {
             released += unit.weight;
+            let partial = unit.partial.take();
             let abs_path = unit.abs_path.clone();
             // One savepoint per file. A constraint the scanner cannot pre-check
             // is discovered here, with the rest of the batch's rows already in
             // the transaction, so the offending file's writes have to be undone
             // without taking the batch down with them (#662).
-            match bw.item(|bw| ingest_unit(bw, unit, strictness, policy)) {
-                Ok(()) => committed.push(abs_path),
+            let written = match &mut bw {
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
+                None => Ok(()),
+            };
+            match written {
+                Ok(()) => committed.push((abs_path, partial)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
                 // committable. Count it like any other per-file failure and
@@ -2234,7 +3006,10 @@ fn run_pipeline(
                 Err(e) if is_store_rejection(&e) => {
                     failures.record(
                         SkipReason::Rejected,
-                        format_args!("skipping {abs_path}: the store rejected its rows: {e}"),
+                        format_args!(
+                            "skipping {}: the store rejected its rows: {e}",
+                            abs_path.display()
+                        ),
                     );
                     failed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2243,13 +3018,18 @@ fn run_pipeline(
                 // but it must say which file it died on, since issue #644 was
                 // reported as an unattributed `CHECK constraint failed`.
                 Err(e) => {
-                    log::error!("aborting scan while ingesting {abs_path}: {e}");
+                    log::error!("aborting scan while ingesting {}: {e}", abs_path.display());
                     return Err(e);
                 }
             }
         }
-        bw.commit()?;
-        for abs_path in committed {
+        if let Some(bw) = bw {
+            bw.commit()?;
+        }
+        for (abs_path, partial) in committed {
+            if let Some(line) = partial {
+                failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+            }
             *scanned += 1;
             *finished += 1;
             if let Some(p) = progress {
@@ -2398,7 +3178,7 @@ fn run_pipeline(
 
 /// Test/oracle only: scan using the legacy whole-file probe (`probe_full`). The
 /// equivalence property compares this against the bounded `scan_directory`.
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
     let mut files = Vec::new();
     let mut skipped = 0u64;
@@ -2426,7 +3206,7 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
         };
         let meta = std::fs::metadata(&path)?;
         let abs = std::fs::canonicalize(&path)?;
-        ingest(db, &abs.to_string_lossy(), &meta, probed)?;
+        ingest(db, &abs, &meta, probed)?;
         stats.scanned += 1;
     }
     Ok(stats)
@@ -2446,7 +3226,175 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// dispatched, so workers remain DB-free. A `stat`/`canonicalize` failure on a
 /// candidate during the skip pass is counted in `failed` (and the file is left
 /// for the next revalidation) rather than re-probed or pruned.
+///
+/// With `prune`, a root under which every stored track's file is gone fails, and
+/// nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
+/// not mounted looks like. A track whose file is gone from a folder that still has
+/// something in it is deleted. One whose folder went too takes `prune_recursive`, and
+/// one below a folder left empty, as an unmounted drive's is, `prune_confirmed`; without
+/// them it is kept, and counted in `kept`.
+///
+/// With `prune`, a track whose file is present but refused as unsupported
+/// (chained Ogg an older binary stored) is deleted as well, provided the file
+/// is unchanged since the refusing probe (#747). It still counts in `failed`
+/// for that pass: the file was refused.
 pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<RevalidateStats> {
+    revalidate_in(db, root, opts, &Arc::default())
+}
+
+/// Whether `path` is confirmed absent, and not just out of reach.
+fn is_gone(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What a prune has to be told before it deletes a track whose file is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneNeeds {
+    /// `prune_recursive`: the track's folder is gone as well.
+    recursive: bool,
+    /// `prune_confirmed`: what is left of its folders is an empty one, or one that
+    /// cannot be listed.
+    confirmed: bool,
+    /// Which of the two, for the report.
+    unlistable: bool,
+}
+
+impl PruneNeeds {
+    fn met_by(self, opts: &ScanOptions) -> bool {
+        (!self.recursive || opts.prune_recursive) && (!self.confirmed || opts.prune_confirmed)
+    }
+
+    fn flags(self) -> &'static str {
+        match (self.recursive, self.confirmed) {
+            (true, false) => "--recursive",
+            (false, true) => "--confirm",
+            _ => "--recursive --confirm",
+        }
+    }
+}
+
+/// The highest folder above `path`, up to `root`, that is missing or empty along with
+/// every folder below it, and what deleting the track then needs. `None` when the
+/// folder `path` is in has something in it.
+///
+/// `has_entries` remembers the folders already looked at. One that cannot be listed
+/// has not shown that the storage is there, so it takes the same word for it as an
+/// empty one.
+fn vanished_folder(
+    path: &Path,
+    root: &Path,
+    has_entries: &mut HashMap<PathBuf, bool>,
+) -> Option<(PathBuf, PruneNeeds)> {
+    let folder = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .take_while(|dir| {
+            !*has_entries.entry(dir.to_path_buf()).or_insert_with(|| {
+                std::fs::read_dir(dir)
+                    .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+            })
+        })
+        .last()?;
+    let confirmed = !is_gone(folder);
+    let needs = PruneNeeds {
+        recursive: path.parent().is_some_and(is_gone),
+        confirmed,
+        unlistable: confirmed && std::fs::read_dir(folder).is_err(),
+    };
+    Some((folder.to_path_buf(), needs))
+}
+
+/// The tracks a prune left, counted by the folder [`vanished_folder`] names.
+#[derive(Default)]
+struct Kept(BTreeMap<PathBuf, (u64, PruneNeeds)>);
+
+impl Kept {
+    fn add(&mut self, folder: PathBuf, needs: PruneNeeds) {
+        // `recursive` is each track's; the rest is the folder's own.
+        let (tracks, all) = self.0.entry(folder).or_insert((0, needs));
+        *tracks += 1;
+        all.recursive |= needs.recursive;
+    }
+
+    fn tracks(&self) -> u64 {
+        self.0.values().map(|(tracks, _)| tracks).sum()
+    }
+
+    /// What to say of them, with what would delete them. Bounded, since every album
+    /// of a library can have lost its own folder.
+    fn report(&self) -> Vec<String> {
+        const NAMED: usize = 10;
+        let mut lines: Vec<String> = self
+            .0
+            .iter()
+            .take(NAMED)
+            .map(|(folder, (tracks, needs))| {
+                format!(
+                    "kept {tracks} track(s) whose files are gone, because {} is {}; if they \
+                     were deleted for good, add {}",
+                    folder.display(),
+                    if needs.unlistable {
+                        "there but cannot be listed"
+                    } else if needs.confirmed {
+                        "empty, as when a drive is not mounted"
+                    } else {
+                        "gone too"
+                    },
+                    needs.flags()
+                )
+            })
+            .collect();
+        if self.0.len() > NAMED {
+            lines.push(format!("and in {} more folder(s)", self.0.len() - NAMED));
+        }
+        lines
+    }
+}
+
+/// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
+/// the tracks it would delete, in the order it would. Writes nothing.
+///
+/// `already` holds the paths of tracks that prunes of other roots would have deleted
+/// before this one, which are taken to be gone from the store.
+///
+/// It is the same pass over the same files, so it takes about as long, fails where the
+/// prune would, and counts in `updated` and `pruned` what would have been. Only what
+/// the store itself would refuse to write is not foreseen.
+pub fn preview_prune<M>(
+    db: &Db<M>,
+    root: &Path,
+    opts: &ScanOptions,
+    already: &BTreeSet<PathBuf>,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
+    let opts = ScanOptions {
+        prune: true,
+        ..opts.clone()
+    };
+    revalidate_pass(db, None, root, &opts, &Arc::default(), already)
+}
+
+/// [`revalidate_with`], asking whether each filesystem keeps inode numbers
+/// through `inodes`, which a test can hold to see what the pass asked.
+fn revalidate_in(
+    db: &Db,
+    root: &Path,
+    opts: &ScanOptions,
+    inodes: &Arc<InodeKeeping>,
+) -> Result<RevalidateStats> {
+    revalidate_pass(db, Some(db), root, opts, inodes, &BTreeSet::new()).map(|(stats, _)| stats)
+}
+
+/// One revalidate of `root`, writing through `writer`, or a preview of it without one.
+/// Also returns the tracks pruned.
+fn revalidate_pass<M>(
+    db: &Db<M>,
+    writer: Option<&Db>,
+    root: &Path,
+    opts: &ScanOptions,
+    inodes: &Arc<InodeKeeping>,
+    already: &BTreeSet<PathBuf>,
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
@@ -2466,31 +3414,63 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
             &failures,
         )?;
     }
-    db.apply_bulk_pragmas_self()?;
+    if let Some(writer) = writer {
+        writer.apply_bulk_pragmas_self()?;
+    }
 
-    // Main-thread pre-dispatch skip pass: load existing
-    // (path -> stamp, id, format, has_fingerprint, has_content_hash) once,
-    // stat each candidate, keep only changed files. Workers stay DB-free.
-    let existing: HashMap<String, (crate::freshness::BackingStamp, i64, Format, bool, bool)> = db
-        .list_tracks()?
+    /// What the skip pass needs to know about one stored row.
+    #[derive(Clone, Copy)]
+    struct Stored {
+        stamp: BackingStamp,
+        id: i64,
+        format: Format,
+        has_fingerprint: bool,
+        has_content_hash: bool,
+        /// Where the stored audio region ends: `audio_offset + audio_length`.
+        audio_end: u64,
+    }
+
+    // Main-thread pre-dispatch skip pass: load each existing row's `Stored`
+    // once, stat each candidate, keep only changed files. Workers stay DB-free.
+    // A file target reads its one row, as in `scan_directory_in`.
+    let single = root.is_file();
+    let rows = if single {
+        db.get_track_by_path(root)?.into_iter().collect()
+    } else {
+        db.list_tracks()?
+    };
+    let existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
+        .filter(|t| !already.contains(&t.backing_path))
         .map(|t| {
-            (
-                t.backing_path.clone(),
-                (
-                    crate::freshness::BackingStamp::from_track(&t),
-                    t.id,
-                    t.format,
-                    t.fingerprint.is_some(),
-                    t.content_hash.is_some(),
-                ),
-            )
+            let stored = Stored {
+                stamp: BackingStamp::from_track(&t),
+                id: t.id,
+                format: t.format,
+                has_fingerprint: t.fingerprint.is_some(),
+                has_content_hash: t.content_hash.is_some(),
+                audio_end: t
+                    .bounds
+                    .audio_offset()
+                    .saturating_add(t.bounds.audio_length()),
+            };
+            (t.backing_path, stored)
         })
         .collect();
     // Legacy backfill (spec §1): FLAC tracks scanned under V1 have no structural
     // blocks. Re-scan them even when the backing file is unchanged so the V2
     // structural store + binary tags get populated by the ingest path.
-    let have_structural = db.track_ids_with_structural_blocks()?;
+    let have_structural = if single {
+        let mut have = HashSet::new();
+        for row in existing.values() {
+            if db.has_structural_blocks(row.id)? {
+                have.insert(row.id);
+            }
+        }
+        have
+    } else {
+        db.track_ids_with_structural_blocks()?
+    };
 
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
@@ -2507,33 +3487,40 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
                 continue;
             }
         };
-        let key = if opts.follow_symlinks {
-            match std::fs::canonicalize(&path) {
-                Ok(abs) => abs.to_string_lossy().into_owned(),
-                Err(e) => {
-                    failures.record(
-                        SkipReason::Io,
-                        format_args!("skipping {}: {e}", path.display()),
-                    );
-                    skip_failed += 1;
-                    continue;
-                }
-            }
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        if let Some((stamp, id, format, has_fingerprint, has_content_hash)) =
-            existing.get(&key).copied()
-        {
-            let needs_backfill = format == Format::Flac && !have_structural.contains(&id);
+        // The walk yields canonical paths, followed or not (#766), so the walked
+        // path is the stored `backing_path` it is looked up under.
+        if let Some(row) = existing.get(&path).copied() {
+            let stamp = row.stamp;
+            let needs_backfill = row.format == Format::Flac && !have_structural.contains(&row.id);
             let needs_checksum = match opts.checksum {
                 ChecksumTier::None => false,
-                ChecksumTier::Fingerprint => !has_fingerprint,
-                ChecksumTier::Full => !has_fingerprint || !has_content_hash,
+                ChecksumTier::Fingerprint => !row.has_fingerprint,
+                ChecksumTier::Full => !row.has_fingerprint || !row.has_content_hash,
             };
-            if crate::freshness::BackingStamp::from_metadata(&meta) == stamp
+            // A row with no recorded inode is one this build cannot fully
+            // validate (#674): `matches_live` has to ignore the field, so the
+            // stamp passes on three columns where it should pass on four. That
+            // is exactly what revalidate is for, so it re-probes rather than
+            // skipping — which makes this the complete repopulation path for a
+            // store migrated into V4, alongside the structural and checksum
+            // backfills it already covered.
+            //
+            // Not where the filesystem's inode numbers are not recorded (#757):
+            // there a re-probe records none either, so re-probing would never
+            // converge, and would rewrite the row — moving its served mtime —
+            // on every pass. The filesystem is asked live rather than the
+            // answer stored, so the model needs no third state for "cannot be
+            // known": the answer belongs to the filesystem and cannot go stale.
+            // A stat that supplies no inode at all still re-probes each pass;
+            // that is slower, never wrong, and only reachable on a filesystem
+            // whose stat is malformed.
+            let needs_ino = stamp.ino.is_none() && inodes.at_path(&path, &meta);
+            let needs_bounds = cut_short_at_the_ceiling(row.format, stamp.size, row.audio_end);
+            if stamp.matches_live(&crate::freshness::BackingStamp::from_metadata(&meta))
                 && !needs_backfill
                 && !needs_checksum
+                && !needs_ino
+                && !needs_bounds
             {
                 unchanged += 1;
                 continue;
@@ -2548,45 +3535,224 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
         });
     }
 
-    let mut pruned = 0u64;
-    let scan = run_pipeline(db, changed, opts, WritePolicy::StructuralOnly, &failures)?;
+    let mut pruned = Vec::new();
+    let mut kept = Kept::default();
+    let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
+    let scan = run_pipeline(
+        writer,
+        changed,
+        opts,
+        WritePolicy::StructuralOnly,
+        &failures,
+        &unsupported,
+        inodes,
+    )?;
+    let refused = std::mem::take(
+        &mut *unsupported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
 
     if opts.prune {
-        let canon_root = root;
+        let mut stored = 0u64;
+        let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !Path::new(&track.backing_path).starts_with(canon_root) {
+            if !track.backing_path.starts_with(root) || already.contains(&track.backing_path) {
                 continue;
             }
-            if let Err(e) = std::fs::metadata(&track.backing_path)
-                && e.kind() == std::io::ErrorKind::NotFound
-            {
-                db.delete_track(track.id)?;
-                pruned += 1;
+            stored += 1;
+            if is_gone(&track.backing_path) {
+                gone.push(track);
             }
         }
-        db.gc_orphan_art()?;
+        // An unmounted drive leaves its empty mount point behind, and every file
+        // under it reads as deleted. Before anything is.
+        if stored > 0 && gone.len() as u64 == stored && !opts.prune_confirmed {
+            return Err(crate::error::CoreError::LibraryMissing {
+                root: root.to_path_buf(),
+                tracks: stored,
+            });
+        }
+
+        // One of several drives leaves an empty folder too, or none, so only a file
+        // whose folder still has something in it is known to have been deleted. The
+        // files were all looked at first, and are again after their folder: a drive
+        // that comes or goes meanwhile then shows in one or the other.
+        let mut has_entries = HashMap::new();
+        gone.retain(|track| {
+            if let Some((folder, needs)) =
+                vanished_folder(&track.backing_path, root, &mut has_entries)
+                && !needs.met_by(opts)
+            {
+                kept.add(folder, needs);
+                return false;
+            }
+            is_gone(&track.backing_path)
+        });
+
+        // A stored file this build refuses to serve — a chained Ogg an older
+        // binary accepted (#722) — can be neither re-probed nor rescanned into a
+        // row, so it failed every revalidate for as long as it existed (#747).
+        // Only that refusal counts, never a file that failed to parse or could
+        // not be read, and only while the file still carries the stamp the
+        // refusing probe saw: one rewritten since deserves the next pass.
+        #[cfg(test)]
+        fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
+        let mut prune = |track: musefs_db::Track, reason: PruneReason| -> Result<()> {
+            let path = &track.backing_path;
+            if let Some(writer) = writer {
+                if !writer.delete_track_as_read(&track)? {
+                    log::info!("kept {}: another scan updated it", path.display());
+                    return Ok(());
+                }
+                log::info!("pruned {}: {reason}", path.display());
+            }
+            pruned.push(PrunedTrack {
+                path: track.backing_path,
+                reason,
+            });
+            Ok(())
+        };
+        for Refused { path, stamp, why } in refused {
+            // The row before the file: a scan that has since stored a new file here
+            // then shows in one or the other.
+            let Some(track) = db.get_track_by_path(&path)? else {
+                continue;
+            };
+            // The probe recorded `stamp`, so compare the way it recorded it
+            // (#757): with an inode exactly when it holds one, which needs no
+            // second question to the filesystem.
+            let as_refused = std::fs::metadata(&path).is_ok_and(|meta| {
+                BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
+            });
+            if as_refused {
+                prune(track, PruneReason::Unsupported(why))?;
+            }
+        }
+        for track in gone {
+            prune(track, PruneReason::Gone)?;
+        }
+        if let Some(writer) = writer {
+            writer.gc_orphan_art()?;
+        }
+    } else if !refused.is_empty() {
+        log::warn!(
+            "{} stored track(s) are in a form this version refuses to serve and fail every \
+             revalidate; `musefs revalidate --prune` removes them",
+            refused.len()
+        );
     }
 
+    for line in kept.report() {
+        log::warn!("{line}");
+    }
     log_failure_summaries(&failures);
-    Ok(RevalidateStats {
+    let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
-        pruned,
+        pruned: pruned.len() as u64,
+        kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
-    })
+    };
+    Ok((stats, pruned))
 }
 
-/// Back-compat shim used by the CLI and existing tests.
+/// The most a correct FLAC or Ogg probe leaves between the end of the audio and the
+/// end of the file: an ID3v1 trailer.
+const ID3V1_TRAILER_BYTES: u64 = 128;
+
+/// Does this stored row look like one an earlier scan cut short at the probe
+/// ceiling?
+///
+/// That scan's probe fell back, past eight widening retries, to parsing its
+/// first [`MAX_PROBE_BYTES`] as though they were the whole file, so a FLAC or
+/// Ogg file larger than that was stored with its audio ending at the ceiling.
+/// Nothing else about such a row asks `revalidate` to re-probe it — its stamp,
+/// checksums and structural blocks all describe the file — so this does, as the
+/// FLAC structural backfill does, refreshing the bounds and leaving curated tags
+/// and art alone. A correct probe of those formats takes the audio to the end of
+/// the file, less at most an ID3v1 trailer, so a correct row never
+/// matches and a re-probed one stops matching: each row is re-probed once. MP3
+/// is left out, since its bounds may legitimately leave out more than a
+/// trailer.
+fn cut_short_at_the_ceiling(format: Format, backing_size: u64, audio_end: u64) -> bool {
+    matches!(
+        format,
+        Format::Flac | Format::Opus | Format::Vorbis | Format::OggFlac
+    ) && backing_size > MAX_PROBE_BYTES
+        && backing_size.saturating_sub(audio_end) > ID3V1_TRAILER_BYTES
+}
+
+/// [`revalidate_with`] at the default options. Test scaffolding, behind
+/// `test-support` (#710): the CLI builds its options.
+#[cfg(any(test, feature = "test-support"))]
 pub fn revalidate(db: &Db, root: &Path) -> Result<RevalidateStats> {
     revalidate_with(db, root, &ScanOptions::default())
 }
 
-/// SHA-256 of the probe's parsed output, hex-encoded. This is the cheap content
-/// fingerprint: deterministic per file (the parsed `Probed` is window- and
-/// format-independent), and excludes every filesystem-stamp field. Length-prefix
-/// every variable-length field so concatenation can't alias.
-pub(crate) fn fingerprint_of(p: &Probed) -> String {
+/// Bytes per sampled audio window in the cheap fingerprint. Three windows, so
+/// at most 24 KiB of extra positioned reads per file, against a descriptor the
+/// probe already holds — a bounded constant, not a whole-file stream, so the
+/// tier still rides the probe rather than becoming a second pass over the
+/// library.
+const AUDIO_SAMPLE_BYTES: u64 = 8 << 10;
+
+/// The audio bytes the cheap fingerprint folds in: the start, middle and end of
+/// the file's audio region, concatenated.
+///
+/// This is what makes a non-FLAC fingerprint content-discriminating (#691).
+/// Before it, the fingerprint hashed only the probe's *parsed* output — tags,
+/// art, audio bounds — plus structural blocks, which are FLAC-only and carry
+/// STREAMINFO's MD5 of the unencoded audio. Every other format therefore
+/// contributed no audio bytes at all, so two different MP3/M4A/Ogg/WAV files
+/// with the same tags, the same art and an equal audio length collided — and
+/// the default strictness accepts a fingerprint-only candidate, so the
+/// collision could retarget a curated row onto audio it never described. That
+/// is a collision in a small input domain, not a SHA-256 collision.
+///
+/// Reads are positioned against the probe's descriptor and stay inside its
+/// fstat sandwich, so they see the same generation of the file the parse did.
+fn audio_sample(file: &std::fs::File, p: &Probed) -> std::io::Result<Vec<u8>> {
+    let (off, len) = (p.audio_offset, p.audio_length);
+    // A declared region running past `u64`, or an empty one, samples nothing.
+    // The overflow case is a malformed header the store's geometry `CHECK`
+    // rejects at commit anyway; refusing to sample it keeps the offset
+    // arithmetic below — which is all relative to `off + len` — in range on
+    // untrusted input, rather than relying on the probe's panic boundary.
+    if len == 0 || off.checked_add(len).is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    // Short region: one read covers it, and three windows would overlap anyway.
+    if len <= 3 * AUDIO_SAMPLE_BYTES {
+        read_into(file, off, usize_from(len), &mut out)?;
+        return Ok(out);
+    }
+    let span = usize_from(AUDIO_SAMPLE_BYTES);
+    for at in [
+        off,
+        off + (len - AUDIO_SAMPLE_BYTES) / 2,
+        off + len - AUDIO_SAMPLE_BYTES,
+    ] {
+        read_into(file, at, span, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Domain separator for the fingerprint's hash input. Bumped when the input
+/// domain changes, so a value computed under an older definition is
+/// structurally distinct rather than silently reinterpreted. `MIGRATION_V4`
+/// retired the v1 values this way (audio sampling made every one of them stale).
+const FINGERPRINT_DOMAIN: &[u8] = b"musefs-fingerprint-v2";
+
+/// SHA-256 of the probe's parsed output plus `audio_sample`'s bytes,
+/// hex-encoded. This is the cheap content fingerprint: deterministic per file
+/// (the parsed `Probed` is window- and format-independent, and the sample
+/// offsets are derived from the audio bounds), and excludes every
+/// filesystem-stamp field. Length-prefix every variable-length field so
+/// concatenation can't alias.
+pub(crate) fn fingerprint_of(p: &Probed, audio_sample: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     // Inner fn (not a closure) so it doesn't hold a borrow of `h` across the
     // direct `h.update(...)` calls below.
@@ -2595,6 +3761,7 @@ pub(crate) fn fingerprint_of(p: &Probed) -> String {
         h.update(bytes);
     }
     let mut h = Sha256::new();
+    feed(&mut h, FINGERPRINT_DOMAIN);
     feed(&mut h, p.format.as_str().as_bytes());
     h.update(p.audio_offset.to_le_bytes());
     h.update(p.audio_length.to_le_bytes());
@@ -2622,25 +3789,98 @@ pub(crate) fn fingerprint_of(p: &Probed) -> String {
         feed(&mut h, kind.as_bytes());
         feed(&mut h, body);
     }
+    feed(&mut h, audio_sample);
     format!("{:x}", base16ct::HexDisplay(&h.finalize()))
 }
 
 /// Streaming SHA-256 of an entire backing file, hex-encoded. The authoritative
 /// content identity; reads the whole file, so callers gate it on the `Full` tier
 /// or a strict-confirmation need.
-pub(crate) fn full_file_hash(path: &std::path::Path) -> std::io::Result<String> {
+///
+/// Takes the descriptor, not a path, and reads it positionally: reopening the
+/// pathname hashed whatever was at that name *now*, which need not be the inode
+/// the caller stamped and parsed (#690). Every caller therefore has to hold the
+/// file open across its own stability check.
+pub(crate) fn full_file_hash(file: &std::fs::File) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(path)?;
+    use std::os::unix::fs::FileExt;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
+    // `checked_add`, not `+=`: the offset must advance by exactly what was read
+    // or the loop is unbounded, and this says so rather than leaving a silent
+    // `at` that a wrong-operator edit could pin at zero forever.
+    let mut at = 0u64;
     loop {
-        let n = std::io::Read::read(&mut f, &mut buf)?;
+        let n = file.read_at(&mut buf, at)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
+        at = at
+            .checked_add(n as u64)
+            .expect("a file offset reached by reading fits u64");
+        crate::metrics::on_scan_read(n as u64);
+        #[cfg(test)]
+        fire_hook(&DURING_FULL_HASH_HOOK);
     }
     Ok(format!("{:x}", base16ct::HexDisplay(&h.finalize())))
+}
+
+/// Full-hash a retarget destination, refusing to answer if the file is not the
+/// one `expect` describes.
+///
+/// The retarget confirm decides an *identity* question — is this new file the
+/// candidate row's old file? — so it must not compare a torn hash against the
+/// stored one. Unlike the ingest path there is no stamp mismatch downstream to
+/// fail closed on later, because a confirmed retarget writes the stamp it was
+/// handed. So the descriptor is fstat'd before and after hashing and both must
+/// equal the stamp the probe committed to; `Ok(None)` means "changed under us,
+/// cannot confirm", which the caller treats as an unconfirmed match (#690).
+fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<String>> {
+    let file = std::fs::File::open(path)?;
+    crate::metrics::on_scan_open();
+    // `expect` is a stamp the probe recorded, so this side records the same way
+    // (#757): where the filesystem's inode numbers are not recorded it holds
+    // none, and a live one would never equal it. Whether it holds one says how
+    // the probe recorded it, so the filesystem need not be asked again.
+    let keeps_inodes = expect.ino.is_some();
+    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+        return Ok(None);
+    }
+    let hash = full_file_hash(&file)?;
+    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+        return Ok(None);
+    }
+    Ok(Some(hash))
+}
+
+/// Test-only hooks for two windows the barrier tests reach into: a full-file
+/// hash already under way (#690), and a revalidate's refused files between the
+/// probe that refused them and the prune that acts on it (#747). Thread-local
+/// like `AFTER_S1_HOOK`, since both fire on the thread that called in.
+#[cfg(test)]
+type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
+#[cfg(test)]
+thread_local! {
+    static DURING_FULL_HASH_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_PRUNE_REFUSED_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn fire_hook(hook: &'static std::thread::LocalKey<TestHook>) {
+    // Taken, not borrowed: each hook fires once, so one that rewrites the file
+    // it watches cannot fire again on the next loop iteration.
+    let armed = hook.with(|h| h.borrow_mut().take());
+    if let Some(mut f) = armed {
+        f();
+    }
+}
+#[cfg(test)]
+fn set_hook(hook: &'static std::thread::LocalKey<TestHook>, f: impl FnMut() + 'static) {
+    hook.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+#[cfg(test)]
+fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
+    hook.with(|h| *h.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -2649,6 +3889,8 @@ mod bounded_probe_tests;
 mod hardening_tests;
 #[cfg(test)]
 mod ogg_probe_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod scan_unit_tests;
 #[cfg(test)]

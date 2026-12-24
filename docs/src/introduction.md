@@ -17,7 +17,7 @@ mount shows a clean library while your files stay exactly as they are.
   updates live — no remount, no rewrite, no re-rip anxiety.
 - **Lossless-by-construction experimentation.** Change your tags, try a different
   organization scheme, new cover art — the originals are physically
-  read-only to the mount. Backing up a current library is as easy as copying the db file.
+  read-only to the mount. Backing up your edits is as easy as copying the db file while nothing has it open.
 - **Hash-stable by construction.** The mount never rewrites a byte, so each
   backing file's checksum is exactly what it was the day it arrived — anything
   verified by hash keeps verifying, and anything you're seeding keeps seeding,

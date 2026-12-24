@@ -211,19 +211,11 @@ fn scan_with_checksum_full_exits_zero() {
     );
 }
 
+/// #707: the alias deprecated in 1.2.0 is gone, and asking for it is a usage
+/// error like any other unknown flag — not a scan that quietly ran instead.
 #[test]
-fn scan_with_revalidate_flag_runs_the_revalidate_pass() {
+fn scan_revalidate_flag_is_a_usage_error() {
     let (_dir, target, db) = library_with_one_flac();
-    // Seed the store first so revalidate has something to re-check.
-    let seed = musefs()
-        .arg("scan")
-        .arg(&target)
-        .arg("--db")
-        .arg(&db)
-        .output()
-        .unwrap();
-    assert!(seed.status.success());
-
     let out = musefs()
         .arg("scan")
         .arg(&target)
@@ -232,21 +224,147 @@ fn scan_with_revalidate_flag_runs_the_revalidate_pass() {
         .arg("--revalidate")
         .output()
         .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("--revalidate"), "stderr: {stderr}");
+    assert!(
+        !db.exists(),
+        "a refused scan must not have created the store"
+    );
+}
+
+/// #707: clap never reads a variable no flag declares, so the retired one is
+/// refused explicitly. Ignoring it would turn a unit file's revalidate into a
+/// full scan without a word.
+#[test]
+fn retired_revalidate_env_is_refused() {
+    let (_dir, target, db) = library_with_one_flac();
+    // Any non-empty value, `false` and `0` included: the refusal is about the
+    // variable still being set, not about what it asks for. Reading `false` as
+    // "off" would carry on silently for exactly the unit files that most need
+    // telling that the variable no longer does anything.
+    for value in ["true", "false", "0"] {
+        let out = musefs()
+            .arg("scan")
+            .arg(&target)
+            .arg("--db")
+            .arg(&db)
+            .env("MUSEFS_REVALIDATE", value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "MUSEFS_REVALIDATE={value}, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("MUSEFS_REVALIDATE") && stderr.contains("`revalidate` subcommand"),
+            "MUSEFS_REVALIDATE={value}: the refusal should name the variable and its \
+             replacement, stderr: {stderr}"
+        );
+        assert!(
+            !db.exists(),
+            "MUSEFS_REVALIDATE={value}: a refused scan must not have created the store"
+        );
+    }
+
+    // Empty is unset, as it is for every variable clap reads.
+    let out = musefs()
+        .arg("scan")
+        .arg(&target)
+        .arg("--db")
+        .arg(&db)
+        .env("MUSEFS_REVALIDATE", "")
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
-        "revalidate should exit 0, stderr: {}",
+        "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+}
+
+/// What `mount`, `scan` and `revalidate` print while a track awaits the
+/// revalidate an upgrade left owed.
+const OWED_REVALIDATE: &str = "have not been re-probed since the store was upgraded";
+
+/// Run `musefs` with `args` and hand back its stderr, having checked it
+/// succeeded.
+fn stderr_of_success(args: &[&std::ffi::OsStr]) -> String {
+    let out = musefs().args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "musefs {args:?}, stderr: {stderr}");
+    stderr
+}
+
+/// #705: while any track awaits its re-probe, each of the three commands that
+/// open the store for ordinary work says so on stderr — `migrate`'s one report
+/// scrolls away and the gap does not. Once a revalidate has re-probed the track,
+/// none of them does.
+///
+/// `mount` is reached through `--dry-run`, which opens the store and warns
+/// exactly as a mount does and stops before FUSE, so this needs no `/dev/fuse`.
+/// `scan` and `revalidate` are pointed at an empty directory, so they leave the
+/// owed row as it is.
+#[test]
+fn every_store_command_warns_of_an_owed_revalidate_until_it_has_run() {
+    let (dir, library, db) = library_with_one_flac();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    // The row an upgrade leaves: neither a fingerprint nor an inode. Canonical,
+    // as a scan stores it, so a revalidate of `library` reaches it.
+    let track = std::fs::canonicalize(library.join("a.flac")).unwrap();
+    musefs_db::Db::open(&db)
+        .unwrap()
+        .upsert_track(&musefs_db::NewTrack {
+            backing_path: track,
+            format: musefs_db::Format::Flac,
+            audio_offset: 0,
+            audio_length: 1,
+            backing_size: 1,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        })
+        .unwrap();
+
+    let (db, elsewhere, library) = (db.as_os_str(), elsewhere.as_os_str(), library.as_os_str());
+    let commands: [(&str, Vec<&std::ffi::OsStr>); 3] = [
+        (
+            "mount",
+            vec!["mount".as_ref(), "--db".as_ref(), db, "--dry-run".as_ref()],
+        ),
+        (
+            "scan",
+            vec!["scan".as_ref(), elsewhere, "--db".as_ref(), db],
+        ),
+        (
+            "revalidate",
+            vec!["revalidate".as_ref(), elsewhere, "--db".as_ref(), db],
+        ),
+    ];
+
+    for (name, args) in &commands {
+        let stderr = stderr_of_success(args);
+        assert!(
+            stderr.contains(OWED_REVALIDATE) && stderr.contains("1 track(s)"),
+            "`{name}` must warn while a revalidate is owed, stderr: {stderr}"
+        );
+    }
+
+    // The revalidate that re-probes the track does not warn about it afterwards.
+    let stderr = stderr_of_success(&["revalidate".as_ref(), library, "--db".as_ref(), db]);
     assert!(
-        stderr.contains("scan --revalidate") && stderr.contains("deprecated"),
-        "expected a deprecation warning on stderr, stderr: {stderr}"
+        !stderr.contains(OWED_REVALIDATE),
+        "the revalidate that re-probed every track must not warn, stderr: {stderr}"
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("revalidated"),
-        "the --revalidate flag should select the revalidate summary, stdout: {stdout}"
-    );
+    for (name, args) in &commands {
+        let stderr = stderr_of_success(args);
+        assert!(
+            !stderr.contains(OWED_REVALIDATE),
+            "`{name}` must not warn once every track is re-probed, stderr: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -278,30 +396,272 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
+/// What the prune of one target deletes is gone by the next, in the dry run as well: a
+/// folder in the library whose files are all gone does not stop either.
 #[test]
-fn scan_revalidate_with_strictness_flags_errors() {
-    // `--fast`/`--strict` are scan-only (move-retarget confirmation); combining
-    // them with the deprecated `scan --revalidate` alias must error rather than
-    // silently ignore them.
-    let (_dir, target, db) = library_with_one_flac();
-    for flag in ["--fast", "--strict"] {
-        let out = musefs()
-            .args([
-                "scan",
-                target.to_str().unwrap(),
-                "--db",
-                db.to_str().unwrap(),
-                "--revalidate",
-                flag,
-            ])
+fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let root = dir.path().join("music");
+    let inner = root.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    for file in [root.join("kept.flac"), inner.join("gone.flac")] {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |command: &str, targets: &[&Path], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run("scan", &[&root], &[]).0, Some(0));
+    std::fs::remove_file(inner.join("gone.flac")).unwrap();
+    std::fs::write(inner.join("cover.jpg"), b"x").unwrap();
+
+    let dry = ["--prune", "--dry-run"];
+    // By itself, or first, the folder may be a drive that is not mounted.
+    assert_eq!(run("revalidate", &[&inner], &dry).0, Some(1));
+    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(1));
+    let (code, stdout, stderr) = run("revalidate", &[&root, &inner], &dry);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout.matches("would prune ").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("1 would be pruned").count(), 1, "{stdout}");
+    let (code, _, stderr) = run("revalidate", &[&root, &inner], &["--prune"]);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// The dry run makes no store of an empty file.
+#[test]
+fn a_prune_dry_run_leaves_a_file_that_is_no_store_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    std::fs::write(&db, b"").unwrap();
+    let mut musefs = musefs();
+    musefs
+        .arg("revalidate")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db);
+    let out = musefs.args(["--prune", "--dry-run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// A drive that is not mounted does not hold up the targets after it.
+#[test]
+fn a_refused_prune_goes_on_to_the_next_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let roots = ["away", "here"].map(|name| dir.path().join(name));
+    for root in &roots {
+        std::fs::create_dir(root).unwrap();
+        for file in ["a.flac", "b.flac"] {
+            std::fs::write(root.join(file), make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+        }
+    }
+    let run = |command: &str, targets: &[PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run("scan", &roots, &[]).0, Some(0));
+    std::fs::remove_file(roots[0].join("a.flac")).unwrap();
+    std::fs::remove_file(roots[0].join("b.flac")).unwrap();
+    std::fs::remove_file(roots[1].join("a.flac")).unwrap();
+
+    let (code, stderr) = run("revalidate", &roots, &["--prune"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("refused to prune 1 of 2 targets"),
+        "{stderr}"
+    );
+    assert_eq!(count(&db, "tracks"), 3, "only the one gone from `here`");
+
+    let (code, stderr) = run("revalidate", &roots, &["--prune", "--confirm"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// One of a target's drives is offline: its tracks stay, the run says which folders and
+/// how to go on, and does not pass for a clean one.
+#[test]
+fn a_prune_reports_the_folders_it_kept_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let root = dir.path().join("music");
+    let albums: Vec<PathBuf> = (0..12).map(|n| root.join(format!("album{n:02}"))).collect();
+    for album in &albums {
+        std::fs::create_dir_all(album).unwrap();
+        std::fs::write(album.join("a.flac"), make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut musefs = musefs();
+        let out = musefs
+            .args([args[0].as_ref(), root.as_os_str()])
+            .args(&args[1..])
+            .arg("--db")
+            .arg(&db)
             .output()
             .unwrap();
-        assert!(
-            !out.status.success(),
-            "scan --revalidate {flag} must error, stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run(&["scan"]).0, Some(0));
+    std::fs::remove_file(albums[0].join("a.flac")).unwrap();
+    for album in &albums[1..11] {
+        std::fs::remove_dir_all(album).unwrap();
     }
+    for args in [
+        &["revalidate", "--prune", "--dry-run"][..],
+        &["revalidate", "--prune", "--quiet"],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_eq!(stderr.matches("kept 1 track(s)").count(), 10, "{stderr}");
+        assert!(stderr.contains("album00 is empty, as when"), "{stderr}");
+        assert!(stderr.contains("album01 is gone too"), "{stderr}");
+        assert!(stderr.contains("and in 1 more folder(s)"), "{stderr}");
+        assert!(stderr.contains("add --confirm"), "{stderr}");
+        assert!(stderr.contains("add --recursive"), "{stderr}");
+        assert_eq!(count(&db, "tracks"), 12);
+    }
+    std::fs::create_dir(&albums[1]).unwrap();
+    std::fs::write(albums[1].join("cover.jpg"), b"x").unwrap();
+    let (code, stderr) = run(&["revalidate", "--prune"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(!stderr.contains("more folder(s)"), "{stderr}");
+    assert_eq!(
+        count(&db, "tracks"),
+        11,
+        "album01 is there, without its track"
+    );
+
+    let (code, stderr) = run(&["revalidate", "--prune", "--recursive", "--confirm"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// The list a dry run prints is what the prune then deletes, and it writes nothing: not
+/// the refresh of a changed file, nor a store that is not there.
+#[test]
+fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("music");
+    let db = dir.path().join("m.db");
+    std::fs::create_dir(&root).unwrap();
+    let file = |name: &str| root.join(name);
+    for name in ["gone.flac", "kept.flac", "refused.wav"] {
+        let bytes = if name.ends_with("wav") {
+            let fmt = [1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0];
+            let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+            wav.extend(fmt);
+            wav.extend(b"data\x04\0\0\0abcd");
+            wav
+        } else {
+            make_flac(&["TITLE=T"], &[0xAA; 30])
+        };
+        std::fs::write(file(name), bytes).unwrap();
+    }
+    let run = |db: &Path, args: &[&str], env: Option<&str>| {
+        let mut musefs = musefs();
+        // Named twice, as overlapping targets are: a track is listed once.
+        musefs.args([args[0].as_ref(), root.as_os_str(), root.as_os_str()]);
+        musefs.arg("--db").arg(db).args(&args[1..]);
+        if let Some(value) = env {
+            musefs.env("MUSEFS_PRUNE", value);
+        }
+        let out = musefs.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run(&db, &["scan"], None).0, Some(0));
+    std::fs::remove_file(file("gone.flac")).unwrap();
+    std::fs::write(file("kept.flac"), make_flac(&["TITLE=T"], &[0xAA; 60])).unwrap();
+    let mut rf64 = std::fs::read(file("refused.wav")).unwrap();
+    rf64[..4].copy_from_slice(b"RF64");
+    rf64.extend([0; 8]);
+    std::fs::write(file("refused.wav"), rf64).unwrap();
+
+    let stored = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut rows = conn
+            .prepare("SELECT CAST(backing_path AS TEXT), audio_length, updated_at FROM tracks ORDER BY 1")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<(String, i64, i64)>, _>>()
+            .unwrap()
+    };
+    let before = stored();
+    // `MUSEFS_PRUNE=false` satisfies what clap asks of `--dry-run`, and still
+    // nothing is written.
+    for (args, env) in [
+        (&["revalidate", "--prune", "--dry-run"][..], None),
+        (&["revalidate", "--dry-run"], Some("false")),
+        (&["revalidate", "--prune", "--dry-run", "--quiet"], None),
+    ] {
+        let (code, stdout, stderr) = run(&db, args, env);
+        // The refused file fails, as it does in the prune.
+        assert_eq!(code, Some(2), "{stderr}");
+        let listed: Vec<&str> = stdout.lines().filter(|l| l.starts_with("would")).collect();
+        assert_eq!(listed.len(), 2, "{stdout}");
+        assert!(
+            listed[0].contains("refused.wav: unsupported ") && listed[0].contains("RF64"),
+            "{stdout}"
+        );
+        assert!(
+            listed[1].ends_with("gone.flac: the file is gone"),
+            "{stdout}"
+        );
+        let summary = "1 would be updated, 0 unchanged, 2 would be pruned, 1 failed in ";
+        assert_eq!(
+            stdout.contains(summary),
+            !args.contains(&"--quiet"),
+            "{stdout}"
+        );
+        assert_eq!(stored(), before);
+    }
+
+    let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "-v"], None);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stdout.contains("1 updated, 0 unchanged, 2 pruned, 1 failed"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("gone.flac: the file is gone"), "{stderr}");
+    let after = stored();
+    assert_eq!(after.len(), 1);
+    assert!(after[0].0.ends_with("kept.flac"));
+
+    // What stops the prune stops the dry run.
+    std::fs::remove_file(file("kept.flac")).unwrap();
+    let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "--dry-run"], None);
+    assert_eq!((code, &*stdout), (Some(1), ""), "{stderr}");
+    assert!(stderr.contains("would refuse to prune 2 of 2"), "{stderr}");
+    let all = ["revalidate", "--prune", "--confirm", "--dry-run"];
+    let (code, stdout, stderr) = run(&db, &all, None);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("kept.flac: the file is gone"), "{stdout}");
+    assert_eq!(stored(), after);
+
+    let missing = dir.path().join("missing.db");
+    let (code, _, stderr) = run(&missing, &["revalidate", "--prune", "--dry-run"], None);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!missing.exists());
 }
 
 #[test]
@@ -481,6 +841,332 @@ fn mount_help_lists_env_vars() {
     );
 }
 
+/// `MUSEFS_YES` reads like every other boolean variable: `0`/`1`, `no`/`yes`,
+/// `off`/`on`, `false`/`true`. It confirms `migrate`'s one-way upgrade, and a
+/// unit file writing `0` for "ask me" used to be a usage error instead. Each
+/// value must parse and reach the command, which then refuses the missing store;
+/// a non-boolean value is still a usage error.
+#[test]
+fn migrate_yes_env_takes_boolish_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.db");
+    for value in ["0", "no", "off", "false", "1", "yes", "on", "true"] {
+        let out = musefs()
+            .arg("migrate")
+            .arg("--db")
+            .arg(&missing)
+            .env("MUSEFS_YES", value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "MUSEFS_YES={value} must parse; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("database not found"),
+            "MUSEFS_YES={value}: {stderr}"
+        );
+    }
+    let out = musefs()
+        .arg("migrate")
+        .arg("--db")
+        .arg(&missing)
+        .env("MUSEFS_YES", "enabled")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a non-boolean MUSEFS_YES is a usage error; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A store 1.x left behind, at the schema version before the gated upgrade: one
+/// clean track `/lib/a.flac` with a tag, a correctly filed picture and a link to
+/// it. Returned open, for the caller to plant what it needs.
+fn store_before_the_upgrade(dir: &Path) -> (PathBuf, rusqlite::Connection) {
+    let path = dir.join("library.db");
+    musefs_db::seed_store_at_version(&path, musefs_db::LATEST_VERSION - 1).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
+           backing_size, backing_mtime_ns, backing_ctime_ns, updated_at) \
+         VALUES ('/lib/a.flac', 'flac', 0, 0, 0, 0, 0, 0); \
+         INSERT INTO tags (track_id, key, value, ordinal) VALUES (1, 'artist', 'A', 0); \
+         INSERT INTO art (sha256, mime, width, height, byte_len, data) \
+         VALUES ('{}', 'image/png', 1, 1, 1, X'00'); \
+         INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
+         VALUES (1, 1, 3, 'cover', 0);",
+        "a".repeat(64)
+    ))
+    .unwrap();
+    (path, conn)
+}
+
+fn user_version(path: &Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+fn count(path: &Path, table: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// `musefs migrate` over `db` with `extra`, confirmed and declining both offers.
+fn migrate(db: &Path, extra: &[&str]) -> Output {
+    musefs()
+        .args([
+            "migrate",
+            "--yes",
+            "--vacuum=false",
+            "--revalidate=false",
+            "--db",
+        ])
+        .arg(db)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// Without `--yes` and without a terminal to ask on, `migrate` refuses, names the
+/// flag, and leaves the store and its directory as they were.
+/// A store already upgraded is not compacted by a rerun, which has to say so.
+#[test]
+fn migrate_says_when_an_explicit_vacuum_was_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    musefs_db::Db::open(&db).unwrap();
+    let run = |vacuum| {
+        let out = musefs()
+            .args(["migrate", vacuum, "--db"])
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run("--vacuum").contains("--vacuum was not run"));
+    assert!(!run("--vacuum=false").contains("--vacuum was not run"));
+}
+
+#[test]
+fn migrate_without_yes_or_a_terminal_refuses_and_names_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let out = musefs()
+        .args(["migrate", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--yes"), "must name the flag: {stderr}");
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION - 1);
+    let snapshot = dir
+        .path()
+        .join(format!("library.db.v{}.bak", musefs_db::LATEST_VERSION - 1));
+    assert!(!snapshot.exists(), "refused before the snapshot");
+}
+
+/// Off a terminal, an offer nobody answered declines itself and names the command
+/// to run later, rather than block on an answer nobody is there to give.
+/// `output()` gives the child no terminal on any stream, wherever the test runs.
+#[test]
+fn migrate_declines_unanswered_offers_off_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let out = musefs()
+        .args(["migrate", "--yes", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION);
+    assert!(stdout.contains("musefs revalidate /lib"), "{stdout}");
+    assert_eq!(
+        count(&db, "tracks WHERE fingerprint IS NULL"),
+        1,
+        "{stdout}"
+    );
+}
+
+/// The pre-flight names what `--repair` decides rather than deletes: a path
+/// stored twice, with both track ids and the one kept, and the picture links it
+/// moves onto an identical, correctly filed copy. With `--repair`, it says the
+/// rows will be deleted as part of the upgrade, and only once the upgrade has
+/// run does it say they were.
+#[test]
+fn migrate_reports_duplicates_and_relinks_then_what_the_repair_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    // The same path as bytes: a second track row the old schema never compared.
+    conn.execute_batch(&format!(
+        "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
+           backing_size, backing_mtime_ns, backing_ctime_ns, updated_at) \
+         VALUES (CAST('/lib/a.flac' AS BLOB), 'flac', 0, 0, 0, 0, 0, 0); \
+         INSERT INTO art (sha256, mime, width, height, byte_len, data) \
+         VALUES ('{}', 'image/png', 1, 1, 1, X'00'); \
+         INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
+         VALUES (1, 2, 4, 'back', 1);",
+        "A".repeat(64)
+    ))
+    .unwrap();
+    drop(conn);
+
+    let out = migrate(&db, &[]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "  /lib/a.flac is stored twice, as tracks 1 and 2: --repair keeps track 1 and \
+             deletes track 2"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  1 picture link(s) point at a refused art row with a correctly filed copy of \
+             the same image"
+        ),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Pass --repair"), "{stderr}");
+
+    let out = migrate(&db, &["--repair"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "stdout: {stdout} stderr: {stderr}");
+    let position = |needle: &str| {
+        stdout
+            .find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?} in: {stdout}"))
+    };
+    let planned = position(
+        "--repair: 2 row(s) the new schema refuses will be deleted as part of the upgrade, \
+         and 1 picture link(s) moved onto a correctly filed copy of the same image; if the \
+         upgrade fails, they are kept.",
+    );
+    let migrated = position("migrated ");
+    let done = position(
+        "repaired: deleted 2 row(s) the new schema refused, and 1 picture link(s) moved onto \
+         a correctly filed copy of the same image",
+    );
+    assert!(planned < migrated && migrated < done, "{stdout}");
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION);
+    assert_eq!(count(&db, "tracks"), 1, "the duplicate row went");
+    assert_eq!(count(&db, "track_art"), 2, "and both pictures stayed");
+}
+
+/// Both rows of a path stored twice carry curated data, so there is nothing
+/// `--repair` can safely keep. It refuses before the snapshot, naming the path,
+/// both track ids and the decision to make, and changes nothing.
+#[test]
+fn migrate_refuses_to_choose_between_two_curated_rows_for_one_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    conn.execute_batch(
+        "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, \
+           backing_size, backing_mtime_ns, backing_ctime_ns, updated_at) \
+         VALUES (CAST('/lib/a.flac' AS BLOB), 'flac', 0, 0, 0, 0, 0, 0); \
+         INSERT INTO tags (track_id, key, value, ordinal) VALUES (2, 'artist', 'B', 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let before = user_version(&db);
+
+    let out = migrate(&db, &["--repair"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "/lib/a.flac is stored twice, as tracks 1 and 2, and both carry tags or picture \
+             links, so --repair cannot choose which to keep"
+        ) && stderr.contains("delete the other yourself"),
+        "{stderr}"
+    );
+    assert_eq!(user_version(&db), before, "nothing was upgraded");
+    assert_eq!(count(&db, "tracks"), 2, "nothing was deleted");
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.contains(".bak")),
+        "refused before any snapshot was written: {names:?}"
+    );
+}
+
+/// An upgrade that fails after `--repair` rolls the repair back with it, and
+/// the error says so and names the snapshot. The failure is a table of the name
+/// the upgrade builds its first holding table under, which nothing in the
+/// pre-flight looks at.
+#[test]
+fn a_failed_upgrade_after_a_repair_says_it_rolled_back_and_names_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    conn.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    conn.execute(
+        "INSERT INTO tags (track_id, key, value, ordinal) VALUES (1, ?1, 'v', 1)",
+        [format!("k{}junk", '\0')],
+    )
+    .unwrap();
+    conn.execute_batch("CREATE TABLE tracks_hold_v4 (x)")
+        .unwrap();
+    drop(conn);
+    let before = user_version(&db);
+    let snapshot = dir.path().join(format!("library.db.v{before}.bak"));
+
+    let out = migrate(&db, &["--repair"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "failed: the upgrade was rolled back, and the store is unchanged at schema \
+             version {before}, the rows --repair was to delete included; the snapshot taken \
+             before it is at {}",
+            snapshot.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("repaired: deleted"), "{stdout}");
+    assert_eq!(user_version(&db), before);
+    assert_eq!(count(&db, "tags"), 2, "the refused tag is back");
+    assert_eq!(user_version(&snapshot), before, "and the snapshot is there");
+}
+
 #[test]
 fn invalid_boolean_env_is_usage_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -539,8 +1225,10 @@ fn scan_help_lists_env_vars() {
     assert!(stdout.contains("MUSEFS_DB"), "stdout: {stdout}");
     assert!(stdout.contains("MUSEFS_JOBS"), "stdout: {stdout}");
     assert!(stdout.contains("MUSEFS_CHECKSUM"), "stdout: {stdout}");
-    assert!(stdout.contains("MUSEFS_FAST"), "stdout: {stdout}");
-    assert!(stdout.contains("MUSEFS_STRICT"), "stdout: {stdout}");
+    assert!(stdout.contains("MUSEFS_MATCH"), "stdout: {stdout}");
+    // #709: the two booleans the value replaced must not still be advertised.
+    assert!(!stdout.contains("MUSEFS_FAST"), "stdout: {stdout}");
+    assert!(!stdout.contains("MUSEFS_STRICT"), "stdout: {stdout}");
 }
 
 // #370: the SetTrue bools parse the full boolish set from env (case-insensitive
@@ -573,109 +1261,235 @@ fn boolish_boolean_env_values_are_accepted() {
     }
 }
 
-// #370: a boolish MUSEFS_REVALIDATE actually flips scan into its revalidate
-// pass (observable on stdout), proving the parsed bool reaches run_scan — not
-// merely that parsing succeeds.
-#[test]
-fn boolish_revalidate_env_selects_the_revalidate_pass() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("library");
-    std::fs::create_dir(&target).unwrap();
-    let db = dir.path().join("reval.db");
-
-    let out = musefs()
-        .arg("scan")
-        .arg(&target)
-        .env("MUSEFS_DB", &db)
-        .env("MUSEFS_REVALIDATE", "on")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("revalidated"), "stdout: {stdout}");
-
-    // Default (no env) takes the full-ingest path.
-    let out = musefs()
-        .arg("scan")
-        .arg(&target)
-        .env("MUSEFS_DB", &db)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("scanned"), "stdout: {stdout}");
-}
-
-// #370: a boolish MUSEFS_QUIET (1/0) is honoured — `1` suppresses the summary,
-// `0` keeps it. The bare-`bool` parser would reject `0` outright, so this only
-// passes once BoolishValueParser is attached.
+// #370: a boolish MUSEFS_QUIET is honoured in every spelling — a true one
+// suppresses the summary, a false one keeps it, and the empty value is unset, so
+// the default (the summary) applies. The bare-`bool` parser would reject `0`
+// outright, so this only passes once BoolishValueParser is attached. A value that
+// is not a boolean is still a usage error.
 #[test]
 fn boolish_quiet_env_toggles_the_summary() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("library");
     std::fs::create_dir(&target).unwrap();
     let db = dir.path().join("quiet.db");
+    let scan = |value: &str| {
+        musefs()
+            .arg("scan")
+            .arg(&target)
+            .env("MUSEFS_DB", &db)
+            .env("MUSEFS_QUIET", value)
+            .output()
+            .unwrap()
+    };
 
-    let out = musefs()
-        .arg("scan")
-        .arg(&target)
-        .env("MUSEFS_DB", &db)
-        .env("MUSEFS_QUIET", "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "MUSEFS_QUIET=1 should suppress the summary, stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    for (value, quiet) in [
+        ("1", true),
+        ("true", true),
+        ("yes", true),
+        ("on", true),
+        ("0", false),
+        ("false", false),
+        ("no", false),
+        ("off", false),
+        ("", false),
+    ] {
+        let out = scan(value);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "MUSEFS_QUIET={value:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            stdout.trim().is_empty(),
+            quiet,
+            "MUSEFS_QUIET={value:?} should {} the summary, stdout: {stdout}",
+            if quiet { "suppress" } else { "keep" }
+        );
+    }
 
-    let out = musefs()
-        .arg("scan")
-        .arg(&target)
-        .env("MUSEFS_DB", &db)
-        .env("MUSEFS_QUIET", "0")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
+    let out = scan("enabled");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a non-boolean MUSEFS_QUIET is a usage error; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("scanned"),
-        "MUSEFS_QUIET=0 should keep the summary, stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
     );
 }
 
+/// Every boolean flag's variable, with the subcommand that reads it.
+const BOOLEAN_ENV: &[(&str, &str)] = &[
+    ("mount", "MUSEFS_SKIP_ON_MISSING"),
+    ("mount", "MUSEFS_READ_AHEAD_PREFETCH"),
+    ("mount", "MUSEFS_KEEP_CACHE"),
+    ("mount", "MUSEFS_TRUST_BACKING_MTIME"),
+    ("mount", "MUSEFS_CASE_INSENSITIVE"),
+    ("mount", "MUSEFS_ALLOW_OTHER"),
+    ("mount", "MUSEFS_EXPOSE_METRICS"),
+    ("scan", "MUSEFS_FORCE"),
+    ("scan", "MUSEFS_FOLLOW_SYMLINKS"),
+    ("scan", "MUSEFS_QUIET"),
+    ("revalidate", "MUSEFS_PRUNE"),
+    ("revalidate", "MUSEFS_FOLLOW_SYMLINKS"),
+    ("revalidate", "MUSEFS_QUIET"),
+    ("migrate", "MUSEFS_YES"),
+];
+
+/// A boolean flag's variable set to the empty string — how a systemd unit or an
+/// env file blanks one — is unset: the command runs with the flag's default
+/// instead of stopping on a usage error. Each is checked on the subcommand that
+/// reads it, where the default is observable: the dry-run still lists the track
+/// `--skip-on-missing` would drop, the summaries are still printed, nothing is
+/// pruned, and `migrate` still asks for its confirmation.
 #[test]
-fn scan_fast_and_strict_are_mutually_exclusive() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("library");
-    std::fs::create_dir(&target).unwrap();
-    let db = dir.path().join("mutual.db");
-    let out = musefs()
-        .args(["scan", "--fast", "--strict"])
-        .arg(&target)
+fn an_empty_boolean_variable_leaves_the_flag_at_its_default() {
+    // Every boolean flag with a variable is covered, so a new one cannot be
+    // added without this test naming it.
+    let mut declared: Vec<(String, String)> = Vec::new();
+    let boolean = clap::builder::ValueParser::bool().type_id();
+    for sub in <musefs_cli::Cli as clap::CommandFactory>::command().get_subcommands() {
+        for arg in sub.get_arguments() {
+            if let Some(env) = arg.get_env()
+                && arg.get_value_parser().type_id() == boolean
+            {
+                declared.push((
+                    sub.get_name().to_owned(),
+                    env.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    }
+    let mut listed: Vec<(String, String)> = BOOLEAN_ENV
+        .iter()
+        .map(|(sub, var)| ((*sub).to_owned(), (*var).to_owned()))
+        .collect();
+    declared.sort();
+    listed.sort();
+    assert_eq!(
+        declared, listed,
+        "BOOLEAN_ENV must list every boolean variable"
+    );
+
+    let (dir, library, db) = library_with_one_flac();
+    let scanned = musefs()
+        .arg("scan")
+        .arg(&library)
         .arg("--db")
         .arg(&db)
         .output()
         .unwrap();
+    assert!(scanned.status.success());
+    let gated = dir.path().join("gated.db");
+    musefs_db::seed_store_at_version(&gated, musefs_db::LATEST_VERSION - 1).unwrap();
+
+    for (sub, var) in BOOLEAN_ENV {
+        let mut cmd = musefs();
+        cmd.env(var, "");
+        match *sub {
+            "mount" => cmd.args(["mount", "--dry-run", "--db"]).arg(&db),
+            "scan" | "revalidate" => cmd.arg(sub).arg(&library).arg("--db").arg(&db),
+            "migrate" => cmd.args(["migrate", "--db"]).arg(&gated),
+            other => panic!("no invocation for {other}"),
+        };
+        let out = cmd.output().unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let context = format!("{var}= on {sub}; stdout: {stdout} stderr: {stderr}");
+        assert_ne!(out.status.code(), Some(2), "not a usage error: {context}");
+        match *sub {
+            "mount" => {
+                assert!(out.status.success(), "{context}");
+                assert!(stdout.contains("dry run: 1 files"), "{context}");
+            }
+            "scan" => {
+                assert!(out.status.success(), "{context}");
+                assert!(stdout.contains("scanned"), "{context}");
+            }
+            "revalidate" => {
+                assert!(out.status.success(), "{context}");
+                assert!(stdout.contains(" 0 pruned"), "{context}");
+            }
+            _ => {
+                assert_eq!(out.status.code(), Some(1), "{context}");
+                assert!(stderr.contains("pass --yes"), "{context}");
+            }
+        }
+    }
+}
+
+/// #709: `--match` is the one way to ask, and it reaches the scan.
+#[test]
+fn scan_match_takes_a_value_and_rejects_anything_else() {
+    let (_dir, target, db) = library_with_one_flac();
+    let out = musefs()
+        .arg("scan")
+        .arg(&target)
+        .arg("--db")
+        .arg(&db)
+        .args(["--match", "strict"])
+        .output()
+        .unwrap();
     assert!(
-        !out.status.success(),
-        "--fast --strict should fail, but exited successfully"
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+
+    let out = musefs()
+        .arg("scan")
+        .arg(&target)
+        .arg("--db")
+        .arg(&db)
+        .args(["--match", "paranoid"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
     assert!(
-        stderr.contains("mutually exclusive"),
-        "stderr should mention 'mutually exclusive', got: {stderr}"
+        stderr.contains("auto") && stderr.contains("fast") && stderr.contains("strict"),
+        "the usage error should list the accepted values, stderr: {stderr}"
+    );
+}
+
+/// #709: the flags `--match` replaced are gone, so they are usage errors, and
+/// their variables are refused with the value to use. Ignoring
+/// `MUSEFS_STRICT=true` would quietly weaken how a moved file is confirmed.
+#[test]
+fn retired_fast_and_strict_are_refused() {
+    let (_dir, target, db) = library_with_one_flac();
+    for flag in ["--fast", "--strict"] {
+        let out = musefs()
+            .arg("scan")
+            .arg(&target)
+            .arg("--db")
+            .arg(&db)
+            .arg(flag)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{flag}, stderr: {stderr}");
+        assert!(stderr.contains(flag), "{flag}, stderr: {stderr}");
+    }
+    for (var, value) in [("MUSEFS_FAST", "fast"), ("MUSEFS_STRICT", "strict")] {
+        let out = musefs()
+            .arg("scan")
+            .arg(&target)
+            .arg("--db")
+            .arg(&db)
+            .env(var, "true")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{var}, stderr: {stderr}");
+        assert!(
+            stderr.contains(var) && stderr.contains(&format!("MUSEFS_MATCH={value}")),
+            "the refusal should name {var} and its replacement, stderr: {stderr}"
+        );
+    }
+    assert!(
+        !db.exists(),
+        "a refused scan must not have created the store"
     );
 }

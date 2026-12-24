@@ -22,8 +22,12 @@ def test_max_tag_value_len_matches_the_mirrored_check():
     assert constants.MAX_TAG_VALUE_LEN == int(caps[-1])
 
 
-def test_max_art_bytes_is_16mib_minus_64kib():
-    assert constants.MAX_ART_BYTES == 16 * 1024 * 1024 - 64 * 1024
+def test_max_art_bytes_matches_the_mirrored_check():
+    # Mirrored by hand, unlike the tag cap, so hold it to the CHECK in the last
+    # migration that rebuilds `art`.
+    caps = re.findall(r"byte_len <= (\d+)", schema.SCHEMA_SQL)
+    assert caps, "the mirrored schema must carry an art.byte_len CHECK"
+    assert constants.MAX_ART_BYTES == int(caps[-1])
 
 
 def test_scan_timeout_seconds_present():

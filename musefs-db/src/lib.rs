@@ -1,21 +1,33 @@
+//! The SQLite store behind musefs: the schema and its migrations, and checked
+//! reads and writes of tracks, tags, content-addressed art and structural blocks.
+//!
+//! The store is the source of truth for a mount's tags and art, and the contract
+//! external tools write to: <https://sohex.github.io/musefs/architecture/store.html>.
+
 mod art;
 mod bulk;
 pub mod convert;
 mod error;
 pub mod limits;
 mod maintenance;
+mod migrate;
 mod models;
 mod schema;
-pub use schema::LATEST_VERSION;
+pub use migrate::{DuplicatePath, PendingMigration, Rejections, TableRejections};
+#[cfg(any(test, feature = "test-support"))]
+pub use schema::seed_store_at_version;
+pub use schema::{LATEST_VERSION, PendingStep};
 mod structural;
 mod tags;
 mod tracks;
 
 pub use bulk::BulkWriter;
 pub use error::{DbError, Result};
+#[cfg(any(test, feature = "test-support"))]
+pub use models::Art;
 pub use models::{
-    Art, ArtMeta, BinaryTag, BinaryTagRow, Format, NewArt, NewTrack, StructuralBlock, Tag, Track,
-    TrackArt, TrackBounds, TrackIdentity,
+    ArtMeta, BinaryTag, BinaryTagRow, ChecksumWrite, EmbeddedArt, Format, NewArt, NewTrack,
+    StructuralBlock, Tag, Track, TrackArt, TrackBounds, TrackIdentity,
 };
 pub use tracks::ChangelogRead;
 
@@ -70,6 +82,22 @@ pub(crate) fn query_in_chunks<T: rusqlite::ToSql>(
     Ok(())
 }
 
+/// Install [`limits::MAX_ROW_BYTES`] as `conn`'s `SQLITE_LIMIT_LENGTH`, the most
+/// SQLite will build or load as one string, blob or row. A hostile value past it
+/// is refused with `SQLITE_TOOBIG` as its row is stepped, rather than loaded;
+/// the constant says why the reader guards alone cannot bound that.
+///
+/// Every connection that serves reads carries it. The one that does not is a
+/// [`PendingMigration`]'s until the upgrade has run: the pre-V4 schema bounds no
+/// row — `backing_path` has no cap, and its text caps stop counting at a NUL —
+/// so a legacy row can be wider than any conforming one, and the pre-flight has
+/// to report such a row rather than fail on it.
+pub(crate) fn bound_lengths(conn: &Connection) -> Result<()> {
+    let max = i32::try_from(limits::MAX_ROW_BYTES).expect("the row cap fits SQLite's limit");
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, max)?;
+    Ok(())
+}
+
 /// Page-cache cap for [`Db::open_readonly`] connections, in KiB (negative
 /// `PRAGMA cache_size` form). See the comment at the pragma site.
 const READ_CONN_CACHE_KIB: i64 = 512;
@@ -89,6 +117,20 @@ pub fn sqlite_memory_used() -> u64 {
     let used = unsafe { rusqlite::ffi::sqlite3_memory_used() };
     // Never negative in practice; clamp rather than wrap if SQLite misbehaves.
     u64::try_from(used.max(0)).expect("non-negative i64 fits u64")
+}
+
+/// TEST ONLY (`test-support`). The most SQLite has held through its C allocator
+/// at once (`sqlite3_memory_highwater`), after resetting the mark to current
+/// usage when `reset` is set. Process-wide like [`sqlite_memory_used`], so only
+/// a test binary that runs nothing beside it can read it meaningfully.
+#[cfg(any(test, feature = "test-support"))]
+pub fn sqlite_memory_highwater_for_test(reset: bool) -> u64 {
+    #[expect(
+        unsafe_code,
+        reason = "sqlite3_memory_highwater FFI; rusqlite has no safe wrapper"
+    )]
+    let high = unsafe { rusqlite::ffi::sqlite3_memory_highwater(i32::from(reset)) };
+    u64::try_from(high.max(0)).expect("non-negative i64 fits u64")
 }
 
 /// Type-state markers for [`Db`]: the connection's write capability, at the
@@ -145,9 +187,14 @@ impl Db<ReadWrite> {
     /// logging (file-backed DBs only) so a reader (the FUSE mount) and a writer
     /// (e.g. a beets-plugin sync) don't block each other; the busy timeout lets
     /// brief lock contention retry instead of failing immediately with
-    /// SQLITE_BUSY.
+    /// SQLITE_BUSY. A gated migration is refused rather than applied here; the
+    /// only door that applies one is [`crate::PendingMigration`]. The length limit
+    /// ([`bound_lengths`]) comes first, so no statement runs without it: the only
+    /// migrations an open applies run on a store being created, or on one
+    /// already past the gate, whose rows V4's constraints bound.
     fn configure(conn: &mut Connection, wal: bool) -> Result<()> {
         conn.busy_timeout(Duration::from_secs(5))?;
+        bound_lengths(conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         if wal {
             // journal_mode returns the resulting mode; query_row consumes it
@@ -185,6 +232,7 @@ impl Db<ReadOnly> {
         // No configure()/migrate and no foreign_keys pragma: the schema already
         // exists and no writes are possible on a read-only connection.
         conn.busy_timeout(Duration::from_secs(5))?;
+        bound_lengths(&conn)?;
         // Cap this connection's page cache well below SQLite's ~2 MiB default.
         // The serve path opens one of these per worker thread (up to 2×CPUs),
         // so the default multiplies into hundreds of MB of process RSS on a
@@ -192,6 +240,7 @@ impl Db<ReadOnly> {
         // that stay hot in the OS page cache anyway — a 200k-track enumeration
         // measured ~110 MB smaller with no walk-latency change (#631).
         conn.pragma_update(None, "cache_size", -READ_CONN_CACHE_KIB)?;
+        schema::check_version(&conn)?;
         schema::validate_identity(&conn)?;
         Ok(Db {
             conn,
@@ -202,6 +251,9 @@ impl Db<ReadOnly> {
 }
 
 impl<M> Db<M> {
+    /// The store's `user_version`. Test scaffolding (#710): every production
+    /// reader of the version goes through the migration code.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn user_version(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -255,7 +307,7 @@ impl Default for Db {
 
 #[cfg(test)]
 mod tests {
-    use super::{Db, READ_CONN_CACHE_KIB, sqlite_memory_used};
+    use super::{Db, DbError, READ_CONN_CACHE_KIB, schema, sqlite_memory_used};
 
     #[test]
     fn open_uses_wal_and_busy_timeout() {
@@ -302,6 +354,41 @@ mod tests {
         assert_eq!(r.path().unwrap(), path.as_path());
     }
 
+    /// By name, as an open that could migrate it does.
+    #[test]
+    fn open_readonly_refuses_a_store_of_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.db");
+        Db::open(&path).unwrap();
+        let open_at = |version: i64| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            Db::open_readonly(&path).err()
+        };
+        let latest = schema::LATEST_VERSION;
+        assert!(open_at(latest).is_none());
+        for old in [1, latest - 1] {
+            assert!(matches!(
+                open_at(old),
+                Some(DbError::StoreNeedsMigration { found, target }) if (found, target) == (old, latest)
+            ));
+        }
+        assert!(matches!(
+            open_at(latest + 1),
+            Some(DbError::StoreTooNew { found, .. }) if found == latest + 1
+        ));
+
+        // An empty file is no store, and is left as it was.
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            Db::open_readonly(&empty),
+            Err(DbError::SchemaMismatch { .. })
+        ));
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+    }
+
     #[test]
     fn open_readonly_caps_page_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -331,6 +418,86 @@ mod tests {
             used > 4096,
             "a live migrated connection must hold more than a page, got {used}"
         );
+    }
+
+    /// Every connection the crate opens carries the length limit, which is what
+    /// bounds what `sqlite3_step` materializes from a hostile row.
+    #[test]
+    fn every_open_carries_the_length_limit() {
+        fn limit<M>(db: &Db<M>) -> i64 {
+            i64::from(
+                db.conn
+                    .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
+                    .unwrap(),
+            )
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("l.db");
+        let want = crate::limits::MAX_ROW_BYTES;
+        assert_eq!(limit(&Db::open(&path).unwrap()), want, "open");
+        assert_eq!(
+            limit(&Db::open_in_memory().unwrap()),
+            want,
+            "open_in_memory"
+        );
+        assert_eq!(
+            limit(&Db::open_readonly(&path).unwrap()),
+            want,
+            "open_readonly"
+        );
+    }
+
+    /// The backstop itself. A value one byte past the limit is refused by SQLite
+    /// as the row is stepped, before any guard of ours runs and before the value
+    /// is loaded; without it the tag reader loaded all of it to find it too big.
+    #[test]
+    fn a_value_past_the_length_limit_is_refused_as_too_big() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db");
+        let db = Db::open(&path).unwrap();
+        let track = db
+            .upsert_track(&crate::NewTrack {
+                backing_path: std::path::PathBuf::from("/a.flac"),
+                format: crate::Format::Flac,
+                audio_offset: 0,
+                audio_length: 0,
+                backing_size: 0,
+                backing_mtime_ns: 0,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        let over = crate::limits::MAX_ROW_BYTES + 1;
+        {
+            // A connection of its own, which carries no limit and ignores the
+            // constraints: how a hostile writer leaves such a row.
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            raw.execute(
+                "INSERT INTO tags (track_id, key, value, ordinal) \
+                 VALUES (?1, 'k', CAST(zeroblob(?2) AS TEXT), 0)",
+                rusqlite::params![track, over],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO art (sha256, byte_len, data) VALUES (?1, 1, zeroblob(?2))",
+                rusqlite::params!["d".repeat(64), over],
+            )
+            .unwrap();
+        }
+        let too_big = |what: &str, err: crate::DbError| {
+            assert!(
+                matches!(
+                    &err,
+                    crate::DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                        if e.code == rusqlite::ErrorCode::TooBig
+                ),
+                "{what}: {err:?}"
+            );
+        };
+        too_big("get_tags", db.get_tags(track).unwrap_err());
+        too_big("get_art", db.get_art(1).unwrap_err());
     }
 
     #[test]
@@ -371,9 +538,8 @@ mod tests {
             db.conn
                 .execute_batch(
                     "PRAGMA foreign_keys=OFF; \
-                     INSERT INTO art (sha256, mime, byte_len, data) \
-                     VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
-                             'image/png', 1, X'00'); \
+                     INSERT INTO art (sha256, byte_len, data) \
+                     VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, X'00'); \
                      INSERT INTO track_art (track_id, art_id, picture_type, ordinal) \
                      VALUES (999, 1, 3, 0);",
                 )
@@ -397,13 +563,14 @@ mod fuzzing_accessor_tests {
         let db = Db::open_in_memory().unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x".to_string(),
+                backing_path: std::path::PathBuf::from("/x"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
 

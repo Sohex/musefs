@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::iter::Peekable;
@@ -15,10 +16,16 @@ const MAX_PATH_FIELD_SEGMENTS: usize = 64;
 /// adversarial `[[[…` case.
 const MAX_SECTION_DEPTH: usize = 64;
 
+/// Max width a `${field:0<width>}` format spec may request. Matches NAME_MAX,
+/// the longest a rendered component can be anyway, and bounds the padding a
+/// single field can allocate.
+const MAX_FORMAT_WIDTH: usize = 255;
+
 /// Why a template was rejected at parse time. Surfaced to the operator via
 /// [`crate::CoreError::InvalidTemplate`] when `Musefs::open` parses a bad
 /// `--template`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum TemplateError {
     /// `[...]` sections nested deeper than `limit`.
     #[error("template nesting exceeds the maximum depth of {limit}")]
@@ -35,6 +42,79 @@ pub enum TemplateError {
     /// the template, e.g. `$album[ - $disc`.
     #[error("template has an unclosed '[' section (missing ']')")]
     UnclosedSection,
+    /// The text after the last `:` in a `${field:spec}` is not a recognized
+    /// format spec. Today the only spec is `0<width>` (zero-pad, e.g. `02`).
+    /// Write a trailing `:` with no spec (`${key:with:colon:}`) to look up a
+    /// tag key that itself contains a colon.
+    #[error(
+        "template has an invalid format spec {spec:?} (expected 0<width>, e.g. ${{tracknumber:02}})"
+    )]
+    InvalidFormatSpec { spec: String },
+    /// A format spec asked for a width beyond `limit`.
+    #[error("template format width {width} exceeds the maximum of {limit}")]
+    FormatWidthTooLarge { width: String, limit: usize },
+    /// A candidate before the last in a `${a|b}` chain carries its own format
+    /// spec, e.g. `${track:02|trackno:02}`. One spec, after the last candidate,
+    /// covers the chain. A key that really ends that way takes a `:` after it.
+    #[error(
+        "template has a format spec inside a fallback chain, in {candidate:?} (write it once, \
+         after the last field, e.g. ${{track|trackno:02}})"
+    )]
+    FormatSpecInsideChain { candidate: String },
+    /// A `$!{path}` field carries a format spec, which has no defined meaning
+    /// for a multi-segment path.
+    #[error("template format specs are not supported on '$!{{}}' path fields")]
+    FormatSpecOnPathField,
+}
+
+/// A value transform written after a `:` in a braced field, `${field:spec}`.
+/// Parsed once at template-parse time; new variants extend the syntax without
+/// changing what already parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatSpec {
+    /// `0<width>`: left-pad the value's leading run of ASCII digits with `0`
+    /// up to `width`. Never truncates; a value with no leading digit (or one
+    /// already wide enough) is left as-is, so `3` -> `03`, `3/12` -> `03/12`,
+    /// `A1` -> `A1`.
+    ZeroPad { width: usize },
+}
+
+impl FormatSpec {
+    /// Parse the text after the last `:` of a braced field. `Ok(None)` for the
+    /// empty spec, which means "no formatting".
+    fn parse(spec: &str) -> Result<Option<FormatSpec>, TemplateError> {
+        if spec.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || TemplateError::InvalidFormatSpec {
+            spec: spec.to_string(),
+        };
+        let digits = spec.strip_prefix('0').ok_or_else(invalid)?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        match digits.parse::<usize>() {
+            Ok(width) if width <= MAX_FORMAT_WIDTH => Ok(Some(FormatSpec::ZeroPad { width })),
+            _ => Err(TemplateError::FormatWidthTooLarge {
+                width: digits.to_string(),
+                limit: MAX_FORMAT_WIDTH,
+            }),
+        }
+    }
+
+    fn apply(self, value: &str) -> Cow<'_, str> {
+        match self {
+            FormatSpec::ZeroPad { width } => {
+                let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+                if digits == 0 || digits >= width {
+                    return Cow::Borrowed(value);
+                }
+                let mut out = "0".repeat(width - digits);
+                out.push_str(value);
+                Cow::Owned(out)
+            }
+        }
+    }
 }
 
 /// A parsed path template: literal runs, `$field` / `${field}` substitutions
@@ -54,6 +134,9 @@ enum Part {
     Field {
         names: Vec<String>,
         raw: bool,
+        /// Optional `:spec` applied to the resolved value (never to a path
+        /// field or the global default fallback).
+        spec: Option<FormatSpec>,
     },
     /// A `[...]` conditional section: emitted only if at least one field
     /// referenced within it (transitively) is present.
@@ -63,7 +146,7 @@ enum Part {
 impl Template {
     /// Parse a beets-style template. Returns `Err` for a template that cannot
     /// produce valid path components: control/NUL bytes in literal text
-    /// (#275), `[...]` nesting deeper than [`MAX_SECTION_DEPTH`] (#304), an
+    /// (#275), `[...]` nesting deeper than `MAX_SECTION_DEPTH` (#304), an
     /// unterminated `${`/`$!{` field (no closing `}`), or an unclosed `[`
     /// section (no closing `]`).
     ///
@@ -169,17 +252,28 @@ fn parse_parts(chars: &mut Peekable<Chars>, depth: usize) -> Result<Vec<Part>, T
                     }
                     Some('{') => {
                         chars.next();
-                        let names = parse_braced_names(chars)?;
+                        let (names, spec) = parse_braced_field(chars)?;
                         push_literal(&mut parts, &mut literal);
-                        parts.push(Part::Field { names, raw: false });
+                        parts.push(Part::Field {
+                            names,
+                            raw: false,
+                            spec,
+                        });
                     }
                     Some('!') => {
                         chars.next(); // consume '!'
                         if chars.peek() == Some(&'{') {
                             chars.next(); // consume '{'
-                            let names = parse_braced_names(chars)?;
+                            let (names, spec) = parse_braced_field(chars)?;
+                            if spec.is_some() {
+                                return Err(TemplateError::FormatSpecOnPathField);
+                            }
                             push_literal(&mut parts, &mut literal);
-                            parts.push(Part::Field { names, raw: true });
+                            parts.push(Part::Field {
+                                names,
+                                raw: true,
+                                spec: None,
+                            });
                         } else {
                             literal.push('$');
                             literal.push('!');
@@ -191,6 +285,7 @@ fn parse_parts(chars: &mut Peekable<Chars>, depth: usize) -> Result<Vec<Part>, T
                         parts.push(Part::Field {
                             names: vec![name],
                             raw: false,
+                            spec: None,
                         });
                     }
                     _ => literal.push('$'),
@@ -219,9 +314,15 @@ fn push_literal(parts: &mut Vec<Part>, literal: &mut String) {
 }
 
 /// Consume up to the next `}` and split on `|` into the candidate name list,
-/// lowercased for case-insensitive lookup. Reaching end of input before the
-/// closing `}` is a [`TemplateError::UnterminatedField`].
-fn parse_braced_names(chars: &mut Peekable<Chars>) -> Result<Vec<String>, TemplateError> {
+/// lowercased for case-insensitive lookup. In each candidate the text after the
+/// last `:` is a format spec. Only the last candidate may carry a non-empty one
+/// (`${track|trackno:02}`), and it applies to whichever candidate wins. An empty
+/// spec, a trailing bare `:`, means no formatting, and is how any candidate names
+/// a tag key that contains a colon. Reaching end of input before the closing `}`
+/// is a [`TemplateError::UnterminatedField`].
+fn parse_braced_field(
+    chars: &mut Peekable<Chars>,
+) -> Result<(Vec<String>, Option<FormatSpec>), TemplateError> {
     let mut content = String::new();
     let mut closed = false;
     for nc in chars.by_ref() {
@@ -234,7 +335,24 @@ fn parse_braced_names(chars: &mut Peekable<Chars>) -> Result<Vec<String>, Templa
     if !closed {
         return Err(TemplateError::UnterminatedField);
     }
-    Ok(content.split('|').map(str::to_ascii_lowercase).collect())
+    let last = content.split('|').count() - 1;
+    let mut names = Vec::with_capacity(last + 1);
+    let mut chain_spec = None;
+    for (i, candidate) in content.split('|').enumerate() {
+        let (name, spec) = match candidate.rsplit_once(':') {
+            Some((name, spec)) => (name, FormatSpec::parse(spec)?),
+            None => (candidate, None),
+        };
+        if i == last {
+            chain_spec = spec;
+        } else if spec.is_some() {
+            return Err(TemplateError::FormatSpecInsideChain {
+                candidate: candidate.to_string(),
+            });
+        }
+        names.push(name.to_ascii_lowercase());
+    }
+    Ok((names, chain_spec))
 }
 
 fn parse_unbraced_name(chars: &mut Peekable<Chars>) -> String {
@@ -282,16 +400,27 @@ fn render_parts(
     for part in parts {
         match part {
             Part::Literal(lit) => out.push_str(lit),
-            Part::Field { names, raw: false } => {
+            Part::Field {
+                names,
+                raw: false,
+                spec,
+            } => {
                 if let Some(value) = resolve_plain(names, fields, fallbacks) {
-                    sanitize_into(&mut out, value);
+                    // Format first, then sanitize, so nothing a spec emits can
+                    // reach the tree unsanitized.
+                    match spec {
+                        Some(spec) => sanitize_into(&mut out, &spec.apply(value)),
+                        None => sanitize_into(&mut out, value),
+                    }
                     any_present = true;
                 } else if !in_section {
                     sanitize_into(&mut out, default_fallback);
                     top_complete = false;
                 }
             }
-            Part::Field { names, raw: true } => {
+            Part::Field {
+                names, raw: true, ..
+            } => {
                 if let Some(path) = resolve_path(names, fields, fallbacks) {
                     out.push_str(&path);
                     any_present = true;

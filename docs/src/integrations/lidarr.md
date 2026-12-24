@@ -22,8 +22,9 @@ The package installs two console scripts that plug into Lidarr's hooks:
   import or rename: it queries Lidarr's API for the affected tracks' metadata
   (title, artist/albumartist, album, track/disc numbers, release date,
   MusicBrainz ids, genres) plus each album's cover art, runs `musefs scan` on
-  the files to create/refresh their track rows (the structural columns only
-  musefs can compute), and writes the tags and art into the store. Transient
+  the files to create the track rows they lack (the structural columns only
+  musefs can compute) and `musefs revalidate` to re-probe any that were
+  replaced, and writes the tags and art into the store. Transient
   API failures (network errors, timeouts, 5xx) are retried with backoff so a
   blip or a Lidarr restart mid-import doesn't silently drop the sync.
 
@@ -52,7 +53,7 @@ pip install -e contrib/lidarr
 
 You also need the `musefs` binary reachable by the sync script (see
 `MUSEFS_BIN` below) and a musefs store/mount of your own — see the
-[main README](../introduction.md).
+[quick start](../guide/quick-start.md).
 
 ## Required Lidarr settings
 
@@ -102,7 +103,7 @@ MUSEFS_DB=/path/to/musefs.db      # the musefs SQLite store (required)
 MUSEFS_BIN=musefs                 # musefs executable; full path if not on PATH
 MUSEFS_LIDARR_URL=http://localhost:8686
 MUSEFS_LIDARR_API_KEY=your-api-key
-MUSEFS_LIDARR_AUTOSCAN=1          # default; runs `musefs scan` before each sync
+MUSEFS_LIDARR_AUTOSCAN=1          # default; runs `musefs scan` and `musefs revalidate` before each sync
 ```
 
 API keys are redacted from logs and errors.
@@ -119,6 +120,50 @@ Manual backfill requires `MUSEFS_LIDARR_URL` and `MUSEFS_LIDARR_API_KEY`. It
 runs the doctor preflight first (skip with `--skip-lidarr-preflight`), then
 queries all Lidarr artists and syncs their known track files into the musefs
 DB.
+
+## Tags it writes
+
+Each sync replaces a track's text tags with these. A field Lidarr has no value
+for is left out.
+
+| Tag | From Lidarr |
+| --- | ----------- |
+| `title` | track title |
+| `tracknumber`, `discnumber` | track number, medium number |
+| `artist`, `albumartist` | artist name, the same in both |
+| `album`, `date` | album title, release date |
+| `genre` | the album's genres, then the artist's |
+| `musicbrainz_trackid` | the recording |
+| `musicbrainz_releasetrackid` | the track on that release |
+| `musicbrainz_albumid` | the release Lidarr has selected for the album |
+| `musicbrainz_releasegroupid` | the release group, which is what Lidarr calls an album |
+| `musicbrainz_artistid` | the artist |
+| `musefs_lidarr_managed` | always `1`; see *Ownership marker* under [Notes](#notes) |
+
+The MusicBrainz tags have the names Picard and beets use, where
+`musicbrainz_trackid` is the recording and not the track.
+
+### MusicBrainz ids changed in 2.0.0
+
+Earlier versions wrote three of these ids under the wrong names:
+
+| Tag | Before 2.0.0 | From 2.0.0 |
+| --- | ------------ | ---------- |
+| `musicbrainz_trackid` | release track | recording |
+| `musicbrainz_releasetrackid` | recording | release track |
+| `musicbrainz_albumid` | release group | release |
+| `musicbrainz_releasegroupid` | not written | release group |
+
+A track keeps the old values, and the mount serves them, until it is next synced.
+To correct everything at once, run this after upgrading both musefs and the
+plugin:
+
+```bash
+musefs-lidarr-sync --all
+```
+
+If your mount's `--template`, or anything that reads the served files, uses one of
+these tags, expect its value to change. Files on disk are not touched.
 
 ## Migrating an existing Lidarr library
 
@@ -189,29 +234,51 @@ binary are importable/on `PATH`.
 
 ## Notes
 
-- **Tags are fully replaced** with Lidarr's view on every sync (scanner-written
+- **Tags are fully replaced** with [Lidarr's view](#tags-it-writes) on every sync (scanner-written
   binary tags always survive — see the
   [external-writer contract](../architecture/store.md#the-external-writer-contract)).
 - **Cover art:** each album's Lidarr cover is fetched and written as the front
   cover, replacing the track's art rows on every sync (an over-cap or
   unreachable cover is skipped, leaving any scanner-ingested art in place).
 - **Schema version:** the sync refuses to run if the DB's `user_version`
-  differs from the version it targets — rebuild the store after upgrading
-  musefs.
+  differs from the version it targets. The message says which side is behind:
+  upgrade the plugin for a store newer than it, or run `musefs migrate` for an
+  older one.
 - **Deletions prune by MusicBrainz id, scoped to rows this plugin owns.** On an
   Album/Artist delete, the sync removes the matching store rows
-  (`musicbrainz_albumid` / `musicbrainz_artistid`) so the mount stops presenting
+  (`musicbrainz_releasegroupid` / `musicbrainz_artistid`) so the mount stops presenting
   them. The backing audio is never touched — pruning only drops the store rows,
   not the files Lidarr keeps in the backing directory. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
+- **Renames prune the old path, in hardlink mode only.** The destination entry is
+  then the path the store holds, so after a rename the sync removes the row of
+  the old path once its file is gone. With symlinks the stored path is the
+  downloaded file, which a rename does not move.
+- **An upgrade replaces the old track.** With symlinks the upgrade is a new
+  download with a track of its own, so the sync removes the old download's: a row
+  this plugin wrote, for the same album, that is not a file Lidarr has now, and
+  whose recordings are all on files it does have. Those files must be there and in
+  the store. The download itself is not touched, but a later `musefs scan` over the downloads directory adds it back as a
+  track of its own if it is still there. With hardlinks the new file takes the old
+  one's name, and its track.
+- **One Lidarr to a store.** Two that share a store and have the same album would
+  remove each other's tracks, on an upgrade as on an album delete. Give each its own
+  store. If you need two to share one,
+  [open an issue](https://github.com/Sohex/musefs/issues) and support for it can be
+  added.
+- **Deleting a finished download** tells the sync nothing. With hardlinks the
+  mount goes on serving the library's copy. With symlinks the audio itself is
+  gone, and `musefs revalidate --prune` drops its track, with `--recursive` if the
+  download's folder went with it.
 - **Ownership marker.** Every track the sync writes is stamped with a
-  `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
-  marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's
+  `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
+  marker. Without it, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a
   `MUSEFS_LIDARR_MANAGED` Vorbis comment / a `TXXX` frame / an iTunes freeform
-  atom). A track imported under an older plugin version (before the marker
+  atom). Neither a scan nor the Picard plugin stores it, so a file copied out of the mount and scanned
+  is not taken for one of the plugin's. A track imported under an older plugin version (before the marker
   existed) is treated as unmanaged and is left in place on delete — re-sync it to
   stamp the marker.
 - **CI coverage:** a fast smoke (real Lidarr exec path + mocked API) gates PRs,
@@ -227,10 +294,13 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ../python-musefs    # shared library (editable, from the working tree)
 pip install -e ".[test]"
 
-python -m pytest                   # unit + integration (no Rust binary)
-python -m pytest -m musefs_bin     # path-matching gate vs the real `musefs` binary
+python -m pytest                   # unit + integration + the binary gate
+python -m pytest -m musefs_bin     # just the gate vs the real `musefs` binary
 ```
 
 The `musefs_bin` gate shells out to the real `musefs` binary, so build it first
-from the repo root (`cargo build`). It is deselected from the default run and
-skips cleanly if the binary is absent.
+from the repo root (`cargo build`) — it warns if the binary is older than the
+Rust sources. It **runs by default**: it is the only tier that sees the real
+schema rather than a fixture's, so a store-shape change breaks it and nothing
+else. Where the binary or `ffmpeg` is absent it skips cleanly, so a Rust
+toolchain is not required to work on the plugin.

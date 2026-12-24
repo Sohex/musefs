@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from urllib.error import HTTPError
 
+import pytest
+
 from musefs_lidarr.api import LidarrClient
 from musefs_lidarr.cli_import import run as run_import
 from musefs_lidarr.cli_sync import run as run_sync
@@ -267,7 +269,7 @@ def test_sync_cli_album_deleted_prunes_without_api(tmp_path, capsys):
     try:
         tid = conn.execute(
             "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
-            "backing_size, backing_mtime_ns, updated_at) VALUES ('/m/a.flac', 'flac', 0, 0, 0, 0, 0)"
+            "backing_size, backing_mtime_ns, updated_at) VALUES (CAST('/m/a.flac' AS BLOB), 'flac', 0, 0, 0, 0, 0)"
         ).lastrowid
         replace_tags(conn, tid, [("musicbrainz_albumid", "rg-1"), (MANAGED_KEY, MANAGED_VALUE)])
         conn.commit()
@@ -313,3 +315,52 @@ def test_sync_cli_delete_without_mbid_is_skipped(tmp_path, capsys):
     assert "no MusicBrainz id" in captured.err
     # No DB was created/opened — the skip happens before any connection.
     assert not (tmp_path / "musefs.db").exists()
+
+
+@pytest.mark.parametrize("how", ["--all", "event"])
+def test_the_rows_a_sync_may_delete_are_read_before_lidarr_is_asked(
+    how, db_path, monkeypatch, sample_track_file, sample_track, sample_album, sample_artist
+):
+    order = []
+
+    class Client:
+        def artists(self):
+            return [sample_artist]
+
+        def track_files(self, **kwargs):
+            order.append("lidarr")
+            return [sample_track_file]
+
+        def tracks(self, **kwargs):
+            return [sample_track]
+
+        def album(self, album_id):
+            return sample_album
+
+        def artist(self, artist_id):
+            return sample_artist
+
+    class Stats:
+        def summary(self):
+            return ""
+
+    def rows(config):
+        order.append("rows")
+        return {7: b"/m/a.flac"}
+
+    def sync(**kwargs):
+        order.append(kwargs["rows_before"])
+        return Stats()
+
+    monkeypatch.setattr("musefs_lidarr.cli_sync.managed_rows", rows)
+    env = {
+        "MUSEFS_DB": db_path,
+        "MUSEFS_LIDARR_URL": "http://lidarr.local",
+        "MUSEFS_LIDARR_API_KEY": "secret",
+        "Lidarr_EventType": "AlbumDownload",
+        "Lidarr_Artist_Id": "10",
+        "Lidarr_Album_Id": "20",
+    }
+    argv = ["--skip-lidarr-preflight", *(["--all"] if how == "--all" else [])]
+    assert run_sync(argv, env, client_factory=lambda config: Client(), sync_runner=sync) == 0
+    assert order == ["rows", "lidarr", {7: b"/m/a.flac"}]

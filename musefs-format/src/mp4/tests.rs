@@ -381,6 +381,8 @@ fn build_udta_with_art_reserves_size_without_image() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(100).unwrap(),
     };
     let (segs, streamed) = build_udta(&[TagInput::new("title", "T")], &[], &[art], None).unwrap();
@@ -415,6 +417,8 @@ fn build_udta_rejects_oversize_art() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(u64::from(u32::MAX) + 1).unwrap(),
     };
     assert!(matches!(
@@ -738,9 +742,10 @@ fn synthesize_carries_the_nero_chapter_list_through() {
 }
 
 #[test]
-fn synthesize_rejects_a_track_with_no_chunk_offset_box() {
+fn a_track_with_no_chunk_offset_box_is_refused() {
     // Leaving a track unpatched is corruption, so a `stbl` with neither `stco`
-    // nor `co64` fails synthesis rather than being skipped.
+    // nor `co64` is refused rather than skipped: at scan, so that no such file is
+    // stored, and by the patch itself.
     let chapterless = bx(
         b"trak",
         &bx(
@@ -757,13 +762,18 @@ fn synthesize_rejects_a_track_with_no_chunk_offset_box() {
             .concat(),
         ),
     );
-    let moov = bx(
-        b"moov",
-        &[bx(b"mvhd", &[0u8; 8]), soun_trak(), chapterless].concat(),
+    let mut kept = [bx(b"mvhd", &[0u8; 8]), soun_trak(), chapterless].concat();
+    let buf = [
+        bx(b"ftyp", b"M4A isom"),
+        bx(b"moov", &kept),
+        bx(b"mdat", b"X"),
+    ]
+    .concat();
+    assert_eq!(
+        read_structure(&buf).err(),
+        Some(FormatError::Mp4ChunkOffsets)
     );
-    let buf = [bx(b"ftyp", b"M4A isom"), moov, bx(b"mdat", b"X")].concat();
-    let scan = read_structure(&buf).unwrap();
-    assert!(synthesize_layout(&scan, &[TagInput::new("title", "N")], &[], &[]).is_err());
+    assert!(patch_chunk_offsets(&mut kept, 0).is_err());
 }
 
 /// Like `mk_mp4` but the soun trak's stbl carries a `co64` (8-byte offsets)
@@ -850,6 +860,8 @@ fn synthesize_with_art_splits_for_streaming() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(50).unwrap(),
     };
     let layout = synthesize_layout(&scan, &[TagInput::new("title", "T")], &[], &[art]).unwrap();
@@ -871,6 +883,8 @@ fn synthesize_picks_first_nonempty_art() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(40).unwrap(),
     };
     let layout = synthesize_layout(&scan, &[TagInput::new("title", "T")], &[], &[real]).unwrap();
@@ -1458,6 +1472,8 @@ fn build_udta_png_art_uses_type_code_14() {
             picture_type: PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: BlobLen::new(10).unwrap(),
         };
         let (segs, _) = build_udta(&[TagInput::new("title", "T")], &[], &[art], None).unwrap();
@@ -1481,6 +1497,8 @@ fn build_udta_art_box_sizes_are_exact() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(10).unwrap(),
     };
     let (segs, _) = build_udta(&[TagInput::new("title", "T")], &[], &[art], None).unwrap();
@@ -1501,6 +1519,8 @@ fn build_udta_multiple_arts_one_covr_n_data_atoms() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(len).unwrap(),
     };
     let arts = [art(1, "image/jpeg", 10), art(2, "image/png", 20)];
@@ -1563,6 +1583,8 @@ fn build_udta_two_arts_round_trips_through_read_pictures() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(len).unwrap(),
     };
     let arts = [art(1, "image/jpeg", 5), art(2, "image/png", 9)];
@@ -1595,6 +1617,8 @@ fn build_udta_udta_size_exactly_u32_max_is_ok() {
             picture_type: PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: BlobLen::new(data_len).unwrap(),
         }
     }
@@ -1669,7 +1693,7 @@ fn patch_chunk_offsets_rejects_count_past_table() {
     let mut kept = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
     assert!(matches!(
         patch_chunk_offsets(&mut kept, 0),
-        Err(FormatError::Malformed)
+        Err(FormatError::Mp4ChunkOffsets)
     ));
 }
 
@@ -1994,6 +2018,8 @@ fn synthesize_new_moov_size_exactly_u32_max_is_ok() {
             picture_type: PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: BlobLen::new(data_len).unwrap(),
         }
     }
@@ -2030,6 +2056,8 @@ fn synthesize_layout_emits_all_nonzero_arts() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(len).unwrap(),
     };
     let buf = mk_mp4(true, b"AUDIO", &[0]);
@@ -2115,6 +2143,8 @@ fn build_udta_checked_art_len_rejects_overflow() {
         picture_type: PictureType::new(3).unwrap(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data_len: BlobLen::new(data_len).unwrap(),
     };
     assert_eq!(
@@ -2150,4 +2180,1768 @@ fn freeform_binary_prefix_checked_outer_box_size_rejects_overflow() {
         freeform_binary_prefix("m", "n", u64::MAX - 42).err(),
         Some(FormatError::TooLarge)
     );
+}
+
+// ── QuickTime keyed metadata (`mdta` handler, #771) ──────────────────────────
+
+/// A QuickTime `hdlr` declaring keyed metadata: `[version/flags][pre_defined]
+/// ['mdta'][reserved]`, the shape ffmpeg's `mov_write_mdta_hdlr_tag` writes.
+fn mdta_hdlr() -> Vec<u8> {
+    let mut p = vec![0u8; 8];
+    p.extend_from_slice(b"mdta");
+    p.extend_from_slice(&[0u8; 13]);
+    bx(b"hdlr", &p)
+}
+
+/// A `keys` FullBox: `[version/flags][entry_count]` then per entry
+/// `[key_size][key_namespace][key_value]`.
+fn keys_box(entries: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut p = vec![0u8; 4];
+    p.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_be_bytes());
+    for (namespace, name) in entries {
+        p.extend_from_slice(&u32::try_from(8 + name.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(*namespace);
+        p.extend_from_slice(name);
+    }
+    bx(b"keys", &p)
+}
+
+/// A keyed `ilst` item: its box type is the 1-based index into `keys`.
+fn keyed_item(index: u32, datas: &[u8]) -> Vec<u8> {
+    bx(&index.to_be_bytes(), datas)
+}
+
+/// A `data` box with an explicit locale indicator.
+fn data_atom_locale(type_code: u32, locale: u32, value: &[u8]) -> Vec<u8> {
+    let mut p = type_code.to_be_bytes().to_vec();
+    p.extend_from_slice(&locale.to_be_bytes());
+    p.extend_from_slice(value);
+    bx(b"data", &p)
+}
+
+/// The children of a keyed-metadata `meta`: `mdta` hdlr, a `keys` table naming
+/// each item's key, and an `ilst` whose `i`th item (index `i + 1`) carries that
+/// item's `data` boxes.
+fn keyed_meta_children(items: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let names: Vec<(&[u8; 4], &[u8])> =
+        items.iter().map(|(n, _)| (b"mdta", n.as_bytes())).collect();
+    let ilst: Vec<u8> = items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, datas))| keyed_item(u32::try_from(i + 1).unwrap(), datas))
+        .collect();
+    [mdta_hdlr(), keys_box(&names), bx(b"ilst", &ilst)].concat()
+}
+
+/// A bare (QuickTime-style, no version/flags) keyed-metadata `meta` box, the
+/// shape Apple writes at the movie and track levels.
+fn keyed_meta(items: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    bx(b"meta", &keyed_meta_children(items))
+}
+
+/// A FullBox keyed-metadata `meta` inside `udta`, the shape ffmpeg's
+/// `-movflags use_metadata_tags` writes (`mov_write_udta_tag` → `mov_write_meta_tag`).
+fn ffmpeg_keyed_udta_meta(items: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut p = vec![0u8; 4];
+    p.extend(keyed_meta_children(items));
+    bx(b"meta", &p)
+}
+
+/// An iTunes `meta` (FullBox, `mdir` handler) holding `ilst_atoms`.
+fn itunes_meta(ilst_atoms: &[u8]) -> Vec<u8> {
+    let mut hdlr = vec![0u8; 8];
+    hdlr.extend_from_slice(b"mdir");
+    hdlr.extend_from_slice(b"appl");
+    hdlr.extend_from_slice(&[0u8; 9]);
+    let mut meta = vec![0u8; 4];
+    meta.extend(bx(b"hdlr", &hdlr));
+    meta.extend(bx(b"ilst", ilst_atoms));
+    bx(b"meta", &meta)
+}
+
+/// An accepted moov-first file: one `soun` trak (with `mdia_extra` appended to
+/// its `mdia` and `trak_extra` to the trak), `moov_extra` appended to `moov`, and
+/// `audio` as the `mdat` payload. The single `stco` entry holds the real payload
+/// offset, so synthesis can relocate it in either direction.
+fn mp4_with_keyed(
+    moov_extra: &[u8],
+    trak_extra: &[u8],
+    mdia_extra: &[u8],
+    audio: &[u8],
+) -> Vec<u8> {
+    let mut hdlr_p = vec![0u8; 8];
+    hdlr_p.extend_from_slice(b"soun");
+    hdlr_p.extend_from_slice(&[0u8; 12]);
+    let mut stco = vec![0u8; 4];
+    stco.extend_from_slice(&1u32.to_be_bytes());
+    stco.extend_from_slice(&0u32.to_be_bytes());
+    let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &stco)));
+    let mdia = bx(
+        b"mdia",
+        &[bx(b"hdlr", &hdlr_p), minf, mdia_extra.to_vec()].concat(),
+    );
+    let trak = bx(b"trak", &[mdia, trak_extra.to_vec()].concat());
+    let moov = bx(
+        b"moov",
+        &[bx(b"mvhd", &[0u8; 8]), trak, moov_extra.to_vec()].concat(),
+    );
+    let mut out = [bx(b"ftyp", b"M4A isom"), moov, bx(b"mdat", audio)].concat();
+    let payload_at = u32::try_from(out.len() - audio.len()).unwrap();
+    let entry = out.windows(4).position(|w| w == b"stco").unwrap() + 12;
+    out[entry..entry + 4].copy_from_slice(&payload_at.to_be_bytes());
+    out
+}
+
+fn text(value: &str) -> Vec<u8> {
+    data_atom(1, value.as_bytes())
+}
+
+#[test]
+fn read_tags_ingests_movie_level_keyed_metadata() {
+    // Apple's movie-level `moov/meta`: well-known keys fold onto the canonical
+    // vocabulary; an unknown key is kept under its verbatim name, like an
+    // unknown `----` freeform atom.
+    let meta = keyed_meta(&[
+        ("com.apple.quicktime.title", text("Keyed Title")),
+        ("com.apple.quicktime.artist", text("Keyed Artist")),
+        ("com.apple.quicktime.album", text("Keyed Album")),
+        ("com.apple.quicktime.year", text("2012")),
+        (
+            "com.apple.quicktime.location.ISO6709",
+            text("+27.5916+086.5640+8850/"),
+        ),
+    ]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("title".to_string(), "Keyed Title".to_string()),
+            ("artist".to_string(), "Keyed Artist".to_string()),
+            ("album".to_string(), "Keyed Album".to_string()),
+            ("date".to_string(), "2012".to_string()),
+            (
+                "com.apple.quicktime.location.ISO6709".to_string(),
+                "+27.5916+086.5640+8850/".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_ingests_every_well_known_quicktime_key() {
+    let cases = [
+        ("com.apple.quicktime.title", "title"),
+        ("com.apple.quicktime.artist", "artist"),
+        ("com.apple.quicktime.album", "album"),
+        ("com.apple.quicktime.genre", "genre"),
+        ("com.apple.quicktime.comment", "comment"),
+        ("com.apple.quicktime.copyright", "copyright"),
+        ("com.apple.quicktime.year", "date"),
+        ("album_artist", "albumartist"),
+        ("track", "tracknumber"),
+        ("disc", "discnumber"),
+    ];
+    for (name, canonical) in cases {
+        let buf = mp4_with_keyed(&keyed_meta(&[(name, text("v"))]), &[], &[], b"A");
+        assert_eq!(
+            read_tags(&buf),
+            vec![(canonical.to_string(), "v".to_string())],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn read_tags_ingests_ffmpeg_keyed_metadata_in_udta() {
+    // ffmpeg `-movflags use_metadata_tags` writes `moov/udta/meta` (FullBox) with
+    // an `mdta` handler and its own generic key names. `album_artist`, `track`
+    // and `disc` fold; names already canonical (`artist`) need no mapping; the rest
+    // (`encoder`) are kept verbatim.
+    let meta = ffmpeg_keyed_udta_meta(&[
+        ("artist", text("Old Artist")),
+        ("album_artist", text("Band")),
+        ("track", text("3/12")),
+        ("encoder", text("Lavf63.1.101")),
+    ]);
+    let buf = mp4_with_keyed(&bx(b"udta", &meta), &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("artist".to_string(), "Old Artist".to_string()),
+            ("albumartist".to_string(), "Band".to_string()),
+            ("tracknumber".to_string(), "3/12".to_string()),
+            ("encoder".to_string(), "Lavf63.1.101".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_ingests_track_and_media_level_keyed_metadata() {
+    // Apple devices write keyed metadata in the audio track too (ExifTool's
+    // "AudioKeys": `player.movie.audio.*`); the QTFF allows `trak` and `mdia`.
+    let trak_meta = keyed_meta(&[("player.movie.audio.mute", data_atom(75, &[1]))]);
+    let mdia_meta = keyed_meta(&[("com.apple.quicktime.comment", text("From mdia"))]);
+    let buf = mp4_with_keyed(&[], &trak_meta, &mdia_meta, b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("player.movie.audio.mute".to_string(), "1".to_string()),
+            ("comment".to_string(), "From mdia".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_itunes_values_win_over_keyed_values_per_key() {
+    // Both systems name `artist`: the iTunes `ilst` is what music taggers edit,
+    // so it wins outright. A key only the keyed metadata carries still fills in.
+    let udta = bx(
+        b"udta",
+        &itunes_meta(&bx(b"\xa9ART", &text("iTunes Artist"))),
+    );
+    let meta = keyed_meta(&[
+        ("com.apple.quicktime.artist", text("Keyed Artist")),
+        ("com.apple.quicktime.genre", text("Keyed Genre")),
+    ]);
+    let buf = mp4_with_keyed(&[udta, meta].concat(), &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("artist".to_string(), "iTunes Artist".to_string()),
+            ("genre".to_string(), "Keyed Genre".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_itunes_multi_value_is_not_topped_up_by_keyed() {
+    // All-or-nothing per key: two iTunes artists keep exactly their two values.
+    let udta = bx(
+        b"udta",
+        &itunes_meta(&bx(b"\xa9ART", &[text("A"), text("B")].concat())),
+    );
+    let meta = keyed_meta(&[("ARTIST", text("Keyed"))]);
+    let buf = mp4_with_keyed(&[meta, udta].concat(), &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("artist".to_string(), "A".to_string()),
+            ("artist".to_string(), "B".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_first_keyed_item_wins_per_key() {
+    // Movie level beats udta beats track beats media; within one `meta`, the first
+    // item that yields a value for a canonical key wins, compared case-insensitively.
+    let movie = keyed_meta(&[
+        ("com.apple.quicktime.artist", text("Movie")),
+        ("artist", text("Movie bare")),
+    ]);
+    let udta = bx(
+        b"udta",
+        &ffmpeg_keyed_udta_meta(&[
+            ("ARTIST", text("Udta")),
+            ("com.apple.quicktime.album", text("Udta Album")),
+        ]),
+    );
+    let trak = keyed_meta(&[
+        ("com.apple.quicktime.album", text("Track Album")),
+        ("com.apple.quicktime.genre", text("Track Genre")),
+    ]);
+    let mdia = keyed_meta(&[("com.apple.quicktime.genre", text("Media Genre"))]);
+    // `udta` placed before the movie-level meta: precedence is by level, not order.
+    let buf = mp4_with_keyed(&[udta, movie].concat(), &trak, &mdia, b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("artist".to_string(), "Movie".to_string()),
+            ("album".to_string(), "Udta Album".to_string()),
+            ("genre".to_string(), "Track Genre".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_unmapped_key_matching_is_case_insensitive_across_sources() {
+    // An unknown key keeps its first spelling; a later differently-cased spelling
+    // of the same key is the same key and is not added again.
+    let movie = keyed_meta(&[("com.example.Mood", text("calm"))]);
+    let trak = keyed_meta(&[("COM.EXAMPLE.MOOD", text("loud"))]);
+    let buf = mp4_with_keyed(&movie, &trak, &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![("com.example.Mood".to_string(), "calm".to_string())]
+    );
+}
+
+#[test]
+fn read_tags_decodes_keyed_value_types() {
+    let utf16 = |s: &str, bom: bool| -> Vec<u8> {
+        let mut v = Vec::new();
+        if bom {
+            v.extend_from_slice(&0xFEFFu16.to_be_bytes());
+        }
+        for u in s.encode_utf16() {
+            v.extend_from_slice(&u.to_be_bytes());
+        }
+        v
+    };
+    let meta = keyed_meta(&[
+        ("utf8", data_atom(1, "héllo".as_bytes())),
+        ("utf16", data_atom(2, &utf16("wörld", false))),
+        ("utf16bom", data_atom(2, &utf16("bom", true))),
+        ("be_signed_1", data_atom(21, &[0xFF])),
+        ("be_signed_3", data_atom(21, &[0xFF, 0xFF, 0xFE])),
+        ("be_signed_4_pos", data_atom(21, &[0x00, 0x01, 0x00, 0x00])),
+        ("be_signed_8", data_atom(21, &i64::MIN.to_be_bytes())),
+        ("be_unsigned_2", data_atom(22, &[0xFF, 0xFE])),
+        ("be_unsigned_8", data_atom(22, &u64::MAX.to_be_bytes())),
+        ("i8", data_atom(65, &[0x80])),
+        ("i16", data_atom(66, &(-300i16).to_be_bytes())),
+        ("i32", data_atom(67, &(-70_000i32).to_be_bytes())),
+        ("i64", data_atom(74, &(-5i64).to_be_bytes())),
+        ("u8", data_atom(75, &[200])),
+        ("u16", data_atom(76, &65_000u16.to_be_bytes())),
+        ("u32", data_atom(77, &4_000_000_000u32.to_be_bytes())),
+        ("u64", data_atom(78, &(1u64 << 40).to_be_bytes())),
+        ("f32", data_atom(23, &4.5f32.to_be_bytes())),
+        ("f64", data_atom(24, &0.1f64.to_be_bytes())),
+    ]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    let want: Vec<(String, String)> = [
+        ("utf8", "héllo"),
+        ("utf16", "wörld"),
+        ("utf16bom", "bom"),
+        ("be_signed_1", "-1"),
+        ("be_signed_3", "-2"),
+        ("be_signed_4_pos", "65536"),
+        ("be_signed_8", "-9223372036854775808"),
+        ("be_unsigned_2", "65534"),
+        ("be_unsigned_8", "18446744073709551615"),
+        ("i8", "-128"),
+        ("i16", "-300"),
+        ("i32", "-70000"),
+        ("i64", "-5"),
+        ("u8", "200"),
+        ("u16", "65000"),
+        ("u32", "4000000000"),
+        ("u64", "1099511627776"),
+        ("f32", "4.5"),
+        ("f64", "0.1"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+    .collect();
+    assert_eq!(read_tags(&buf), want);
+}
+
+#[test]
+fn read_tags_skips_keyed_values_it_cannot_represent() {
+    // Every one of these is dropped, leaving only the sentinel.
+    let meta = keyed_meta(&[
+        ("reserved", data_atom(0, b"raw")),
+        ("sjis", data_atom(3, b"\x82\xa0")),
+        ("utf8_sort", data_atom(4, b"sort")),
+        ("utf16_sort", data_atom(5, &[0, b's'])),
+        ("jpeg_on_text_key", data_atom(13, &[0xFF, 0xD8])),
+        ("bmp", data_atom(27, b"BM")),
+        ("nested_meta", data_atom(28, &[0; 8])),
+        ("point", data_atom(70, &[0; 8])),
+        ("bad_utf8", data_atom(1, &[0xC3])),
+        ("utf16_odd", data_atom(2, &[0, b'a', 0])),
+        ("utf16_lone_surrogate", data_atom(2, &[0xD8, 0x00])),
+        ("be_signed_empty", data_atom(21, &[])),
+        ("be_signed_9", data_atom(21, &[0; 9])),
+        ("be_unsigned_empty", data_atom(22, &[])),
+        ("be_unsigned_9", data_atom(22, &[0; 9])),
+        ("i8_wide", data_atom(65, &[0, 0])),
+        ("i16_short", data_atom(66, &[0])),
+        ("i32_short", data_atom(67, &[0; 3])),
+        ("i64_short", data_atom(74, &[0; 7])),
+        ("u8_wide", data_atom(75, &[0, 0])),
+        ("u16_wide", data_atom(76, &[0; 3])),
+        ("u32_wide", data_atom(77, &[0; 5])),
+        ("u64_wide", data_atom(78, &[0; 9])),
+        ("f32_short", data_atom(23, &[0; 3])),
+        ("f64_short", data_atom(24, &[0; 4])),
+        ("f32_nan", data_atom(23, &f32::NAN.to_be_bytes())),
+        ("f64_inf", data_atom(24, &f64::INFINITY.to_be_bytes())),
+        ("short_data", bx(b"data", &[0, 0, 0, 1, 0, 0, 0])),
+        ("no_data", bx(b"free", b"")),
+        ("sentinel", text("kept")),
+    ]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![("sentinel".to_string(), "kept".to_string())]
+    );
+}
+
+#[test]
+fn read_tags_picks_one_keyed_value_preferring_the_default_locale() {
+    // Several `data` boxes in one item are alternative representations (QTFF "Data
+    // ordering"), not multiple values: one is chosen. The first default-locale (0)
+    // value wins; with none, the last decodable one — the most general, since data
+    // is ordered most-specific first.
+    let us_eng = u32::from_be_bytes([b'U', b'S', 0x15, 0xC7]);
+    let meta = keyed_meta(&[
+        (
+            "default_later",
+            [
+                data_atom_locale(1, us_eng, b"localized"),
+                data_atom_locale(1, 0, b"default"),
+                data_atom_locale(1, 0, b"second default"),
+            ]
+            .concat(),
+        ),
+        (
+            "all_localized",
+            [
+                data_atom_locale(1, us_eng, b"first"),
+                data_atom_locale(1, us_eng + 1, b"last"),
+                data_atom_locale(13, us_eng, &[0xFF, 0xD8]),
+            ]
+            .concat(),
+        ),
+        (
+            "default_image_then_text",
+            [
+                data_atom_locale(13, 0, &[0xFF, 0xD8]),
+                data_atom_locale(1, us_eng, b"text"),
+            ]
+            .concat(),
+        ),
+    ]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("default_later".to_string(), "default".to_string()),
+            ("all_localized".to_string(), "last".to_string()),
+            ("default_image_then_text".to_string(), "text".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_keyed_index_resolution_is_lenient() {
+    // keys: [1] mdta "one", [2] 'udta'-namespace "@cpy" (not a string key), [3]
+    // invalid UTF-8, [4] mdta "four". Items: index 0 (reserved), 1, 2, 3, 4, and 9
+    // (out of range). Only indices 1 and 4 resolve; a skipped slot does not shift
+    // the later indices.
+    let keys = keys_box(&[
+        (b"mdta", b"one"),
+        (b"udta", b"@cpy"),
+        (b"mdta", &[0xFF, 0xFE]),
+        (b"mdta", b"four"),
+    ]);
+    let ilst = [
+        keyed_item(0, &text("zero")),
+        keyed_item(1, &text("1")),
+        keyed_item(2, &text("2")),
+        keyed_item(3, &text("3")),
+        keyed_item(4, &text("4")),
+        keyed_item(9, &text("9")),
+    ]
+    .concat();
+    let meta = bx(b"meta", &[mdta_hdlr(), keys, bx(b"ilst", &ilst)].concat());
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("one".to_string(), "1".to_string()),
+            ("four".to_string(), "4".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_keys_table_that_lies_keeps_its_readable_prefix() {
+    // entry_count claims u32::MAX (never allocated for), and the third entry's size
+    // is below the 8-byte minimum: the two entries before it resolve, nothing after.
+    let mut keys_p = vec![0u8; 4];
+    keys_p.extend_from_slice(&u32::MAX.to_be_bytes());
+    for name in [b"aa", b"bb"] {
+        keys_p.extend_from_slice(&10u32.to_be_bytes());
+        keys_p.extend_from_slice(b"mdta");
+        keys_p.extend_from_slice(name);
+    }
+    keys_p.extend_from_slice(&7u32.to_be_bytes()); // size < 8: malformed
+    keys_p.extend_from_slice(b"mdta");
+    keys_p.extend_from_slice(&10u32.to_be_bytes()); // would be a 4th entry
+    keys_p.extend_from_slice(b"mdtacc");
+    let ilst = [
+        keyed_item(1, &text("a")),
+        keyed_item(2, &text("b")),
+        keyed_item(3, &text("c")),
+        keyed_item(4, &text("d")),
+    ]
+    .concat();
+    let meta = bx(
+        b"meta",
+        &[mdta_hdlr(), bx(b"keys", &keys_p), bx(b"ilst", &ilst)].concat(),
+    );
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![
+            ("aa".to_string(), "a".to_string()),
+            ("bb".to_string(), "b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn read_tags_keys_entry_count_bounds_the_table() {
+    // entry_count 1 with a second well-formed entry present: only index 1 exists.
+    let mut keys_p = vec![0u8; 4];
+    keys_p.extend_from_slice(&1u32.to_be_bytes());
+    for name in [b"aa", b"bb"] {
+        keys_p.extend_from_slice(&10u32.to_be_bytes());
+        keys_p.extend_from_slice(b"mdta");
+        keys_p.extend_from_slice(name);
+    }
+    let ilst = [keyed_item(1, &text("a")), keyed_item(2, &text("b"))].concat();
+    let meta = bx(
+        b"meta",
+        &[mdta_hdlr(), bx(b"keys", &keys_p), bx(b"ilst", &ilst)].concat(),
+    );
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    assert_eq!(read_tags(&buf), vec![("aa".to_string(), "a".to_string())]);
+}
+
+#[test]
+fn read_tags_keys_entry_exactly_filling_the_table_resolves() {
+    // An entry whose key_size reaches exactly the end of the `keys` payload is
+    // well-formed; one byte more overruns and is dropped.
+    let exact = keys_box(&[(b"mdta", b"exact")]);
+    let ilst = bx(b"ilst", &keyed_item(1, &text("v")));
+    let meta = bx(b"meta", &[mdta_hdlr(), exact, ilst.clone()].concat());
+    let buf = mp4_with_keyed(&meta, &[], &[], b"A");
+    assert_eq!(
+        read_tags(&buf),
+        vec![("exact".to_string(), "v".to_string())]
+    );
+
+    let mut over_p = vec![0u8; 4];
+    over_p.extend_from_slice(&1u32.to_be_bytes());
+    over_p.extend_from_slice(&14u32.to_be_bytes()); // claims 14, 13 present
+    over_p.extend_from_slice(b"mdta");
+    over_p.extend_from_slice(b"exact");
+    let meta = bx(b"meta", &[mdta_hdlr(), bx(b"keys", &over_p), ilst].concat());
+    let buf = mp4_with_keyed(&meta, &[], &[], b"A");
+    assert!(read_tags(&buf).is_empty());
+}
+
+#[test]
+fn read_tags_keyed_meta_survives_garbled_siblings() {
+    // A malformed box trailing `ilst` inside the keyed `meta`, and a malformed item
+    // after a good one: the good values are still read (#524/#542 contract).
+    let ilst = {
+        let mut v = keyed_item(1, &text("Good"));
+        v.extend_from_slice(&[0, 0, 0, 99, 0, 0, 0, 2]); // item claims 99 bytes
+        bx(b"ilst", &v)
+    };
+    let mut children = [
+        mdta_hdlr(),
+        keys_box(&[(b"mdta", b"artist"), (b"mdta", b"album")]),
+        ilst,
+    ]
+    .concat();
+    children.extend_from_slice(&[0, 0, 0, 50, b'j', b'u', b'n', b'k']);
+    let buf = mp4_with_keyed(&bx(b"meta", &children), &[], &[], b"AUDIO");
+    assert_eq!(
+        read_tags(&buf),
+        vec![("artist".to_string(), "Good".to_string())]
+    );
+}
+
+#[test]
+fn read_tags_ignores_index_items_without_an_mdta_handler() {
+    // Keys and index items are only meaningful under an `mdta` handler (ffmpeg's
+    // `found_hdlr_mdta` gate): a `meta` with another handler, or none, is not
+    // keyed metadata.
+    let items = [("com.apple.quicktime.artist", text("X"))];
+    let mut no_hdlr = keyed_meta_children(&items);
+    no_hdlr.drain(..mdta_hdlr().len());
+    let mut mdir = keyed_meta_children(&items);
+    let at = mdir.windows(4).position(|w| w == b"mdta").unwrap();
+    mdir[at..at + 4].copy_from_slice(b"mdir");
+    for children in [no_hdlr, mdir] {
+        let buf = mp4_with_keyed(&bx(b"meta", &children), &[], &[], b"AUDIO");
+        assert!(read_tags(&buf).is_empty());
+    }
+}
+
+#[test]
+fn read_tags_reads_itunes_ilst_beside_an_ffmpeg_keyed_meta_in_udta() {
+    // A `udta` holding both an `mdta` meta and an iTunes meta, in either order:
+    // the iTunes `ilst` is found (it used to be "the first meta", which lost it
+    // when the keyed one came first), and each system's values are read once.
+    let keyed =
+        ffmpeg_keyed_udta_meta(&[("artist", text("Keyed")), ("album", text("Keyed Album"))]);
+    let itunes = itunes_meta(&bx(b"\xa9ART", &text("iTunes")));
+    for udta in [
+        bx(b"udta", &[keyed.clone(), itunes.clone()].concat()),
+        bx(b"udta", &[itunes.clone(), keyed.clone()].concat()),
+    ] {
+        let buf = mp4_with_keyed(&udta, &[], &[], b"AUDIO");
+        assert_eq!(
+            read_tags(&buf),
+            vec![
+                ("artist".to_string(), "iTunes".to_string()),
+                ("album".to_string(), "Keyed Album".to_string()),
+            ]
+        );
+    }
+}
+
+#[test]
+fn read_tags_reads_keyed_metadata_from_a_moov_only_buffer() {
+    // The bounded probe hands the readers `scan.moov` alone, not the whole file.
+    let buf = mp4_with_keyed(
+        &keyed_meta(&[("com.apple.quicktime.title", text("T"))]),
+        &[],
+        &[],
+        b"AUDIO",
+    );
+    let scan = read_structure(&buf).unwrap();
+    assert_eq!(
+        read_tags(&scan.moov),
+        vec![("title".to_string(), "T".to_string())]
+    );
+}
+
+#[test]
+fn read_pictures_ingests_keyed_artwork() {
+    let png = [0x89, b'P', b'N', b'G', 1, 2];
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 3];
+    for (type_code, bytes, mime) in [
+        (14u32, &png[..], "image/png"),
+        (13, &jpeg[..], "image/jpeg"),
+    ] {
+        let meta = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(type_code, bytes))]);
+        let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+        let (pics, dropped) = read_pictures_reporting(&buf, usize::MAX);
+        assert!(dropped.is_empty());
+        assert_eq!(pics.len(), 1, "{mime}");
+        assert_eq!(pics[0].mime, mime);
+        assert_eq!(pics[0].data, bytes);
+        assert_eq!(pics[0].picture_type, PictureType::new(3).unwrap());
+        assert!(pics[0].description.is_empty());
+        // Artwork is art, never a text tag.
+        assert!(read_tags(&buf).is_empty());
+    }
+}
+
+#[test]
+fn read_pictures_keyed_artwork_is_one_picture_from_the_first_source() {
+    // Two representations in one item (large, thumbnail) are one artwork; a second
+    // artwork at the track level is a lower-precedence source and is not used. BMP
+    // is skipped like a non-JPEG/PNG `covr`, so the PNG after it is chosen.
+    let movie = keyed_meta(&[(
+        "com.apple.quicktime.artwork",
+        [
+            data_atom(27, b"BMbmp"),
+            data_atom(13, b"large"),
+            data_atom(13, b"thumb"),
+        ]
+        .concat(),
+    )]);
+    let trak = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(14, b"track"))]);
+    let buf = mp4_with_keyed(&movie, &trak, &[], b"AUDIO");
+    let pics = read_pictures(&buf, usize::MAX);
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].data, b"large");
+}
+
+#[test]
+fn read_pictures_falls_through_an_artwork_item_with_no_image() {
+    // A movie-level artwork item holding no usable image does not claim the slot:
+    // the track-level artwork is used.
+    let movie = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(27, b"BM"))]);
+    let trak = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(14, b"track"))]);
+    let buf = mp4_with_keyed(&movie, &trak, &[], b"AUDIO");
+    let pics = read_pictures(&buf, usize::MAX);
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].data, b"track");
+}
+
+#[test]
+fn read_pictures_covr_wins_over_keyed_artwork() {
+    let udta = bx(b"udta", &itunes_meta(&bx(b"covr", &data_atom(13, b"covr"))));
+    let meta = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(14, b"keyed"))]);
+    let buf = mp4_with_keyed(&[meta.clone(), udta].concat(), &[], &[], b"AUDIO");
+    let pics = read_pictures(&buf, usize::MAX);
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].data, b"covr");
+
+    // A `covr` whose only image is an unsupported type yields nothing, so the keyed
+    // artwork fills in.
+    let udta = bx(b"udta", &itunes_meta(&bx(b"covr", &data_atom(27, b"BM"))));
+    let buf = mp4_with_keyed(&[meta, udta].concat(), &[], &[], b"AUDIO");
+    let pics = read_pictures(&buf, usize::MAX);
+    assert_eq!(pics.len(), 1);
+    assert_eq!(pics[0].data, b"keyed");
+}
+
+#[test]
+fn read_pictures_an_oversize_covr_still_claims_the_art_slot() {
+    // An oversize `covr` is reported (and fails the file upstream, #644); the keyed
+    // artwork is not silently substituted for it.
+    let udta = bx(b"udta", &itunes_meta(&bx(b"covr", &data_atom(13, &[0; 5]))));
+    let meta = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(14, b"k"))]);
+    let buf = mp4_with_keyed(&[meta, udta].concat(), &[], &[], b"AUDIO");
+    let (pics, dropped) = read_pictures_reporting(&buf, 4);
+    assert!(pics.is_empty());
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].descriptor, "image/jpeg");
+}
+
+#[test]
+fn read_pictures_reporting_caps_keyed_artwork() {
+    let meta = keyed_meta(&[("com.apple.quicktime.artwork", data_atom(14, &[7; 5]))]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    let (pics, dropped) = read_pictures_reporting(&buf, 4);
+    assert!(pics.is_empty());
+    assert_eq!(
+        dropped,
+        vec![OversizeDrop {
+            descriptor: "image/png".to_string(),
+            bytes: 5
+        }]
+    );
+    let (pics, dropped) = read_pictures_reporting(&buf, 5);
+    assert_eq!(pics.len(), 1);
+    assert!(dropped.is_empty());
+}
+
+/// A FullBox `meta` with a `hdlr` naming `handler`, then `body` verbatim.
+fn handler_meta(handler: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut hdlr = vec![0u8; 8];
+    hdlr.extend_from_slice(handler);
+    hdlr.extend_from_slice(&[0u8; 12]);
+    let mut p = vec![0u8; 4];
+    p.extend(bx(b"hdlr", &hdlr));
+    p.extend_from_slice(body);
+    bx(b"meta", &p)
+}
+
+/// A `soun` `mdia` with one `stco` entry of 0 (patched by [`mp4_around_traks`])
+/// followed by `extra` children.
+fn soun_mdia(extra: &[u8]) -> Vec<u8> {
+    let mut hdlr_p = vec![0u8; 8];
+    hdlr_p.extend_from_slice(b"soun");
+    hdlr_p.extend_from_slice(&[0u8; 12]);
+    let mut stco = vec![0u8; 4];
+    stco.extend_from_slice(&1u32.to_be_bytes());
+    stco.extend_from_slice(&0u32.to_be_bytes());
+    let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &stco)));
+    bx(
+        b"mdia",
+        &[bx(b"hdlr", &hdlr_p), minf, extra.to_vec()].concat(),
+    )
+}
+
+/// `ftyp`, then `moov` = `mvhd` + `moov_children`, then `mdat` holding `audio`.
+/// The `n`th `stco` in the file gets the payload offset plus `chunk_offsets[n]`.
+fn mp4_around(moov_children: &[u8], audio: &[u8], chunk_offsets: &[u32]) -> Vec<u8> {
+    let moov = bx(
+        b"moov",
+        &[bx(b"mvhd", &[0u8; 8]), moov_children.to_vec()].concat(),
+    );
+    let mut out = [bx(b"ftyp", b"M4A isom"), moov, bx(b"mdat", audio)].concat();
+    let payload_at = u32::try_from(out.len() - audio.len()).unwrap();
+    let tables: Vec<usize> = out
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"stco").then_some(i))
+        .collect();
+    assert_eq!(tables.len(), chunk_offsets.len(), "one offset per stco");
+    for (at, add) in tables.into_iter().zip(chunk_offsets) {
+        let entry = at + 12;
+        out[entry..entry + 4].copy_from_slice(&(payload_at + add).to_be_bytes());
+    }
+    out
+}
+
+/// Materialize a layout with no streamed segments: inline bytes, and backing
+/// audio read from `backing`.
+fn serve_unstreamed(layout: &RegionLayout, backing: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for seg in layout.segments() {
+        match seg {
+            Segment::Inline(b) => out.extend_from_slice(b),
+            Segment::BackingAudio { offset, len } => {
+                let s = usize_from(*offset);
+                out.extend_from_slice(&backing[s..s + usize_from(*len)]);
+            }
+            other => panic!("unexpected streamed segment: {other:?}"),
+        }
+    }
+    out
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The whole-box bytes of every child of `buf` of type `kind`.
+fn child_box_bytes(buf: &[u8], kind: &[u8; 4]) -> Vec<Vec<u8>> {
+    child_boxes(buf)
+        .unwrap()
+        .into_iter()
+        .filter(|b| &b.kind == kind)
+        .map(|b| buf[b.start..b.end()].to_vec())
+        .collect()
+}
+
+fn kinds(buf: &[u8]) -> Vec<[u8; 4]> {
+    child_boxes(buf).unwrap().iter().map(|b| b.kind).collect()
+}
+
+/// Synthesize `buf` with `tags` only, serve it, and check the invariants every
+/// keyed-metadata synthesis must hold: the served file re-parses strictly, its
+/// audio is byte-identical, it carries no keyed metadata anywhere, and its tags
+/// are exactly the store's. Returns the served file and its structure.
+fn synthesize_single_system(buf: &[u8], tags: &[TagInput]) -> (Vec<u8>, Mp4Scan) {
+    let scan = read_structure(buf).unwrap();
+    let layout = synthesize_layout(&scan, tags, &[], &[]).unwrap();
+    let served = serve_unstreamed(&layout, buf);
+    let served_scan = read_structure(&served).expect("served file re-parses strictly");
+    let old_audio = &buf[usize_from(scan.mdat_payload_offset)..];
+    assert_eq!(
+        &served[usize_from(served_scan.mdat_payload_offset)..],
+        old_audio
+    );
+    assert!(keyed_items(&served).is_empty(), "keyed metadata survived");
+    let want: Vec<(String, String)> = tags
+        .iter()
+        .map(|t| (t.key.clone(), t.value.clone()))
+        .collect();
+    assert_eq!(read_tags(&served), want);
+    (served, served_scan)
+}
+
+#[test]
+fn synthesize_drops_movie_level_keyed_meta_but_keeps_other_meta_handlers() {
+    // After an `artist` edit the served file must not also carry the original
+    // keyed `artist` (#771); a `meta` under another handler (here ID3-in-MP4's
+    // `ID32`) is not a system the store models and passes through untouched.
+    let keyed = keyed_meta(&[("com.apple.quicktime.artist", text("Old Keyed Artist"))]);
+    let id32 = handler_meta(b"ID32", &bx(b"ID32", b"\x00\x00ID3-opaque"));
+    let ffmpeg_udta = bx(
+        b"udta",
+        &ffmpeg_keyed_udta_meta(&[("artist", text("Old ffmpeg Artist"))]),
+    );
+    let trak = bx(b"trak", &soun_mdia(&[]));
+    let buf = mp4_around(
+        &[keyed, trak, id32.clone(), ffmpeg_udta].concat(),
+        b"AUDIODATA",
+        &[0],
+    );
+
+    let (served, s) = synthesize_single_system(&buf, &[TagInput::new("artist", "New Artist")]);
+    assert!(!contains(&served, b"Old Keyed Artist"));
+    assert!(!contains(&served, b"Old ffmpeg Artist"));
+    let mp = &s.moov[8..];
+    assert_eq!(kinds(mp), vec![*b"mvhd", *b"trak", *b"meta", *b"udta"]);
+    assert_eq!(child_box_bytes(mp, b"meta"), vec![id32]);
+    // The chunk offset follows the audio to its new position.
+    assert_eq!(
+        all_stco(&served),
+        vec![vec![u32::try_from(s.mdat_payload_offset).unwrap()]]
+    );
+}
+
+#[test]
+fn synthesize_drops_a_bare_and_a_fullbox_keyed_meta_alike() {
+    let bare = keyed_meta(&[("com.apple.quicktime.title", text("Old Bare"))]);
+    let full = ffmpeg_keyed_udta_meta(&[("com.apple.quicktime.album", text("Old Full"))]);
+    let trak = bx(b"trak", &soun_mdia(&[]));
+    let buf = mp4_around(&[bare, full, trak].concat(), b"AUDIO", &[0]);
+    let (served, s) = synthesize_single_system(&buf, &[TagInput::new("title", "T")]);
+    assert!(!contains(&served, b"Old Bare") && !contains(&served, b"Old Full"));
+    assert_eq!(kinds(&s.moov[8..]), vec![*b"mvhd", *b"trak", *b"udta"]);
+}
+
+#[test]
+fn synthesize_strips_keyed_meta_from_track_and_media_and_resizes_both() {
+    // Removing a nested box shrinks `mdia`, `trak` and `moov`. The stco value is
+    // then relocated by the delta the shrunken moov implies: both have to agree
+    // for the served file to parse strictly and point at the right audio.
+    let trak_meta = keyed_meta(&[(
+        "player.movie.audio.gain",
+        data_atom(23, &0.5f32.to_be_bytes()),
+    )]);
+    let mdia_meta = keyed_meta(&[("com.apple.quicktime.comment", text("Old comment"))]);
+    let trak_udta = bx(b"udta", &bx(b"tsrp", b"{\"transcript\":true}"));
+    let mdia_other = handler_meta(b"mdir", &bx(b"ilst", b""));
+    let mdia = soun_mdia(&[mdia_meta.clone(), mdia_other.clone()].concat());
+    let trak = bx(
+        b"trak",
+        &[trak_meta.clone(), mdia.clone(), trak_udta.clone()].concat(),
+    );
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+
+    let (served, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
+    assert!(!contains(&served, b"Old comment"));
+    assert!(!contains(&served, b"player.movie.audio.gain"));
+    let mp = &s.moov[8..];
+    let new_trak = child_boxes(mp).unwrap()[1];
+    assert_eq!(&new_trak.kind, b"trak");
+    assert_eq!(
+        new_trak.total_len,
+        trak.len() - trak_meta.len() - mdia_meta.len()
+    );
+    let trak_payload = new_trak.payload(mp);
+    assert_eq!(kinds(trak_payload), vec![*b"mdia", *b"udta"]);
+    assert_eq!(child_box_bytes(trak_payload, b"udta"), vec![trak_udta]);
+    let new_mdia = child_boxes(trak_payload).unwrap()[0];
+    assert_eq!(new_mdia.total_len, mdia.len() - mdia_meta.len());
+    let mdia_payload = new_mdia.payload(trak_payload);
+    assert_eq!(kinds(mdia_payload), vec![*b"hdlr", *b"minf", *b"meta"]);
+    assert_eq!(child_box_bytes(mdia_payload, b"meta"), vec![mdia_other]);
+    assert_eq!(
+        all_stco(&served),
+        vec![vec![u32::try_from(s.mdat_payload_offset).unwrap()]]
+    );
+}
+
+#[test]
+fn synthesize_strips_keyed_meta_under_a_largesize_trak_header() {
+    // A 64-bit largesize header keeps its form, with the shrunken size.
+    let meta = keyed_meta(&[("com.apple.quicktime.title", text("Old"))]);
+    let body = [soun_mdia(&[]), meta.clone()].concat();
+    let mut trak = 1u32.to_be_bytes().to_vec();
+    trak.extend_from_slice(b"trak");
+    trak.extend_from_slice(&(16 + body.len() as u64).to_be_bytes());
+    trak.extend_from_slice(&body);
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+
+    let (served, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
+    let mp = &s.moov[8..];
+    let new_trak = child_boxes(mp).unwrap()[1];
+    assert_eq!((new_trak.kind, new_trak.header_len), (*b"trak", 16));
+    assert_eq!(new_trak.total_len, trak.len() - meta.len());
+    assert_eq!(&mp[new_trak.start..new_trak.start + 4], &1u32.to_be_bytes());
+    assert_eq!(
+        all_stco(&served),
+        vec![vec![u32::try_from(s.mdat_payload_offset).unwrap()]]
+    );
+}
+
+#[test]
+fn synthesize_strip_keeps_bytes_trailing_the_last_track_child() {
+    // Up to 7 bytes after a `trak`'s last child are not a box; they are copied
+    // through rather than lost when a keyed meta before them is removed.
+    let meta = keyed_meta(&[("com.apple.quicktime.title", text("Old"))]);
+    let trak = bx(
+        b"trak",
+        &[soun_mdia(&[]), meta.clone(), b"tail".to_vec()].concat(),
+    );
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+    let (_, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
+    let mp = &s.moov[8..];
+    let new_trak = child_boxes(mp).unwrap()[1];
+    assert_eq!(new_trak.total_len, trak.len() - meta.len());
+    assert!(new_trak.payload(mp).ends_with(b"tail"));
+}
+
+#[test]
+fn synthesize_does_not_strip_meta_nested_below_mdia() {
+    // Keyed metadata is defined at the movie, track and media levels only; a
+    // `meta` deeper down (here inside `minf`) is an unmodelled box, left as is.
+    let meta = keyed_meta(&[("com.apple.quicktime.title", text("Deep"))]);
+    let mut hdlr_p = vec![0u8; 8];
+    hdlr_p.extend_from_slice(b"soun");
+    hdlr_p.extend_from_slice(&[0u8; 12]);
+    let mut stco = vec![0u8; 4];
+    stco.extend_from_slice(&1u32.to_be_bytes());
+    stco.extend_from_slice(&0u32.to_be_bytes());
+    let minf = bx(
+        b"minf",
+        &[bx(b"stbl", &bx(b"stco", &stco)), meta.clone()].concat(),
+    );
+    let trak = bx(
+        b"trak",
+        &bx(b"mdia", &[bx(b"hdlr", &hdlr_p), minf].concat()),
+    );
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+    let scan = read_structure(&buf).unwrap();
+    let layout = synthesize_layout(&scan, &[], &[], &[]).unwrap();
+    let served = serve_unstreamed(&layout, &buf);
+    let s = read_structure(&served).unwrap();
+    assert_eq!(child_boxes(&s.moov[8..]).unwrap()[1].total_len, trak.len());
+    assert!(contains(&served, &meta));
+}
+
+#[test]
+fn synthesize_strips_keyed_meta_from_a_chaptered_m4b_keeping_chapters() {
+    // #672 still holds with keyed metadata in both tracks: the chapter track's
+    // chunk offset relocates with the audio's, and the Nero `chpl` survives.
+    let audio_meta = keyed_meta(&[("com.apple.quicktime.title", text("Old Title"))]);
+    let chapter_meta = keyed_meta(&[("com.apple.quicktime.comment", text("Old Chapter Meta"))]);
+    let movie_meta = keyed_meta(&[("com.apple.quicktime.artist", text("Old Artist"))]);
+    let soun = bx(b"trak", &[soun_mdia(&[]), audio_meta].concat());
+    let text_trak = {
+        let mut hdlr_p = vec![0u8; 8];
+        hdlr_p.extend_from_slice(b"text");
+        hdlr_p.extend_from_slice(&[0u8; 12]);
+        let mut stco = vec![0u8; 4];
+        stco.extend_from_slice(&1u32.to_be_bytes());
+        stco.extend_from_slice(&0u32.to_be_bytes());
+        let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &stco)));
+        let mdia = bx(b"mdia", &[bx(b"hdlr", &hdlr_p), minf].concat());
+        bx(b"trak", &[mdia, chapter_meta].concat())
+    };
+    let chpl = chpl_box(&["One", "Two"]);
+    let udta = bx(
+        b"udta",
+        &[
+            itunes_meta(&bx(b"\xa9nam", &text("Old iTunes"))),
+            chpl.clone(),
+        ]
+        .concat(),
+    );
+    let buf = mp4_around(
+        &[movie_meta, soun, text_trak, udta].concat(),
+        b"AUDIODATACHAPTERS",
+        &[0, 9],
+    );
+
+    let (served, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
+    for old in [
+        &b"Old Title"[..],
+        b"Old Chapter Meta",
+        b"Old Artist",
+        b"Old iTunes",
+    ] {
+        assert!(!contains(&served, old));
+    }
+    let p = u32::try_from(s.mdat_payload_offset).unwrap();
+    assert_eq!(all_stco(&served), vec![vec![p], vec![p + 9]]);
+    let mp = &s.moov[8..];
+    let udta = child_box_bytes(mp, b"udta").remove(0);
+    assert!(udta.ends_with(&chpl));
+}
+
+#[test]
+fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
+    // `validate_moov` parses only a track's first `mdia`, so a second one can be
+    // garbled inside. The reader still ingests the keyed `meta` in its readable
+    // prefix; synthesis must drop that same box, copying the unreadable rest
+    // through, rather than failing the file or serving the stale value.
+    let keyed = keyed_meta(&[("com.apple.quicktime.title", text("Old"))]);
+    let junk = [0, 0, 0, 99, b'j', b'u', b'n', b'k'];
+    let garbled = bx(b"mdia", &[keyed.clone(), junk.to_vec()].concat());
+    let trak = bx(b"trak", &[soun_mdia(&[]), garbled].concat());
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+    assert_eq!(
+        read_tags(&buf),
+        vec![("title".to_string(), "Old".to_string())]
+    );
+
+    let (_, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
+    let mp = &s.moov[8..];
+    let new_trak = child_boxes(mp).unwrap()[1];
+    assert_eq!(new_trak.total_len, trak.len() - keyed.len());
+    let trak_payload = new_trak.payload(mp);
+    let second = child_boxes(trak_payload).unwrap()[1];
+    assert_eq!(second.payload(trak_payload), junk);
+}
+
+#[test]
+fn synthesize_keeps_a_keyed_meta_nested_in_track_udta() {
+    // The reader takes keyed metadata from `trak/meta` and `trak/mdia/meta` only,
+    // so a keyed `meta` inside `trak/udta` is not ingested — and must not be
+    // dropped either. Only `mdia` is descended into; every other track child is
+    // copied through byte for byte.
+    let nested = keyed_meta(&[("com.apple.quicktime.title", text("Nested"))]);
+    let trak_udta = bx(b"udta", &nested);
+    let trak = bx(b"trak", &[soun_mdia(&[]), trak_udta.clone()].concat());
+    let buf = mp4_around(&trak, b"AUDIODATA", &[0]);
+    assert!(
+        read_tags(&buf).is_empty(),
+        "trak/udta is not a keyed location"
+    );
+
+    let scan = read_structure(&buf).unwrap();
+    let layout = synthesize_layout(&scan, &[], &[], &[]).unwrap();
+    let served = serve_unstreamed(&layout, &buf);
+    let s = read_structure(&served).unwrap();
+    let mp = &s.moov[8..];
+    let new_trak = child_boxes(mp).unwrap()[1];
+    assert_eq!(new_trak.total_len, trak.len());
+    assert_eq!(
+        child_box_bytes(new_trak.payload(mp), b"udta"),
+        vec![trak_udta]
+    );
+}
+
+#[test]
+fn chunk_offsets_reads_every_tracks_stco_or_co64_table() {
+    // Several entries, so an entry's position depends on its index and width.
+    let stco = mk_mp4(true, b"AUDIODATA", &[42, 100, 7]);
+    assert_eq!(
+        chunk_offsets(&read_structure(&stco).unwrap().moov).unwrap(),
+        vec![vec![42, 100, 7]]
+    );
+    let co64 = mk_mp4_co64(b"AUDIODATA", &[1 << 40, 5, 9]);
+    assert_eq!(
+        chunk_offsets(&read_structure(&co64).unwrap().moov).unwrap(),
+        vec![vec![1 << 40, 5, 9]]
+    );
+    let chaptered = mk_mp4_chaptered(b"text", 3, 9);
+    assert_eq!(
+        chunk_offsets(&read_structure(&chaptered).unwrap().moov).unwrap(),
+        vec![vec![3], vec![9]]
+    );
+}
+
+#[test]
+fn read_binary_tags_never_reads_keyed_items() {
+    let meta = keyed_meta(&[
+        ("com.example.blob", data_atom(0, &[1, 2, 3])),
+        ("com.apple.quicktime.artwork", data_atom(13, b"img")),
+    ]);
+    let buf = mp4_with_keyed(&meta, &[], &[], b"AUDIO");
+    let (tags, dropped) = read_binary_tags_reporting(&buf, 0);
+    assert!(tags.is_empty());
+    assert!(dropped.is_empty());
+}
+
+/// A table synthesis could not patch is refused at scan, not at each open.
+#[test]
+fn a_chunk_offset_table_longer_than_its_box_is_refused_at_scan() {
+    let file = mk_mp4(true, b"AUDIO", &[1, 2]);
+    read_structure(&file).unwrap();
+    let count = file.windows(4).position(|w| w == b"stco").unwrap() + 8;
+    for entries in [3u32, u32::MAX] {
+        let mut bad = file.clone();
+        bad[count..count + 4].copy_from_slice(&entries.to_be_bytes());
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets)
+        );
+    }
+}
+
+/// However the table is unusable, the file is refused under the one name that lets
+/// `revalidate --prune` remove a track stored for it.
+#[test]
+fn an_unreadable_chunk_offset_table_is_refused_by_name() {
+    let whole = mk_mp4(true, b"AUDIO", &[1, 2]);
+    let at = |kind: &[u8]| whole.windows(4).position(|w| w == kind).unwrap();
+    // A size past the end of the box around it, for each box down to the table.
+    for kind in [b"stbl", b"stco"] {
+        let mut bad = whole.clone();
+        bad[at(kind) - 4..at(kind)].copy_from_slice(&0xFFFF_u32.to_be_bytes());
+        assert_eq!(
+            read_structure(&bad).err(),
+            Some(FormatError::Mp4ChunkOffsets),
+            "{}",
+            String::from_utf8_lossy(kind)
+        );
+    }
+    // A table that ends its track before its count.
+    let hdlr = bx(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0");
+    let minf = bx(b"minf", &bx(b"stbl", &bx(b"stco", &[0; 4])));
+    let trak = bx(b"trak", &bx(b"mdia", &[hdlr, minf].concat()));
+    let short = [
+        bx(b"ftyp", b"M4A isom"),
+        bx(b"moov", &trak),
+        bx(b"mdat", b"X"),
+    ]
+    .concat();
+    assert_eq!(
+        read_structure(&short).err(),
+        Some(FormatError::Mp4ChunkOffsets)
+    );
+}
+
+/// An accepted file whose audio track has `minf_extra` in its `minf` and `stbl_extra`
+/// in its `stbl`, both given the offset of the `mdat` payload `audio`.
+fn mp4_with_tables(
+    minf_extra: impl Fn(u32) -> Vec<u8>,
+    stbl_extra: impl Fn(u32) -> Vec<u8>,
+    moov_extra: &[u8],
+    audio: &[u8],
+) -> Vec<u8> {
+    let build = |at: u32| {
+        let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+        let stco = [&[0u8, 0, 0, 0, 0, 0, 0, 1][..], &at.to_be_bytes()].concat();
+        let stbl = [bx(b"stco", &stco), stbl_extra(at)].concat();
+        let minf = [bx(b"stbl", &stbl), minf_extra(at)].concat();
+        let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &minf)].concat();
+        let trak = bx(b"trak", &bx(b"mdia", &mdia));
+        let moov = [bx(b"mvhd", &[0; 8]), trak, moov_extra.to_vec()].concat();
+        [
+            bx(b"ftyp", b"M4A isom"),
+            bx(b"moov", &moov),
+            bx(b"mdat", audio),
+        ]
+        .concat()
+    };
+    let len = build(0).len();
+    build(u32::try_from(len - audio.len()).unwrap())
+}
+
+/// What both probes say of `buf`, which must be the same.
+fn refusal(buf: &[u8]) -> Option<FormatError> {
+    let whole = read_structure(buf).err();
+    let streamed = read_structure_from(&mut std::io::Cursor::new(buf), buf.len() as u64);
+    let streamed = streamed.err().map(|e| match e {
+        Mp4ScanError::Format(e) => e,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(streamed, whole);
+    assert_eq!(locate_audio(buf).err(), whole);
+    whole
+}
+
+fn saio(version: u8, aux_type: bool, offsets: &[u64]) -> Vec<u8> {
+    let mut p = vec![version, 0, 0, aux_type.into()];
+    if aux_type {
+        p.extend_from_slice(b"cenc\0\0\0\0");
+    }
+    p.extend_from_slice(&u32::try_from(offsets.len()).unwrap().to_be_bytes());
+    for &offset in offsets {
+        if version == 0 {
+            p.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+        } else {
+            p.extend_from_slice(&offset.to_be_bytes());
+        }
+    }
+    bx(b"saio", &p)
+}
+
+/// #822: auxiliary information is in the `mdat`, and moves with it.
+#[test]
+fn synthesis_moves_saio_offsets_with_the_audio() {
+    for version in [0, 1] {
+        for aux_type in [false, true] {
+            let table = |at: u32| saio(version, aux_type, &[at.into(), u64::from(at) + 4]);
+            let buf = mp4_with_tables(|_| vec![], table, &[], b"AUDIOAUX");
+            assert_eq!(refusal(&buf), None);
+            let scan = read_structure(&buf).unwrap();
+            let tags = [TagInput::new("title", &"long ".repeat(50))];
+            let layout = synthesize_layout(&scan, &tags, &[], &[]).unwrap();
+            let head = inline_head(&layout);
+            let at = u32::try_from(head.len()).unwrap();
+            let want = saio(version, aux_type, &[at.into(), u64::from(at) + 4]);
+            assert!(head.windows(want.len()).any(|w| w == want), "v{version}");
+            assert_eq!(first_stco(&head), [at]);
+        }
+    }
+}
+
+#[test]
+fn a_saio_that_points_elsewhere_is_refused() {
+    let with = |table: &dyn Fn(u32) -> Vec<u8>| {
+        refusal(&mp4_with_tables(|_| vec![], table, &[], b"AUDIOAUX"))
+    };
+    let why = Some(FormatError::Mp4Unsupported(
+        "a `saio` box points outside the audio data",
+    ));
+    assert_eq!(
+        with(&|at| saio(0, false, &[at.into(), u64::from(at) + 7])),
+        None
+    );
+    assert_eq!(with(&|_| saio(0, false, &[])), None);
+    assert_eq!(with(&|at| saio(0, false, &[u64::from(at) + 8])), why);
+    assert_eq!(
+        with(&|at| saio(1, true, &[at.into(), u64::from(at).saturating_sub(1)])),
+        why
+    );
+    // Cut short: of its table, of its count and of everything.
+    let cut = |n: usize| move |at: u32| bx(b"saio", &saio(1, true, &[at.into()])[8..][..n]);
+    assert_eq!(with(&cut(24)), None);
+    for n in [23, 15, 4, 0] {
+        assert_eq!(with(&cut(n)), why, "{n}");
+    }
+    let huge = |_| bx(b"saio", &[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(with(&huge), why);
+}
+
+/// An `iloc` with offset, length, base-offset and index sizes of 4, 4, 4 and 0 bytes,
+/// and one item placed by `method`, of `extents` extents.
+fn iloc(version: u8, method: u8, extents: u16) -> Vec<u8> {
+    let mut p = vec![version, 0, 0, 0, 0x44, 0x40];
+    let id = |n: u8| {
+        if version < 2 {
+            vec![0, n]
+        } else {
+            vec![0, 0, 0, n]
+        }
+    };
+    p.extend(id(1)); // count
+    p.extend(id(7));
+    if version > 0 {
+        p.extend_from_slice(&[0, method]);
+    }
+    p.extend_from_slice(&[0; 2 + 4]); // this file; base offset
+    p.extend_from_slice(&extents.to_be_bytes());
+    p.extend(vec![0; usize::from(extents) * 8]);
+    bx(b"iloc", &p)
+}
+
+#[test]
+fn items_placed_by_file_offset_are_refused() {
+    let why = || {
+        Some(FormatError::Mp4Unsupported(
+            "an `iloc` box locates items by their place in the file",
+        ))
+    };
+    let meta = |iloc: Vec<u8>| {
+        let hdlr = [&[0u8; 8][..], b"mp7t", &[0; 13]].concat();
+        bx(b"meta", &[vec![0; 4], bx(b"hdlr", &hdlr), iloc].concat())
+    };
+    let short = |n: usize| bx(b"iloc", &iloc(2, 1, 1)[8..][..n]);
+    // Two items, of which `method` is the second's. Every size is given (offset 4,
+    // length 8, base 4, index 4), and what they measure is all ones, which misread is
+    // an impossible number of extents.
+    let two = |method: u8| {
+        let head = [1, 0, 0, 0, 0x48, 0x44, 0, 2];
+        let item = |method: u8, extents: u8| {
+            let head = [0, 1, 0, method, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, extents];
+            [&head[..], &vec![0xFF; usize::from(extents) * 16]].concat()
+        };
+        bx(
+            b"iloc",
+            &[&head[..], &item(1, 2), &item(method, 1)].concat(),
+        )
+    };
+    for (iloc, refused) in [
+        (iloc(0, 0, 1), true),
+        (iloc(0, 0, 0), false),
+        (iloc(1, 0, 1), true),
+        (iloc(1, 0, 0), false),
+        (iloc(1, 1, 2), false),
+        (iloc(2, 0, 1), true),
+        (iloc(2, 1, 2), false),
+        (iloc(2, 2, 1), false),
+        (two(1), false),
+        (two(0), true),
+        (short(20), true),
+        (short(5), true),
+        (short(0), true),
+    ] {
+        let want = if refused { why() } else { None };
+        // In the movie, in the track and in its media.
+        let meta = meta(iloc);
+        for (moov, trak, mdia) in [
+            (&meta[..], &[][..], &[][..]),
+            (&[], &meta, &[]),
+            (&[], &[], &meta),
+        ] {
+            assert_eq!(refusal(&mp4_with_keyed(moov, trak, mdia, b"AUDIO")), want);
+        }
+    }
+    // Synthesis drops what a `udta` holds.
+    let dropped = bx(b"udta", &meta(iloc(0, 0, 1)));
+    assert_eq!(refusal(&mp4_with_keyed(&dropped, &[], &[], b"AUDIO")), None);
+}
+
+/// Extents of no size take no time, however many are declared.
+#[test]
+fn an_iloc_of_billions_of_empty_extents_is_read_at_once() {
+    let mut p = vec![1, 0, 0, 0, 0, 0, 0xFF, 0xFF];
+    for _ in 0..0xFFFF {
+        p.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0xFF, 0xFF]);
+    }
+    let hdlr = [&[0u8; 8][..], b"mp7t", &[0; 13]].concat();
+    let meta = bx(
+        b"meta",
+        &[vec![0; 4], bx(b"hdlr", &hdlr), bx(b"iloc", &p)].concat(),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(refusal(&mp4_with_keyed(&meta, &[], &[], b"AUDIO")), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A box may give its size as 0, for "to the end". What synthesis puts after it is not
+/// its own.
+#[test]
+fn a_last_box_of_no_stated_size_is_given_one() {
+    let open = |mut b: Vec<u8>| {
+        b[..4].copy_from_slice(&[0; 4]);
+        b
+    };
+    let chapters = chpl_box(&["One"]);
+    let udta = |chpl: Vec<u8>| bx(b"udta", &chpl);
+    for last in [
+        vec![open(soun_trak())],
+        vec![soun_trak(), open(bx(b"free", b"abc"))],
+        vec![soun_trak(), udta(open(chapters.clone()))],
+        vec![soun_trak(), open(udta(open(chapters.clone())))],
+    ] {
+        let moov = bx(b"moov", &[bx(b"mvhd", &[0; 8]), last.concat()].concat());
+        let buf = [bx(b"ftyp", b"M4A "), moov, bx(b"mdat", b"AUDIO")].concat();
+        let scan = read_structure(&buf).unwrap();
+        let tags = [TagInput::new("title", "T")];
+        let layout = synthesize_layout(&scan, &tags, &[], &[]).unwrap();
+        crate::fuzz_check::assert_mp4_single_metadata_system(&buf, &scan, &layout);
+        let served = [&inline_head(&layout)[..], b"AUDIO"].concat();
+        assert_eq!(read_tags(&served), tag_pairs(&[("title", "T")]));
+        let has_chapters = last.concat().windows(4).any(|w| w == b"chpl");
+        let kept = served.windows(chapters.len()).any(|w| w == chapters);
+        assert_eq!(kept, has_chapters);
+    }
+}
+
+#[test]
+fn audio_that_is_not_in_the_mdat_is_refused() {
+    let why = Some(FormatError::Mp4Unsupported(
+        "a track's audio is not in the file's `mdat` box",
+    ));
+    let url = |flags: u8, location: &[u8]| bx(b"url ", &[&[0, 0, 0, flags][..], location].concat());
+    let sample_entry = |index: u8| bx(b"mp4a", &[0, 0, 0, 0, 0, 0, 0, index, 9, 9]);
+    let with = |sources: &[Vec<u8>], entries: &[u8]| {
+        let count = |n: usize| [0, 0, 0, 0, 0, 0, 0, u8::try_from(n).unwrap()];
+        let dref = [&count(sources.len())[..], &sources.concat()].concat();
+        let dinf = bx(b"dinf", &bx(b"dref", &dref));
+        let samples: Vec<_> = entries.iter().map(|&i| sample_entry(i)).collect();
+        let stsd = bx(
+            b"stsd",
+            &[&count(entries.len())[..], &samples.concat()].concat(),
+        );
+        refusal(&mp4_with_tables(
+            |_| dinf.clone(),
+            |_| stsd.clone(),
+            &[],
+            b"AUDIO",
+        ))
+    };
+    let here = url(1, b"");
+    let there = url(0, b"file:///x.aac\0");
+    assert_eq!(with(std::slice::from_ref(&here), &[1]), None);
+    assert_eq!(with(std::slice::from_ref(&there), &[1]), why);
+    // A location is what counts: some muxers leave the flag out.
+    assert_eq!(with(&[url(0, b"")], &[1]), None);
+    assert_eq!(with(&[url(0, b"\0")], &[1]), None);
+    assert_eq!(with(&[url(1, b"file:///x.aac\0")], &[1]), None);
+    assert_eq!(with(&[bx(b"alis", &[0, 0, 0, 1])], &[1]), None);
+    assert_eq!(with(&[bx(b"alis", b"\0\0\0\0alias")], &[1]), why);
+    for kind in [b"imdt", b"snim"] {
+        // Whatever its flags say.
+        for body in [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0, 0, 0, 1]] {
+            assert_eq!(with(&[bx(kind, body)], &[1]), why);
+        }
+    }
+    // Only an entry that a sample description names.
+    let both = [here, there];
+    assert_eq!(with(&both, &[1]), None);
+    assert_eq!(with(&both, &[2]), why);
+    assert_eq!(with(&both, &[1, 2]), why);
+    // And only a description that chunks use: here every chunk is of one, by number.
+    let by_stsc = |numbers: &[u8]| {
+        let sources = both.concat();
+        let dref = bx(b"dref", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &sources].concat());
+        let entries = [sample_entry(1), sample_entry(2)].concat();
+        let stsd = bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &entries].concat());
+        let mut runs = vec![0, 0, 0, 0, 0, 0, 0, u8::try_from(numbers.len()).unwrap()];
+        for (first, &number) in (1..).zip(numbers) {
+            runs.extend([0, 0, 0, first, 0, 0, 0, 1, 0, 0, 0, number]);
+        }
+        let stbl = [stsd, bx(b"stsc", &runs)].concat();
+        refusal(&mp4_with_tables(
+            |_| bx(b"dinf", &dref),
+            |_| stbl.clone(),
+            &[],
+            b"AUDIO",
+        ))
+    };
+    assert_eq!(by_stsc(&[1]), None);
+    assert_eq!(by_stsc(&[2]), why);
+    assert_eq!(by_stsc(&[1, 2]), why);
+    // No runs say nothing of it.
+    assert_eq!(by_stsc(&[]), why);
+    // An index of nothing is no reason: players read such files.
+    for index in [0, 3] {
+        assert_eq!(with(&both, &[index]), None);
+    }
+}
+
+/// #823.
+#[test]
+fn a_file_that_is_not_served_says_why() {
+    let ok = mk_mp4(true, b"X", &[0]);
+    let ftyp_len = bx(b"ftyp", b"M4A isom").len();
+    let fragment = [&ok[..], &bx(b"moof", b"")].concat();
+    let two_mdat = [&ok[..], &bx(b"mdat", b"Y")].concat();
+    let why = |s| Some(FormatError::Mp4Unsupported(s));
+    assert_eq!(refusal(&ok), None);
+    assert_eq!(refusal(&fragment), why("the file is fragmented"));
+    assert_eq!(refusal(&two_mdat), why("there is more than one `mdat` box"));
+    assert_eq!(refusal(&ok[ftyp_len..]), why("there is no `ftyp` box"));
+    let mvex = [bx(b"mvhd", &[0; 8]), bx(b"mvex", b""), soun_trak()].concat();
+    let mvex = [bx(b"ftyp", b"M4A "), bx(b"moov", &mvex), bx(b"mdat", b"X")].concat();
+    assert_eq!(refusal(&mvex), why("the file is fragmented"));
+    // Not an MP4 at all, or a broken one.
+    for buf in [
+        bx(b"ftyp", b"M4A "),
+        bx(b"mdat", b"X"),
+        [&ok[..], &bx(b"ftyp", b"M4A ")].concat(),
+        [&bx(b"moov", b"")[..], &ok].concat(),
+    ] {
+        assert_eq!(refusal(&buf), Some(FormatError::NotMp4));
+    }
+}
+
+/// `moov` with each of `udtas` as a `udta` payload.
+fn moov_with_udtas(udtas: &[&[u8]]) -> Vec<u8> {
+    let udtas = udtas
+        .iter()
+        .flat_map(|u| bx(b"udta", u))
+        .collect::<Vec<_>>();
+    bx(b"moov", &udtas)
+}
+
+fn tag_pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+    let owned = |&(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+    tags.iter().map(owned).collect()
+}
+
+/// #821.
+#[test]
+fn the_ilst_is_found_in_whichever_udta_has_it() {
+    let title = |t: &str| itunes_meta(&bx(b"\xa9nam", &data_atom(1, t.as_bytes())));
+    let covr = itunes_meta(&bx(b"covr", &data_atom(13, b"JPEG")));
+    let (one, two) = (title("one"), title("two"));
+    let empty = itunes_meta(b"");
+    let chapters = chpl_box(&["a"]);
+    for udtas in [
+        &[&one[..], &two[..]][..],
+        &[&chapters, &one],
+        &[b"", &one, &two],
+        &[&empty, &one],
+        &[&[&empty[..], &one].concat(), &two],
+    ] {
+        let moov = moov_with_udtas(udtas);
+        assert_eq!(read_tags(&moov), tag_pairs(&[("title", "one")]));
+    }
+    let moov = moov_with_udtas(&[&chapters, &covr]);
+    assert_eq!(read_pictures(&moov, usize::MAX).len(), 1);
+}
+
+#[test]
+fn a_genre_by_number_is_read_as_its_name() {
+    let gnre = |n: &[u8]| bx(b"gnre", &data_atom(0, n));
+    let gen_ = bx(b"\xa9gen", &data_atom(1, b"Shoegaze"));
+    for (atoms, genre) in [
+        (gnre(&[0, 18]), Some("Rock")),
+        (gnre(&[0, 1]), Some("Blues")),
+        (gnre(&[0, 0]), None),
+        (gnre(&[0, 193]), None),
+        (gnre(&[1, 1]), None),
+        (gnre(&[18]), None),
+        ([gnre(&[0, 18]), gnre(&[0, 1])].concat(), Some("Rock")),
+        // In words, it wins from either side.
+        ([gnre(&[0, 18]), gen_.clone()].concat(), Some("Shoegaze")),
+        ([gen_, gnre(&[0, 18])].concat(), Some("Shoegaze")),
+    ] {
+        let want: Vec<_> = genre.map(|g| ("genre", g)).into_iter().collect();
+        assert_eq!(read_tags(&moov_with_ilst(&atoms)), tag_pairs(&want));
+    }
+}
+
+#[test]
+fn copyright_is_an_atom_and_is_read_from_either() {
+    let atom = bx(b"cprt", &data_atom(1, b"(c) A"));
+    let freeform = |v: &[u8]| freeform_atom_typed("com.apple.iTunes", "COPYRIGHT", 1, v);
+    let read = |atoms: &[Vec<u8>]| read_tags(&moov_with_ilst(&atoms.concat()));
+    let one = tag_pairs(&[("copyright", "(c) A")]);
+    assert_eq!(read(std::slice::from_ref(&atom)), one);
+    assert_eq!(read(&[freeform(b"(c) A")]), one);
+    // One value written both ways is one; two are two, the atom's first.
+    assert_eq!(read(&[freeform(b"(c) A"), atom.clone()]), one);
+    let two = tag_pairs(&[("copyright", "(c) A"), ("copyright", "(c) B")]);
+    assert_eq!(read(&[freeform(b"(c) B"), atom]), two);
+    // Written as the atom, the one place players look.
+    let (segments, _) = build_udta(&[TagInput::new("copyright", "(c) A")], &[], &[], None).unwrap();
+    let udta = materialize_udta(&segments);
+    assert!(udta.windows(4).any(|w| w == b"cprt"));
+    assert!(!udta.windows(9).any(|w| w == b"COPYRIGHT"));
+    assert_eq!(read_tags(&bx(b"moov", &udta)), one);
+}
+
+/// A classic `QuickTime` text atom, of `(language, text)` entries.
+fn classic(kind: &[u8; 4], entries: &[(u16, &[u8])]) -> Vec<u8> {
+    let entry = |&(lang, text): &(u16, &[u8])| {
+        let len = u16::try_from(text.len()).unwrap().to_be_bytes();
+        [&len[..], &lang.to_be_bytes(), text].concat()
+    };
+    bx(kind, &entries.iter().flat_map(entry).collect::<Vec<_>>())
+}
+
+/// #821.
+#[test]
+fn text_directly_in_a_udta_is_read() {
+    let read = |udta: &[Vec<u8>]| read_tags(&moov_with_udtas(&[&udta.concat()]));
+    let nam = |text: &[u8]| classic(b"\xa9nam", &[(0, text)]);
+    assert_eq!(read(&[nam(b"T")]), tag_pairs(&[("title", "T")]));
+    // The first language of several.
+    let two = classic(b"\xa9ART", &[(0x15C7, b"A"), (0, b"B")]);
+    assert_eq!(read(&[two]), tag_pairs(&[("artist", "A")]));
+    // A length that counts its own four bytes, as Apple's document has it.
+    let whole = bx(b"\xa9nam", b"\0\x05\0\0T");
+    assert_eq!(read(&[whole]), tag_pairs(&[("title", "T")]));
+    // Or of several entries, where the text would else run into the next.
+    let two = b"\0\x08\x15\xC7\xFE\xFF\0A\0\x05\0\0B";
+    assert_eq!(read(&[bx(b"\xa9nam", two)]), tag_pairs(&[("title", "A")]));
+    // With stray bytes behind it neither fits, and the one that can be read is.
+    let stray = bx(b"\xa9nam", b"\0\x05\0\0T\0");
+    assert_eq!(read(&[stray]), tag_pairs(&[("title", "T")]));
+    let stray = bx(b"\xa9nam", b"\0\x05\0\0Title\0");
+    assert_eq!(read(&[stray]), tag_pairs(&[("title", "Title")]));
+    // A length too short for a header is of the text, whatever follows from it.
+    let short = bx(b"\xa9nam", b"\0\x03\0\0\x04TT\0\x04\0\0");
+    assert_eq!(read(&[short]), tag_pairs(&[("title", "\u{4}TT")]));
+    let empty = bx(b"\xa9nam", b"\0\0\0\0\0");
+    assert_eq!(read(&[empty]), []);
+    for bad in [&b"\0\x03\0\0"[..], b"\0\x06\0\0T"] {
+        assert_eq!(read(&[bx(b"\xa9nam", bad)]), []);
+    }
+    // UTF-8 as it is, Mac OS Roman in a Macintosh language, and else nothing.
+    assert_eq!(read(&[nam("é".as_bytes())]), tag_pairs(&[("title", "é")]));
+    assert_eq!(
+        read(&[nam(b"\x8E\xFFz\x80")]),
+        tag_pairs(&[("title", "éˇzÄ")])
+    );
+    let packed = |lang| classic(b"\xa9nam", &[(lang, b"\x8E")]);
+    assert_eq!(read(&[packed(0x3FF)]), tag_pairs(&[("title", "é")]));
+    assert_eq!(read(&[packed(0x400)]), []);
+    // One not given.
+    assert_eq!(read(&[packed(0x7FFF)]), tag_pairs(&[("title", "é")]));
+    assert_eq!(read(&[packed(0x7FFE)]), []);
+    // UTF-16 where a byte-order mark says so.
+    let utf16 = classic(b"\xa9nam", &[(0x15C7, b"\xFE\xFF\x20\xAC\0x"), (0, b"B")]);
+    assert_eq!(read(&[utf16]), tag_pairs(&[("title", "€x")]));
+    // Blank, cut short, or of no known meaning.
+    for atom in [
+        nam(b""),
+        nam(b"\0"),
+        bx(b"\xa9nam", b"\0\x02\0\0T"),
+        bx(b"\xa9nam", b"\0\x01\0"),
+        classic(b"\xa9xyz", &[(0, b"+12.3")]),
+        classic(b"name", &[(0, b"T")]),
+    ] {
+        assert_eq!(read(&[atom]), []);
+    }
+    let classic_copyright = classic(b"\xa9cpy", &[(0, b"C")]);
+    assert_eq!(read(&[classic_copyright]), tag_pairs(&[("copyright", "C")]));
+
+    // ISO's own copyright notice.
+    let cprt = |text: &[u8]| bx(b"cprt", &[&[0, 0, 0, 0, 0x55, 0xC4][..], text].concat());
+    let c = tag_pairs(&[("copyright", "© x")]);
+    assert_eq!(read(&[cprt("© x\0".as_bytes())]), c);
+    assert_eq!(read(&[cprt("© x".as_bytes())]), c);
+    let utf16 = b"\xFE\xFF\0\xA9\0 \0x\0\0";
+    assert_eq!(read(&[cprt(utf16)]), c);
+    assert_eq!(read(&[cprt(&utf16[..8])]), c);
+    assert_eq!(read(&[cprt(&utf16[..9])]), c);
+    assert_eq!(read(&[cprt(b"\xFF"), bx(b"cprt", b"\0\0"), cprt(b"")]), []);
+}
+
+/// UTF-16 text says so by its type. As UTF-8 it would be letters with NULs between.
+#[test]
+fn ilst_text_in_utf_16_is_read() {
+    let read = |type_code, text: &[u8]| {
+        read_tags_reporting(&moov_with_ilst(&bx(
+            b"\xa9nam",
+            &data_atom(type_code, text),
+        )))
+    };
+    let title = tag_pairs(&[("title", "Ti")]);
+    assert_eq!(read(2, b"\0T\0i"), (title.clone(), Skipped::default()));
+    // Some taggers leave the type out.
+    for type_code in [0, 1] {
+        assert_eq!(read(type_code, b"Ti"), (title.clone(), Skipped::default()));
+    }
+    for (type_code, text) in [(1, &b"\xE9"[..]), (2, b"\0T\0")] {
+        let (tags, skipped) = read(type_code, text);
+        assert_eq!(tags, []);
+        assert_eq!(skipped, ["title: it is not UTF-8 or UTF-16"]);
+    }
+}
+
+#[test]
+fn what_an_m4a_has_that_cannot_be_read_is_reported() {
+    let skipped = |udtas: &[&[u8]]| read_tags_reporting(&moov_with_udtas(udtas)).1;
+    let covr = |type_code| itunes_meta(&bx(b"covr", &data_atom(type_code, b"GIF89")));
+    assert_eq!(
+        skipped(&[&covr(12)]),
+        ["a picture (5 bytes): its type is not JPEG or PNG"]
+    );
+    assert!(skipped(&[&covr(13)]).is_empty() && skipped(&[&covr(14)]).is_empty());
+    let bad = classic(b"\xa9nam", &[(0x15C7, b"\xE9")]);
+    assert_eq!(skipped(&[&bad]), ["title, in `udta`: it is not text"]);
+    // Not missed where another place has it.
+    let good = itunes_meta(&bx(b"\xa9nam", &data_atom(1, b"T")));
+    assert!(skipped(&[&good, &bad]).is_empty());
+}
+
+#[test]
+fn text_directly_in_a_udta_only_fills_in() {
+    let classics = [
+        classic(b"\xa9nam", &[(0, b"classic")]),
+        classic(b"\xa9ART", &[(0, b"artist")]),
+        classic(b"\xa9ART", &[(0, b"other")]),
+    ]
+    .concat();
+    let itunes = itunes_meta(&bx(b"\xa9nam", &data_atom(1, b"itunes")));
+    let want = tag_pairs(&[("title", "itunes"), ("artist", "artist")]);
+    for udtas in [
+        &[&classics[..], &itunes][..],
+        &[&[&itunes[..], &classics].concat()],
+    ] {
+        assert_eq!(read_tags(&moov_with_udtas(udtas)), want);
+    }
+}
+
+/// Telling repeats of built-in values from the rest takes no time that grows with the
+/// product of the two.
+#[test]
+fn an_ilst_of_many_atoms_is_read_in_linear_time() {
+    let n = 40_000;
+    let atoms: Vec<u8> = (0..n)
+        .flat_map(|i| {
+            let value = format!("{i}");
+            [
+                bx(b"\xa9ART", &data_atom(1, value.as_bytes())),
+                freeform_atom_typed("com.apple.iTunes", "x", 1, value.as_bytes()),
+            ]
+            .concat()
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    assert_eq!(read_tags(&moov_with_ilst(&atoms)).len(), 2 * n);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A box is looked for in its parent alone, not in what comes after that.
+#[test]
+fn boxes_are_found_only_inside_their_parents() {
+    let ok = mk_mp4(true, b"X", &[0]);
+    assert_eq!(refusal(&ok), None);
+    // `stbl` runs four bytes past `minf`, where the chunk offset is.
+    let at = ok.windows(4).position(|w| w == b"minf").unwrap() - 4;
+    let size = u32::from_be_bytes(ok[at..at + 4].try_into().unwrap());
+    let mut overrun = ok.clone();
+    overrun[at..at + 4].copy_from_slice(&(size - 4).to_be_bytes());
+    assert_eq!(refusal(&overrun), Some(FormatError::Mp4ChunkOffsets));
+
+    let table = bx(b"stco", &[0; 8]);
+    let mdia = |inside: &[u8]| bx(b"mdia", inside);
+    let buf = [mdia(b""), table.clone()].concat();
+    assert_eq!(find_path(&buf, &[b"mdia", b"stco"]).unwrap(), None);
+    // Nor does what comes after matter, whatever it is.
+    let buf = [mdia(&table), b"\0\0\0\x03junk".to_vec()].concat();
+    assert!(find_path(&buf, &[b"mdia"]).is_err());
+    let buf = [bx(b"trak", &mdia(&table)), mdia(b"")].concat();
+    let found = find_path(&buf, &[b"trak", b"mdia", b"stco"]).unwrap();
+    assert_eq!(found, Some((24, 8)));
 }

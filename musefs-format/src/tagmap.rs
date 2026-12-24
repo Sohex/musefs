@@ -4,6 +4,11 @@
 //! synthesis (canonical -> native). Tags absent from the vocabulary are
 //! user-defined and round-trip verbatim through each format's extension slot.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::input::TagInput;
+
 /// How a canonical key is represented inside an ID3v2 tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Id3Slot {
@@ -115,7 +120,7 @@ const VOCAB: &[Entry] = &[
     Entry {
         key: "copyright",
         id3: Id3Slot::Text(b"TCOP"),
-        mp4: Mp4Slot::Freeform("com.apple.iTunes", "COPYRIGHT"),
+        mp4: Mp4Slot::Text(b"cprt"),
         vorbis: "COPYRIGHT",
     },
     Entry {
@@ -238,6 +243,13 @@ pub(crate) fn mp4_freeform_to_key(mean: &str, name: &str) -> Option<&'static str
         Mp4Slot::Freeform(m, n) if m.eq_ignore_ascii_case(mean) && n.eq_ignore_ascii_case(name) => {
             Some(e.key)
         }
+        // Written so where a file does not have the atom, and by musefs before 2.0.
+        Mp4Slot::Text(b"cprt")
+            if mean.eq_ignore_ascii_case("com.apple.iTunes")
+                && name.eq_ignore_ascii_case("COPYRIGHT") =>
+        {
+            Some(e.key)
+        }
         _ => None,
     })
 }
@@ -246,6 +258,65 @@ pub(crate) fn mp4_freeform_to_key(mean: &str, name: &str) -> Option<&'static str
 pub(crate) fn key_to_mp4(key: &str) -> Option<Mp4Slot> {
     let k = key.to_ascii_lowercase();
     VOCAB.iter().find(|e| e.key == k).map(|e| e.mp4)
+}
+
+/// `tags` grouped by the field each belongs to, in first-seen order. `scanned`
+/// gives the key a format reads back from the field it writes a key to, so a
+/// native name such as ID3's `TIT2` joins the key it stands for. A vocabulary key
+/// names its field in any case, so `TITLE` joins `title`: written apart, they
+/// would be two frames where a format allows one. The values under the canonical
+/// spelling come first, since those are the ones read from the built-in field.
+/// Any other key is its own field, exactly as spelled.
+pub(crate) fn group_by_field<'a>(
+    tags: impl IntoIterator<Item = &'a TagInput>,
+    scanned: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Vec<(Cow<'a, str>, Vec<&'a TagInput>)> {
+    let mut groups: Vec<(Cow<str>, Vec<&TagInput>)> = Vec::new();
+    let mut index: HashMap<Cow<str>, usize> = HashMap::new();
+    for tag in tags {
+        let key = scanned(&tag.key);
+        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(&key));
+        let field = canonical.map_or(key, |e| e.key.into());
+        let at = *index.entry(field.clone()).or_insert_with(|| {
+            groups.push((field, Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push(tag);
+    }
+    for (field, tags) in &mut groups {
+        tags.sort_by_key(|t| t.key != *field);
+    }
+    groups
+}
+
+/// QuickTime keyed-metadata (`mdta` handler) key names that fold onto a
+/// canonical key when scanned: Apple's well-known `com.apple.quicktime.*` keys
+/// that have a canonical equivalent, and the generic ffmpeg metadata names that
+/// ffmpeg's `-movflags use_metadata_tags` writes verbatim as keys where they
+/// differ from the canonical spelling (an ffmpeg name that already is canonical,
+/// such as `artist`, needs no entry). Scan-only: synthesis never emits keyed
+/// metadata, so there is no reverse lookup.
+const MP4_KEYED: &[(&str, &str)] = &[
+    ("com.apple.quicktime.title", "title"),
+    ("com.apple.quicktime.artist", "artist"),
+    ("com.apple.quicktime.album", "album"),
+    ("com.apple.quicktime.genre", "genre"),
+    ("com.apple.quicktime.comment", "comment"),
+    ("com.apple.quicktime.copyright", "copyright"),
+    ("com.apple.quicktime.year", "date"),
+    ("album_artist", "albumartist"),
+    ("track", "tracknumber"),
+    ("disc", "discnumber"),
+];
+
+/// The keyed-metadata key whose value is cover art (JPEG/PNG), not text.
+pub(crate) const MP4_KEYED_ARTWORK: &str = "com.apple.quicktime.artwork";
+
+/// QuickTime keyed-metadata key name -> canonical key (case-insensitive).
+pub(crate) fn mp4_keyed_to_key(name: &str) -> Option<&'static str> {
+    MP4_KEYED
+        .iter()
+        .find_map(|(n, key)| n.eq_ignore_ascii_case(name).then_some(*key))
 }
 
 /// Vorbis field name -> canonical key (case-insensitive).
@@ -339,6 +410,26 @@ mod tests {
             mp4_freeform_to_key("com.apple.itunes", "MusicBrainz Album Id"),
             Some("musicbrainz_albumid")
         );
+    }
+
+    #[test]
+    fn mp4_keyed_names_fold_onto_vocabulary_keys() {
+        // Every mapping targets a real canonical key, or the folded tag would
+        // be an orphan no format re-emits natively.
+        for (name, key) in MP4_KEYED {
+            assert!(
+                VOCAB.iter().any(|e| e.key == *key),
+                "{name} maps to non-vocabulary key {key}"
+            );
+            assert_eq!(mp4_keyed_to_key(name), Some(*key));
+        }
+        assert_eq!(
+            mp4_keyed_to_key("COM.APPLE.QUICKTIME.Artist"),
+            Some("artist")
+        );
+        assert_eq!(mp4_keyed_to_key("Album_Artist"), Some("albumartist"));
+        assert_eq!(mp4_keyed_to_key("com.apple.quicktime.author"), None);
+        assert_eq!(mp4_keyed_to_key(MP4_KEYED_ARTWORK), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ cd "$ROOT"
 
 # VCS + ffmpeg + rustup. We install the Rust toolchain via rustup (NOT pkg's
 # `rust`): FreeBSD's packaged rust lags (e.g. 1.94) and is too old for some deps
-# — libsqlite3-sys 0.38's build.rs uses `cfg_select!`, stable only in Rust 1.95+.
+# — libsqlite3-sys's build.rs uses `cfg_select!`, stable only in Rust 1.95+.
 # rustup pulls the current stable, matching the Linux CI toolchain.
 # ffmpeg is REQUIRED for the full e2e suite: playback_pcm.rs decodes served
 # files to PCM and compares SHAs, and ogg_read_through.rs encodes opus/vorbis/

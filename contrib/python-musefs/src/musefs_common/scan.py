@@ -35,9 +35,8 @@ class ScanResult:
             return None
         detail = f":\n{self.stderr}" if self.stderr else ""
         return (
-            f"`{self.binary} {self.verb}` could not ingest some file(s) of "
-            f"{self.target} (exit {self.returncode}); everything parseable was "
-            f"stored, continuing{detail}"
+            f"`{self.binary} {self.verb}` left some of {self.target} undone "
+            f"(exit {self.returncode}); the rest was stored, continuing{detail}"
         )
 
 

@@ -3,6 +3,14 @@ use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
+use crate::skipped::Skipped;
+use crate::vorbiscomment::Comments;
+
+mod frame;
+
+pub use frame::FRAME_SEARCH_LEN;
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use frame::{close as close_frame, close_header as close_frame_header};
 
 pub(crate) const FLAC_MARKER: &[u8; 4] = b"fLaC";
 
@@ -22,6 +30,7 @@ pub struct MetadataBlock {
 
 /// Result of scanning a FLAC file: where audio begins/ends and the structural blocks to preserve.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FlacScan {
     pub audio_offset: u64,
     pub audio_length: u64,
@@ -32,6 +41,7 @@ pub struct FlacScan {
 /// blocks to carry over. Unlike `FlacScan`, this does not include `audio_length`
 /// (which requires the full file size), so it can be computed from the front alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FlacMeta {
     pub audio_offset: u64,
     pub preserved: Vec<MetadataBlock>,
@@ -254,19 +264,22 @@ pub fn has_leading_id3(data: &[u8]) -> bool {
 /// present.
 ///
 /// Gated on a *leading* ID3v2 tag, which is what makes the trailer plausible in
-/// the first place: a stock FLAC then pays no tail read at all, and audio bytes
-/// that happen to spell `TAG` 128 bytes from the end can never be mistaken for a
-/// trailer and truncated away.
-fn audio_end(file_len: u64, audio_offset: u64, has_id3: bool, tail: Option<&[u8; 128]>) -> u64 {
+/// the first place: a stock FLAC then pays no tail read at all. An audio frame has to
+/// end where the trailer starts, or no audio be there: audio may happen to spell `TAG`
+/// 128 bytes from the end, and no byte of it may be dropped.
+fn audio_end(file_len: u64, audio_offset: u64, has_id3: bool, tail: Option<&[u8]>) -> u64 {
     if has_id3
-        && let Some(tail) = tail
-        && file_len >= audio_offset + 128
-        && &tail[0..3] == b"TAG"
+        && let Some((before, trailer)) = tail.and_then(<[u8]>::split_last_chunk::<128>)
+        && trailer.starts_with(b"TAG")
+        && let Some(audio_len) = file_len.checked_sub(audio_offset + 128)
     {
-        file_len - 128
-    } else {
-        file_len
+        let audio_len = usize::try_from(audio_len).unwrap_or(usize::MAX);
+        let audio = &before[before.len().saturating_sub(audio_len)..];
+        if audio_len == 0 || frame::ends_in_a_frame(audio) {
+            return file_len - 128;
+        }
     }
+    file_len
 }
 
 /// Parse the FLAC metadata section of a complete file, returning the audio
@@ -277,7 +290,7 @@ pub fn locate_audio(data: &[u8]) -> Result<FlacScan> {
         data.len() as u64,
         meta.audio_offset,
         has_leading_id3(data),
-        data.last_chunk::<128>(),
+        Some(data),
     );
     Ok(FlacScan {
         audio_offset: meta.audio_offset,
@@ -287,12 +300,14 @@ pub fn locate_audio(data: &[u8]) -> Result<FlacScan> {
 }
 
 /// Bounded twin of [`locate_audio`]. `prefix` is a front window, `file_len` the
-/// true size, and `tail` the file's last 128 bytes — needed only to spot an
-/// ID3v1 trailer, so callers may pass `None` when [`has_leading_id3`] is false.
+/// true size, and `tail` the file's last bytes — needed only to spot an ID3v1
+/// trailer, so callers may pass `None` when [`has_leading_id3`] is false, or when `TAG`
+/// is not 128 bytes from the end. Otherwise it holds [`FRAME_SEARCH_LEN`] bytes in front of
+/// that, or the whole file.
 pub fn locate_audio_bounded(
     prefix: &[u8],
     file_len: u64,
-    tail: Option<&[u8; 128]>,
+    tail: Option<&[u8]>,
 ) -> Result<Extent<FlacScan>> {
     let meta = match read_metadata_bounded(prefix)? {
         Extent::Complete(meta) => meta,
@@ -398,7 +413,7 @@ pub fn split_preserved(
 }
 
 /// Serialize a FLAC PICTURE block *body* for `art`: type, mime, description,
-/// dimensions, depth+colors placeholders, and the declared image-data length.
+/// dimensions, depth, colours, and the declared image-data length.
 /// The image bytes themselves are not appended. `description` is taken as a
 /// parameter (rather than `art.description`) so the OGG path can pass a
 /// space-padded variant for incremental base64 — see [`crate::ogg`].
@@ -419,8 +434,11 @@ pub(crate) fn picture_body_framing(art: &ArtInput, description: &str) -> Result<
     out.extend_from_slice(description.as_bytes());
     out.extend_from_slice(&art.width.to_be_bytes());
     out.extend_from_slice(&art.height.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes()); // color depth (unknown)
-    out.extend_from_slice(&0u32.to_be_bytes()); // number of colors (non-indexed)
+    // Round-tripped rather than zeroed (#716): the parser reads both, the link
+    // stores them, and 0 already means "not stated" to the format — so a file
+    // that declared neither is unchanged, and one that declared them keeps them.
+    out.extend_from_slice(&art.depth.to_be_bytes());
+    out.extend_from_slice(&art.colors.to_be_bytes());
     out.extend_from_slice(
         &u32::try_from(art.data_len.get())
             .map_err(|_| FormatError::TooLarge)?
@@ -473,7 +491,7 @@ pub fn synthesize_layout(
         idx += 1;
     }
 
-    let vc = crate::vorbiscomment::build(tags)?;
+    let vc = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_flac_key)?;
     if vc.len() as u64 > MAX_BLOCK_BODY {
         return Err(FormatError::TooLarge);
     }
@@ -540,12 +558,17 @@ pub fn synthesize_layout(
 /// `(FIELD, value)` pairs in order. Comments without a `=` are skipped. Returns
 /// an empty vec if there is no comment block. Used by the scanner to seed tags.
 pub fn read_vorbis_comments(data: &[u8]) -> Result<Vec<(String, String)>> {
+    Ok(read_vorbis_comments_reporting(data)?.tags)
+}
+
+/// Like [`read_vorbis_comments`], but also reports the comments passed over.
+pub fn read_vorbis_comments_reporting(data: &[u8]) -> Result<Comments> {
     let mut walker = BlockWalker::new(data)?;
     while let Some(step) = walker.next_block() {
         match step {
             BlockStep::Ready(head, body) => {
                 if head.block_type == BLOCK_VORBIS_COMMENT {
-                    return crate::vorbiscomment::parse(body);
+                    return Ok(crate::vorbiscomment::parse(body));
                 }
             }
             BlockStep::Truncated(..) | BlockStep::NeedHeader(_) => {
@@ -553,7 +576,7 @@ pub fn read_vorbis_comments(data: &[u8]) -> Result<Vec<(String, String)>> {
             }
         }
     }
-    Ok(Vec::new())
+    Ok(Comments::default())
 }
 
 /// Assemble a 24-bit big-endian block length from its three raw bytes.
@@ -585,9 +608,9 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
     pos += 4;
     let height = read_u32_be(body, pos)?;
     pos += 4;
-    let _depth = read_u32_be(body, pos)?;
+    let depth = read_u32_be(body, pos)?;
     pos += 4;
-    let _colors = read_u32_be(body, pos)?;
+    let colors = read_u32_be(body, pos)?;
     pos += 4;
     let data_len = read_u32_be(body, pos)? as usize;
     pos += 4;
@@ -601,6 +624,8 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
         description,
         width,
         height,
+        depth,
+        colors,
         data: body[pos..data_end].to_vec(),
     })
 }
@@ -608,13 +633,25 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
 /// Extract all PICTURE blocks from a complete FLAC file as embedded pictures, for
 /// scan-time art ingestion. Returns an empty vec if there are none.
 pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
+    Ok(read_pictures_reporting(data)?.0)
+}
+
+/// Like [`read_pictures`], but also says why each picture that could not be read was
+/// passed over: a bad one costs no other (#816).
+pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Skipped)> {
+    let mut skipped = Skipped::default();
     let mut walker = BlockWalker::new(data)?;
     let mut out = Vec::new();
     while let Some(step) = walker.next_block() {
         match step {
             BlockStep::Ready(head, body) => {
                 if head.block_type == BLOCK_PICTURE {
-                    out.push(parse_picture_block(body)?);
+                    match parse_picture_block(body) {
+                        Ok(picture) => out.push(picture),
+                        Err(_) => skipped.add(|| {
+                            format!("a picture ({} bytes): its block is malformed", body.len())
+                        }),
+                    }
                 }
             }
             BlockStep::Truncated(..) | BlockStep::NeedHeader(_) => {
@@ -622,7 +659,7 @@ pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, skipped))
 }
 
 #[cfg(test)]
@@ -1201,6 +1238,8 @@ mod tests {
             picture_type: PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: BlobLen::new(data_len).unwrap(),
         };
         // Derive the exact framing length from production rather than hardcoding it
@@ -1226,9 +1265,12 @@ mod tests {
         // value so the body lands exactly on the limit; one more byte errors.
         // Mirrors the PICTURE/binary-tag boundary tests: the `>` accepts the
         // inclusive limit while the `>=` mutant rejects it.
-        let overhead = crate::vorbiscomment::build(&[TagInput::new("title", "")])
-            .unwrap()
-            .len() as u64;
+        let overhead = crate::vorbiscomment::build(
+            &[TagInput::new("title", "")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap()
+        .len() as u64;
         let at_limit = "x".repeat(crate::convert::usize_from(MAX_BLOCK_BODY - overhead));
         let tags = [TagInput::new("title", at_limit.as_str())];
         assert!(synthesize_layout(&[valid_streaminfo()], 0, 0, &tags, &[], &[]).is_ok());
@@ -1253,6 +1295,8 @@ mod tests {
             picture_type: PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: BlobLen::new(data_len).unwrap(),
         };
         assert_eq!(
@@ -1281,5 +1325,34 @@ mod tests {
             synthesize_layout(&[valid_streaminfo()], 0, 0, &[], &[mk(0x0100_0000)], &[]),
             Err(FormatError::TooLarge)
         );
+    }
+
+    /// #816.
+    #[test]
+    fn a_bad_picture_or_comment_does_not_cost_the_others() {
+        let good = picture_body(3, "image/png", "front", 1, 1, b"PNG");
+        let mut data = b"fLaC".to_vec();
+        push_block_header(&mut data, 0, 34, false).unwrap();
+        data.extend([0; 34]);
+        for body in [&good[..10], &good] {
+            push_block_header(&mut data, 6, body.len(), false).unwrap();
+            data.extend_from_slice(body);
+        }
+        let mut comments = vec![0, 0, 0, 0, 2, 0, 0, 0];
+        for comment in [&b"ARTIST=\xE9"[..], b"TITLE=x"] {
+            comments.extend_from_slice(&u32::try_from(comment.len()).unwrap().to_le_bytes());
+            comments.extend_from_slice(comment);
+        }
+        push_block_header(&mut data, 4, comments.len(), true).unwrap();
+        data.extend_from_slice(&comments);
+
+        let (pictures, skipped) = read_pictures_reporting(&data).unwrap();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].data, b"PNG");
+        assert_eq!(skipped, ["a picture (10 bytes): its block is malformed"]);
+        assert_eq!(read_pictures(&data).unwrap(), pictures);
+        let read = read_vorbis_comments_reporting(&data).unwrap();
+        assert_eq!(read.tags, [("title".to_string(), "x".to_string())]);
+        assert_eq!(read.skipped, ["ARTIST: it is not UTF-8"]);
     }
 }

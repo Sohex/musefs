@@ -9,8 +9,10 @@ a re-tagged view of your library without rewriting any audio.
 - The plugin owns the **tags** (and **cover art**, when beets has it) of each
   track, keyed by the file's canonical real path.
 - The structural columns (audio offsets, size, mtime) can only come from musefs
-  probing the file, so the plugin runs `musefs scan` for you (via the `bin`
-  config) before syncing — it never tries to compute those itself.
+  probing the file, so the plugin runs `musefs scan --force` for you (via the
+  `bin` config) before syncing — it never tries to compute those itself. That
+  re-seeds each file's row from its embedded metadata, so tags or art another
+  tool wrote to the store for those files are replaced.
 - `beet musefs` scans the library and then syncs; the import/write hooks scan
   just the touched file and then sync. musefs's auto-refresh shows changes live —
   no remount, and **no separate scan step**.
@@ -128,13 +130,15 @@ A few plugins ignore that gate or are redundant in this mode:
   tag already embedded in the file is preserved in the view.
 - **Deletions stick:** the plugin records the keys it manages per track in a
   `musefs_managed` beets flexattr (stored in the beets DB only — never in your
-  audio files or the musefs store). Remove a tag in beets and it is removed from
-  the view and stays gone across re-scans.
+  audio files or the musefs store). Remove a tag in beets and the next sync
+  removes it from the view, and every later one keeps it out, whether or not the
+  file was re-scanned.
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in
   beets, let the file's original embedded value reappear instead of disappearing.
-- **Caveat:** sticky deletion relies on `autoscan: yes` (the default), which
-  re-derives the file's embedded tags before each sync. With `autoscan: no`, a
-  deletion only takes effect after your next manual `musefs scan`.
+  It relies on `autoscan: yes` (the default), which reads the file's embedded
+  tags back in before the sync. With `autoscan: no`, or together with
+  `--revalidate`, which leaves the tags in the store as they are, run
+  `musefs scan --force` over the files first.
 - **Cover art:** taken from the album's `artpath` (beets' external cover file).
   beets art wins when present; otherwise any art `musefs scan` ingested from
   embedded pictures is preserved.
@@ -145,7 +149,9 @@ A few plugins ignore that gate or are redundant in this mode:
   separators) to mirror your beets layout, including layouts musefs's own template
   engine can't express. Set `write_path: no` in the `musefs:` config to skip it.
   Do not add an extension in a template that consumes `beets_path`. See the
-  computed-tag workflow in [the architecture overview](../architecture/overview.md).
+  path layout offload in
+  [the external-writer contract](../architecture/store.md#the-external-writer-contract)
+  and [path templates](../guide/mounting.md#path-templates).
 - **Pruning is a deliberate act.** The plugin never prunes on its own. Pruning
   track rows whose backing file is gone from disk (renames/moves/deletes) is owned
   entirely by `musefs revalidate --prune`, reachable from beets as `beet musefs
@@ -155,15 +161,21 @@ A few plugins ignore that gate or are redundant in this mode:
   network share, an offline drive, a momentary realpath divergence — can never
   mass-delete plugin metadata. Run `beet musefs --revalidate` (or `musefs
   revalidate --prune`) while the library is available to clear stale rows left
-  by a move or an on-disk delete.
+  by a move or an on-disk delete. It keeps the tracks of a folder that is gone or
+  empty, and says so, since an unmounted library looks the same; see [what takes a flag
+  of its own](../guide/maintenance.md#what-a-prune-keeps).
 - **Removals are not auto-pruned.** `beet remove` / `beet remove -d` does not
   prune the store; run `beet musefs --revalidate` afterwards to drop the rows whose
-  backing file is now gone. A bare `beet remove` (which keeps the file on disk)
-  leaves a servable row in place even then — musefs can still serve those bytes.
+  backing file is now gone. If `beet remove -d` took the album's folder as well, run
+  `musefs revalidate --prune --recursive` instead. A bare `beet remove` (which keeps
+  the file on disk) leaves a servable row in place even then — musefs can still serve
+  those bytes.
 - **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
   garbage-collects them.
-- **Schema version:** the plugin refuses to run if the DB's `user_version` differs
-  from the version it targets — rebuild after upgrading musefs.
+- **Schema version:** the plugin refuses to run if the DB's `user_version`
+  differs from the version it targets. The message says which side is behind:
+  upgrade the plugin for a store newer than it, or run `musefs migrate` for an
+  older one.
 
 ## Tests
 
@@ -176,15 +188,21 @@ source .venv/bin/activate
 uv pip install -e ../python-musefs        # shared library (editable, from the working tree)
 uv pip install -r requirements.txt        # beets + pytest
 
-python -m pytest                          # unit + integration (no Rust binary)
-python -m pytest -m musefs_bin            # path-matching gate vs the real `musefs` binary
+python -m pytest                          # unit + integration + the binary gate
 python -m pytest -m e2e                   # full beets -> mount -> playback end-to-end
 ```
 
 The `musefs_bin` gate shells out to the real `musefs` binary, so build it first
-from the repo root (`cargo build`) and run it against a fresh build. The `e2e`
-tier additionally needs `ffmpeg` and `/dev/fuse` + `fusermount3`: it generates
-audio, imports it with beets, retags, syncs, mounts via FUSE, and verifies the
-mount's tags and byte-identical audio (including a move-reconcile case). Both
-tiers are deselected from the default run and skip cleanly if their tools are
-absent.
+from the repo root (`cargo build`) and run it against a fresh build — it warns
+if the binary is older than the Rust sources. It **runs by default**: it is the
+only tier that sees the real schema rather than a fixture's, so a store-shape
+change breaks it and nothing else. Where the binary is absent it skips cleanly,
+so a Rust toolchain is not required to work on the plugin.
+
+The `e2e` tier stays opt-in locally: it needs `ffmpeg` and `/dev/fuse` +
+`fusermount3`/`fusermount`, and it generates audio, imports it with beets,
+retags, syncs, mounts via FUSE, and verifies the mount's tags and byte-identical
+audio (including a move-reconcile case) — not what a default `pytest` should
+do. Run it with `-m e2e`; it skips cleanly if its tools are absent. CI's
+`contract` job runs it on every change with `MUSEFS_REQUIRE_BIN=1`, which turns
+that skip into a failure ([#728](https://github.com/Sohex/musefs/issues/728)).

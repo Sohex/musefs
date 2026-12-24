@@ -4,7 +4,15 @@ import sqlite3
 import pytest
 from conftest import insert_track
 
-from musefs_common import connect, prune_missing, track_id_for_path
+from musefs_common import (
+    LibraryMissing,
+    connect,
+    path_param,
+    path_value,
+    prune_missing,
+    track_id_for_path,
+    track_ids_for_paths,
+)
 from musefs_common.errors import SchemaMismatch
 from musefs_common.store import check_schema_version
 
@@ -48,6 +56,50 @@ def test_track_id_for_path_found_and_missing(db_path):
         conn.close()
 
 
+def test_path_param_encodes_to_the_bytes_on_disk():
+    """The key is the filesystem's bytes, not a UTF-8 rendering of them (#680).
+
+    Every other test here inserts and looks up through `path_param`, so a
+    consistently wrong encoding would round-trip and pass them all.
+    """
+    raw = b"/m/\xff.flac"
+    assert path_param(os.fsdecode(raw)) == raw
+    assert path_value(raw) == os.fsdecode(raw)
+
+
+def _insert_raw_track(conn, raw):
+    """A track row whose `backing_path` is the given bytes, written without the
+    helper, the way `musefs scan` writes it."""
+    return conn.execute(
+        "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+        "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+        (raw,),
+    ).lastrowid
+
+
+def test_a_non_utf8_backing_path_resolves_and_prunes(db_path, tmp_path):
+    base = os.fsencode(str(tmp_path))
+    present = base + b"/here\xff.flac"
+    gone = base + b"/gone\xfe.flac"
+    with open(present, "wb") as f:
+        f.write(b"x")
+    conn = connect(db_path)
+    try:
+        keep = _insert_raw_track(conn, present)
+        lost = _insert_raw_track(conn, gone)
+        conn.commit()
+        assert track_id_for_path(conn, os.fsdecode(present)) == keep
+        assert track_ids_for_paths(conn, [os.fsdecode(present), os.fsdecode(gone)]) == {
+            os.fsdecode(present): keep,
+            os.fsdecode(gone): lost,
+        }
+        assert prune_missing(conn) == 1
+        conn.commit()
+        assert conn.execute("SELECT id, backing_path FROM tracks").fetchall() == [(keep, present)]
+    finally:
+        conn.close()
+
+
 def test_prune_missing_removes_absent_backing_files(db_path, tmp_path):
     present = tmp_path / "present.flac"
     present.write_bytes(b"x")
@@ -61,6 +113,97 @@ def test_prune_missing_removes_absent_backing_files(db_path, tmp_path):
         assert pruned == 1
         assert track_id_for_path(conn, str(present)) == keep
         assert conn.execute("SELECT COUNT(*) FROM tracks WHERE id=?", (gone,)).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_prune_missing_refuses_when_every_file_is_gone(db_path, tmp_path):
+    conn = connect(db_path)
+    try:
+        assert prune_missing(conn) == 0  # an empty store has nothing to lose
+        for name in ("a.flac", "b.flac"):
+            insert_track(conn, str(tmp_path / name))
+        conn.commit()
+        with pytest.raises(LibraryMissing) as exc:
+            prune_missing(conn)
+        assert exc.value.tracks == 2
+        assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 2
+        assert prune_missing(conn, recursive=True, confirm=True) == 2
+    finally:
+        conn.close()
+
+
+def test_prune_missing_keeps_the_tracks_of_a_folder_that_vanished(db_path, tmp_path):
+    """One drive of several is offline."""
+    for folder in ("online", "unmounted"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "online" / "there.flac").write_bytes(b"x")
+    names = ["online/there", "online/deleted", "unmounted/artist/a", "ejected/b"]
+    conn = connect(db_path)
+    try:
+        ids = [insert_track(conn, str(tmp_path / f"{name}.flac")) for name in names]
+        conn.commit()
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 1
+        a, b = (str(tmp_path / name) for name in ("unmounted/artist/a.flac", "ejected/b.flac"))
+        kept.sort()
+        assert [(track_id, path) for track_id, path, _ in kept] == [(ids[2], a), (ids[3], b)]
+        assert f"{tmp_path / 'unmounted'} is empty" in kept[0][2]
+        assert "pass recursive=True and confirm=True" in kept[0][2]
+        assert f"{tmp_path / 'ejected'} is gone too; pass recursive=True if" in kept[1][2]
+
+        assert prune_missing(conn, confirm=True) == 0
+        # A caller that names the tracks has judged them.
+        assert prune_missing(conn, [ids[3]]) == 1
+        insert_track(conn, b)
+        assert prune_missing(conn, recursive=True) == 1
+        assert prune_missing(conn, recursive=True, confirm=True) == 1
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(ids[0],)]
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list a 0o300 directory")
+def test_prune_missing_keeps_the_tracks_of_a_folder_it_cannot_list(db_path, tmp_path):
+    (tmp_path / "there.flac").write_bytes(b"x")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "other.flac").write_bytes(b"x")
+    conn = connect(db_path)
+    try:
+        insert_track(conn, str(tmp_path / "there.flac"))
+        insert_track(conn, str(locked / "gone.flac"))
+        conn.commit()
+        locked.chmod(0o300)
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 0
+        assert f"{locked} is there but cannot be listed (" in kept[0][2]
+        assert "pass confirm=True" in kept[0][2]
+        assert prune_missing(conn, confirm=True) == 1
+    finally:
+        locked.chmod(0o700)
+        conn.close()
+
+
+def test_prune_missing_keeps_a_row_pointed_elsewhere_meanwhile(db_path, monkeypatch):
+    conn = connect(db_path)
+    try:
+        track_id = conn.execute(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+            "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+            (path_param("/gone/a.flac"),),
+        ).lastrowid
+
+        def gone_then_moved(*_args):
+            conn.execute(
+                "UPDATE tracks SET backing_path = ? WHERE id = ?",
+                (path_param("/moved/a.flac"), track_id),
+            )
+            return True
+
+        monkeypatch.setattr("musefs_common.store._backing_is_gone", gone_then_moved)
+        assert prune_missing(conn, [track_id]) == 0
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(track_id,)]
     finally:
         conn.close()
 
@@ -263,16 +406,22 @@ def test_track_ids_for_paths_chunks_past_variable_limit(db_path):
 
 
 def test_track_ids_for_paths_raises_on_duplicate_backing_path():
-    from musefs_common import track_ids_for_paths
+    from musefs_common import path_param, track_ids_for_paths
 
     # backing_path is UNIQUE in the real schema, so the {key: id} dict can never
     # collapse against a conformant DB. Guard against a non-conformant one anyway:
     # silently dropping a duplicate row would hide a track from prune (#478).
     conn = sqlite3.connect(":memory:")
     try:
-        conn.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY, backing_path TEXT)")
-        conn.execute("INSERT INTO tracks (id, backing_path) VALUES (1, '/m/a.flac')")
-        conn.execute("INSERT INTO tracks (id, backing_path) VALUES (2, '/m/a.flac')")
+        # Bytes, as the real schema's BLOB column stores them: a TEXT row here
+        # would not be found at all, and the guard under test would never see
+        # the duplicate it exists to catch.
+        conn.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY, backing_path BLOB)")
+        for track_id in (1, 2):
+            conn.execute(
+                "INSERT INTO tracks (id, backing_path) VALUES (?, ?)",
+                (track_id, path_param("/m/a.flac")),
+            )
         with pytest.raises(ValueError):
             track_ids_for_paths(conn, ["/m/a.flac"])
     finally:
@@ -335,8 +484,8 @@ def test_delete_tracks_removes_rows_and_cascades(db_path):
         # An art row referencing the track, to prove the cascade reaches track_art.
         # Use the public helpers so the inserts match the real art/track_art schema
         # (content-addressed sha256 + byte_len + data; track_art references art_id).
-        art_id = upsert_art(conn, b"coverbytes", "image/jpeg")
-        replace_track_art(conn, a, [(art_id, 3, "")])
+        art_id = upsert_art(conn, b"coverbytes")
+        replace_track_art(conn, a, [(art_id, 3, "", "image/png")])
         conn.commit()
 
         deleted = delete_tracks(conn, [a])

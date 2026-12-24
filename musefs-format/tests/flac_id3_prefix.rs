@@ -8,6 +8,7 @@ use musefs_format::flac::{
     has_leading_id3, locate_audio, locate_audio_bounded, read_metadata_bounded,
     read_vorbis_comments,
 };
+use musefs_format::fuzz_check::fixtures::{close_flac_frame, flac_frame};
 use musefs_format::{Extent, FormatError};
 
 /// Encode a 28-bit synchsafe size the way an ID3v2 header does.
@@ -153,7 +154,7 @@ fn bounded_matches_the_full_buffer_parse() {
 
 #[test]
 fn strips_an_id3v1_trailer_behind_a_leading_tag() {
-    let audio = vec![0x55; 200];
+    let audio = flac_frame(200);
     let mut file = id3_then_flac(&blank_id3(16), &["TITLE=Trailed"], &audio);
     let audio_offset = (file.len() - audio.len()) as u64;
     let mut trailer = b"TAG".to_vec();
@@ -170,7 +171,7 @@ fn strips_an_id3v1_trailer_behind_a_leading_tag() {
     );
 
     // The bounded path agrees when handed the same tail.
-    let tail: &[u8; 128] = file.last_chunk::<128>().unwrap();
+    let tail = &file[file.len() - 128 - audio.len()..];
     let Extent::Complete(bounded) =
         locate_audio_bounded(&file, file.len() as u64, Some(tail)).unwrap()
     else {
@@ -191,6 +192,38 @@ fn keeps_audio_that_merely_looks_like_a_trailer() {
     let scan = locate_audio(&file).unwrap();
 
     assert_eq!(scan.audio_length, audio.len() as u64);
+}
+
+/// Behind a leading tag, `TAG` is a trailer only where a frame ends right before it.
+#[test]
+fn drops_no_audio_that_looks_like_a_trailer_behind_a_leading_tag() {
+    let mut last = flac_frame(0);
+    last.truncate(6);
+    last.extend([0x55; 300]);
+    let n = last.len();
+    last[n - 126..n - 123].copy_from_slice(b"TAG");
+    let looks_like_one = close_flac_frame(last);
+    let trailer = [&b"TAG"[..], &[0; 125]].concat();
+    let cut = |audio: &[u8]| [&audio[..audio.len() - 1], &trailer].concat();
+    let length = |audio: &[u8]| {
+        let file = id3_then_flac(&blank_id3(16), &["TITLE=Whole"], audio);
+        locate_audio(&file).unwrap().audio_length
+    };
+    let audio = [flac_frame(40), looks_like_one].concat();
+    assert!(audio[audio.len() - 128..].starts_with(b"TAG"));
+    assert_eq!(length(&audio), audio.len() as u64);
+    // With a real trailer behind it, only that goes.
+    let trailed = [audio.as_slice(), &trailer].concat();
+    assert_eq!(length(&trailed), audio.len() as u64);
+    // Behind a frame cut short, it may as well be audio.
+    assert_eq!(length(&cut(&audio)), audio.len() as u64 + 127);
+    // Nothing but a trailer, and less than one.
+    assert_eq!(length(&trailer), 0);
+    assert_eq!(length(&trailer[1..]), 127);
+    // A frame that starts in front of the audio is none of its own.
+    let mut file = id3_then_flac(&blank_id3(16), &["TITLE=Whole"], &[]);
+    file.extend([vec![0x55; 9], trailer.clone()].concat());
+    assert_eq!(locate_audio(&file).unwrap().audio_length, 137);
 }
 
 #[test]

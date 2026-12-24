@@ -10,8 +10,28 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-09-14
+
 ### Added
 
+- **Picard 3 is supported** (musefs #833), by the same plugin folder as Picard 2. It
+  goes in another place, `plugins3`:
+  [where](https://sohex.github.io/musefs/integrations/picard.html#install).
+
+- **Synced art states its dimensions** (musefs #737). `sync_files` linked a
+  plugin's art with `width` and `height` unset, so a FLAC whose picture a plugin
+  replaced served a block declaring no dimensions until the file was rescanned.
+  It now reads them from each image's own header — PNG's `IHDR`, a JPEG's
+  start-of-frame — with the new `image_dimensions(data)`, which decodes nothing
+  and needs no dependency. `replace_track_art` accepts
+  `(art_id, picture_type, description, mime, width, height)` rows alongside the
+  four-field ones, which still leave them unset. A WebP, an unreadable header or
+  a zero dimension stays `NULL`, and bit depth and colour count are still not
+  written.
+
+- **`musefs_common.path_param` / `musefs_common.path_value`** — the
+  `backing_path` boundary encode and decode. See the `backing_path` change
+  below.
 - **`musefs_common.ScanResult`** — what a completed `run_scan` did. Carries
   `binary`, `target`, `verb`, `returncode`, `partial` and `stderr`, and renders
   the shared non-fatal message via `.warning()` (`None` for a clean run). See
@@ -28,7 +48,74 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   in the same change (musefs #644), which is exactly why it should not be a
   literal in anyone's source.
 
+### Deprecated
+
+- **Picard 2.** The plugin still supports it, and logs a warning when it loads there.
+  Its last release is from February 2025, and a later release of this plugin will need
+  Picard 3.
+
 ### Changed
+
+- **`prune_missing` keeps what an unmounted drive would have taken.** A pass over the
+  whole store deleted the row of every file it did not find. It now keeps a track
+  whose folder is gone or empty too, and collects it in `unreadable`:
+  `recursive=True` deletes those whose folder is gone, and `confirm=True` those where
+  only an empty folder is left, or one that cannot be listed. A track takes both when
+  its folder is gone and the one above is empty. When every file is gone it deletes nothing and raises
+  the new `LibraryMissing`, unless `confirm=True`. A pass given `track_ids` is
+  unchanged. `beet musefs --revalidate` keeps and reports the same tracks, through
+  `musefs revalidate --prune`, and goes on with the sync; it fails when every file is
+  gone.
+
+- **`replace_track_art` takes a fourth element per row: the mime.** Rows are now
+  `(art_id, picture_type, description, mime)`. From schema v4 the MIME type
+  lives on the `track_art` link rather than on the deduplicated `art` row,
+  because it describes one file's picture block and not the bytes every file
+  shares — and it is the value musefs writes into the synthesized picture block,
+  so a link stored without one produces art whose declared type is the empty
+  string. `sync_files` passes each `ArtImage`'s own mime, so callers using it are
+  unaffected; a caller driving `replace_track_art` directly must add the field.
+  A row of any other length, including the 1.x three-field form, raises
+  `ValueError` naming the accepted shapes.
+
+- **A text-tag sync can no longer collide with a scanner-written binary tag.**
+  Schema v4 replaces `tags`' primary key with a unique index that folds the
+  row class in as a fourth column, so the text rows these helpers rewrite and
+  the binary rows they deliberately preserve get independent ordinal spaces per
+  key. `tags_for_track`, which reads both classes at once, keeps using an index
+  for the lookup.
+  `replace_tags` scopes its `DELETE` to `value_blob IS NULL` precisely so
+  scanner-written payloads survive a sync, and that is the shape that could
+  previously fail with `UNIQUE constraint failed: tags.track_id, tags.key,
+  tags.ordinal` against a key a binary row already used. No API change.
+
+- **Tag and art-link ownership is immutable.** `UPDATE tags SET track_id = ...`
+  (and the same on `track_art`) is now refused by a trigger. Neither helper does
+  this — both replace by delete-then-insert — so nothing here changes; it is
+  noted because a third-party writer doing it will now get an abort rather than
+  silently leaving the old track serving stale bytes.
+
+- **Three more store rules a direct writer must follow** (musefs #758, #761,
+  #762). None changes what these helpers do, since they already comply, but a
+  third-party writer that breaks one now gets an abort:
+  - `tracks.backing_path` is at most 64 KiB, as bytes.
+  - A digest is 64 lowercase hex characters. That covers `art.sha256`, which
+    `upsert_art` already writes in that form, and the scanner-owned
+    `fingerprint` and `content_hash`.
+  - A track's `id` cannot be updated once assigned.
+
+- **`backing_path` is bytes.** Schema v4 changes the column from `TEXT` to
+  `BLOB`, because a filesystem path is a byte string. SQLite never compares a
+  `TEXT` value equal to a `BLOB`, so every query that matches on a path had to
+  move with it — and the failure mode if it does not is silence, not an error:
+  the lookup simply matches no row. `track_id_for_path`, `track_ids_for_paths`
+  and `prune_missing` encode and decode at the boundary, so their callers are
+  unaffected and keep passing and receiving `str`.
+
+  **A writer that queries `tracks` directly must do the same.** The two helpers
+  doing it are exported for that: `path_param(key)` encodes on the way in and
+  `path_value(raw)` decodes on the way out, via `os.fsencode`/`os.fsdecode` so
+  the round trip is lossless.
 
 - **`run_scan` no longer treats a partial scan as a failure** (musefs #647).
   `musefs scan` exits `2` when the batch completed and committed but some file
@@ -45,15 +132,108 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   (musefs #654). It reported both version numbers and said the versions "have
   diverged", leaving the user to work out which side was behind and what to do.
   It now says whether the store was written by a newer musefs (upgrade the
-  plugin) or predates the plugin (upgrade musefs and run `musefs scan`, which
-  migrates in place). This string is what Picard and beets surface verbatim.
-- The store schema is now at `user_version` 3 (musefs #644 widens the
-  `tags.value` and `track_art.description` caps). `EXPECTED_USER_VERSION`
-  tracks it automatically; no plugin change is needed, but a store must be
-  migrated by `musefs scan`/`musefs mount` from a build carrying that migration
-  before these packages will open it.
+  plugin) or predates the plugin (upgrade musefs and run `musefs migrate`, which
+  upgrades it in place). This string is what Picard and beets surface verbatim.
+- The store schema is now at `user_version` 4. V3 widens the `tags.value` and
+  `track_art.description` caps (musefs #644); V4 rebuilds the core tables — the
+  path, art and ownership changes above — and retires every stored
+  `tracks.fingerprint`, whose value now includes sampled audio (musefs #691).
+  `EXPECTED_USER_VERSION` tracks it automatically, and a store must be upgraded
+  with `musefs migrate` from a build carrying those migrations before these
+  packages will open it. `fingerprint` is scanner-owned and was never part of
+  the tag contract.
+
+### Removed
+
+- **`upsert_art` no longer takes a mime.** It is `upsert_art(conn, data)` now.
+  The argument was already being ignored whenever the image had been seen before
+  — the insert is `ON CONFLICT(sha256) DO NOTHING`, so the stored row won — and
+  from schema v4 there is no column on `art` for it to write.
+  `replace_track_art` is where the mime goes now — see its entry under
+  *Changed*. `sync_files` callers are unaffected; a caller driving `upsert_art`
+  directly must drop the argument, and a caller that was relying on it to
+  record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **Lidarr: the two MusicBrainz track ids are no longer swapped.** The recording id
+  was written as `musicbrainz_releasetrackid` and the release track's id as
+  `musicbrainz_trackid`, the reverse of what Picard, beets and every reader use.
+  `musefs-lidarr-sync --all` corrects the tracks already synced.
+
+- **Lidarr: `musicbrainz_albumid` is the release's id.** It held the release
+  group's, which is what Lidarr calls an album; that now goes in
+  `musicbrainz_releasegroupid`. `--all` corrects these too. Album deletes still
+  find rows that have not been synced since.
+
+- **The Picard plugin loads** (musefs #833). It imported its own files as
+  `musefs._common`, a name that does not exist inside Picard, so Picard logged
+  `No module named 'musefs'` and showed neither the menu entry nor the options page.
+  Every earlier release has this fault. If you installed one, replace its folder. The
+  plugin is now tested in the real application, on Picard 2 and 3.
+
+- **Picard: the Lidarr plugin's ownership marker is not copied** from a file that
+  came out of a mount. The Lidarr plugin deletes rows by it (musefs #829).
+
+- **Lidarr: an upgrade in symlink mode no longer leaves the old track in the
+  mount** (musefs #829). The upgrade is a new download with a row of its own, so
+  the mount showed the track twice. After each sync the plugin now deletes the rows
+  it wrote for that album whose file Lidarr no longer has and whose recordings are
+  all on files it does have and that are there, and prints each path. Downloads are not
+  touched. Two Lidarrs must not share a store.
+
+- **A prune no longer races another writer.** `prune_missing` deleted by id after
+  looking at the path, so a row a scan had meanwhile pointed at its moved file went
+  too; it now deletes by id and path. A Lidarr album or artist delete reads which
+  rows are its own and deletes them in one write transaction.
+
+- **beets: a sync claims only the tags it wrote.** The plugin remembers which keys
+  it has written, to delete them once beets drops them. It also remembered those of
+  a record the store had rejected, or had no track for, so a later sync could delete
+  a tag that came from the file.
+
+- **A dry run reports what the store would reject.** `sync_one` and `sync_files`
+  counted every record as synced under `dry_run=True` without the store seeing it.
+  They now write each record and roll it back. `beet musefs -n` needs the store to be
+  writable, as the sync does.
+
+- **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
+  `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A
+  file saved in Picard and then synced, or one a Lidarr upgrade replaced under
+  the same name in hardlink mode, was synced without a warning and failed to open
+  in the mount until someone ran `musefs revalidate`. The sync now runs that too,
+  on the same files, when autoscan is on. Tags and art in the store are kept.
+
+- **`upsert_art` refuses an `art` row whose digest names other bytes**
+  (musefs #724). On a `sha256` conflict it returned the row already filed under
+  the digest without looking at it, so a crafted or corrupt store holding a row
+  whose `sha256` does not match its `data` handed that row's image to every
+  track syncing the real one. It now compares the conflicting row's bytes with
+  the incoming image and raises the new `ArtDigestMismatch` on a mismatch. That
+  exception is a `sqlite3.IntegrityError`, so `sync_one` skips the one record
+  and counts it under `skipped_invalid`, exactly as it does for a constraint
+  violation, rather than aborting the sync. `musefs scan` does the same on the
+  Rust side.
+
+- **A backing path that is not valid UTF-8 now resolves to the right track, and
+  two such files stay two.** `realpath_key` used to normalize undecodable bytes
+  to `U+FFFD`, reproducing what the scanner itself stored back when it wrote a
+  lossy conversion. Both sides agreed, and both were wrong: that mapping is not
+  injective, so two files differing only in such a byte collapsed onto one key —
+  and onto one row. From musefs 2.0.0 the scanner stores the real bytes, so the
+  old form matched nothing at all and a plugin skipped those files silently.
+
+  The key now resolves on bytes and decodes with `os.fsdecode`, so
+  `os.fsencode(realpath_key(p))` is exactly the path on disk. `path_param` and
+  `path_value` use `os.fsencode`/`os.fsdecode` rather than a hardcoded `utf-8`,
+  which keeps both directions on one codec and makes the round trip hold
+  whatever the filesystem encoding is.
+
+  **This changes what `realpath_key` returns** for a non-UTF-8 path: the byte
+  itself, as the filesystem encoding spells it (a surrogate such as `\udc80`
+  under UTF-8), where it used to give `U+FFFD`. A caller that stores or compares
+  keys across the upgrade should recompute them. Callers that pass the key
+  straight to `sync_files` need no change.
 
 - **`prune_missing` no longer treats an unstattable path as a deletion**
   (musefs #692). It decided with `os.path.exists`, which answers `False` both
@@ -69,6 +249,26 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   now logs each store row it kept because the old path could not be stat'd, so
   a rename that pruned nothing because the mount was unreachable is
   distinguishable from one with nothing to prune.
+
+## [1.2.0] - 2026-06-18
+
+Recorded after the fact: this release shipped without a section here.
+
+### Changed
+
+- **`run_scan` drives the `musefs revalidate` subcommand.** With
+  `revalidate=True` it runs `musefs revalidate <targets…>`, adding `--prune`
+  when `prune=True`, instead of `musefs scan --revalidate`, which musefs 1.2.0
+  deprecated. `force=True` adds `--force` to a plain scan. `beet musefs
+  --revalidate` forwards to `musefs revalidate --prune`, so it still prunes rows
+  whose backing file is gone.
+
+### Fixed
+
+- **`run_scan` rejects flag combinations it would otherwise drop.** `force`
+  with `revalidate`, `prune` without `revalidate`, and an empty target list each
+  raise `ValueError`, instead of silently losing a flag or failing with an
+  `IndexError`.
 
 ## [1.1.0] - 2026-06-17
 
@@ -126,3 +326,9 @@ First stable release.
 
 - PyPI distribution: `python-musefs`, `beets-musefs`, and `lidarr-musefs` are
   published to PyPI on `py-v*` tags via a trusted-publishing release workflow.
+
+[Unreleased]: https://github.com/Sohex/musefs/compare/py-v2.0.0...HEAD
+[2.0.0]: https://github.com/Sohex/musefs/releases/tag/py-v2.0.0
+[1.2.0]: https://github.com/Sohex/musefs/releases/tag/py-v1.2.0
+[1.1.0]: https://github.com/Sohex/musefs/releases/tag/py-v1.1.0
+[1.0.0]: https://github.com/Sohex/musefs/releases/tag/py-v1.0.0

@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.x'
       - name: Verify tag matches workspace version
@@ -49,17 +49,23 @@ jobs:
           # runs only appear minutes in. Until then a still-green run from the
           # earlier main-branch push is the only completed one on this commit —
           # trusting it would let the release skip the tag-only legs (e.g. the
-          # unconditional FreeBSD e2e). Gate on this release run's own start
-          # time: discard check-runs that began before the tag triggered us.
+          # unconditional FreeBSD e2e). Gate on when the tag push created this
+          # release run: discard check-runs that began before it.
+          #
+          # `created_at`, not `run_started_at`: the REST API documents
+          # run_started_at as "Resets on re-run", so on a re-run attempt it
+          # moves past the check-runs that a re-run of CI's failed jobs just
+          # produced, and the gate waits for runs that will never come.
+          # created_at stays at the tag push for every attempt.
           SINCE=""
           for _ in 1 2 3; do
             SINCE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              -q .run_started_at || true)"
+              -q .created_at || true)"
             [ -n "$SINCE" ] && break
             sleep 5
           done
           if [ -z "$SINCE" ]; then
-            echo "::error::Could not determine this run's start time; refusing to gate on possibly-stale checks."
+            echo "::error::Could not determine when this run was created; refusing to gate on possibly-stale checks."
             exit 1
           fi
           echo "Gating on check-runs started at/after ${SINCE} (the tag trigger)."
@@ -96,11 +102,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install libfuse3
-        run: ./scripts/apt-install.sh fuse3 libfuse3-dev pkg-config
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.x'
       - name: Publish crates in dependency order
@@ -155,17 +159,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ matrix.triple }}
       - name: Install Zig and cargo-zigbuild
         env:
-          ZIG_VERSION: "0.14.0"
-          CARGO_ZIGBUILD_VERSION: "0.22.3"
+          ZIG_VERSION: "0.17.1"
+          CARGO_ZIGBUILD_VERSION: "0.25.1"
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" | tar -xJ
-          echo "$PWD/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ
+          echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           # The release assets are cargo-dist-named (no version in the filename,
           # .tar.xz, binary nested under a <triple>/ dir), so strip that dir and
           # select just the binary into ~/.cargo/bin.
@@ -185,7 +189,7 @@ jobs:
           ( cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
           ls -l dist
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: musefs-${{ matrix.triple }}
           path: dist/*
@@ -220,7 +224,9 @@ jobs:
             runner: ubuntu-latest
             mode: emulated
             platform: linux/riscv64
-            image: alpine:3.23
+            # Same base as docker/Dockerfile.musl, which Dependabot bumps; it
+            # does not see image names inside workflows, so bump these by hand.
+            image: alpine:3.25
             pkg: apk add --no-cache fuse3 ffmpeg >/dev/null
     runs-on: ${{ matrix.runner }}
     # Emulated (riscv64) legs run under QEMU and are slow/flaky; keep them
@@ -232,7 +238,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: musefs-${{ matrix.triple }}
           path: dist
@@ -247,7 +253,7 @@ jobs:
           ./bin/musefs --version || true   # glibc/musl host may differ; real check is the smoke
       - name: Set up QEMU (emulated arch)
         if: matrix.mode == 'emulated'
-        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
       - name: Smoke (host)
         if: matrix.mode == 'host'
         run: |
@@ -261,7 +267,7 @@ jobs:
           docker run --rm \
             --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "$PWD":/w -w /w \
-            alpine:3.23 \
+            alpine:3.25 \
             sh -c 'apk add --no-cache fuse3 ffmpeg >/dev/null && sh scripts/smoke-binary.sh ./bin/musefs'
       - name: Smoke (emulated container)
         if: matrix.mode == 'emulated'
@@ -299,21 +305,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.x'
       - name: Download amd64 artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: musefs-${{ matrix.amd64_triple }}
           path: dl/amd64
       - name: Download arm64 artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: musefs-${{ matrix.arm64_triple }}
           path: dl/arm64
       - name: Download riscv64 artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: musefs-${{ matrix.riscv64_triple }}
           path: dl/riscv64
@@ -351,16 +357,16 @@ jobs:
             printf '%s\n' "$TAGS"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build amd64 image for smoke
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ctx
           file: ${{ matrix.dockerfile }}
@@ -380,7 +386,7 @@ jobs:
             "musefs-smoke:${{ matrix.variant }}" \
             -c '${{ matrix.ffmpeg_install }} && sh /scripts/smoke-binary.sh /usr/local/bin/musefs'
       - name: Build and push multi-arch manifest
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ctx
           file: ${{ matrix.dockerfile }}
@@ -406,7 +412,7 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: dist
           merge-multiple: true
@@ -436,12 +442,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install libfuse3
-        run: ./scripts/apt-install.sh libfuse3-dev
       - name: Run benchmarks
         run: scripts/perf-release-bench.sh "$RUNNER_TEMP/bench-snapshot.txt"
       - name: Upload snapshot
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: benchmark-snapshot-${{ github.ref_name }}
           path: ${{ runner.temp }}/bench-snapshot.txt

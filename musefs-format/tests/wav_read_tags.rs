@@ -92,3 +92,103 @@ fn returns_empty_when_untagged() {
     assert!(read_tags(&wav).is_empty());
     assert!(read_pictures(&wav).is_empty());
 }
+
+fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+    tags.iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+/// `TITLE` and `title` are one field when served, so an ID3 tag with either leaves
+/// no gap for INFO to fill.
+#[test]
+fn an_id3_key_in_another_case_still_wins_over_info() {
+    let mut id3 = id3::Tag::new();
+    id3.add_frame(id3::frame::ExtendedText {
+        description: "TITLE".into(),
+        value: "Custom".into(),
+    });
+    let mut chunk = Vec::new();
+    id3.write_to(&mut chunk, Version::Id3v24).unwrap();
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "Info"), (b"IART", "Artist")]),
+        ),
+        (b"id3 ", chunk),
+        (b"data", vec![0u8; 4]),
+    ]);
+    assert_eq!(
+        read_tags(&wav),
+        pairs(&[("TITLE", "Custom"), ("artist", "Artist")])
+    );
+}
+
+/// #775: a `LIST` of another type ahead of the INFO list does not hide it.
+#[test]
+fn a_list_of_another_type_does_not_hide_the_info_list() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (b"LIST", b"adtllabl\x08\0\0\0\x01\0\0\0cue\0".to_vec()),
+        (b"LIST", info_payload(&[(b"INAM", "Info Title")])),
+        (b"data", vec![0u8; 4]),
+    ]);
+    assert_eq!(read_tags(&wav), pairs(&[("title", "Info Title")]));
+}
+
+/// #775: a later INFO list replaces every value of a key it carries, and leaves
+/// the keys it does not.
+#[test]
+fn a_later_info_list_replaces_the_keys_it_carries() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "One"), (b"IGNR", "Rock"), (b"IGNR", "Pop")]),
+        ),
+        (b"data", vec![0u8; 4]),
+        (
+            b"LIST",
+            info_payload(&[(b"IGNR", "Jazz"), (b"IART", "Two")]),
+        ),
+    ]);
+    assert_eq!(
+        read_tags(&wav),
+        pairs(&[("title", "One"), ("genre", "Jazz"), ("artist", "Two")])
+    );
+}
+
+/// A blank value replaces the earlier one, as it does in ffmpeg, and is no value
+/// itself.
+#[test]
+fn a_blank_in_a_later_info_list_clears_the_key() {
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (
+            b"LIST",
+            info_payload(&[(b"INAM", "One"), (b"IART", "Artist")]),
+        ),
+        (b"data", vec![0u8; 4]),
+        (b"LIST", info_payload(&[(b"INAM", "")])),
+    ]);
+    assert_eq!(read_tags(&wav), pairs(&[("artist", "Artist")]));
+}
+
+/// Each list is checked against the keys of the lists after it, not against their
+/// entries: pairing these two entry by entry takes minutes.
+#[test]
+fn large_info_lists_merge_without_pairing_their_entries() {
+    let list = |id| info_payload(&vec![(id, "x"); 200_000]);
+    let wav = build_wav(&[
+        (b"fmt ", fmt_pcm_16bit_mono()),
+        (b"LIST", list(b"INAM")),
+        (b"LIST", list(b"IART")),
+        (b"data", vec![0u8; 4]),
+    ]);
+    let started = std::time::Instant::now();
+    let tags = read_tags(&wav);
+    assert_eq!(tags.len(), 400_000);
+    assert_eq!((&*tags[0].0, &*tags[399_999].0), ("title", "artist"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}

@@ -215,23 +215,27 @@ fn collect_audio_ignores_symlink_to_non_file_target_when_following() {
 
     let dir = tempfile::tempdir().unwrap();
     // A FIFO is neither a regular file nor a directory, and mkfifo works in
-    // restricted sandboxes that deny Unix-socket bind (issue #277).
-    let fifo = dir.path().join("fifo");
+    // restricted sandboxes that deny Unix-socket bind (issue #277). It lives
+    // outside the walked directory, so the walk reaches it only through the link.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let fifo = elsewhere.path().join("track.flac");
     let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     #[expect(unsafe_code, reason = "libc::mkfifo FFI; no std equivalent")]
     let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
     assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
 
-    // Name the link with a supported audio extension so the only thing
-    // keeping it out of `out` is the resolved target's is_file() check.
-    std::os::unix::fs::symlink(&fifo, dir.path().join("link.flac")).unwrap();
+    // The resolved target decides eligibility (#766), so it is the target that
+    // carries a supported audio extension: the only thing keeping it out of
+    // `out` is the resolved target's is_file() check.
+    std::os::unix::fs::symlink(&fifo, dir.path().join("link")).unwrap();
 
     let mut out = Vec::new();
-    collect_audio(dir.path(), &mut out, true).unwrap();
+    let skips = collect_audio(dir.path(), &mut out, true).unwrap();
     assert!(
         out.is_empty(),
         "a symlink to a non-file, non-dir target must not be collected"
     );
+    assert_eq!(skips.total, 0, "nor tallied as an unsupported file");
 }
 
 #[test]
@@ -255,6 +259,141 @@ fn collect_audio_tallies_direct_special_file_with_audio_extension() {
         tally.total, 1,
         "a direct special file must be tallied as skipped"
     );
+}
+
+/// A library holding one symlink, `library/<link_name>`, to
+/// `targets/<target_name>`: the two tempdirs to keep alive, and the target's
+/// canonical path.
+fn one_link(
+    link_name: &str,
+    target_name: &str,
+    contents: &[u8],
+) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+    let library = tempfile::tempdir().unwrap();
+    let targets = tempfile::tempdir().unwrap();
+    let target = targets.path().join(target_name);
+    std::fs::write(&target, contents).unwrap();
+    std::os::unix::fs::symlink(&target, library.path().join(link_name)).unwrap();
+    let canonical = std::fs::canonicalize(&target).unwrap();
+    (library, targets, canonical)
+}
+
+/// #766: a link with no extension to a FLAC is the FLAC, not an unsupported
+/// file. Scanning the link as the root already ingested it.
+#[test]
+fn a_followed_extensionless_link_to_audio_is_collected_as_its_target() {
+    let (library, _targets, target) = one_link("track", "song.flac", b"x");
+    let mut out = Vec::new();
+    let skips = collect_audio(library.path(), &mut out, true).unwrap();
+    assert_eq!(out, vec![target]);
+    assert_eq!(skips.total, 0);
+}
+
+/// #766: a `.txt` name on a link to a FLAC does not make it a skip.
+#[test]
+fn a_followed_txt_link_to_audio_is_collected_not_skipped() {
+    let (library, _targets, target) = one_link("nice.txt", "song.flac", b"x");
+    let mut out = Vec::new();
+    let skips = collect_audio(library.path(), &mut out, true).unwrap();
+    assert_eq!(out, vec![target]);
+    assert_eq!(skips.total, 0, "a link to audio is not an unsupported file");
+}
+
+/// #766: the walk yields the path the probe dispatches on. A `.flac` link to an
+/// MP3 is collected as the MP3, so eligibility and dispatch read one name.
+#[test]
+fn a_followed_audio_named_link_yields_the_target_it_dispatches_on() {
+    let (library, _targets, target) = one_link("nice.flac", "song.mp3", b"x");
+    let mut out = Vec::new();
+    collect_audio(library.path(), &mut out, true).unwrap();
+    assert_eq!(out, vec![target]);
+}
+
+/// #766: a `.flac` link to an extensionless file is a skip, bucketed by the
+/// target's extension, rather than a supported file the probe then refuses.
+#[test]
+fn a_followed_audio_named_link_to_a_non_audio_file_is_a_skip_of_the_target() {
+    let (library, _targets, _target) = one_link("nice.flac", "noext", b"not audio");
+    let mut out = Vec::new();
+    let skips = collect_audio(library.path(), &mut out, true).unwrap();
+    assert!(
+        out.is_empty(),
+        "a link to a non-audio file is not collected"
+    );
+    assert_eq!(skips.summary().as_deref(), Some("skipped 1: <none>=1"));
+}
+
+/// #766: a followed directory link is resolved once, so the files under it are
+/// yielded by their canonical paths. Nothing downstream resolves them again.
+#[test]
+fn files_under_a_followed_directory_link_are_yielded_canonical() {
+    let library = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let album = elsewhere.path().join("album");
+    std::fs::create_dir(&album).unwrap();
+    std::fs::write(album.join("song.flac"), b"x").unwrap();
+    std::os::unix::fs::symlink(&album, library.path().join("mirror")).unwrap();
+
+    let mut out = Vec::new();
+    collect_audio(library.path(), &mut out, true).unwrap();
+    assert_eq!(
+        out,
+        vec![std::fs::canonicalize(album.join("song.flac")).unwrap()]
+    );
+}
+
+/// #766: a link the walk cannot resolve, dangling or looping, is a counted walk
+/// error, never silently dropped.
+#[test]
+fn a_followed_link_that_cannot_be_resolved_is_a_walk_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nonexistent"), dir.path().join("dangling"))
+        .unwrap();
+    std::os::unix::fs::symlink(dir.path().join("b.flac"), dir.path().join("a.flac")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("a.flac"), dir.path().join("b.flac")).unwrap();
+
+    let failures = FailureTally::default();
+    let mut out = Vec::new();
+    let skips = collect_audio_with(dir.path(), &mut out, true, None, &failures).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(skips.total, 0);
+    assert_eq!(failures.walk_summary().unwrap(), "walk errors 3: symlink=3");
+}
+
+/// #766: discovery counts links by their targets, so the spinner counts what
+/// will be probed: two links to audio under non-audio names, but not an
+/// audio-named link to a text file.
+#[test]
+fn followed_links_are_discovered_by_their_targets() {
+    let library = tempfile::tempdir().unwrap();
+    let targets = tempfile::tempdir().unwrap();
+    for (link, target, contents) in [
+        ("track", "one.flac", &b"x"[..]),
+        ("nice.txt", "two.flac", b"x"),
+        ("nice.flac", "noext", b"not audio"),
+    ] {
+        std::fs::write(targets.path().join(target), contents).unwrap();
+        std::os::unix::fs::symlink(targets.path().join(target), library.path().join(link)).unwrap();
+    }
+    let found = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&found);
+    let sink = ProgressSink::new(move |ev| {
+        if let ScanProgress::Discovered { found } = ev {
+            seen.store(found, Ordering::Relaxed);
+        }
+    });
+
+    let mut out = Vec::new();
+    let skips = collect_audio_with(
+        library.path(),
+        &mut out,
+        true,
+        Some(&sink),
+        &FailureTally::default(),
+    )
+    .unwrap();
+    assert_eq!(found.load(Ordering::Relaxed), 2);
+    assert_eq!(skips.total, 1);
 }
 
 #[test]
@@ -328,6 +467,97 @@ fn write_flac(path: &std::path::Path, entries: &[&str], pic: Option<(u32, u32)>)
     std::fs::write(path, &out).unwrap();
 }
 
+/// #684: under `--follow-symlinks` the stored path and the probed bytes come from
+/// one resolution. The walk resolves the link (#766); the hook retargets it to a
+/// different file after that and before the worker probes. The row must still be
+/// entirely the original target's. Were the probe to read the link's name again,
+/// it would read the new target and store its geometry against the old path. The
+/// hook is keyed on the resolved target, so a walk that handed on the link's
+/// name instead would never fire it, and the retarget assertion fails.
+#[test]
+fn a_symlink_retargeted_after_resolution_cannot_split_path_from_geometry() {
+    let library = tempfile::tempdir().unwrap();
+    let targets = tempfile::tempdir().unwrap();
+    let first = targets.path().join("first.flac");
+    let second = targets.path().join("second.flac");
+    write_flac(&first, &["TITLE=First"], None);
+    write_flac(
+        &second,
+        &[
+            "TITLE=Second",
+            "ARTIST=long enough to move the audio offset",
+        ],
+        None,
+    );
+    let link = library.path().join("link.flac");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+
+    let resolved = std::fs::canonicalize(&first).unwrap();
+    let (retarget_link, retarget_to) = (link.clone(), second.clone());
+    set_after_resolve_hook(resolved, move || {
+        std::fs::remove_file(&retarget_link).unwrap();
+        std::os::unix::fs::symlink(&retarget_to, &retarget_link).unwrap();
+    });
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    let options = ScanOptions {
+        follow_symlinks: true,
+        ..Default::default()
+    };
+    let scanned = crate::scan_directory_with(&db, library.path(), &options);
+    clear_after_resolve_hook();
+    assert_eq!(scanned.unwrap().scanned, 1);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        second,
+        "the hook must actually have retargeted the link"
+    );
+
+    let track = db.list_tracks().unwrap().into_iter().next().unwrap();
+    let meta = std::fs::metadata(&first).unwrap();
+    assert_eq!(track.backing_path, std::fs::canonicalize(&first).unwrap());
+    assert_eq!(track.backing_size, meta.len());
+    let expected = probe_full(&first, &std::fs::read(&first).unwrap()).unwrap();
+    assert_eq!(track.bounds.audio_offset(), expected.audio_offset);
+}
+
+/// #724: a store holding an `art` row filed under the digest of a file's
+/// picture but holding other bytes refuses that file, rather than linking the
+/// poisoned bytes to it — and fails only that file, not the scan.
+#[test]
+fn a_poisoned_art_row_fails_the_file_that_would_link_it() {
+    use sha2::Digest;
+    let library = tempfile::tempdir().unwrap();
+    write_flac(
+        &library.path().join("with_art.flac"),
+        &["TITLE=A"],
+        Some((8, 8)),
+    );
+    write_flac(&library.path().join("plain.flac"), &["TITLE=B"], None);
+    let store = tempfile::tempdir().unwrap();
+    let db_path = store.path().join("m.db");
+    let db = musefs_db::Db::open(&db_path).unwrap();
+
+    // The picture `write_flac` embeds; its digest, over other bytes.
+    let real = vec![0xAB_u8; 64];
+    let digest = sha2::Sha256::digest(&real);
+    let mut hex = [0u8; 64];
+    let sha = base16ct::lower::encode_str(&digest, &mut hex).unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO art (sha256, byte_len, data) VALUES (?1, 3, X'595959')",
+            rusqlite::params![sha],
+        )
+        .unwrap();
+
+    let stats = crate::scan_directory(&db, library.path()).unwrap();
+    assert_eq!(stats.failed, 1, "the file that would link the row fails");
+    assert_eq!(stats.scanned, 1, "and only that file");
+    let tracks = db.list_tracks().unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert!(tracks[0].backing_path.ends_with("plain.flac"));
+}
+
 #[test]
 fn ingest_assigns_sequential_ordinals_per_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -357,9 +587,10 @@ fn ingest_stores_nonzero_art_dimensions() {
     let track = db.list_tracks().unwrap().into_iter().next().unwrap();
     let ta = db.get_track_art(track.id).unwrap();
     assert_eq!(ta.len(), 1);
-    let meta = db.get_art_meta(ta[0].art_id).unwrap().unwrap();
-    assert_eq!(meta.width, Some(10));
-    assert_eq!(meta.height, Some(20));
+    // On the link, not the blob row: the dimensions describe this file's
+    // picture block (#716).
+    assert_eq!(ta[0].width, Some(10));
+    assert_eq!(ta[0].height, Some(20));
 }
 
 #[test]
@@ -374,9 +605,10 @@ fn ingest_oracle_path_stores_nonzero_art_dimensions() {
     let track = db.list_tracks().unwrap().into_iter().next().unwrap();
     let ta = db.get_track_art(track.id).unwrap();
     assert_eq!(ta.len(), 1);
-    let meta = db.get_art_meta(ta[0].art_id).unwrap().unwrap();
-    assert_eq!(meta.width, Some(10));
-    assert_eq!(meta.height, Some(20));
+    // On the link, not the blob row: the dimensions describe this file's
+    // picture block (#716).
+    assert_eq!(ta[0].width, Some(10));
+    assert_eq!(ta[0].height, Some(20));
 }
 
 #[test]
@@ -414,7 +646,12 @@ fn probe_file_caught_isolates_parser_panic_as_failed() {
     let path = dir.path().join("boom.flac");
     write_flac(&path, &["ARTIST=A", "TITLE=T"], None);
     set_after_s1_hook(|| panic!("parser exploded"));
-    let out = probe_file_caught(&path, WINDOW);
+    let out = probe_file_caught(
+        &path,
+        WINDOW,
+        ChecksumTier::Fingerprint,
+        &InodeKeeping::default(),
+    );
     clear_after_s1_hook();
     match out {
         Ok(ProbeOutcome::Failed(f)) => assert_eq!(
@@ -488,14 +725,19 @@ fn skip_reason_groups_partition_all_reasons_except_raced() {
     for reason in SkipReason::ALL {
         let in_failed = SkipReason::FAILED.contains(&reason);
         let in_walk = SkipReason::WALK.contains(&reason);
+        let in_stored = SkipReason::STORED.contains(&reason);
         if reason == SkipReason::Raced {
             assert!(
-                !in_failed && !in_walk,
+                !in_failed && !in_walk && !in_stored,
                 "a race is reported whole as ScanStats::raced, not in a breakdown"
             );
         } else {
-            assert!(
-                in_failed ^ in_walk,
+            assert_eq!(
+                [in_failed, in_walk, in_stored]
+                    .map(u8::from)
+                    .iter()
+                    .sum::<u8>(),
+                1,
                 "{reason:?} must be in exactly one summary group"
             );
         }
@@ -548,6 +790,21 @@ fn failure_tally_counts_races_without_folding_them_into_failed() {
     assert_eq!(tally.count(SkipReason::Raced), 3);
     assert!(tally.failed_summary().is_none());
     assert!(tally.walk_summary().is_none());
+}
+
+/// A file stored without all its metadata is no failure, and is reported apart.
+#[test]
+fn failure_tally_reports_partly_read_metadata_on_its_own_line() {
+    let tally = super::FailureTally::default();
+    assert!(tally.stored_summary().is_none());
+    for _ in 0..2 {
+        tally.record(SkipReason::PartialMetadata, format_args!("x"));
+    }
+    assert_eq!(
+        tally.stored_summary().unwrap(),
+        "stored with problems 2: metadata-read-in-part=2"
+    );
+    assert!(tally.failed_summary().is_none() && tally.walk_summary().is_none());
 }
 
 /// Walk-time errors get their own line: they are counted in no `ScanStats`
@@ -689,7 +946,14 @@ fn probe_reports_unparseable_with_its_reason() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.flac");
     std::fs::write(&path, b"not a real audio file").unwrap();
-    match probe_file(&path, WINDOW).unwrap() {
+    match probe_file(
+        &path,
+        WINDOW,
+        ChecksumTier::Fingerprint,
+        &InodeKeeping::default(),
+    )
+    .unwrap()
+    {
         ProbeOutcome::Failed(f) => {
             assert_eq!(f.reason, SkipReason::Unparseable);
             assert!(
@@ -700,6 +964,114 @@ fn probe_reports_unparseable_with_its_reason() {
         }
         other => panic!("got {other:?}"),
     }
+}
+
+/// The folder named is the highest with nothing in it, so one drive is one line, and
+/// never one above the root.
+#[test]
+fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("mount")).unwrap();
+    std::fs::create_dir_all(root.join("artist/album")).unwrap();
+    std::fs::write(root.join("artist/album/cover.jpg"), b"x").unwrap();
+    std::fs::create_dir(root.join("artist/emptied")).unwrap();
+    let named = |path: &str, below: &str| {
+        super::vanished_folder(&root.join(path), &root.join(below), &mut HashMap::new())
+            .map(|(dir, needs)| (dir.strip_prefix(root).unwrap().to_path_buf(), needs.flags()))
+    };
+    let both = "--recursive --confirm";
+    assert_eq!(named("mount/a/b/t.flac", ""), Some(("mount".into(), both)));
+    assert_eq!(
+        named("ejected/a/t.flac", ""),
+        Some(("ejected".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/other/t.flac", ""),
+        Some(("artist/other".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/emptied/t.flac", ""),
+        Some(("artist/emptied".into(), "--confirm"))
+    );
+    assert_eq!(named("artist/album/t.flac", ""), None);
+    assert_eq!(
+        named("mount/a/t.flac", "mount"),
+        Some(("mount".into(), both)),
+        "not above the root"
+    );
+}
+
+/// A folder that can be entered but not listed shows a file is gone, and nothing about
+/// the storage. The report must not call it empty.
+#[test]
+fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (_, needs) =
+        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    assert!(needs.confirmed && !needs.unlistable, "{needs:?}");
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("other.flac"), b"x").unwrap();
+    let set = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o300);
+    let listable = std::fs::read_dir(&locked).is_ok();
+    let found = super::vanished_folder(&locked.join("gone.flac"), dir.path(), &mut HashMap::new());
+    set(0o700);
+    if listable {
+        return; // root lists it anyway
+    }
+    let (folder, needs) = found.unwrap();
+    assert_eq!(folder, locked);
+    assert_eq!(needs.flags(), "--confirm");
+    let mut kept = super::Kept::default();
+    kept.add(folder, needs);
+    let line = &kept.report()[0];
+    assert!(
+        line.contains("locked is there but cannot be listed; if"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_prune_reports_what_it_kept_by_folder() {
+    let needs = |recursive, confirmed| super::PruneNeeds {
+        recursive,
+        confirmed,
+        unlistable: false,
+    };
+    let mut kept = super::Kept::default();
+    assert!(kept.report().is_empty());
+    // One track of the drive lay in its top folder, one in an album.
+    kept.add("/m/drive".into(), needs(false, true));
+    kept.add("/m/drive".into(), needs(true, true));
+    kept.add("/m/drive".into(), needs(false, true));
+    for n in 0..9 {
+        kept.add(format!("/m/x{n}").into(), needs(true, false));
+    }
+    let lines = kept.report();
+    assert_eq!(
+        lines[0],
+        "kept 3 track(s) whose files are gone, because /m/drive is empty, as when a drive \
+         is not mounted; if they were deleted for good, add --recursive --confirm"
+    );
+    assert_eq!(
+        lines[1],
+        "kept 1 track(s) whose files are gone, because /m/x0 is gone too; if they were \
+         deleted for good, add --recursive"
+    );
+    assert_eq!(lines.len(), 10, "all ten folders, and no line for the rest");
+    kept.add("/m/y".into(), needs(true, false));
+    kept.add("/m/z".into(), needs(true, false));
+    assert_eq!(kept.report().len(), 11);
+    assert_eq!(kept.report()[10], "and in 2 more folder(s)");
+    assert_eq!(kept.tracks(), 14);
 }
 
 #[test]
@@ -725,6 +1097,7 @@ fn revalidate_buckets_unchanged_and_prunes_missing() {
         dir.path(),
         &ScanOptions {
             prune: true,
+            prune_confirmed: true,
             ..Default::default()
         },
     )
@@ -747,13 +1120,14 @@ fn revalidate_does_not_prune_on_non_notfound_error() {
     let canon = std::fs::canonicalize(dir.path()).unwrap();
     let ghost = canon.join("real.flac").join("ghost.flac");
     db.upsert_track(&NewTrack {
-        backing_path: ghost.to_string_lossy().into_owned(),
+        backing_path: ghost.clone(),
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
         backing_size: 0,
         backing_mtime_ns: 0,
         backing_ctime_ns: 0,
+        backing_ino: None,
     })
     .unwrap();
 
@@ -763,9 +1137,152 @@ fn revalidate_does_not_prune_on_non_notfound_error() {
         db.list_tracks()
             .unwrap()
             .iter()
-            .any(|t| t.backing_path == ghost.to_string_lossy()),
+            .any(|t| t.backing_path == ghost),
         "ghost track must still exist"
     );
+}
+
+/// #757: revalidate re-probes a row with no recorded inode so it can fill one
+/// in — except on a filesystem that keeps none, where no pass ever could. There
+/// a re-probe every time would never converge, and would rewrite the row on
+/// every pass, so the row counts as unchanged instead.
+#[test]
+fn revalidate_settles_an_unrecorded_inode_only_where_the_filesystem_keeps_none() {
+    use musefs_db::NewTrack;
+    let dir = tempfile::tempdir().unwrap();
+    write_flac(&dir.path().join("a.flac"), &["ARTIST=A", "TITLE=T"], None);
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+
+    // The row a V4 migration leaves, or a scan on FAT records: all but the inode.
+    let t = db.list_tracks().unwrap().remove(0);
+    db.upsert_track(&NewTrack {
+        backing_path: t.backing_path,
+        format: t.format,
+        audio_offset: t.bounds.audio_offset(),
+        audio_length: t.bounds.audio_length(),
+        backing_size: t.backing_size,
+        backing_mtime_ns: t.backing_mtime_ns,
+        backing_ctime_ns: t.backing_ctime_ns,
+        backing_ino: None,
+    })
+    .unwrap();
+
+    {
+        let _fat = crate::freshness::pretend_no_inodes();
+        let s = crate::revalidate(&db, dir.path()).unwrap();
+        assert_eq!(
+            (s.unchanged, s.updated),
+            (1, 0),
+            "an inode the filesystem does not keep is as settled as it gets"
+        );
+    }
+    // Without the seam, the answer is the filesystem this test runs on.
+    let keeps = crate::freshness::filesystem_keeps_inodes_for_test(dir.path());
+    let s = crate::revalidate(&db, dir.path()).unwrap();
+    assert_eq!(
+        (s.unchanged, s.updated),
+        if keeps { (0, 1) } else { (1, 0) },
+        "the missing inode is re-probed exactly where the filesystem keeps inode numbers"
+    );
+    assert_eq!(db.list_tracks().unwrap()[0].backing_ino.is_some(), keeps);
+}
+
+/// One pass, one query per filesystem. `statfs` is not cached by NFS or SMB
+/// clients, so asking it per file — per probe, and again per row in
+/// revalidate's skip pass — was a network round trip per file on exactly the
+/// mounts where a scan is slowest.
+#[test]
+fn a_pass_asks_each_filesystem_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        let title = format!("TITLE={name}");
+        write_flac(
+            &dir.path().join(format!("{name}.flac")),
+            &["ARTIST=A", title.as_str()],
+            None,
+        );
+    }
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    let inodes: Arc<InodeKeeping> = Arc::default();
+    let s = scan_directory_in(&db, dir.path(), &ScanOptions::default(), &inodes).unwrap();
+    assert_eq!(s.scanned, 3);
+    assert_eq!(inodes.queries(), 1, "three probes, one filesystem");
+
+    // Rows with no inode make the skip pass ask about each of them, and every
+    // row it re-probes asks again from its probe.
+    for t in db.list_tracks().unwrap() {
+        db.upsert_track(&musefs_db::NewTrack {
+            backing_path: t.backing_path,
+            format: t.format,
+            audio_offset: t.bounds.audio_offset(),
+            audio_length: t.bounds.audio_length(),
+            backing_size: t.backing_size,
+            backing_mtime_ns: t.backing_mtime_ns,
+            backing_ctime_ns: t.backing_ctime_ns,
+            backing_ino: None,
+        })
+        .unwrap();
+    }
+    let inodes: Arc<InodeKeeping> = Arc::default();
+    revalidate_in(&db, dir.path(), &ScanOptions::default(), &inodes).unwrap();
+    assert_eq!(
+        inodes.queries(),
+        1,
+        "three skip-pass checks and their re-probes, one filesystem"
+    );
+}
+
+/// #757: re-probing a file that has not changed leaves its served mtime exactly
+/// as it was, the whole second (`updated_at`) and the nanoseconds
+/// (`content_version`) alike. Raising the checksum tier is the revalidate that
+/// re-probes every unchanged file, so it is the pass that used to churn them.
+#[test]
+fn reprobing_an_unchanged_flac_leaves_its_served_mtime_alone() {
+    let music = tempfile::tempdir().unwrap();
+    let flac = music.path().join("a.flac");
+    write_flac(&flac, &["ARTIST=A", "TITLE=T"], None);
+    // The backing second and the stored update time both sit well in the past,
+    // so a stamp of the current time cannot hide behind either.
+    std::fs::File::options()
+        .write(true)
+        .open(&flac)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_hours(271_752))
+        .unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let db_path = store.path().join("musefs.db");
+    let db = musefs_db::Db::open(&db_path).unwrap();
+    crate::scan_directory(&db, music.path()).unwrap();
+    let id = db.list_tracks().unwrap()[0].id;
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE tracks SET updated_at = 1000000000 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    let served = || {
+        crate::HeaderCache::new(crate::Mode::Synthesis)
+            .resolve(&db, id)
+            .unwrap()
+            .mtime
+    };
+    let before = served();
+    assert_eq!(before.secs, 1_000_000_000);
+
+    let stats = crate::revalidate_with(
+        &db,
+        music.path(),
+        &ScanOptions {
+            checksum: ChecksumTier::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.updated, 1, "raising the tier re-probes the file");
+
+    assert_eq!(served(), before);
 }
 
 #[test]
@@ -829,6 +1346,7 @@ fn scan_ingests_binary_tags_and_promotes() {
 /// whole file (#644), asserted separately below.
 fn probed_with_mixed_binary_tags() -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -866,13 +1384,7 @@ fn ingest_filters_empty_binary_tags() {
     let meta = std::fs::metadata(&path).unwrap();
     let db = Db::open_in_memory().unwrap();
 
-    ingest(
-        &db,
-        &path.to_string_lossy(),
-        &meta,
-        probed_with_mixed_binary_tags(),
-    )
-    .unwrap();
+    ingest(&db, &path, &meta, probed_with_mixed_binary_tags()).unwrap();
 
     let tid = db.list_tracks().unwrap()[0].id;
     let rows = db.get_binary_tags(tid).unwrap();
@@ -896,13 +1408,8 @@ fn ingest_rejects_a_file_with_an_oversize_binary_tag() {
     let meta = std::fs::metadata(&path).unwrap();
     let db = Db::open_in_memory().unwrap();
 
-    let err = ingest(
-        &db,
-        &path.to_string_lossy(),
-        &meta,
-        probed_with_oversize_binary_tag(),
-    )
-    .expect_err("an oversize binary tag must fail the file");
+    let err = ingest(&db, &path, &meta, probed_with_oversize_binary_tag())
+        .expect_err("an oversize binary tag must fail the file");
 
     let msg = err.to_string();
     assert!(msg.contains("SYLT"), "names the offending tag: {msg}");
@@ -924,11 +1431,12 @@ fn ingest_bulk_filters_empty_binary_tags() {
         let mut bw = db.bulk_writer().unwrap();
         ingest_bulk(
             &mut bw,
-            "/a.mp3",
+            Path::new("/a.mp3"),
             BackingStamp {
                 size: 1,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
             probed_with_mixed_binary_tags(),
         )
@@ -952,16 +1460,48 @@ fn ingest_bulk_rejects_a_file_with_an_oversize_binary_tag() {
     let mut bw = db.bulk_writer().unwrap();
     let err = ingest_bulk(
         &mut bw,
-        "/a.mp3",
+        Path::new("/a.mp3"),
         BackingStamp {
             size: 1,
             mtime_ns: 0,
             ctime_ns: 0,
+            ino: None,
         },
         probed_with_oversize_binary_tag(),
     )
     .expect_err("an oversize binary tag must fail the file");
     assert!(err.to_string().contains("SYLT"), "{err}");
+}
+
+/// #758: a path over `MAX_BACKING_PATH_BYTES` fails that one file on the batch
+/// ingest path. It is the store's `CHECK` that refuses it, so it classifies as a
+/// store rejection — which the scan counts as one failed file and carries on
+/// past, rather than aborting the run.
+#[test]
+fn ingest_bulk_fails_only_the_file_whose_path_is_over_the_cap() {
+    let db = Db::open_in_memory().unwrap();
+    let cap = usize::try_from(musefs_db::limits::MAX_BACKING_PATH_BYTES).unwrap();
+    let over = std::path::PathBuf::from(format!("/{}", "a".repeat(cap)));
+    {
+        let mut bw = db.bulk_writer().unwrap();
+        let err = ingest_bulk(
+            &mut bw,
+            &over,
+            BackingStamp {
+                size: 1,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            probed_with_pictures(Vec::new()),
+        )
+        .expect_err("a path over the cap must fail the file");
+        assert!(super::is_store_rejection(&err), "{err}");
+    }
+    assert!(
+        db.list_tracks().unwrap().is_empty(),
+        "the refused file leaves no row behind"
+    );
 }
 
 fn picture_of_len(len: usize) -> EmbeddedPicture {
@@ -971,12 +1511,15 @@ fn picture_of_len(len: usize) -> EmbeddedPicture {
         description: String::new(),
         width: 0,
         height: 0,
+        depth: 0,
+        colors: 0,
         data: vec![0u8; len],
     }
 }
 
 fn probed_with_pictures(pictures: Vec<EmbeddedPicture>) -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -994,13 +1537,13 @@ fn probed_with_pictures(pictures: Vec<EmbeddedPicture>) -> Probed {
 fn check_storable_accepts_art_at_cap_and_rejects_one_over() {
     assert!(
         check_storable(
-            "/x.flac",
+            Path::new("/x.flac"),
             &probed_with_pictures(vec![picture_of_len(MAX_ART_BYTES)])
         )
         .is_ok()
     );
     let err = check_storable(
-        "/x.flac",
+        Path::new("/x.flac"),
         &probed_with_pictures(vec![picture_of_len(MAX_ART_BYTES + 1)]),
     )
     .expect_err("one byte over the art cap fails the file");
@@ -1017,8 +1560,8 @@ fn check_storable_accepts_binary_tag_at_cap_and_rejects_one_over() {
         }];
         p
     };
-    assert!(check_storable("/x.mp3", &mk(MAX_BINARY_TAG_BYTES)).is_ok());
-    assert!(check_storable("/x.mp3", &mk(MAX_BINARY_TAG_BYTES + 1)).is_err());
+    assert!(check_storable(Path::new("/x.mp3"), &mk(MAX_BINARY_TAG_BYTES)).is_ok());
+    assert!(check_storable(Path::new("/x.mp3"), &mk(MAX_BINARY_TAG_BYTES + 1)).is_err());
 }
 
 #[test]
@@ -1026,8 +1569,8 @@ fn check_storable_accepts_tag_value_at_cap_and_rejects_one_over() {
     let cap = usize::try_from(musefs_db::limits::MAX_TAG_VALUE_LEN).unwrap();
     // MP3, so the FLAC block-total check does not confound the per-value one.
     let mk = |len: usize| probed_with_text_tags(&[("LYRICS", &"v".repeat(len))]);
-    assert!(check_storable("/x.mp3", &mk(cap)).is_ok());
-    let err = check_storable("/x.mp3", &mk(cap + 1))
+    assert!(check_storable(Path::new("/x.mp3"), &mk(cap)).is_ok());
+    let err = check_storable(Path::new("/x.mp3"), &mk(cap + 1))
         .expect_err("one byte over the tag-value cap fails the file");
     let msg = err.to_string();
     assert!(msg.contains("LYRICS"), "names the tag: {msg}");
@@ -1039,8 +1582,8 @@ fn check_storable_accepts_tag_key_at_cap_and_rejects_one_over() {
     let cap = usize::try_from(musefs_db::limits::MAX_TAG_KEY_LEN).unwrap();
     let at = "k".repeat(cap);
     let over = "k".repeat(cap + 1);
-    assert!(check_storable("/x.mp3", &probed_with_text_tags(&[(&at, "v")])).is_ok());
-    assert!(check_storable("/x.mp3", &probed_with_text_tags(&[(&over, "v")])).is_err());
+    assert!(check_storable(Path::new("/x.mp3"), &probed_with_text_tags(&[(&at, "v")])).is_ok());
+    assert!(check_storable(Path::new("/x.mp3"), &probed_with_text_tags(&[(&over, "v")])).is_err());
 }
 
 #[test]
@@ -1051,8 +1594,8 @@ fn check_storable_accepts_art_description_at_cap_and_rejects_one_over() {
         pic.description = "d".repeat(len);
         probed_with_pictures(vec![pic])
     };
-    assert!(check_storable("/x.flac", &mk(cap)).is_ok());
-    assert!(check_storable("/x.flac", &mk(cap + 1)).is_err());
+    assert!(check_storable(Path::new("/x.flac"), &mk(cap)).is_ok());
+    assert!(check_storable(Path::new("/x.flac"), &mk(cap + 1)).is_err());
 }
 
 /// The TEXT caps are compared against SQLite `length()`, which counts
@@ -1065,7 +1608,7 @@ fn check_storable_counts_characters_not_bytes_for_text_caps() {
     let key = "é".repeat(cap); // `cap` chars, 2 * cap bytes
     assert!(key.len() > cap, "fixture must be multibyte");
     assert!(
-        check_storable("/x.mp3", &probed_with_text_tags(&[(&key, "v")])).is_ok(),
+        check_storable(Path::new("/x.mp3"), &probed_with_text_tags(&[(&key, "v")])).is_ok(),
         "a key at the character cap must pass even when its byte length exceeds it"
     );
 }
@@ -1078,8 +1621,8 @@ fn check_storable_accepts_art_mime_at_cap_and_rejects_one_over() {
         pic.mime = "m".repeat(len);
         probed_with_pictures(vec![pic])
     };
-    assert!(check_storable("/x.flac", &mk(cap)).is_ok());
-    let err = check_storable("/x.flac", &mk(cap + 1))
+    assert!(check_storable(Path::new("/x.flac"), &mk(cap)).is_ok());
+    let err = check_storable(Path::new("/x.flac"), &mk(cap + 1))
         .expect_err("one character over the MIME cap fails the file");
     assert!(err.to_string().contains("MIME"), "{err}");
 }
@@ -1105,7 +1648,7 @@ fn check_storable_comment_block_boundary_is_inclusive_and_exactly_framed() {
     let cap = usize::try_from(musefs_format::flac::MAX_BLOCK_BODY).unwrap();
     assert!(
         check_storable(
-            "/x.flac",
+            Path::new("/x.flac"),
             &probed_with_comment_block_total(musefs_db::Format::Flac, cap)
         )
         .is_ok(),
@@ -1113,7 +1656,7 @@ fn check_storable_comment_block_boundary_is_inclusive_and_exactly_framed() {
     );
     assert!(
         check_storable(
-            "/x.flac",
+            Path::new("/x.flac"),
             &probed_with_comment_block_total(musefs_db::Format::Flac, cap + 1)
         )
         .is_err(),
@@ -1128,13 +1671,13 @@ fn check_storable_applies_the_comment_block_ceiling_to_ogg_flac() {
     let cap = usize::try_from(musefs_format::flac::MAX_BLOCK_BODY).unwrap();
     assert!(
         check_storable(
-            "/x.oga",
+            Path::new("/x.oga"),
             &probed_with_comment_block_total(musefs_db::Format::OggFlac, cap)
         )
         .is_ok()
     );
     let err = check_storable(
-        "/x.oga",
+        Path::new("/x.oga"),
         &probed_with_comment_block_total(musefs_db::Format::OggFlac, cap + 1),
     )
     .expect_err("Ogg FLAC is bound by FLAC's block ceiling too");
@@ -1151,18 +1694,19 @@ fn check_storable_rejects_flac_tags_that_cannot_fit_a_comment_block() {
     let big = "v".repeat(cap * 2 / 3);
     let mut probed = probed_with_text_tags(&[("A", &big), ("B", &big)]);
     probed.format = musefs_db::Format::Flac;
-    let err = check_storable("/x.flac", &probed)
+    let err = check_storable(Path::new("/x.flac"), &probed)
         .expect_err("two two-thirds-cap tags overflow the comment block");
     assert!(err.to_string().contains("FLAC"), "{err}");
 
     // The same tags in an MP3 are fine: ID3v2's ceiling is 256 MiB.
     let mut mp3 = probed_with_text_tags(&[("A", &big), ("B", &big)]);
     mp3.format = musefs_db::Format::Mp3;
-    assert!(check_storable("/x.mp3", &mp3).is_ok());
+    assert!(check_storable(Path::new("/x.mp3"), &mp3).is_ok());
 }
 
 fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1177,7 +1721,7 @@ fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
 }
 
 #[test]
-fn ingest_skips_empty_and_control_char_keys() {
+fn ingest_skips_empty_and_cleans_control_char_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.mp3");
     std::fs::write(&path, b"x").unwrap();
@@ -1186,14 +1730,14 @@ fn ingest_skips_empty_and_control_char_keys() {
 
     ingest(
         &db,
-        &path.to_string_lossy(),
+        &path,
         &meta,
         probed_with_text_tags(&[
             ("artist", "Alice"),
-            ("", "dropped"),        // empty key
-            ("a\u{7}b", "dropped"), // control char
-            ("a\u{0}b", "dropped"), // embedded NUL — DB CHECK can't see it, the floor can
-            ("a=b", "kept"),        // '=' is NOT a floor violation
+            ("", "dropped"),     // empty key
+            ("a\u{7}b", "kept"), // control char, stored as a space
+            ("a\u{0}b", "kept"), // embedded NUL — the DB CHECK can't see it
+            ("a=b", "kept"),     // '=' is NOT a floor violation
         ]),
     )
     .unwrap();
@@ -1205,28 +1749,29 @@ fn ingest_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    // get_tags is ORDER BY key, ordinal: '=' (0x3D) sorts before 'a' (0x61).
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    // get_tags is ORDER BY key, ordinal: ' ' (0x20) sorts before '=' (0x3D).
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 #[test]
-fn ingest_bulk_skips_empty_and_control_char_keys() {
+fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
     let db = Db::open_in_memory().unwrap();
     {
         let mut bw = db.bulk_writer().unwrap();
         ingest_bulk(
             &mut bw,
-            "/a.mp3",
+            Path::new("/a.mp3"),
             BackingStamp {
                 size: 1,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
             probed_with_text_tags(&[
                 ("artist", "Alice"),
                 ("", "dropped"),
-                ("a\u{7}b", "dropped"),
-                ("a\u{0}b", "dropped"), // embedded NUL — floor drops it
+                ("a\u{7}b", "kept"),
+                ("a\u{0}b", "kept"),
                 ("a=b", "kept"),
             ]),
         )
@@ -1240,7 +1785,7 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
         .into_iter()
         .map(|t| t.key)
         .collect();
-    assert_eq!(keys, vec!["a=b".to_string(), "artist".to_string()]);
+    assert_eq!(keys, ["a b", "a b", "a=b", "artist"]);
 }
 
 /// Probed with two structural blocks of the SAME kind, to make the per-kind
@@ -1250,6 +1795,7 @@ fn ingest_bulk_skips_empty_and_control_char_keys() {
 /// mutants survive.
 fn probed_with_duplicate_structural_kind() -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1271,13 +1817,7 @@ fn ingest_assigns_sequential_structural_ordinals_per_kind() {
     let meta = std::fs::metadata(&path).unwrap();
     let db = Db::open_in_memory().unwrap();
 
-    ingest(
-        &db,
-        &path.to_string_lossy(),
-        &meta,
-        probed_with_duplicate_structural_kind(),
-    )
-    .unwrap();
+    ingest(&db, &path, &meta, probed_with_duplicate_structural_kind()).unwrap();
 
     let tid = db.list_tracks().unwrap()[0].id;
     let got = db.get_structural_blocks(tid).unwrap();
@@ -1299,6 +1839,7 @@ fn ingest_assigns_sequential_structural_ordinals_per_kind() {
 /// primary key — both observable.
 fn probed_with_duplicate_tag_key() -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1320,13 +1861,7 @@ fn ingest_assigns_sequential_tag_ordinals_per_key() {
     let meta = std::fs::metadata(&path).unwrap();
     let db = Db::open_in_memory().unwrap();
 
-    ingest(
-        &db,
-        &path.to_string_lossy(),
-        &meta,
-        probed_with_duplicate_tag_key(),
-    )
-    .unwrap();
+    ingest(&db, &path, &meta, probed_with_duplicate_tag_key()).unwrap();
 
     let tid = db.list_tracks().unwrap()[0].id;
     let got = db.get_tags(tid).unwrap();
@@ -1346,11 +1881,12 @@ fn ingest_bulk_assigns_sequential_structural_ordinals_per_kind() {
         let mut bw = db.bulk_writer().unwrap();
         ingest_bulk(
             &mut bw,
-            "/a.flac",
+            Path::new("/a.flac"),
             BackingStamp {
                 size: 1,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
             probed_with_duplicate_structural_kind(),
         )
@@ -1374,6 +1910,7 @@ fn ingest_bulk_assigns_sequential_structural_ordinals_per_kind() {
 /// binary frame (`PRIV`, `GEOB`, `MCDI`) the tag also carries.
 fn probed_with_key_in_both_tag_classes() -> Probed {
     Probed {
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1401,13 +1938,7 @@ fn ingest_keeps_text_and_binary_rows_of_one_key_apart() {
     let meta = std::fs::metadata(&path).unwrap();
     let db = Db::open_in_memory().unwrap();
 
-    ingest(
-        &db,
-        &path.to_string_lossy(),
-        &meta,
-        probed_with_key_in_both_tag_classes(),
-    )
-    .unwrap();
+    ingest(&db, &path, &meta, probed_with_key_in_both_tag_classes()).unwrap();
 
     let tid = db.list_tracks().unwrap()[0].id;
     let text = db.get_tags(tid).unwrap();
@@ -1433,11 +1964,12 @@ fn ingest_bulk_keeps_text_and_binary_rows_of_one_key_apart() {
         let mut bw = db.bulk_writer().unwrap();
         ingest_bulk(
             &mut bw,
-            "/a.flac",
+            Path::new("/a.flac"),
             BackingStamp {
                 size: 1,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
             probed_with_key_in_both_tag_classes(),
         )
@@ -1458,13 +1990,15 @@ fn ingest_numbers_binary_tags_per_key() {
         let mut bw = db.bulk_writer().unwrap();
         ingest_bulk(
             &mut bw,
-            "/a.mp3",
+            Path::new("/a.mp3"),
             BackingStamp {
                 size: 1,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
             Probed {
+                skipped: Skipped::default(),
                 format: musefs_db::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
@@ -1512,6 +2046,7 @@ fn ingest_numbers_binary_tags_per_key() {
 fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     let mut ordinals = HashMap::new();
     let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
         vec![
             EmbeddedBinaryTag {
                 key: "PRIV".to_string(),
@@ -1526,6 +2061,22 @@ fn storable_binary_tags_skips_empty_payloads_without_burning_ordinals() {
     );
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].ordinal, 0);
+}
+
+/// A binary tag's name is cleaned as a text tag's is, and numbered under the result.
+#[test]
+fn storable_binary_tags_cleans_its_keys() {
+    let tag = |key: &str| EmbeddedBinaryTag {
+        key: key.to_string(),
+        payload: vec![1],
+    };
+    let got = super::storable_binary_tags(
+        Path::new("/a.mp3"),
+        vec![tag("a b"), tag("a\nb"), tag("\n")],
+        &mut HashMap::new(),
+    );
+    let got: Vec<_> = got.iter().map(|t| (t.key.as_str(), t.ordinal)).collect();
+    assert_eq!(got, [("a b", 0), ("a b", 1)]);
 }
 
 // --- #655 / #651: mutation-gate survivors from PR #656 ---
@@ -1647,7 +2198,7 @@ fn scan_fails_only_the_file_whose_rows_the_store_rejects() {
 
     assert_eq!(stats.failed, 1, "the rejected file is one `failed` file");
     assert_eq!(stats.scanned, 2, "the other two files are still ingested");
-    let paths: Vec<String> = db
+    let paths: Vec<std::path::PathBuf> = db
         .list_tracks()
         .unwrap()
         .into_iter()
@@ -1655,7 +2206,7 @@ fn scan_fails_only_the_file_whose_rows_the_store_rejects() {
         .collect();
     assert_eq!(paths.len(), 2, "{paths:?}");
     assert!(
-        !paths.iter().any(|p| p.contains("poison")),
+        !paths.iter().any(|p| p.to_string_lossy().contains("poison")),
         "the rejected file must leave no rows behind, not a track with no tags: {paths:?}"
     );
 
@@ -1710,4 +2261,101 @@ fn only_constraint_violations_are_per_file_rejections() {
     // mistaken for one the scan can carry on past.
     let io = crate::error::CoreError::BackingChanged("/a.flac".into());
     assert!(!super::is_store_rejection(&io), "{io}");
+}
+
+/// The store takes no control character in a key, and the tag was dropped for one.
+#[test]
+fn a_tag_name_with_control_characters_is_kept() {
+    for (key, stored) in [
+        ("plain", Some("plain")),
+        ("del\u{7f} caf\u{e9}", Some("del\u{7f} caf\u{e9}")),
+        ("two\r\nlines", Some("two lines")),
+        ("\u{1}ends\n", Some("ends")),
+        ("\n", None),
+        ("", None),
+    ] {
+        assert_eq!(storable_key(key).as_deref(), stored, "{key:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tag = id3::Tag::new();
+    use id3::TagLike;
+    tag.add_frame(id3::frame::ExtendedText {
+        description: "my\nkey".into(),
+        value: "kept".into(),
+    });
+    let mut mp3 = Vec::new();
+    tag.write_to(&mut mp3, id3::Version::Id3v24).unwrap();
+    mp3.extend_from_slice(b"\xff\xfb\x90\x00");
+    mp3.extend_from_slice(&[0; 413]);
+    std::fs::write(dir.path().join("a.mp3"), mp3).unwrap();
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    let id = db.list_tracks().unwrap()[0].id;
+    let tags = db.get_tags(id).unwrap();
+    assert_eq!((&*tags[0].key, &*tags[0].value), ("my key", "kept"));
+}
+
+/// A cleaned name is stored, so everything that judges a tag by its name must see
+/// the name it is stored under.
+#[test]
+fn a_cleaned_tag_name_is_judged_as_stored() {
+    let path = Path::new("/a.flac");
+    let long = "v".repeat(usize::try_from(MAX_TAG_VALUE_LEN).unwrap() + 1);
+    assert!(check_storable(path, &probed_with_text_tags(&[("my\nkey", &long)])).is_err());
+    // One with no name left is not stored at all.
+    check_storable(path, &probed_with_text_tags(&[("\n", &long)])).unwrap();
+
+    let half = "v".repeat(usize::try_from(musefs_format::flac::MAX_BLOCK_BODY / 2).unwrap());
+    let fits = |second| {
+        let mut probed = probed_with_text_tags(&[("a", &half), (second, &half)]);
+        probed.format = Format::Flac;
+        check_metadata_fits_format(path, &probed).is_ok()
+    };
+    assert!(!fits("my\nkey"));
+    assert!(fits("\n"));
+
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let mut tags = vec![pair("ARTIST", "A"), pair("al\nbum", "C")];
+    fill_absent_keys(
+        &mut tags,
+        vec![
+            pair("artist\n", "B"),
+            pair("al bum", "D"),
+            pair("new\n", "E"),
+        ],
+    );
+    assert_eq!(
+        tags,
+        [
+            pair("ARTIST", "A"),
+            pair("al\nbum", "C"),
+            pair("new\n", "E")
+        ]
+    );
+}
+
+/// 1.3.0 stored an M4A whose chunk-offset table it could not patch. No revalidate
+/// can refresh one and no open can serve it, so `--prune` must be able to remove it.
+#[test]
+fn an_m4a_with_a_bad_chunk_offset_table_is_unsupported_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.m4a");
+    let mut m4a = super::scan_unit_tests::mp4_with_binary_freeform("com.x", "Y", b"x");
+    let count = m4a.windows(4).position(|w| w == b"stco").unwrap() + 8;
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    std::fs::write(&path, &m4a).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    assert_eq!(db.list_tracks().unwrap().len(), 1);
+
+    m4a[count..count + 4].copy_from_slice(&9u32.to_be_bytes());
+    m4a.push(0); // so that it is probed again
+    m4a.extend_from_slice(b"\0\0\x08free");
+    std::fs::write(&path, &m4a).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..Default::default()
+    };
+    let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+    assert_eq!((stats.failed, stats.pruned), (1, 1));
 }

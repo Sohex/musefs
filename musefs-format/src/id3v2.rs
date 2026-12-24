@@ -1,12 +1,12 @@
 //! Shared ID3v2 tag-boundary arithmetic.
 //!
-//! MP3 carries a leading ID3v2 tag by design. FLAC does not — but files that
-//! prepend one (or several) before the `fLaC` marker exist in the wild (#602),
-//! so both formats need the same question answered: where does the tag end?
-//! The header decode lives here so the two callers cannot drift apart.
+//! MP3 carries a leading ID3v2 tag by design. FLAC, Ogg and WAV do not, but files
+//! that prepend one (or several) exist in the wild (#602, #809), and an M4A may have
+//! one appended (#807), so all need the same question answered: where does the tag
+//! end? The header decode lives here so the callers cannot drift apart.
 //!
 //! Nothing here parses frames; see `mp3::read_tags` / `mp3::read_pictures` for
-//! the contents, which are gated separately by `mp3::id3v2_alloc_safe`.
+//! the contents.
 
 use crate::error::{FormatError, Result};
 use crate::probe::Extent;
@@ -30,7 +30,7 @@ const FOOTER_LEN: usize = 10;
 /// carry one, occasionally a handful; a longer run is a malformed file. Bounding
 /// the walk also keeps it structurally terminating rather than relying on
 /// `total_len` always reporting at least `HEADER_LEN` of progress.
-const MAX_LEADING_TAGS: usize = 64;
+pub(crate) const MAX_LEADING_TAGS: usize = 64;
 
 /// Does `data` begin with the `ID3` magic? A cheap pre-check for callers that
 /// want to skip work (an extra read, a fallback parse) on the common case of no
@@ -88,10 +88,15 @@ pub(crate) fn total_len(data: &[u8]) -> Result<Option<usize>> {
     let Some(end) = body_end(data)? else {
         return Ok(None);
     };
-    // Only ID3v2.4 defines a footer, so only there does that flag bit mean one
-    // is present. In an unknown version the flags are not ours to interpret.
-    let has_footer = data[3] == 4 && data[5] & 0x10 != 0;
-    Ok(Some(if has_footer { end + FOOTER_LEN } else { end }))
+    let footer = if has_footer(data) { FOOTER_LEN } else { 0 };
+    Ok(Some(end + footer))
+}
+
+/// Does `header` say that its tag ends in a footer? Only ID3v2.4 defines one, so only
+/// there does that flag bit mean it. In an unknown version the flags are not ours to
+/// interpret.
+pub(crate) fn has_footer(header: &[u8]) -> bool {
+    header[3] == 4 && header[5] & 0x10 != 0
 }
 
 /// Combined length of the run of consecutive ID3v2 tags at the front of `data`,
@@ -103,7 +108,8 @@ pub(crate) fn total_len(data: &[u8]) -> Result<Option<usize>> {
 /// `Malformed`.
 pub(crate) fn leading_tags_len(data: &[u8]) -> Result<Extent<usize>> {
     let mut off = 0usize;
-    for _ in 0..MAX_LEADING_TAGS {
+    // The last turn only sees that no tag follows as many as there may be.
+    for _ in 0..=MAX_LEADING_TAGS {
         let rest = &data[off..];
         if !starts_with_tag(rest) {
             return Ok(Extent::Complete(off));
@@ -124,6 +130,110 @@ pub(crate) fn leading_tags_len(data: &[u8]) -> Result<Extent<usize>> {
         }
     }
     Err(FormatError::Malformed)
+}
+
+/// Ceiling on how many appended tags the backwards walk steps over: the same
+/// bound as a prepended run, for the same reasons.
+pub(crate) const MAX_APPENDED_TAGS: usize = MAX_LEADING_TAGS;
+
+/// Where the appended ID3v2.4 tag ending at file offset `end` begins, as its
+/// footer declares.
+///
+/// `window` is the file from offset `window_start` to its end. The footer is "a
+/// copy of the header, but with a different identifier" (ID3v2.4.0 structure
+/// §3.4): it must hold the `3DI` identifier, version `$04` with a revision the
+/// §3.1 detection pattern allows, flags `%abcd0000` with the footer bit set, and
+/// a synchsafe size. The header it copies must then sit where that size puts it,
+/// matching the footer in every byte after the identifier. Anything else means
+/// no tag ends at `end`: `Complete(None)`.
+///
+/// `NeedMore { up_to }` counts back from the end of the file, as the window does.
+pub(crate) fn appended_tag_start(
+    window: &[u8],
+    window_start: u64,
+    end: u64,
+) -> Extent<Option<u64>> {
+    let file_len = window_start + window.len() as u64;
+    let Some(footer_start) = end.checked_sub(FOOTER_LEN as u64) else {
+        return Extent::Complete(None);
+    };
+    let Some(footer) = window_bytes(window, window_start, footer_start, FOOTER_LEN) else {
+        return Extent::NeedMore {
+            up_to: file_len - footer_start,
+        };
+    };
+    let Some(tag_len) = len_from_footer(footer) else {
+        return Extent::Complete(None);
+    };
+    let Some(start) = end.checked_sub(tag_len) else {
+        return Extent::Complete(None);
+    };
+    let Some(header) = window_bytes(window, window_start, start, HEADER_LEN) else {
+        return Extent::NeedMore {
+            up_to: file_len - start,
+        };
+    };
+    Extent::Complete(are_a_pair(header, footer).then_some(start))
+}
+
+/// The length of the tag whose 10-byte footer is `footer`, both ends included.
+pub(crate) fn len_from_footer(footer: &[u8]) -> Option<u64> {
+    let both_ends = (HEADER_LEN + FOOTER_LEN) as u64;
+    is_footer(footer).then(|| both_ends + u64::from(synchsafe_decode(&footer[6..])))
+}
+
+/// Are these 10-byte blocks the two ends of one tag? The footer is a copy of the
+/// header, all but the identifier.
+pub(crate) fn are_a_pair(header: &[u8], footer: &[u8]) -> bool {
+    is_footer(footer) && &header[..3] == b"ID3" && header[3..] == footer[3..]
+}
+
+/// A footer's own fields, per §3.4: the `3DI` identifier, version `$04` and a
+/// revision other than `$FF`, flags `%abcd0000` with bit 4 (footer present) set,
+/// and a synchsafe size.
+fn is_footer(footer: &[u8]) -> bool {
+    &footer[..3] == b"3DI"
+        && footer[3] == 4
+        && footer[4] != 0xFF
+        && footer[5] & 0x1F == 0x10
+        && footer[6..].iter().all(|&b| b & 0x80 == 0)
+}
+
+/// `len` bytes of the file at offset `at`, out of a window holding the file from
+/// `window_start` to its end; `None` when they begin before the window does.
+fn window_bytes(window: &[u8], window_start: u64, at: u64, len: usize) -> Option<&[u8]> {
+    let offset = usize::try_from(at.checked_sub(window_start)?).ok()?;
+    window.get(offset..offset + len)
+}
+
+/// Length of the ID3v2.4 extended header (structure §3.2) that `tag`'s header
+/// flags declare, when it is well-formed: a synchsafe size counting the whole
+/// extended header, at least its own 6 fixed bytes, and no further than
+/// `body_end`; then the one flag byte v2.4 defines (`$01`). `None` for any
+/// other version, whose extended header is laid out differently.
+pub(crate) fn extended_header_len(tag: &[u8], body_end: usize) -> Option<usize> {
+    if tag[3] != 4 {
+        return None;
+    }
+    let ext = tag.get(HEADER_LEN..HEADER_LEN + 6)?;
+    if ext[..4].iter().any(|&b| b & 0x80 != 0) || ext[4] != 1 {
+        return None;
+    }
+    let len = synchsafe_decode(&ext[..4]) as usize;
+    (len >= 6 && HEADER_LEN + len <= body_end).then_some(len)
+}
+
+/// Does this ID3v2.4 tag declare itself an update? That is extended-header flag
+/// b: "the present tag is an update of a tag found earlier in the present file
+/// or stream" (structure §3.2).
+pub(crate) fn is_update(tag: &[u8]) -> bool {
+    tag[3] == 4
+        && tag[5] & 0x40 != 0
+        && extended_header_len(tag, tag.len()).is_some()
+        && matches!(
+            tag.get(HEADER_LEN + 4..HEADER_LEN + 6),
+            Some(&[1, flags]) if flags & 0x40 != 0
+        )
 }
 
 #[cfg(test)]
@@ -260,15 +370,15 @@ mod tests {
         f.extend_from_slice(b"fLaC");
         assert_eq!(leading_tags_len(&f).unwrap_err(), FormatError::Malformed);
 
-        // One below the cap still walks the whole run.
+        // At the cap, the walk still sees the whole run.
         let mut ok = Vec::new();
-        for _ in 0..MAX_LEADING_TAGS - 1 {
+        for _ in 0..MAX_LEADING_TAGS {
             ok.extend(tag(0, 0));
         }
         ok.extend_from_slice(b"fLaC");
         assert_eq!(
             leading_tags_len(&ok).unwrap(),
-            Extent::Complete((MAX_LEADING_TAGS - 1) * HEADER_LEN)
+            Extent::Complete(MAX_LEADING_TAGS * HEADER_LEN)
         );
     }
 

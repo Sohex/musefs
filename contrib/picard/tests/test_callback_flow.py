@@ -1,14 +1,15 @@
+import re
+
 import pytest
 
 pytest.importorskip("picard")
-pytest.importorskip("pytestqt")  # qapp fixture, via picard_config
+pytest.importorskip("pytestqt")  # qapp fixture, via plugin
 
 
 def test_callback_runs_sync_and_logs_summary(
-    monkeypatch, db_path, make_track, fake_file, fake_metadata, picard_config
+    monkeypatch, db_path, make_track, fake_file, fake_metadata, plugin
 ):
-    import musefs
-
+    musefs = plugin.module
     path = "/music/a.flac"
     make_track(path)
 
@@ -20,10 +21,10 @@ def test_callback_runs_sync_and_logs_summary(
     monkeypatch.delenv("MUSEFS_BIN", raising=False)
 
     # Point the plugin at the seeded DB with autoscan off (no Rust binary).
-    picard_config.setting["musefs_db"] = db_path
-    picard_config.setting["musefs_bin"] = "musefs"
-    picard_config.setting["musefs_autoscan"] = False
-    picard_config.setting["musefs_fields"] = ""
+    plugin.settings["musefs_db"] = db_path
+    plugin.settings["musefs_bin"] = "musefs"
+    plugin.settings["musefs_autoscan"] = False
+    plugin.settings["musefs_fields"] = ""
 
     # Synchronous run_task: run the worker, hand its result to the callback.
     def fake_run_task(func, next_func=None, priority=0, thread_pool=None, traceback=True):
@@ -39,7 +40,7 @@ def test_callback_runs_sync_and_logs_summary(
     meta = fake_metadata(title="Song")
     f = fake_file(path, meta)
 
-    musefs._action.callback([f])
+    musefs.MusefsSync().callback([f])
 
     # _do_sync ran against the real DB.
     from musefs._common import connect
@@ -50,5 +51,12 @@ def test_callback_runs_sync_and_logs_summary(
     finally:
         conn.close()
 
-    # _done logged the success summary.
-    assert any("synced=1" in line for line in logged)
+    # _done logged the success summary once, with exact counts: a substring test
+    # would also accept "synced=10". The same summary is echoed to the status
+    # line (logged without the file count), so match the summary's own shape.
+    summaries = [
+        (int(m[1]), int(m[2]))
+        for line in logged
+        if (m := re.fullmatch(r"musefs: synced=(\d+) .*\(files=(\d+)\)", line))
+    ]
+    assert summaries == [(1, 1)], logged

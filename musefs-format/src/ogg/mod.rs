@@ -2,17 +2,23 @@ mod art_source;
 mod b64;
 mod crc;
 mod page;
+mod window;
 
 pub use art_source::{ArtSource, MapArtSource};
 
 pub use b64::{B64Window, b64_len, b64_len_checked, b64_window, encode_b64_slice};
+#[cfg(any(test, feature = "fuzzing"))]
+pub use page::patch_page_header;
 pub use page::{
-    PageHeader, parse_page, patch_page_header, patch_page_header_algebraic, verify_page_crc,
+    FLAG_BOS, MAX_PAGE_BYTES, PageHeader, parse_page, patch_page_header_algebraic, verify_page_crc,
 };
+pub use window::PageCrcs;
 
 use crate::error::{FormatError, Result};
+use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
+use crate::vorbiscomment::Comments;
 
 /// The codec carried inside an Ogg logical bitstream that we synthesize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +44,8 @@ fn detect_codec(first_packet: &[u8]) -> Result<Codec> {
 
 /// For OggFLAC, packet 0 is `0x7F "FLAC" major minor count(2, BE) "fLaC" STREAMINFO`.
 /// The 16-bit big-endian count is the number of metadata-block packets that follow
-/// packet 0.
+/// packet 0 — or, when it is zero, that the number is *unknown*. See
+/// [`oggflac_header_packets`].
 fn oggflac_following_packets(first_packet: &[u8]) -> Result<usize> {
     if first_packet.len() < 9 {
         return Err(FormatError::Malformed);
@@ -46,9 +53,91 @@ fn oggflac_following_packets(first_packet: &[u8]) -> Result<usize> {
     Ok(u16::from_be_bytes([first_packet[7], first_packet[8]]) as usize)
 }
 
+/// Byte offset of the STREAMINFO block header within the OggFLAC mapping packet:
+/// `0x7F "FLAC"` (5) + major + minor (2) + count (2) + `"fLaC"` (4).
+const OGGFLAC_STREAMINFO_POS: usize = 13;
+
+/// The last-metadata-block flag, the high bit of a FLAC block header's first byte.
+const FLAC_LAST_BLOCK: u8 = 0x80;
+
+/// The reserved-invalid FLAC block type. A native FLAC audio packet opens with the
+/// `0xFF` frame sync, whose low seven bits are exactly this value — which is what
+/// makes the low bits the discriminator the Ogg mapping names for telling a
+/// metadata packet from the first audio packet.
+const FLAC_BLOCK_TYPE_INVALID: u8 = 127;
+
+fn is_flac_metadata_block(packet: &[u8]) -> bool {
+    packet
+        .first()
+        .is_some_and(|b| b & 0x7F != FLAC_BLOCK_TYPE_INVALID)
+}
+
+fn is_last_flac_metadata_block(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|b| b & FLAC_LAST_BLOCK != 0)
+}
+
+/// Reassemble exactly `want` packets, treating a short run as malformed.
+fn read_exactly(data: &[u8], want: usize) -> Result<Vec<page::ReadPacket>> {
+    let pkts = page::read_packets(data, want)?;
+    if pkts.len() != want {
+        return Err(FormatError::Malformed);
+    }
+    Ok(pkts)
+}
+
+/// Reassemble an OggFLAC header run: the mapping packet plus the metadata-block
+/// packets that follow it.
+///
+/// A nonzero count is taken at its word: the mapping requires a count it gives to
+/// be the true number of following packets, and zero is its escape hatch for
+/// *unknown* — not a statement that there are none. Metadata packets still follow. Reading it as "none" put a file's real VORBIS_COMMENT (and any
+/// PICTURE, SEEKTABLE or CUESHEET) past `audio_offset`, so it was never ingested
+/// and was then replayed verbatim inside the synthesized stream, where a decoder
+/// meets metadata blocks in place of audio frames (#723).
+///
+/// So an unknown count discovers the run by the rule the format defines: metadata
+/// blocks run until one carries the last-block flag. STREAMINFO is itself a
+/// metadata block, so a mapping packet that flags it as the last one ends the run
+/// at packet 0.
+///
+/// `stored` says `data` is a stored header region rather than a window, and lets
+/// the run end where the region does; see [`read_metadata`].
+fn oggflac_header_packets(
+    data: &[u8],
+    mapping: &[u8],
+    stored: bool,
+) -> Result<Vec<page::ReadPacket>> {
+    let declared = oggflac_following_packets(mapping)?;
+    if declared > 0 {
+        return read_exactly(data, 1 + declared);
+    }
+    if mapping
+        .get(OGGFLAC_STREAMINFO_POS)
+        .is_some_and(|b| b & FLAC_LAST_BLOCK != 0)
+    {
+        return read_exactly(data, 1);
+    }
+    page::read_packets_while(data, stored, |out| {
+        let last = out.last().expect("a packet was just completed");
+        if out.len() == 1 {
+            return Ok(true); // the mapping packet; its followers are what we seek
+        }
+        // A run that reaches the audio packet without ever flagging its last block
+        // has no discoverable end: malformed, rather than something to guess at.
+        // That is also what bounds the walk — along with the data itself, since
+        // every page advances the cursor by at least its 27 header bytes and
+        // running off the end is an error.
+        if !is_flac_metadata_block(&last.data) {
+            return Err(FormatError::Malformed);
+        }
+        Ok(!is_last_flac_metadata_block(&last.data))
+    })
+}
+
 /// The parsed Ogg header region: codec, serial, the reassembled header packets,
 /// the number of header pages, and where audio begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OggHeader {
     pub codec: Codec,
     pub serial: u32,
@@ -78,8 +167,19 @@ fn validate_single_bitstream(data: &[u8], audio_offset: u64, serial: u32) -> Res
 
 /// Parse the header region from the front of a logical bitstream. `data` may be the
 /// whole file or just `[0, audio_offset)`; either way parsing stops once all header
-/// packets are reassembled.
+/// packets are reassembled. A run of ID3v2 tags in front of the stream is stepped over
+/// (#809), and the offsets count from the start of `data` all the same.
 pub fn read_header(data: &[u8]) -> Result<OggHeader> {
+    parse_header(data, false)
+}
+
+/// [`read_header`], with `stored` saying whether `data` ends exactly where the
+/// header region does (see [`read_metadata`]).
+fn parse_header(data: &[u8], stored: bool) -> Result<OggHeader> {
+    let Extent::Complete(base) = id3v2::leading_tags_len(data)? else {
+        return Err(FormatError::Malformed);
+    };
+    let data = &data[base..];
     let first_page = page::parse_page(data, 0)?;
     let serial = first_page.serial;
 
@@ -88,25 +188,27 @@ pub fn read_header(data: &[u8]) -> Result<OggHeader> {
     let first_pkt = first.first().ok_or(FormatError::Malformed)?;
     let codec = detect_codec(&first_pkt.data)?;
 
-    let want = match codec {
-        Codec::Opus => 2,
-        Codec::Vorbis => 3,
-        Codec::OggFlac => 1 + oggflac_following_packets(&first_pkt.data)?,
+    let pkts = match codec {
+        Codec::Opus => read_exactly(data, 2)?,
+        Codec::Vorbis => read_exactly(data, 3)?,
+        Codec::OggFlac => oggflac_header_packets(data, &first_pkt.data, stored)?,
     };
-
-    let pkts = page::read_packets(data, want)?;
-    if pkts.len() != want {
+    let last = pkts.last().ok_or(FormatError::Malformed)?;
+    // Read whole, before anything is said of what it is: only half of a file may be here.
+    if last.end_offset > data.len() {
         return Err(FormatError::Malformed);
     }
-    let last = pkts.last().unwrap();
     let audio_offset = last.end_offset as u64;
     validate_single_bitstream(data, audio_offset, serial)?;
+    if last.rest_of_page != 0 {
+        return Err(FormatError::OggSharedHeaderPage);
+    }
     Ok(OggHeader {
         codec,
         serial,
         packets: pkts.iter().map(|p| p.data.clone()).collect(),
         header_pages: last.pages_through_end,
-        audio_offset,
+        audio_offset: base as u64 + audio_offset,
     })
 }
 
@@ -141,18 +243,25 @@ fn comment_packet_index(header: &OggHeader) -> usize {
 
 /// Read existing `(FIELD, value)` tags from a complete file. Empty if none.
 pub fn read_tags(data: &[u8]) -> Result<Vec<(String, String)>> {
+    Ok(read_tags_reporting(data)?.tags)
+}
+
+/// Like [`read_tags`], but also reports the comments passed over.
+pub fn read_tags_reporting(data: &[u8]) -> Result<Comments> {
     let header = read_header(data)?;
     let idx = comment_packet_index(&header);
     if idx == 0 {
-        return Ok(Vec::new()); // no comment packet present
+        return Ok(Comments::default()); // no comment packet present
     }
     let body = comment_body(header.codec, &header.packets[idx])?;
-    let mut tags = crate::vorbiscomment::parse(body)?;
+    let mut comments = crate::vorbiscomment::parse(body);
     // Cover art rides in the comment as a base64 METADATA_BLOCK_PICTURE entry, but
     // it has its own channel (read_pictures). Excluding it keeps read_tags
     // text-only and prevents the art being stored — and re-synthesized — twice.
-    tags.retain(|(field, _)| !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE"));
-    Ok(tags)
+    comments
+        .tags
+        .retain(|(field, _)| !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE"));
+    Ok(comments)
 }
 
 use crate::input::EmbeddedPicture;
@@ -171,6 +280,7 @@ pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
 /// the caller can log the lossy drop (the format layer has no logging facade).
 /// Carries only a reason and the skipped value's encoded size — never the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PictureDrop {
     /// Why the picture was skipped.
     pub reason: &'static str,
@@ -196,7 +306,7 @@ pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Vec
                 return Ok((out, dropped));
             }
             let body = comment_body(header.codec, &header.packets[idx])?;
-            for (field, value) in crate::vorbiscomment::parse(body)? {
+            for (field, value) in crate::vorbiscomment::parse(body).tags {
                 if !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
                     continue;
                 }
@@ -268,28 +378,132 @@ fn decode_picture_base64(value: &str) -> Option<Vec<u8>> {
 
 /// Audio bounds + codec from a complete file, for the scanner.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OggScan {
     pub codec: Codec,
     pub audio_offset: u64,
     pub audio_length: u64,
 }
 
+/// What a file's final page says about how many logical bitstreams it holds.
+///
+/// Deliberately not `#[non_exhaustive]` (#708): the scanner decides from this
+/// whether a file is refused or served, and matches it exhaustively, so a new
+/// verdict fails to compile there rather than reaching a wildcard that serves
+/// the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chaining {
+    /// The final page belongs to the header's bitstream: one stream, start to end.
+    Single,
+    /// The final page belongs to a different bitstream: the file is chained.
+    Chained,
+    /// No page ended at the file's last byte within the window given — a truncated
+    /// file, or trailing bytes that are not a page. Nothing is proven either way.
+    Unknown,
+}
+
+/// Classify a file by the serial of its final page, where `tail` is its last
+/// `tail.len()` bytes.
+///
+/// `validate_single_bitstream` can only prove things about the *header* region,
+/// which is where multiplexing shows up. A chain is complete logical bitstreams
+/// concatenated end to end (RFC 3533), so the second stream's pages necessarily
+/// begin after the first stream's audio does — inside what the scanner otherwise
+/// declares to be one audio region, where the serve path would renumber them as
+/// though they belonged to the first stream (#722).
+///
+/// The final page is the cheap discriminator: a chain's last page belongs to its
+/// last stream, so a serial other than the header's proves chaining for the whole
+/// well-formed-chain class at the cost of one page-sized read. A *missing* page
+/// end at EOF proves nothing — that is what a truncated file looks like, and those
+/// still serve — so it reports [`Chaining::Unknown`] rather than a rejection.
+///
+/// A `tail` at least [`MAX_PAGE_BYTES`] long (or covering the whole file) always
+/// contains the final page whole, so the CRC below is always checkable.
+pub fn classify_tail(tail: &[u8], serial: u32) -> Chaining {
+    // No page is longer, and what is kept for the CRCs is four times as long.
+    let skipped = tail.len().saturating_sub(page::MAX_PAGE_LEN);
+    let tail = &tail[skipped..];
+    let mut crcs = None;
+    // Forwards: audio may hold a whole page, which can end where the page it is in does.
+    for i in 0..tail.len() {
+        if tail[i..].starts_with(page::CAPTURE)
+            && let Ok(h) = page::parse_page(tail, i)
+            && i + h.total_len() == tail.len()
+            // A crafted tail can plant such a page at every few bytes, and none of them
+            // may cost a CRC of its own (#619).
+            && crcs
+                .get_or_insert_with(|| PageCrcs::new(tail))
+                .page_ok(tail, i)
+        {
+            return if h.serial == serial {
+                Chaining::Single
+            } else {
+                Chaining::Chained
+            };
+        }
+    }
+    Chaining::Unknown
+}
+
+/// Where the audio of a file that opens with `front` ends, with the verdict of
+/// [`classify_tail`] there. `tail` is the file's end, from absolute offset
+/// `tail_start`: [`MAX_PAGE_BYTES`] and an `ID3v1` tag's 128 bytes, or the whole file.
+///
+/// The audio runs to the end of the file, less an `ID3v1` tag. One is looked for only
+/// where an ID3v2 tag stands in front of the stream, as for FLAC: whatever wrote that
+/// takes the file for an MP3, and may have left both. It would be a stale copy of the
+/// metadata, and would hide the final page. A page has to end where the tag starts,
+/// and none where the file does: audio may hold `TAG` at that very place, behind a whole
+/// page even, and no byte of it may be dropped.
+pub fn classify_end(front: &[u8], tail: &[u8], tail_start: u64, serial: u32) -> (u64, Chaining) {
+    let verdict = classify_tail(tail, serial);
+    if verdict == Chaining::Unknown
+        && id3v2::starts_with_tag(front)
+        && let Some((audio, trailer)) = tail.split_last_chunk::<128>()
+        && trailer.starts_with(b"TAG")
+    {
+        let verdict = classify_tail(audio, serial);
+        if verdict != Chaining::Unknown {
+            return (tail_start + audio.len() as u64, verdict);
+        }
+    }
+    (tail_start + tail.len() as u64, verdict)
+}
+
 pub fn locate_audio(data: &[u8]) -> Result<OggScan> {
     let header = read_header(data)?;
-    if header.audio_offset > data.len() as u64 {
+    let (end, chaining) = classify_end(data, data, 0, header.serial);
+    if header.audio_offset > end || chaining == Chaining::Chained {
         return Err(FormatError::Malformed);
     }
     Ok(OggScan {
         codec: header.codec,
         audio_offset: header.audio_offset,
-        audio_length: data.len() as u64 - header.audio_offset,
+        audio_length: end - header.audio_offset,
     })
 }
 
 /// The header region parsed from the front of the file (`[0, audio_offset)`), for
-/// synthesis. Identical to `read_header` but named to mirror `flac::read_metadata`.
+/// synthesis. Named to mirror `flac::read_metadata`.
+///
+/// Identical to [`read_header`] except in one case: `front` is the region a
+/// store recorded, so its end is the end of the header, and an OggFLAC run of
+/// unknown length (#723) may stop there instead of failing for want of the
+/// block that sets the last-block flag. That case is the row 1.3.0 stored for
+/// such a file. It read the zero count as "none" and cut the region after the
+/// mapping packet, so the walk ran off the end, and every read of the file was
+/// `EIO` until a re-probe corrected the row.
+///
+/// The stop cannot change any header [`read_header`] parses. It applies only
+/// where that parse would have failed: at the region's last byte, between pages,
+/// with the last packet complete. There it yields exactly the packets the region
+/// holds — for a 1.3.0 row the mapping packet alone, the same header 1.3.0
+/// served — so such a row goes on serving as it did until a re-probe corrects it.
+/// A scan never uses this, because there a window ending on a page boundary is a
+/// window too short, not the end of the header.
 pub fn read_metadata(front: &[u8]) -> Result<OggHeader> {
-    read_header(front)
+    parse_header(front, true)
 }
 
 /// Bounded twin of [`read_metadata`]. OGG header packets (and all OGG embedded
@@ -299,8 +513,16 @@ pub fn read_metadata(front: &[u8]) -> Result<OggHeader> {
 /// header regions are tiny, so the first 1 MiB window almost always completes,
 /// and the cap guarantees the worst case equals reading the whole file.
 pub fn read_metadata_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<OggHeader>> {
+    // Tags in front of the stream do say how much they need.
+    match id3v2::leading_tags_len(prefix)? {
+        Extent::Complete(_) => {}
+        Extent::NeedMore { up_to } if up_to > file_len => return Err(FormatError::Malformed),
+        Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
+    }
     match read_header(prefix) {
         Ok(header) => Ok(Extent::Complete(header)),
+        // The one failure that more of the file cannot mend.
+        Err(FormatError::OggSharedHeaderPage) => Err(FormatError::OggSharedHeaderPage),
         // `read_header` cannot distinguish a truncated front from genuine
         // corruption, so we widen optimistically; a real error resurfaces via the
         // `Err(e)` arm once `prefix` reaches `file_len` (and the caller's retry
@@ -328,11 +550,17 @@ pub fn synthesize_layout(
 ) -> Result<RegionLayout> {
     let arts: Vec<OggArt> = arts.to_vec();
     let packet_chunks = build_packets_with_art(header, tags, &arts)?;
+    // Opus says so (RFC 7845 §3), as Ogg does of any page no packet ends on. Vorbis
+    // (I, A.2) and FLAC (RFC 9639 §10.1) want 0 on every header page.
+    let unfinished = match header.codec {
+        Codec::Opus => u64::MAX,
+        Codec::Vorbis | Codec::OggFlac => 0,
+    };
     let mut segments: Vec<Segment> = Vec::new();
     let mut seq = 0u32;
     for (i, chunks) in packet_chunks.iter().enumerate() {
         let (segs, used) =
-            crate::ogg::page::lace_chunks_to_segments(header.serial, seq, i == 0, chunks, src)?;
+            page::lace_chunks_to_segments(header.serial, seq, i == 0, unfinished, chunks, src)?;
         segments.extend(segs);
         seq += used;
     }
@@ -341,6 +569,7 @@ pub fn synthesize_layout(
         offset: audio_offset,
         len: audio_length,
         seq_delta,
+        serial: header.serial,
     });
     Ok(RegionLayout::validated(segments)?)
 }
@@ -411,12 +640,12 @@ fn build_packets_with_art(
             if header.codec == Codec::Opus {
                 Ok(vec![
                     vec![PayloadChunk::Bytes(header.packets[0].clone())],
-                    comment_packet_chunks(b"OpusTags", tags, arts, false)?,
+                    comment_packet_chunks(b"OpusTags", tags, arts, opus_extra(&header.packets[1]))?,
                 ])
             } else {
                 Ok(vec![
                     vec![PayloadChunk::Bytes(header.packets[0].clone())],
-                    comment_packet_chunks(b"\x03vorbis", tags, arts, true)?,
+                    comment_packet_chunks(b"\x03vorbis", tags, arts, &[0x01])?,
                     vec![PayloadChunk::Bytes(header.packets[2].clone())],
                 ])
             }
@@ -425,18 +654,29 @@ fn build_packets_with_art(
     }
 }
 
+/// What an `OpusTags` packet holds after its comments, if it is to be kept: anything
+/// may follow them, and is data rather than padding when the lowest bit of its first
+/// byte is set (RFC 7845 §5.2).
+fn opus_extra(packet: &[u8]) -> &[u8] {
+    comment_body(Codec::Opus, packet)
+        .ok()
+        .and_then(|body| body.get(crate::vorbiscomment::parse(body).end?..))
+        .filter(|extra| extra.first().is_some_and(|b| b & 1 == 1))
+        .unwrap_or_default()
+}
+
 /// Build a VorbisComment-style comment packet (Opus `OpusTags` / Vorbis
 /// `0x03vorbis`) as chunks: a leading `Bytes` chunk (magic + vendor + count + text
 /// comments + each art comment's framing and base64(prefix)), an `Art` chunk per
-/// image (base64 of the image), and — for Vorbis — a trailing framing-bit `Bytes`
-/// chunk.
+/// image (base64 of the image), and `trailing` as a last `Bytes` chunk: Vorbis's
+/// framing bit, or [`opus_extra`].
 fn comment_packet_chunks(
     magic: &[u8],
     tags: &[TagInput],
     arts: &[OggArt],
-    framing_bit: bool,
+    trailing: &[u8],
 ) -> Result<Vec<PayloadChunk>> {
-    let text_body = crate::vorbiscomment::build(tags)?; // vendor + count(text) + text comments
+    let text_body = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_key)?; // vendor + count(text) + text comments
     let vendor_len = u32::from_le_bytes(text_body[0..4].try_into().unwrap()) as usize;
     let count_pos = 4 + vendor_len;
     let text_count = u32::from_le_bytes(text_body[count_pos..count_pos + 4].try_into().unwrap());
@@ -472,9 +712,7 @@ fn comment_packet_chunks(
             art_total: art.meta.data_len.get(),
         });
     }
-    if framing_bit {
-        head.push(0x01);
-    }
+    head.extend_from_slice(trailing);
     if !head.is_empty() {
         chunks.push(PayloadChunk::Bytes(head));
     }
@@ -499,7 +737,7 @@ fn oggflac_packets_with_art(
         }
     }
 
-    let vc = crate::vorbiscomment::build(tags)?;
+    let vc = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_flac_key)?;
     if vc.len() as u64 > crate::flac::MAX_BLOCK_BODY {
         return Err(FormatError::TooLarge);
     }
@@ -510,11 +748,11 @@ fn oggflac_packets_with_art(
     let following_count = structural.len() + 1 + arts.len();
     let count = u16::try_from(following_count).map_err(|_| FormatError::TooLarge)?;
 
-    let mut block_packets: Vec<Vec<PayloadChunk>> = Vec::new();
+    // The comment comes first after the mapping packet (RFC 9639 §10.1).
+    let mut block_packets = vec![vec![PayloadChunk::Bytes(comment)]];
     for s in &structural {
         block_packets.push(vec![PayloadChunk::Bytes(s.clone())]);
     }
-    block_packets.push(vec![PayloadChunk::Bytes(comment)]);
     for art in arts {
         let prefix = picture_prefix(art.meta)?;
         let body_len = size::checked_add(prefix.len() as u64, art.meta.data_len.get())?;
@@ -550,19 +788,29 @@ fn oggflac_packets_with_art(
         return Err(FormatError::Malformed);
     }
     mapping[7..9].copy_from_slice(&count.to_be_bytes());
+    // Metadata blocks always follow this packet — the regenerated comment block at
+    // minimum — so STREAMINFO is never the last one. A source whose count was
+    // unknown may have flagged it as last; leaving that flag set would terminate
+    // the metadata run before the comment block a decoder is about to meet.
+    if let Some(b) = mapping.get_mut(OGGFLAC_STREAMINFO_POS) {
+        *b &= !FLAC_LAST_BLOCK;
+    }
 
     let mut out = vec![vec![PayloadChunk::Bytes(mapping)]];
     out.extend(block_packets);
     Ok(out)
 }
 
-#[doc(hidden)]
+/// Page and comment-body builders for fixtures, used by `fuzz_check` and by
+/// musefs-core's tests. Behind `fuzzing` with the rest of the test surface, so
+/// none of it is published API.
+#[cfg(any(test, feature = "fuzzing"))]
 pub mod page_test_support {
     pub use crate::ogg::page::{build_header as build_header_pub, lace_packet as lace_packet_pub};
 
     /// An empty VorbisComment body (vendor + zero comments), for fixtures.
     pub fn vorbis_body_empty() -> Vec<u8> {
-        crate::vorbiscomment::build(&[]).unwrap()
+        crate::vorbiscomment::build(&[], crate::vorbiscomment::is_valid_key).unwrap()
     }
 
     /// A VorbisComment body carrying `comments` in order, for fixtures that need
@@ -576,13 +824,18 @@ pub mod page_test_support {
             .iter()
             .map(|(k, v)| crate::input::TagInput::new(k, v))
             .collect();
-        crate::vorbiscomment::build(&inputs).unwrap()
+        crate::vorbiscomment::build(&inputs, crate::vorbiscomment::is_valid_key).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`classify_tail`] over a whole-file buffer.
+    fn classify_whole(data: &[u8], serial: u32) -> Chaining {
+        classify_end(&[], data, 0, serial).1
+    }
     use crate::ogg::page::{build_header, lace_packet};
 
     fn opus_headers() -> Vec<u8> {
@@ -643,8 +896,11 @@ mod tests {
     #[test]
     fn read_tags_opus() {
         // Build an OpusTags packet with one real comment via the shared builder.
-        let body =
-            crate::vorbiscomment::build(&[crate::input::TagInput::new("title", "Sun")]).unwrap();
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", "Sun")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
         let mut tags_pkt = b"OpusTags".to_vec();
         tags_pkt.extend_from_slice(&body);
         let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
@@ -673,10 +929,13 @@ mod tests {
         block.push(0xAB);
         let pic_value = base64::engine::general_purpose::STANDARD.encode(&block);
 
-        let body = crate::vorbiscomment::build(&[
-            crate::input::TagInput::new("title", "Sun"),
-            crate::input::TagInput::new("METADATA_BLOCK_PICTURE", &pic_value),
-        ])
+        let body = crate::vorbiscomment::build(
+            &[
+                crate::input::TagInput::new("title", "Sun"),
+                crate::input::TagInput::new("METADATA_BLOCK_PICTURE", &pic_value),
+            ],
+            crate::vorbiscomment::is_valid_key,
+        )
         .unwrap();
         let mut tags_pkt = b"OpusTags".to_vec();
         tags_pkt.extend_from_slice(&body);
@@ -724,7 +983,9 @@ mod tests {
             .map(|(k, v)| crate::input::TagInput::new(k, v))
             .collect();
         let mut tags_pkt = b"OpusTags".to_vec();
-        tags_pkt.extend_from_slice(&crate::vorbiscomment::build(&inputs).unwrap());
+        tags_pkt.extend_from_slice(
+            &crate::vorbiscomment::build(&inputs, crate::vorbiscomment::is_valid_key).unwrap(),
+        );
         let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
         let (mut data, _) = build_header(7, &[&head, &tags_pkt]);
         let (audio, _) = lace_packet(7, 2, false, 960, &[0u8; 50]);
@@ -885,7 +1146,7 @@ mod tests {
         let h = read_header(&header_bytes).unwrap();
         assert_eq!(h.codec, Codec::Opus);
         let body = comment_body(Codec::Opus, &h.packets[1]).unwrap();
-        let tags = crate::vorbiscomment::parse(body).unwrap();
+        let tags = crate::vorbiscomment::parse(body).tags;
         assert_eq!(tags, vec![("album".to_string(), "Geogaddi".to_string())]);
         let (offset, len) = audio_seg.expect("expected OggAudio segment");
         assert_eq!(offset, scan.audio_offset);
@@ -962,7 +1223,9 @@ mod tests {
         id.push(0xB8); // blocksizes
         id.push(0x01); // framing bit
         let mut comment = b"\x03vorbis".to_vec();
-        comment.extend_from_slice(&crate::vorbiscomment::build(&[]).unwrap());
+        comment.extend_from_slice(
+            &crate::vorbiscomment::build(&[], crate::vorbiscomment::is_valid_key).unwrap(),
+        );
         comment.push(0x01);
         let (bytes, _) = crate::ogg::page::build_header(55, &[&id, &comment, setup]);
         bytes
@@ -1003,7 +1266,7 @@ mod tests {
         assert_eq!(h.codec, Codec::Vorbis);
         assert_eq!(h.packets[2], setup); // setup preserved byte-for-byte
         let body = comment_body(Codec::Vorbis, &h.packets[1]).unwrap();
-        let tags = crate::vorbiscomment::parse(body).unwrap();
+        let tags = crate::vorbiscomment::parse(body).tags;
         assert_eq!(tags, vec![("artist".to_string(), "Autechre".to_string())]);
     }
 
@@ -1112,7 +1375,11 @@ mod tests {
 
         // An existing VORBIS_COMMENT (type 4, last) to be replaced.
         let mut old_vc = Vec::new();
-        let body = crate::vorbiscomment::build(&[crate::input::TagInput::new("x", "old")]).unwrap();
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("x", "old")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
         crate::flac::push_block_header(&mut old_vc, 4, body.len(), true).unwrap();
         old_vc.extend_from_slice(&body);
 
@@ -1139,6 +1406,165 @@ mod tests {
         data.extend_from_slice(&audio);
         assert!(read_header(&data).is_err());
         assert!(locate_audio(&data).is_err());
+    }
+
+    /// Stream A (the `opus_headers` bitstream, serial 0x1234) complete, then a
+    /// whole second logical bitstream appended under its own serial — a chain, in
+    /// the shape RFC 3533 defines. Returns the file and stream A's length.
+    fn chained_opus() -> (Vec<u8>, usize) {
+        let mut data = opus_headers();
+        let (audio, _) = lace_packet(0x1234, 2, false, 960, &[0u8; 120]);
+        data.extend_from_slice(&audio);
+        let stream_a_len = data.len();
+
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+        let tags = b"OpusTags\x06\x00\x00\x00musefs\x00\x00\x00\x00".to_vec();
+        let (b_header, b_pages) = build_header(0x5678, &[&head, &tags]);
+        data.extend_from_slice(&b_header);
+        let (b_audio, _) = lace_packet(0x5678, b_pages, false, 960, &[1u8; 120]);
+        data.extend_from_slice(&b_audio);
+        (data, stream_a_len)
+    }
+
+    #[test]
+    fn rejects_chained_second_bitstream() {
+        let (data, stream_a_len) = chained_opus();
+        // The header region alone still looks like one clean bitstream — which is
+        // exactly the gap the final-page check closes: a chain's second stream
+        // begins after the first one's audio does (#722).
+        assert!(read_header(&data).is_ok());
+        assert_eq!(classify_whole(&data, 0x1234), Chaining::Chained);
+        assert!(locate_audio(&data).is_err());
+        // Stream A on its own is unaffected.
+        assert!(locate_audio(&data[..stream_a_len]).is_ok());
+    }
+
+    #[test]
+    fn classify_tail_works_from_a_window_anchored_mid_file() {
+        // The scanner passes only the file's last page-sized window, not the file.
+        let (data, _) = chained_opus();
+        let start = data.len() - 200;
+        assert_eq!(classify_tail(&data[start..], 0x1234), Chaining::Chained);
+        // A window that does not reach the final page's start proves nothing —
+        // which is why the scanner reads a whole page's worth.
+        let short = data.len() - 64;
+        assert_eq!(classify_tail(&data[short..], 0x1234), Chaining::Unknown);
+    }
+
+    #[test]
+    fn classify_tail_rejects_ogg_captures_that_are_not_the_final_page() {
+        // A tail densely packed with `OggS` must not be read as a page end. Every
+        // candidate here parses as a zero-segment page, so only the "declared
+        // length lands exactly on the last byte" filter and the CRC separate them
+        // from the real thing — and neither passes.
+        let mut tail = vec![0u8; 4096];
+        for i in 0..tail.len() - 27 {
+            tail[i..i + 4].copy_from_slice(page::CAPTURE);
+        }
+        assert_eq!(classify_tail(&tail, 0x1234), Chaining::Unknown);
+    }
+
+    #[test]
+    fn classify_whole_covers_a_file_that_is_a_single_page() {
+        // The window is the file's LAST `MAX_PAGE_BYTES` bytes, so for a file
+        // shorter than that it has to start at zero. A window anchored one byte
+        // in would miss a page that begins at the very start of the file.
+        let (page, _) = lace_packet(0x1234, 0, true, 0, &[7u8; 40]);
+        assert_eq!(classify_whole(&page, 0x1234), Chaining::Single);
+        assert_eq!(classify_whole(&page, 0x5678), Chaining::Chained);
+    }
+
+    /// One valid page of serial 0x5678 whose payload hides `decoys` fake page
+    /// headers, each declaring a length that lands exactly on EOF so only the CRC
+    /// can reject it. The backward scan meets every decoy before the real page.
+    fn tail_with_decoys(decoys: usize) -> Vec<u8> {
+        let stride = 300usize; // > one decoy's 282-byte maximum header extent
+        let payload = vec![0u8; stride * (decoys + 1)];
+        let (mut page, _) = lace_packet(0x5678, 9, false, 0, &payload);
+        let h = parse_page(&page, 0).unwrap();
+        let len = page.len();
+
+        for k in 1..=decoys {
+            let i = len - k * stride;
+            assert!(
+                i >= h.header_len,
+                "decoys must not overwrite the real header"
+            );
+            page[i..i + 4].copy_from_slice(page::CAPTURE);
+            page[i + 4] = 0; // version
+            page[i + 5] = 0; // header_type
+            // total_len = 27 + seg_count + sum(lacing) must land on EOF.
+            page[i + 26] = 255;
+            let mut left = len - i - 27 - 255;
+            for seg in 0..255usize {
+                let v = left.min(255);
+                page[i + 27 + seg] = u8::try_from(v).expect("v <= 255");
+                left -= v;
+            }
+            assert_eq!(left, 0, "decoy payload must fit one page's lacing table");
+            assert_eq!(page::parse_page(&page, i).unwrap().total_len(), len - i);
+        }
+        // The real page's CRC covers the decoys, so recompute it over them.
+        let patched = patch_page_header(&page, h.seq).unwrap();
+        page[..h.header_len].copy_from_slice(&patched);
+        assert!(page::verify_page_crc(&page).unwrap());
+        page
+    }
+
+    /// Neither a crafted tail nor an odd one hides the final page, however many places
+    /// in it pass for one that ends the file.
+    #[test]
+    fn classify_tail_finds_the_final_page_behind_any_number_of_decoys() {
+        for decoys in [1, 63, 64, 65, 200] {
+            let tail = tail_with_decoys(decoys);
+            assert_eq!(classify_tail(&tail, 0x1234), Chaining::Chained);
+            assert_eq!(classify_tail(&tail, 0x5678), Chaining::Single);
+        }
+    }
+
+    /// The final page's payload may end with a whole page, of whatever stream, which is
+    /// audio. It neither makes a chain of the file nor lets a `TAG` after it be a tag.
+    #[test]
+    fn a_page_inside_the_final_page_is_not_the_final_page() {
+        let inner = lace_packet(0x5678, 0, true, 0, &[3u8; 40]).0;
+        let last = lace_packet(0x1234, 9, false, 0, &[&[7; 90][..], &inner].concat()).0;
+        assert!(last.ends_with(&inner));
+        let before = lace_packet(0x1234, 8, false, 0, &vec![7u8; 65_025]).0;
+        for tail in [last.clone(), [before, last].concat()] {
+            assert_eq!(classify_tail(&tail, 0x1234), Chaining::Single);
+            assert_eq!(classify_tail(&tail, 0x5678), Chaining::Chained);
+        }
+
+        let mut tag = [b' '; 128];
+        tag[..3].copy_from_slice(b"TAG");
+        let own = lace_packet(0x1234, 9, false, 0, &[7; 40]).0;
+        let audio = lace_packet(0x1234, 9, false, 0, &[&own[..], &tag].concat()).0;
+        let end = classify_end(b"ID3\x04\0\0\0\0\0\0", &audio, 5, 0x1234);
+        assert_eq!(end, (5 + audio.len() as u64, Chaining::Single));
+        // Behind a page that is not in one, it is a tag.
+        let tagged = [&own[..], &tag].concat();
+        let end = classify_end(b"ID3\x04\0\0\0\0\0\0", &tagged, 5, 0x1234);
+        assert_eq!(end, (5 + own.len() as u64, Chaining::Single));
+    }
+
+    #[test]
+    fn truncated_stream_is_not_mistaken_for_a_chain() {
+        // A torn final page proves nothing about chaining, and a truncated file
+        // still serves — so it must stay accepted.
+        let mut data = opus_headers();
+        let (audio, _) = lace_packet(0x1234, 2, false, 960, &[0u8; 120]);
+        data.extend_from_slice(&audio);
+        data.truncate(data.len() - 7);
+        assert_eq!(classify_whole(&data, 0x1234), Chaining::Unknown);
+        assert!(locate_audio(&data).is_ok());
+    }
+
+    #[test]
+    fn a_whole_single_stream_classifies_as_single() {
+        let mut data = opus_headers();
+        let (audio, _) = lace_packet(0x1234, 2, false, 960, &[0u8; 120]);
+        data.extend_from_slice(&audio);
+        assert_eq!(classify_whole(&data, 0x1234), Chaining::Single);
     }
 
     #[test]
@@ -1175,17 +1601,249 @@ mod tests {
         assert_eq!(u16::from_be_bytes([h.packets[0][7], h.packets[0][8]]), 2);
         // SEEKTABLE preserved
         assert!(h.packets.iter().skip(1).any(|p| (p[0] & 0x7F) == 3));
-        // exactly one VORBIS_COMMENT, with the new tag, flagged last
-        let vc = h
-            .packets
-            .iter()
-            .skip(1)
-            .find(|p| (p[0] & 0x7F) == 4)
-            .unwrap();
-        assert_eq!(vc[0] & 0x80, 0x80);
-        let tags = crate::vorbiscomment::parse(&vc[4..]).unwrap();
+        // One VORBIS_COMMENT, with the new tag, which the mapping puts first (#819);
+        // only the last block is flagged as that.
+        let kinds: Vec<u8> = h.packets[1..].iter().map(|p| p[0]).collect();
+        assert_eq!(kinds, [4, 3 | 0x80]);
+        let vc = &h.packets[1];
+        let tags = crate::vorbiscomment::parse(&vc[4..]).tags;
         assert_eq!(
             tags,
+            vec![("title".to_string(), "Kaini Industries".to_string())]
+        );
+    }
+
+    /// Build an OggFLAC file: a mapping packet declaring `declared` following
+    /// packets with STREAMINFO flagged `streaminfo_last`, then `blocks` as one
+    /// metadata packet each, then one audio page. Returns the file and the byte
+    /// length of its header region.
+    fn oggflac_file(declared: u16, streaminfo_last: bool, blocks: &[Vec<u8>]) -> (Vec<u8>, usize) {
+        let mut streaminfo = Vec::new();
+        crate::flac::push_block_header(&mut streaminfo, 0, 34, streaminfo_last).unwrap();
+        streaminfo.extend(std::iter::repeat_n(0u8, 34));
+
+        let mut mapping = vec![0x7F];
+        mapping.extend_from_slice(b"FLAC");
+        mapping.push(1);
+        mapping.push(0);
+        mapping.extend_from_slice(&declared.to_be_bytes());
+        mapping.extend_from_slice(b"fLaC");
+        mapping.extend_from_slice(&streaminfo);
+
+        let mut packets: Vec<&[u8]> = vec![&mapping];
+        packets.extend(blocks.iter().map(Vec::as_slice));
+        let (header, pages) = crate::ogg::page::build_header(77, &packets);
+        let header_len = header.len();
+
+        let mut data = header;
+        // A native FLAC audio frame opens with the 0xFF sync, which is what tells
+        // the discovery walk it has left the metadata run.
+        let (audio, _) =
+            crate::ogg::page::lace_packet(77, pages, false, 4096, &[0xFFu8, 0xF8, 0x69, 0x18]);
+        data.extend_from_slice(&audio);
+        (data, header_len)
+    }
+
+    fn vorbis_comment_block(last: bool, title: &str) -> Vec<u8> {
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", title)],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
+        let mut blk = Vec::new();
+        crate::flac::push_block_header(&mut blk, 4, body.len(), last).unwrap();
+        blk.extend_from_slice(&body);
+        blk
+    }
+
+    #[test]
+    fn oggflac_unknown_count_discovers_the_header_run() {
+        // A count of 0 means "unknown", not "none": the VORBIS_COMMENT still
+        // follows, and reading the count literally left it inside the audio
+        // region, un-ingested and replayed by synthesis (#723).
+        let blocks = vec![vorbis_comment_block(true, "RealTitle")];
+        let (unknown, header_len) = oggflac_file(0, false, &blocks);
+        let (declared, _) = oggflac_file(1, false, &blocks);
+
+        let h = read_header(&unknown).unwrap();
+        assert_eq!(h.codec, Codec::OggFlac);
+        assert_eq!(h.packets.len(), 2, "mapping packet + VORBIS_COMMENT");
+        assert_eq!(h.audio_offset, header_len as u64);
+        assert_eq!(
+            read_tags(&unknown).unwrap(),
+            vec![("title".to_string(), "RealTitle".to_string())]
+        );
+        // An honest count and an unknown one describe the same file — the mapping
+        // packet's count byte is the only difference between the two.
+        let d = read_header(&declared).unwrap();
+        assert_eq!(h.packets[1..], d.packets[1..]);
+        assert_eq!(
+            (h.header_pages, h.audio_offset),
+            (d.header_pages, d.audio_offset)
+        );
+        assert_eq!(
+            locate_audio(&unknown).unwrap(),
+            locate_audio(&declared).unwrap()
+        );
+    }
+
+    #[test]
+    fn oggflac_unknown_count_walks_past_blocks_that_are_not_last() {
+        // Discovery must continue through every block whose last-block flag is
+        // clear and stop at the one that sets it — a run of exactly one block
+        // would not tell the two conditions apart.
+        let seektable = {
+            let mut b = Vec::new();
+            crate::flac::push_block_header(&mut b, 3, 18, false).unwrap();
+            b.extend(std::iter::repeat_n(0xEEu8, 18));
+            b
+        };
+        let blocks = vec![seektable, vorbis_comment_block(true, "RealTitle")];
+        let (data, header_len) = oggflac_file(0, false, &blocks);
+
+        let h = read_header(&data).unwrap();
+        assert_eq!(h.packets.len(), 3, "mapping + SEEKTABLE + VORBIS_COMMENT");
+        assert_eq!(h.audio_offset, header_len as u64);
+        assert_eq!(
+            read_tags(&data).unwrap(),
+            vec![("title".to_string(), "RealTitle".to_string())]
+        );
+    }
+
+    #[test]
+    fn oggflac_unknown_count_ends_at_a_streaminfo_flagged_last() {
+        // STREAMINFO is itself a metadata block: flagged last, the run is packet 0.
+        let (data, header_len) = oggflac_file(0, true, &[]);
+        let h = read_header(&data).unwrap();
+        assert_eq!(h.packets.len(), 1);
+        assert_eq!(h.audio_offset, header_len as u64);
+        assert_eq!(read_tags(&data).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn oggflac_nonzero_count_wins_over_a_disagreeing_last_block_flag() {
+        // #723 settled that a nonzero count is taken at its word: only zero is the
+        // mapping's "unknown". Every fixture above has the count and the flags
+        // agree, so a count that deferred to the flags would pass them all.
+        let seektable = {
+            let mut b = Vec::new();
+            crate::flac::push_block_header(&mut b, 3, 18, false).unwrap();
+            b.extend(std::iter::repeat_n(0xEEu8, 18));
+            b
+        };
+        let blocks = vec![seektable, vorbis_comment_block(true, "RealTitle")];
+
+        // More declared than STREAMINFO's last-block flag allows: the count reads
+        // on past it.
+        let (long, header_len) = oggflac_file(2, true, &blocks);
+        let h = read_header(&long).unwrap();
+        assert_eq!(h.packets.len(), 3, "mapping + both declared blocks");
+        assert_eq!(h.audio_offset, header_len as u64);
+        assert_eq!(
+            read_tags(&long).unwrap(),
+            vec![("title".to_string(), "RealTitle".to_string())]
+        );
+
+        // Fewer declared than the flags describe: the run ends at the count, so the
+        // VORBIS_COMMENT that sets the flag is not part of the header.
+        let (short, _) = oggflac_file(1, false, &blocks);
+        let h = read_header(&short).unwrap();
+        assert_eq!(h.packets.len(), 2, "mapping + SEEKTABLE, as declared");
+        assert_eq!(read_tags(&short).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn oggflac_run_that_never_flags_its_last_block_is_malformed() {
+        // No last-block flag anywhere: the walk reaches the audio packet, which is
+        // not a metadata block, and there is nothing left to guess from.
+        let (data, _) = oggflac_file(0, false, &[vorbis_comment_block(false, "T")]);
+        assert!(read_header(&data).is_err());
+        assert!(locate_audio(&data).is_err());
+    }
+
+    #[test]
+    fn a_stored_region_cut_after_the_mapping_packet_still_parses_for_serving() {
+        // 1.3.0 read a zero count as "none" and stored `audio_offset` just past
+        // the mapping packet (#723). The serve path re-parses exactly that stored
+        // region, and the discovery walk ran off its end looking for the block
+        // that sets the last-block flag: Malformed, so every read was EIO until a
+        // re-probe corrected the row, which `revalidate --checksum none` on a
+        // filesystem with no recorded inodes never does.
+        let blocks = vec![vorbis_comment_block(true, "RealTitle")];
+        let (data, _) = oggflac_file(0, false, &blocks);
+        let mapping_page = page::parse_page(&data, 0).unwrap().total_len();
+        let stored = &data[..mapping_page];
+
+        let h = read_metadata(stored).unwrap();
+        // Exactly what 1.3.0 parsed and served from: the mapping packet alone.
+        assert_eq!(h.codec, Codec::OggFlac);
+        assert_eq!(
+            h.packets,
+            vec![read_header(&data).unwrap().packets[0].clone()]
+        );
+        assert_eq!((h.header_pages, h.audio_offset), (1, mapping_page as u64));
+
+        // The scan side stays strict: there a window ending on a page boundary
+        // is a truncation to widen, never the end of the header.
+        assert!(read_header(stored).is_err());
+        assert!(matches!(
+            read_metadata_bounded(stored, data.len() as u64),
+            Ok(Extent::NeedMore { .. })
+        ));
+    }
+
+    #[test]
+    fn a_stored_region_that_ends_inside_a_packet_is_still_malformed() {
+        // The clean stop is for a region that ends where a packet does. One cut
+        // between two pages of a single packet ends nowhere a header could, so it
+        // stays malformed.
+        let big = vorbis_comment_block(true, &"t".repeat(70_000));
+        let (data, _) = oggflac_file(0, false, &[big]);
+        let mapping_page = page::parse_page(&data, 0).unwrap().total_len();
+        let first_comment_page = page::parse_page(&data, mapping_page).unwrap().total_len();
+        let mid_packet = &data[..mapping_page + first_comment_page];
+        assert!(
+            read_metadata(mid_packet).is_err(),
+            "a packet continued past the region is not a complete header"
+        );
+        // And a region that ends mid-page is no page boundary at all.
+        assert!(read_metadata(&data[..mapping_page + 40]).is_err());
+    }
+
+    #[test]
+    fn synthesize_oggflac_from_unknown_count_clears_the_streaminfo_last_flag() {
+        // Source: STREAMINFO flagged last, no following blocks. Synthesis appends a
+        // comment block, so STREAMINFO must stop claiming to be the last one.
+        let (data, _) = oggflac_file(0, true, &[]);
+        let scan = locate_audio(&data).unwrap();
+        let header = read_metadata(&data[..crate::convert::usize_from(scan.audio_offset)]).unwrap();
+        let layout = synthesize_layout(
+            &header,
+            scan.audio_offset,
+            scan.audio_length,
+            &[TagInput::new("title", "Kaini Industries")],
+            &[],
+            &MapArtSource::default(),
+        )
+        .unwrap();
+
+        let mut header_bytes: Vec<u8> = Vec::new();
+        for seg in layout.segments() {
+            match seg {
+                Segment::Inline(b) => header_bytes.extend_from_slice(b),
+                Segment::OggAudio { .. } => break,
+                other => panic!("unexpected segment {other:?}"),
+            }
+        }
+        let h = read_header(&header_bytes).unwrap();
+        assert_eq!(
+            h.packets[0][OGGFLAC_STREAMINFO_POS] & FLAC_LAST_BLOCK,
+            0,
+            "STREAMINFO is no longer the last metadata block"
+        );
+        assert_eq!(u16::from_be_bytes([h.packets[0][7], h.packets[0][8]]), 1);
+        assert_eq!(
+            read_tags(&header_bytes).unwrap(),
             vec![("title".to_string(), "Kaini Industries".to_string())]
         );
     }
@@ -1206,6 +1864,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 64,
             height: 64,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(image.len() as u64).unwrap(),
         };
         let src = MapArtSource::new([(meta.art_id, image.clone())]);
@@ -1299,6 +1959,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 10,
             height: 10,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(len as u64).unwrap(),
         }
     }
@@ -1450,6 +2112,8 @@ mod tests {
             art_id: 0,
             mime: "image/jpeg".to_string(),
             description: String::new(),
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(u64::from(u32::MAX)).unwrap(),
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
@@ -1475,6 +2139,8 @@ mod tests {
             art_id: 0,
             mime: "image/png".to_string(),
             description: "x".repeat(256),
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(3_221_225_470).unwrap(),
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
@@ -1507,6 +2173,8 @@ mod tests {
             art_id: 0,
             mime: "image/png".to_string(),
             description: String::new(),
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(3_221_225_412).unwrap(),
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
@@ -1536,6 +2204,8 @@ mod tests {
             art_id: 0,
             mime: "image/jpeg".to_string(),
             description: String::new(),
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(u64::MAX).unwrap(),
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
@@ -1565,6 +2235,8 @@ mod tests {
             art_id: 0,
             mime: "image/jpeg".to_string(),
             description: String::new(),
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(u64::MAX).unwrap(),
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
@@ -1592,6 +2264,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 1,
             height: 1,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(12345).unwrap(),
         };
         let p = picture_prefix(&art).unwrap();
@@ -1657,9 +2331,12 @@ mod tests {
             header_pages: 1,
             audio_offset: 0,
         };
-        let overhead = crate::vorbiscomment::build(&[crate::input::TagInput::new("title", "")])
-            .unwrap()
-            .len() as u64;
+        let overhead = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", "")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap()
+        .len() as u64;
         let at_limit = "x".repeat(crate::convert::usize_from(
             crate::flac::MAX_BLOCK_BODY - overhead,
         ));
@@ -1695,6 +2372,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(data_len).unwrap(),
         };
         let framing_len = picture_prefix(&mk(1)).unwrap().len() as u64;
@@ -1763,6 +2442,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 1,
             height: 1,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(100).unwrap(),
         };
         let prefix = picture_prefix(&art).unwrap();
@@ -1808,6 +2489,8 @@ mod tests {
             picture_type: crate::input::PictureType::new(3).unwrap(),
             width: 0,
             height: 0,
+            depth: 0,
+            colors: 0,
             data_len: crate::input::BlobLen::new(image.len() as u64).unwrap(),
         };
         let max = Cell::new(0usize);
@@ -1832,6 +2515,134 @@ mod tests {
             max.get()
         );
     }
+
+    /// Lay `packets` out on one page, whatever Ogg's codecs ask.
+    fn one_page(bos: bool, seq: u32, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
+        let mut page = b"OggS\0".to_vec();
+        page.push(if bos { 2 } else { 0 });
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&0x1234u32.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(u8::try_from(packets.len()).unwrap());
+        page.extend(packets.iter().map(|p| u8::try_from(p.len()).unwrap()));
+        page.extend(packets.concat());
+        let crc = crate::ogg::crc::crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    /// #819: audio on the page a header ends on cannot be served from page boundaries.
+    #[test]
+    fn a_header_page_shared_with_audio_is_refused() {
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+        let tags = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00";
+        let front = one_page(true, 0, 0, &[head]);
+        let rest = one_page(false, 2, 1920, &[&[0xFC; 40]]);
+        let file = |second: &[&[u8]]| [&front[..], &one_page(false, 1, 0, second), &rest].concat();
+        assert!(locate_audio(&file(&[tags])).is_ok());
+
+        let shared = file(&[tags, &[0xFC; 40]]);
+        let refused = Some(FormatError::OggSharedHeaderPage);
+        assert_eq!(locate_audio(&shared).err(), refused);
+        assert_eq!(read_metadata(&shared).err(), refused);
+        let len = shared.len() as u64;
+        // Cut short in that page, it may be half of a file; and with a second stream,
+        // it is no file of this kind.
+        let cut = &shared[..front.len() + 27 + 2 + tags.len() + 10];
+        let malformed = Some(FormatError::Malformed);
+        assert_eq!(locate_audio(cut).err(), malformed);
+        assert_eq!(
+            read_metadata_bounded(cut, cut.len() as u64).err(),
+            malformed
+        );
+        let mut other = one_page(false, 1, 0, &[tags, &[0xFC; 40]]);
+        other[14] ^= 1;
+        let multiplexed = [&front[..], &other, &rest].concat();
+        assert_eq!(locate_audio(&multiplexed).err(), malformed);
+        // With the page in view, and with too little of it to tell.
+        assert_eq!(read_metadata_bounded(&shared, len).err(), refused);
+        assert!(matches!(
+            read_metadata_bounded(&shared[..front.len() + 30], len),
+            Ok(Extent::NeedMore { .. })
+        ));
+    }
+
+    /// The header pages synthesis writes for `header`: each one's granule position,
+    /// whether a packet ends on it, and the packets.
+    fn written(header: &OggHeader, tags: &[TagInput]) -> (Vec<(u64, bool)>, Vec<Vec<u8>>) {
+        let layout = synthesize_layout(header, 0, 1, tags, &[], &MapArtSource::default()).unwrap();
+        let mut bytes = Vec::new();
+        for segment in layout.segments() {
+            if let Segment::Inline(b) = segment {
+                bytes.extend_from_slice(b);
+            }
+        }
+        let mut pages = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let page = parse_page(&bytes, at).unwrap();
+            let last_lace = bytes[at + page.header_len - 1];
+            pages.push((page.granule, last_lace < 255));
+            at += page.total_len();
+        }
+        (pages, read_header(&bytes).unwrap().packets)
+    }
+
+    /// #819: "no packet ends here" is −1 in Opus, and 0 in Vorbis and FLAC headers.
+    #[test]
+    fn unfinished_header_pages_have_the_granule_their_codec_asks_for() {
+        let long = [TagInput::new("title", &"x".repeat(150_000))];
+        let opus = read_header(&opus_headers()).unwrap();
+        let (pages, _) = written(&opus, &long);
+        assert!(pages.len() > 3);
+        for (granule, ends) in pages {
+            assert_eq!(granule, if ends { 0 } else { u64::MAX });
+        }
+        let (pages, _) = written(&read_header(&oggflac_headers()).unwrap(), &long);
+        assert!(pages.iter().any(|&(_, ends)| !ends));
+        assert!(pages.iter().all(|&(granule, _)| granule == 0));
+    }
+
+    /// #819: RFC 7845 §5.2.
+    #[test]
+    fn data_after_the_opus_comments_is_kept_when_marked_so() {
+        let mut header = read_header(&opus_headers()).unwrap();
+        let bare = header.packets[1].len();
+        let tags = [TagInput::new("title", "new")];
+        let (_, plain) = written(&header, &tags);
+        for (extra, kept) in [
+            (&b""[..], &b""[..]),
+            (b"\x01data", b"\x01data"),
+            (b"\x03", b"\x03"),
+            (b"\x00padding", b""),
+            (b"\x02\x01", b""),
+        ] {
+            header.packets[1].truncate(bare);
+            header.packets[1].extend_from_slice(extra);
+            let (_, packets) = written(&header, &tags);
+            assert_eq!(packets[1], [&plain[1][..], kept].concat());
+        }
+        // A list with no certain end has nothing certain after it.
+        let cut = b"OpusTags\x00\x00\x00\x00\x02\x00\x00\x00\x01";
+        assert_eq!(opus_extra(cut), b"");
+    }
+
+    /// #816.
+    #[test]
+    fn a_bad_comment_does_not_cost_the_others() {
+        let mut tags = b"OpusTags\x00\x00\x00\x00\x02\x00\x00\x00".to_vec();
+        for comment in [&b"ARTIST=\xE9"[..], b"TITLE=x"] {
+            tags.extend_from_slice(&u32::try_from(comment.len()).unwrap().to_le_bytes());
+            tags.extend_from_slice(comment);
+        }
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+        let (data, _) = build_header(0x1234, &[&head[..], &tags]);
+        let comments = read_tags_reporting(&data).unwrap();
+        assert_eq!(comments.tags, [("title".to_string(), "x".to_string())]);
+        assert_eq!(comments.skipped, ["ARTIST: it is not UTF-8"]);
+        assert_eq!(read_tags(&data).unwrap(), comments.tags);
+    }
 }
 
 #[cfg(test)]
@@ -1843,8 +2654,8 @@ mod page_test_support_tests {
     #[test]
     fn vorbis_body_empty_is_a_parseable_empty_comment() {
         let body = super::page_test_support::vorbis_body_empty();
-        let parsed = crate::vorbiscomment::parse(&body).unwrap();
-        assert!(parsed.is_empty());
+        let parsed = crate::vorbiscomment::parse(&body);
+        assert!(parsed.tags.is_empty() && parsed.skipped.is_empty());
     }
 
     /// Same contract, for the fixture that carries fields: the comments come back
@@ -1854,7 +2665,7 @@ mod page_test_support_tests {
     fn vorbis_body_with_round_trips_its_comments() {
         let body =
             super::page_test_support::vorbis_body_with(&[("TITLE", "Sun"), ("ARTIST", "Boc")]);
-        let parsed = crate::vorbiscomment::parse(&body).unwrap();
+        let parsed = crate::vorbiscomment::parse(&body).tags;
         assert_eq!(
             parsed,
             vec![

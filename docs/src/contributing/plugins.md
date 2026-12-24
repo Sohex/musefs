@@ -26,9 +26,13 @@ Gotchas that have bitten before:
 
 - On PEP 668 "externally managed" systems, bare `pip install` fails — use a
   venv for the beets suite.
-- The real-Picard tests `importorskip` Picard and Qt: without an importable
-  Picard (e.g. the system package on `PYTHONPATH`), they **silently skip**.
-  When touching the Picard plugin, make sure they actually ran.
+- The tests against Picard **skip** without an importable Picard and Qt. When
+  touching the Picard plugin, set `MUSEFS_REQUIRE_PICARD=2` or `=3`, which makes that an
+  error, and run the `e2e` tier too: it is the only one that loads the plugin as Picard
+  does ([how](../integrations/picard.md#tests-against-a-real-picard)). CI runs both
+  tiers on both versions through `scripts/test-picard.sh`.
+- Inside Picard the plugin is `picard.plugins.musefs`, so it must import its own
+  files relatively. `from musefs...` works in the unit tests and nowhere else.
 - The Lidarr integration is gated by two automated tiers, both deterministic
   and network-free (Lidarr's metadata server is mocked too):
   - **PR check — `.github/workflows/lidarr-smoke.yml`** (`scripts/lidarr-smoke.sh`):
@@ -41,7 +45,10 @@ Gotchas that have bitten before:
     metadata/indexer/qBittorrent mocks, performs a genuine **download-client
     import** of a real CC0 album as a `NewDownload`, firing `OnReleaseImport`,
     which execs the real musefs scripts; the served mount is then asserted to
-    carry Lidarr-supplied metadata the backing file lacked, bytes unchanged. This
+    carry Lidarr-supplied metadata the backing file lacked, bytes unchanged. It
+    then replaces the file with an upgrade and asserts the mount shows the track
+    once, with the new audio. It runs once per link mode (`LINK_MODE`); the hardlink
+    run also deletes the finished download and asserts the file still serves. This
     **gates the Python `py-v*` publish** and closes what used to be the manual
     download-client gap. The vendored CC0 fixture is `scripts/lidarr-e2e/fixtures/`.
 - `musefs_common/schema.py` is **generated** from `musefs-db/src/schema.rs`.
@@ -51,5 +58,6 @@ Gotchas that have bitten before:
   `python contrib/python-musefs/vendor_to_picard.py`. Drift is enforced by a
   `musefs-db` unit test and the Picard vendor-sync test.
 - `MAX_ART_BYTES` in `contrib/python-musefs/src/musefs_common/constants.py`
-  is **hand-mirrored** from `musefs-core/src/scan.rs` — update both sides
-  together.
+  is **hand-mirrored** from `musefs-db/src/limits.rs` and
+  `musefs-core/src/scan.rs` — update all three together. Tests on both sides
+  fail if they part.

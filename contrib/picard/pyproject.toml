@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "musefs-picard"
-version = "1.2.0"
+version = "2.0.0"
 description = "Sync MusicBrainz Picard metadata into the musefs SQLite store"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -30,12 +30,16 @@ test = ["pytest>=7", "pytest-qt>=4"]
 [tool.setuptools]
 packages = ["musefs"]
 
+[tool.setuptools.package-data]
+musefs = ["MANIFEST.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# e2e starts the real Picard application: `-m e2e` selects it.
+addopts = "-m 'not e2e'"
 # So `import musefs._core` resolves to contrib/picard/musefs without an install.
 pythonpath = ["."]
 markers = [
-    "musefs_bin: tests that shell out to the real `musefs` Rust binary (opt-in)",
+    "e2e: runs the plugin in the real Picard application, over a real FUSE mount",
+    "musefs_bin: tests that shell out to the real `musefs` Rust binary",
 ]
-# Skip the opt-in binary gate by default; run it explicitly with `-m musefs_bin`.
-addopts = "-m 'not musefs_bin'"

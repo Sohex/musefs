@@ -54,26 +54,14 @@ deny = []
 # the gate instead of warning into a log nobody reads.
 #
 # That promotion is scoped to the root graph, which is the graph this list is
-# authored against. audit.yml runs this same config over `fuzz/Cargo.lock` — a
-# different graph, where RUSTSEC-2024-0436 (`paste`, reached via the jemalloc
-# allocator the fuzz crate does not pull in) is legitimately unmatched. That job
-# passes `--allow advisory-not-detected` because off the authoring graph the
-# diagnostic carries no rot signal, only noise. If the fuzz lockfile ever needs
-# an exemption of its own, give it a separate config so each list stays strictly
-# checked against the graph it was written for — do not widen this one.
+# authored against. audit.yml runs this same config over `fuzz/Cargo.lock`, a
+# different graph where an entry can be legitimately unmatched, so that job
+# passes `--allow advisory-not-detected`: off the authoring graph the diagnostic
+# carries no rot signal, only noise. If the fuzz lockfile ever needs an exemption
+# of its own, give it a separate config so each list stays strictly checked
+# against the graph it was written for — do not widen this one.
 yanked = "deny"
-ignore = [
-    # paste 1.0.15 is archived/unmaintained (via tikv-jemalloc-ctl, the default
-    # allocator); no safe upgrade exists and it is a build-time proc-macro only.
-    # (Not present in fuzz/Cargo.lock, which this config is also run against —
-    # cargo-deny warns advisory-not-detected there, which is not an error.)
-    "RUSTSEC-2024-0436",
-    # bitmaps is archived/unmaintained, reached only as
-    # imbl -> imbl-sized-chunks -> bitmaps (the persistent collections behind the
-    # virtual tree). The maintained imbl fork still depends on it, so there is no
-    # upgrade path; the suggested replacements are not drop-in for SparseChunk.
-    "RUSTSEC-2026-0247",
-]
+ignore = []
 
 [sources]
 # Only crates.io. A git or altern-registry dependency must be added here
