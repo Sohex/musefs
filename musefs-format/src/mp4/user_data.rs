@@ -42,13 +42,17 @@ fn iso_copyright(payload: &[u8]) -> Option<String> {
 /// a 16-bit length and language code before the characters.
 fn classic_text(payload: &[u8]) -> Option<String> {
     let &[l0, l1, c0, c1] = payload.first_chunk()?;
-    let text = payload[4..].get(..usize::from(u16::from_be_bytes([l0, l1])))?;
+    // The length is of the text, though Apple's document counts these four bytes too,
+    // and some writers go by it.
+    let len = usize::from(u16::from_be_bytes([l0, l1]));
+    let text = payload[4..].get(..len).or_else(|| payload.get(4..len))?;
     if let Some(text) = unicode(text) {
         return Some(text);
     }
     let text = text.split(|&b| b == 0).next()?;
-    // Codes below 0x400 are Macintosh languages, others packed ISO ones.
-    (u16::from_be_bytes([c0, c1]) < 0x400).then(|| {
+    // Codes below 0x400 are Macintosh languages, 0x7FFF is one not given, and others
+    // are packed ISO ones.
+    matches!(u16::from_be_bytes([c0, c1]), 0..0x400 | 0x7FFF).then(|| {
         let ascii = (0..0x80).map(char::from);
         let table: Vec<char> = ascii.chain(MAC_ROMAN.chars()).collect();
         text.iter().map(|&b| table[usize::from(b)]).collect()

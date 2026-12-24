@@ -194,11 +194,15 @@ fn parse_header(data: &[u8], stored: bool) -> Result<OggHeader> {
         Codec::OggFlac => oggflac_header_packets(data, &first_pkt.data, stored)?,
     };
     let last = pkts.last().ok_or(FormatError::Malformed)?;
-    if last.rest_of_page != 0 {
-        return Err(FormatError::OggSharedHeaderPage);
+    // Read whole, before anything is said of what it is: only half of a file may be here.
+    if last.end_offset > data.len() {
+        return Err(FormatError::Malformed);
     }
     let audio_offset = last.end_offset as u64;
     validate_single_bitstream(data, audio_offset, serial)?;
+    if last.rest_of_page != 0 {
+        return Err(FormatError::OggSharedHeaderPage);
+    }
     Ok(OggHeader {
         codec,
         serial,
@@ -2543,6 +2547,19 @@ mod tests {
         assert_eq!(locate_audio(&shared).err(), refused);
         assert_eq!(read_metadata(&shared).err(), refused);
         let len = shared.len() as u64;
+        // Cut short in that page, it may be half of a file; and with a second stream,
+        // it is no file of this kind.
+        let cut = &shared[..front.len() + 27 + 2 + tags.len() + 10];
+        let malformed = Some(FormatError::Malformed);
+        assert_eq!(locate_audio(cut).err(), malformed);
+        assert_eq!(
+            read_metadata_bounded(cut, cut.len() as u64).err(),
+            malformed
+        );
+        let mut other = one_page(false, 1, 0, &[tags, &[0xFC; 40]]);
+        other[14] ^= 1;
+        let multiplexed = [&front[..], &other, &rest].concat();
+        assert_eq!(locate_audio(&multiplexed).err(), malformed);
         // With the page in view, and with too little of it to tell.
         assert_eq!(read_metadata_bounded(&shared, len).err(), refused);
         assert!(matches!(

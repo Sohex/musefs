@@ -3545,6 +3545,53 @@ fn items_placed_by_file_offset_are_refused() {
     assert_eq!(refusal(&mp4_with_keyed(&dropped, &[], &[], b"AUDIO")), None);
 }
 
+/// Extents of no size take no time, however many are declared.
+#[test]
+fn an_iloc_of_billions_of_empty_extents_is_read_at_once() {
+    let mut p = vec![1, 0, 0, 0, 0, 0, 0xFF, 0xFF];
+    for _ in 0..0xFFFF {
+        p.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0xFF, 0xFF]);
+    }
+    let hdlr = [&[0u8; 8][..], b"mp7t", &[0; 13]].concat();
+    let meta = bx(
+        b"meta",
+        &[vec![0; 4], bx(b"hdlr", &hdlr), bx(b"iloc", &p)].concat(),
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(refusal(&mp4_with_keyed(&meta, &[], &[], b"AUDIO")), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A box may give its size as 0, for "to the end". What synthesis puts after it is not
+/// its own.
+#[test]
+fn a_last_box_of_no_stated_size_is_given_one() {
+    let open = |mut b: Vec<u8>| {
+        b[..4].copy_from_slice(&[0; 4]);
+        b
+    };
+    let chapters = chpl_box(&["One"]);
+    let udta = |chpl: Vec<u8>| bx(b"udta", &chpl);
+    for last in [
+        vec![open(soun_trak())],
+        vec![soun_trak(), open(bx(b"free", b"abc"))],
+        vec![soun_trak(), udta(open(chapters.clone()))],
+        vec![soun_trak(), open(udta(open(chapters.clone())))],
+    ] {
+        let moov = bx(b"moov", &[bx(b"mvhd", &[0; 8]), last.concat()].concat());
+        let buf = [bx(b"ftyp", b"M4A "), moov, bx(b"mdat", b"AUDIO")].concat();
+        let scan = read_structure(&buf).unwrap();
+        let tags = [TagInput::new("title", "T")];
+        let layout = synthesize_layout(&scan, &tags, &[], &[]).unwrap();
+        crate::fuzz_check::assert_mp4_single_metadata_system(&buf, &scan, &layout);
+        let served = [&inline_head(&layout)[..], b"AUDIO"].concat();
+        assert_eq!(read_tags(&served), tag_pairs(&[("title", "T")]));
+        let has_chapters = last.concat().windows(4).any(|w| w == b"chpl");
+        let kept = served.windows(chapters.len()).any(|w| w == chapters);
+        assert_eq!(kept, has_chapters);
+    }
+}
+
 #[test]
 fn audio_that_is_not_in_the_mdat_is_refused() {
     let why = Some(FormatError::Mp4Unsupported(
@@ -3589,6 +3636,29 @@ fn audio_that_is_not_in_the_mdat_is_refused() {
     assert_eq!(with(&both, &[1]), None);
     assert_eq!(with(&both, &[2]), why);
     assert_eq!(with(&both, &[1, 2]), why);
+    // And only a description that chunks use: here every chunk is of one, by number.
+    let by_stsc = |numbers: &[u8]| {
+        let sources = both.concat();
+        let dref = bx(b"dref", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &sources].concat());
+        let entries = [sample_entry(1), sample_entry(2)].concat();
+        let stsd = bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &entries].concat());
+        let mut runs = vec![0, 0, 0, 0, 0, 0, 0, u8::try_from(numbers.len()).unwrap()];
+        for (first, &number) in (1..).zip(numbers) {
+            runs.extend([0, 0, 0, first, 0, 0, 0, 1, 0, 0, 0, number]);
+        }
+        let stbl = [stsd, bx(b"stsc", &runs)].concat();
+        refusal(&mp4_with_tables(
+            |_| bx(b"dinf", &dref),
+            |_| stbl.clone(),
+            &[],
+            b"AUDIO",
+        ))
+    };
+    assert_eq!(by_stsc(&[1]), None);
+    assert_eq!(by_stsc(&[2]), why);
+    assert_eq!(by_stsc(&[1, 2]), why);
+    // No runs say nothing of it.
+    assert_eq!(by_stsc(&[]), why);
     // An index of nothing is no reason: players read such files.
     for index in [0, 3] {
         assert_eq!(with(&both, &[index]), None);
@@ -3716,6 +3786,12 @@ fn text_directly_in_a_udta_is_read() {
     // The first language of several.
     let two = classic(b"\xa9ART", &[(0x15C7, b"A"), (0, b"B")]);
     assert_eq!(read(&[two]), tag_pairs(&[("artist", "A")]));
+    // A length that counts its own four bytes, as Apple's document has it.
+    let whole = bx(b"\xa9nam", b"\0\x05\0\0T");
+    assert_eq!(read(&[whole]), tag_pairs(&[("title", "T")]));
+    for bad in [&b"\0\x03\0\0"[..], b"\0\x06\0\0T"] {
+        assert_eq!(read(&[bx(b"\xa9nam", bad)]), []);
+    }
     // UTF-8 as it is, Mac OS Roman in a Macintosh language, and else nothing.
     assert_eq!(read(&[nam("é".as_bytes())]), tag_pairs(&[("title", "é")]));
     assert_eq!(
@@ -3725,6 +3801,9 @@ fn text_directly_in_a_udta_is_read() {
     let packed = |lang| classic(b"\xa9nam", &[(lang, b"\x8E")]);
     assert_eq!(read(&[packed(0x3FF)]), tag_pairs(&[("title", "é")]));
     assert_eq!(read(&[packed(0x400)]), []);
+    // One not given.
+    assert_eq!(read(&[packed(0x7FFF)]), tag_pairs(&[("title", "é")]));
+    assert_eq!(read(&[packed(0x7FFE)]), []);
     // UTF-16 where a byte-order mark says so.
     let utf16 = classic(b"\xa9nam", &[(0x15C7, b"\xFE\xFF\x20\xAC\0x"), (0, b"B")]);
     assert_eq!(read(&[utf16]), tag_pairs(&[("title", "€x")]));
@@ -3828,4 +3907,28 @@ fn an_ilst_of_many_atoms_is_read_in_linear_time() {
     let started = std::time::Instant::now();
     assert_eq!(read_tags(&moov_with_ilst(&atoms)).len(), 2 * n);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A box is looked for in its parent alone, not in what comes after that.
+#[test]
+fn boxes_are_found_only_inside_their_parents() {
+    let ok = mk_mp4(true, b"X", &[0]);
+    assert_eq!(refusal(&ok), None);
+    // `stbl` runs four bytes past `minf`, where the chunk offset is.
+    let at = ok.windows(4).position(|w| w == b"minf").unwrap() - 4;
+    let size = u32::from_be_bytes(ok[at..at + 4].try_into().unwrap());
+    let mut overrun = ok.clone();
+    overrun[at..at + 4].copy_from_slice(&(size - 4).to_be_bytes());
+    assert_eq!(refusal(&overrun), Some(FormatError::Mp4ChunkOffsets));
+
+    let table = bx(b"stco", &[0; 8]);
+    let mdia = |inside: &[u8]| bx(b"mdia", inside);
+    let buf = [mdia(b""), table.clone()].concat();
+    assert_eq!(find_path(&buf, &[b"mdia", b"stco"]).unwrap(), None);
+    // Nor does what comes after matter, whatever it is.
+    let buf = [mdia(&table), b"\0\0\0\x03junk".to_vec()].concat();
+    assert!(find_path(&buf, &[b"mdia"]).is_err());
+    let buf = [bx(b"trak", &mdia(&table)), mdia(b"")].concat();
+    let found = find_path(&buf, &[b"trak", b"mdia", b"stco"]).unwrap();
+    assert_eq!(found, Some((24, 8)));
 }

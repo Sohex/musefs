@@ -240,6 +240,7 @@ impl Db<ReadOnly> {
         // that stay hot in the OS page cache anyway — a 200k-track enumeration
         // measured ~110 MB smaller with no walk-latency change (#631).
         conn.pragma_update(None, "cache_size", -READ_CONN_CACHE_KIB)?;
+        schema::check_version(&conn)?;
         schema::validate_identity(&conn)?;
         Ok(Db {
             conn,
@@ -306,7 +307,7 @@ impl Default for Db {
 
 #[cfg(test)]
 mod tests {
-    use super::{Db, READ_CONN_CACHE_KIB, sqlite_memory_used};
+    use super::{Db, DbError, READ_CONN_CACHE_KIB, schema, sqlite_memory_used};
 
     #[test]
     fn open_uses_wal_and_busy_timeout() {
@@ -351,6 +352,41 @@ mod tests {
         // A read-only connection can run a read pragma without error.
         assert!(r.data_version().is_ok());
         assert_eq!(r.path().unwrap(), path.as_path());
+    }
+
+    /// By name, as an open that could migrate it does.
+    #[test]
+    fn open_readonly_refuses_a_store_of_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.db");
+        Db::open(&path).unwrap();
+        let open_at = |version: i64| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            Db::open_readonly(&path).err()
+        };
+        let latest = schema::LATEST_VERSION;
+        assert!(open_at(latest).is_none());
+        for old in [1, latest - 1] {
+            assert!(matches!(
+                open_at(old),
+                Some(DbError::StoreNeedsMigration { found, target }) if (found, target) == (old, latest)
+            ));
+        }
+        assert!(matches!(
+            open_at(latest + 1),
+            Some(DbError::StoreTooNew { found, .. }) if found == latest + 1
+        ));
+
+        // An empty file is no store, and is left as it was.
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            Db::open_readonly(&empty),
+            Err(DbError::SchemaMismatch { .. })
+        ));
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
     }
 
     #[test]

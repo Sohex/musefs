@@ -4,6 +4,7 @@
 //! the same distance. `saio` is moved with the chunk offsets; a file that points
 //! anywhere else, or has a track whose data is not in it, is refused.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::{
@@ -97,7 +98,21 @@ fn is_external(trak: &[u8]) -> bool {
     let Some((stsd_at, stsd)) = table(&[b"mdia", b"minf", b"stbl", b"stsd"]) else {
         return false;
     };
-    stsd.iter().any(|entry| {
+    // Only the descriptions that chunks use, by number from 1, count.
+    let used: HashSet<u32> = find_path(trak, &[b"mdia", b"minf", b"stbl", b"stsc"])
+        .ok()
+        .flatten()
+        .and_then(|(start, len)| trak[start..start + len].get(8..))
+        .unwrap_or_default()
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|entry| u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]))
+        .collect();
+    (1..).zip(&stsd).any(|(number, entry)| {
+        if !used.is_empty() && !used.contains(&number) {
+            return false;
+        }
         let index = entry.payload(&trak[stsd_at..]).get(6..8);
         let index = index.map_or(0, |i| usize::from(u16::from_be_bytes([i[0], i[1]])));
         let Some(source) = index.checked_sub(1).and_then(|i| dref.get(i)) else {
@@ -151,9 +166,8 @@ fn items_by_file_offset(iloc: &[u8]) -> Option<bool> {
         if by_file && extents > 0 {
             return Some(true);
         }
-        for _ in 0..extents {
-            take(index + offset + length)?;
-        }
+        // At once: they may be of no size, and there may be billions.
+        take(usize_from(extents) * (index + offset + length))?;
     }
     Some(false)
 }

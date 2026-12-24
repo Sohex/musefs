@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
@@ -1739,6 +1739,8 @@ struct Unit {
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
+    /// The line to log of it once stored: see [`partial_metadata`].
+    partial: Option<String>,
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -2831,11 +2833,9 @@ fn run_pipeline(
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        if policy == WritePolicy::Full
-                            && let Some(line) = partial_metadata(&abs_path, &probed.skipped)
-                        {
-                            failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
-                        }
+                        let partial = (policy == WritePolicy::Full)
+                            .then(|| partial_metadata(&abs_path, &probed.skipped))
+                            .flatten();
                         let weight = payload_weight(&probed);
                         budget.acquire(weight); // backpressure on in-flight art bytes
                         // Both checksums came back from the probe, derived from
@@ -2848,6 +2848,7 @@ fn run_pipeline(
                             weight,
                             fingerprint: checksums.fingerprint,
                             content_hash: checksums.content_hash,
+                            partial,
                         };
                         if tx.send(unit).is_err() {
                             budget.release(weight);
@@ -2921,9 +2922,10 @@ fn run_pipeline(
         // `Ingested` reports committed files, so buffer the paths and emit only
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
-        let mut committed: Vec<PathBuf> = Vec::new();
-        for unit in batch.drain(..) {
+        let mut committed: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for mut unit in batch.drain(..) {
             released += unit.weight;
+            let partial = unit.partial.take();
             let abs_path = unit.abs_path.clone();
             // One savepoint per file. A constraint the scanner cannot pre-check
             // is discovered here, with the rest of the batch's rows already in
@@ -2934,7 +2936,7 @@ fn run_pipeline(
                 None => Ok(()),
             };
             match written {
-                Ok(()) => committed.push(abs_path),
+                Ok(()) => committed.push((abs_path, partial)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
                 // committable. Count it like any other per-file failure and
@@ -2963,7 +2965,10 @@ fn run_pipeline(
         if let Some(bw) = bw {
             bw.commit()?;
         }
-        for abs_path in committed {
+        for (abs_path, partial) in committed {
+            if let Some(line) = partial {
+                failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+            }
             *scanned += 1;
             *finished += 1;
             if let Some(p) = progress {
@@ -3176,6 +3181,9 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
 /// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
 /// the tracks it would delete, in the order it would. Writes nothing.
 ///
+/// `already` holds the paths of tracks that prunes of other roots would have deleted
+/// before this one, which are taken to be gone from the store.
+///
 /// It is the same pass over the same files, so it takes about as long, fails where the
 /// prune would, and counts in `updated` and `pruned` what would have been. Only what
 /// the store itself would refuse to write is not foreseen.
@@ -3183,12 +3191,13 @@ pub fn preview_prune<M>(
     db: &Db<M>,
     root: &Path,
     opts: &ScanOptions,
+    already: &BTreeSet<PathBuf>,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     let opts = ScanOptions {
         prune: true,
         ..opts.clone()
     };
-    revalidate_pass(db, None, root, &opts, &Arc::default())
+    revalidate_pass(db, None, root, &opts, &Arc::default(), already)
 }
 
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
@@ -3199,7 +3208,7 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
-    revalidate_pass(db, Some(db), root, opts, inodes).map(|(stats, _)| stats)
+    revalidate_pass(db, Some(db), root, opts, inodes, &BTreeSet::new()).map(|(stats, _)| stats)
 }
 
 /// One revalidate of `root`, writing through `writer`, or a preview of it without one.
@@ -3210,6 +3219,7 @@ fn revalidate_pass<M>(
     root: &Path,
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
+    already: &BTreeSet<PathBuf>,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
@@ -3251,6 +3261,7 @@ fn revalidate_pass<M>(
     let existing: HashMap<PathBuf, Stored> = db
         .list_tracks()?
         .into_iter()
+        .filter(|t| !already.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
                 stamp: BackingStamp::from_track(&t),
@@ -3355,7 +3366,7 @@ fn revalidate_pass<M>(
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) {
+            if !track.backing_path.starts_with(root) || already.contains(&track.backing_path) {
                 continue;
             }
             stored += 1;

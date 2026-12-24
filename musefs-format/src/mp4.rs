@@ -182,20 +182,19 @@ fn find_box_lenient(buf: &[u8], kind: &[u8; 4]) -> Option<BoxRef> {
 }
 
 /// Descend a path of box types; return `(payload_start, payload_len)` relative to
-/// `buf` for the box at the end of the path, or None if any step is missing.
+/// `buf` for the box at the end of the path, or None if any step is missing. Each is
+/// looked for in the one before it alone: a child that runs past its parent shares bytes
+/// with what follows, which patching one would change for the other.
 fn find_path(buf: &[u8], path: &[&[u8; 4]]) -> Result<Option<(usize, usize)>> {
-    let mut base = 0usize;
-    let mut last = None;
+    let (mut start, mut len) = (0, buf.len());
     for kind in path {
-        let region = &buf[base..];
-        let Some(b) = find_box(region, kind)? else {
+        let Some(b) = find_box(&buf[start..start + len], kind)? else {
             return Ok(None);
         };
-        let ps = base + b.payload_start();
-        last = Some((ps, b.total_len - b.header_len));
-        base = ps;
+        start += b.payload_start();
+        len = b.total_len - b.header_len;
     }
-    Ok(last)
+    Ok(Some((start, len)))
 }
 
 /// Audio payload bounds within the backing file (the verbatim `mdat` payload).
@@ -794,7 +793,7 @@ fn number_total(value: &[u8]) -> String {
 /// yields a value supplies the key. Each item yields at most one value
 /// (`pick_value`, `keyed_text`); the artwork key is art, not text.
 ///
-/// Text directly in a `udta` ([`user_data::read_tags`], #821) fills in what is left.
+/// Text directly in a `udta` (#821) fills in what is left.
 pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     read_tags_reporting(buf).0
 }

@@ -396,6 +396,61 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
+/// What the prune of one target deletes is gone by the next, in the dry run as well: a
+/// folder in the library whose files are all gone does not stop either.
+#[test]
+fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let root = dir.path().join("music");
+    let inner = root.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    for file in [root.join("kept.flac"), inner.join("gone.flac")] {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |command: &str, targets: &[&Path], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run("scan", &[&root], &[]).0, Some(0));
+    std::fs::remove_file(inner.join("gone.flac")).unwrap();
+
+    let dry = ["--prune", "--dry-run"];
+    // By itself, or first, the folder may be a drive that is not mounted.
+    assert_eq!(run("revalidate", &[&inner], &dry).0, Some(1));
+    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(1));
+    let (code, stdout, stderr) = run("revalidate", &[&root, &inner], &dry);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout.matches("would prune ").count(), 1, "{stdout}");
+    assert_eq!(stdout.matches("1 would be pruned").count(), 1, "{stdout}");
+    let (code, _, stderr) = run("revalidate", &[&root, &inner], &["--prune"]);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// The dry run makes no store of an empty file.
+#[test]
+fn a_prune_dry_run_leaves_a_file_that_is_no_store_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    std::fs::write(&db, b"").unwrap();
+    let mut musefs = musefs();
+    musefs
+        .arg("revalidate")
+        .arg(dir.path())
+        .arg("--db")
+        .arg(&db);
+    let out = musefs.args(["--prune", "--dry-run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 /// A drive that is not mounted does not hold up the targets after it.
 #[test]
 fn a_refused_prune_goes_on_to_the_next_target() {

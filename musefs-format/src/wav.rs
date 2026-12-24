@@ -450,12 +450,14 @@ fn windows_1252(byte: u8) -> char {
 
 /// Parse `LIST`/`INFO` subchunks into canonical `(key, value)` pairs. `body` is the
 /// INFO payload after the leading `"INFO"` FourCC; subchunk sizes are in `order`.
-/// Values that cannot be decoded are left out, and noted in `skipped`.
+/// Values that cannot be decoded are left out, noted in `skipped`, and have their keys
+/// added to `unread`.
 fn read_info_tags(
     body: &[u8],
     order: ByteOrder,
     code_page: u16,
     skipped: &mut Skipped,
+    unread: &mut Vec<String>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut part = None;
@@ -475,6 +477,7 @@ fn read_info_tags(
                 Ok(value) => out.push((key.to_string(), value)),
                 Err(page) => {
                     skipped.add(|| format!("{}: it is in code page {page}", id.escape_ascii()));
+                    unread.push(key.to_string());
                 }
             }
         }
@@ -519,9 +522,12 @@ pub fn read_metadata(buf: &[u8]) -> Mp3Metadata {
         .filter(|(id, _, _)| id == b"LIST")
         .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
     {
-        let mut list = read_info_tags(body, order, code_page, &mut metadata.skipped);
+        let mut unread = Vec::new();
+        let mut list = read_info_tags(body, order, code_page, &mut metadata.skipped, &mut unread);
         list.retain(|(k, _)| !taken.contains(k));
         taken.extend(list.iter().map(|(k, _)| k.clone()));
+        // One that cannot be read has still replaced those before it.
+        taken.extend(unread);
         lists.push(list);
     }
 
@@ -1059,7 +1065,13 @@ mod tests {
             let info = build_info_payload(&tags, ByteOrder::Little)
                 .unwrap()
                 .unwrap();
-            let read = read_info_tags(&info[4..], ByteOrder::Little, 0, &mut Skipped::default());
+            let read = read_info_tags(
+                &info[4..],
+                ByteOrder::Little,
+                0,
+                &mut Skipped::default(),
+                &mut vec![],
+            );
             assert_eq!(read, [("title".to_string(), value.to_string())]);
         }
     }
@@ -1492,6 +1504,12 @@ mod tests {
         assert_eq!(read(Some(932), "Björk".as_bytes()), is("Björk"));
         let refused = vec!["INAM: it is in code page 932".to_string()];
         assert_eq!(read(Some(932), b"\x83\x41"), (None, refused));
+        // Nor does an earlier list's value stand in for it.
+        let old = info_list(&[(b"INAM", b"old"), (b"IGNR", b"kept")]);
+        let new = info_list(&[(b"INAM", b"\x83\x41")]);
+        let page = [&932u16.to_le_bytes()[..], &[0; 6]].concat();
+        let both = wav_of(&[(b"LIST", &old), (b"LIST", &new), (b"CSET", &page)]);
+        assert_eq!(read_tags(&both), [("genre".into(), "kept".into())]);
         // It ends at its first NUL.
         assert_eq!(read(None, b"one\0two\0"), is("one"));
         assert_eq!(read(None, b"\0two"), (None, vec![]));

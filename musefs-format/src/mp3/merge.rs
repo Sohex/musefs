@@ -46,7 +46,8 @@ pub struct Mp3Metadata {
     pub tags: Vec<(String, String)>,
     pub pictures: Vec<EmbeddedPicture>,
     pub binary_tags: Vec<EmbeddedBinaryTag>,
-    /// What could not be read, one note for each frame or tag passed over.
+    /// What could not be read, one note for each frame or tag passed over. Not of a
+    /// tag that a later one replaces whole: nothing is missing for it.
     pub skipped: Skipped,
 }
 

@@ -59,7 +59,8 @@ described here is shared with WAV's embedded `id3 ` chunk — see
 - **Opaque binary frames, byte-exact**: `PRIV`, `GEOB`, `SYLT`, `MCDI`,
   URL (`W***`) frames, non-MusicBrainz `UFID`s, and unknown frames are
   captured verbatim (frame id + raw body) and re-emitted streamed from the DB
-  (`BinaryTag` segments) — never held in memory.
+  (`BinaryTag` segments) — never held in memory. The exception is a frame musefs does
+  not know whose flags say to discard it when the tag is changed: it is left out.
 - **Embedded pictures** (`APIC`): MIME type, picture type, and description
   round-trip; image bytes are stored content-addressed and streamed.
 

@@ -2118,10 +2118,8 @@ mod tests {
     /// mount idle between reads is still a mount.
     ///
     /// Alone among these, this one builds its pending store by rewinding a
-    /// current one's stamp rather than by running the earlier migrations. It
-    /// never migrates: what it needs is a store an ordinary reader can open
-    /// *and* that `claim_exclusive` has something to refuse, and only the
-    /// current shape passes `Db::open_readonly`'s identity check.
+    /// current one's stamp rather than by running the earlier migrations: it
+    /// never migrates.
     #[test]
     fn a_store_another_connection_has_open_is_refused() {
         fn gated_store(path: &std::path::Path) {
@@ -2167,7 +2165,11 @@ mod tests {
         // WAL reader needs the same shared-memory index, so those are caught
         // too. This is the case the whole check exists for: rewriting the
         // schema under a mount that is serving from it.
-        let reader = Db::open_readonly(&path).unwrap();
+        let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let reader = rusqlite::Connection::open_with_flags(&path, read_only).unwrap();
+        reader
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get::<_, i64>(0))
+            .unwrap();
         let err = pending.claim_exclusive().unwrap_err();
         assert!(
             matches!(

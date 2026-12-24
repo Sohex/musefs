@@ -119,6 +119,10 @@ If an earlier version stored a row for one, no scan can refresh it, and every
 `revalidate` counts it as failed until `musefs revalidate --prune` removes it, along
 with any tags you had put on it.
 
+With `--checksum none`, on a filesystem whose inode numbers musefs does not record (FAT,
+network shares and the like), an unchanged file is not read again, so such a row counts
+as unchanged and stays. Leave the option out to find it.
+
 ### Content checksums and move re-identification
 
 `--checksum=none|fingerprint|full` (env `MUSEFS_CHECKSUM`, default

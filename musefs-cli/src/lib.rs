@@ -529,15 +529,13 @@ pub fn run_prune_preview(
     quiet: bool,
     checksum: ChecksumMode,
 ) -> Result<u64> {
-    // Opening would create it.
     anyhow::ensure!(
         db_path.exists(),
         "database does not exist: {}",
         db_path.display()
     );
-    let db = Db::open(db_path)
-        .with_context(|| format!("opening database at {}", db_path.display()))?
-        .into_read_only();
+    let db = Db::open_readonly(db_path)
+        .with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
@@ -547,12 +545,12 @@ pub fn run_prune_preview(
     opts.prune_all = prune_all;
     let mut total_failed = 0u64;
     let mut refused = 0usize;
-    // A track under two targets is deleted once.
-    let mut listed = std::collections::HashSet::new();
+    // What the prunes of the targets before have deleted, by the time of the next.
+    let mut listed = std::collections::BTreeSet::new();
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
-        let (stats, mut tracks) = match musefs_core::preview_prune(&db, target, &opts) {
+        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts, &listed) {
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
@@ -561,7 +559,6 @@ pub fn run_prune_preview(
             preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
         };
         total_failed += stats.failed;
-        tracks.retain(|track| listed.insert(track.path.clone()));
         progress::suspend(|| {
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
@@ -573,12 +570,13 @@ pub fn run_prune_preview(
                     target.display(),
                     stats.updated,
                     stats.unchanged,
-                    tracks.len(),
+                    stats.pruned,
                     stats.failed,
                     HumanDuration(start.elapsed()),
                 );
             }
         });
+        listed.extend(tracks.into_iter().map(|track| track.path));
     }
     reporter.finish();
     anyhow::ensure!(

@@ -466,6 +466,18 @@ pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usiz
     Ok(tables)
 }
 
+/// Write the size of the box that fills `whole`, where it says 0 for "to the end": it
+/// would take in what synthesis puts after it.
+fn state_size(whole: &mut [u8]) -> Result<()> {
+    let len = u32::try_from(whole.len()).map_err(|_| FormatError::TooLarge)?;
+    if let Some(size) = whole.first_chunk_mut::<4>()
+        && *size == [0; 4]
+    {
+        *size = len.to_be_bytes();
+    }
+    Ok(())
+}
+
 /// Regenerate a re-tagged `moov` and produce the serving layout
 /// `[ftyp][regenerated moov][mdat header][mdat payload]`. The mdat payload is
 /// served verbatim, merely relocated, so every chunk offset shifts by a constant
@@ -504,12 +516,18 @@ pub fn synthesize_layout(
                     .into_iter()
                     .find(|c| &c.kind == b"chpl")
                 {
-                    chpl = Some(udta[c.start..c.end()].to_vec());
+                    let mut copy = udta[c.start..c.end()].to_vec();
+                    state_size(&mut copy)?;
+                    chpl = Some(copy);
                 }
             }
             b"meta" if is_keyed_meta(b.payload(moov_payload)) => {}
             b"trak" => kept.extend(without_keyed_meta(moov_payload, b, true)?),
-            _ => kept.extend_from_slice(&moov_payload[b.start..b.end()]),
+            _ => {
+                let at = kept.len();
+                kept.extend_from_slice(&moov_payload[b.start..b.end()]);
+                state_size(&mut kept[at..])?;
+            }
         }
     }
 

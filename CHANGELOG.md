@@ -639,6 +639,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   then failed every read ([#818](https://github.com/Sohex/musefs/issues/818)); and an M4A that locates data outside its `mdat`
   ([#822](https://github.com/Sohex/musefs/issues/822)). M4A files refused before, for being fragmented and the like, now say why
   ([#823](https://github.com/Sohex/musefs/issues/823)), as do RF64 and BW64 WAVs.
+- **An M4A whose last `moov` box leaves its size open is served whole.** Such a box
+  runs to the end of `moov`, and took in the tags musefs writes after it. One whose
+  boxes run past the box they are in is no longer accepted: moving its audio could
+  damage it.
 - **Served files follow their specifications where they did not.** ID3 frames that
   counted bytes in the original file, or that v2.4 does not have, are no longer copied
   into the served tag, and `TIPL`/`TMCL` credits keep who did what ([#817](https://github.com/Sohex/musefs/issues/817)). Ogg FLAC

@@ -109,6 +109,16 @@ pub(super) fn walk_frames(
             break;
         };
         rest = next;
+        // The frame's writer says to drop it from a tag that is changed by a program
+        // that does not know it (v2.3 §3.3.1, v2.4 §4.1.1).
+        let discarded = match major {
+            2 => false,
+            3 => header[8] & 0x80 != 0,
+            _ => header[8] & 0x40 != 0,
+        };
+        if discarded && !is_defined(id) {
+            continue;
+        }
         let contents = if major == 2 {
             Ok(raw.into())
         } else {
@@ -145,12 +155,24 @@ fn len_v24(raw: &[u8], after: &[u8]) -> usize {
     }
 }
 
+/// Does ID3v2.3, v2.4 or its chapter addendum define a frame of this id?
+fn is_defined(id: &[u8]) -> bool {
+    const OTHERS: [&[u8; 4]; 33] = [
+        b"AENC", b"APIC", b"ASPI", b"CHAP", b"COMM", b"COMR", b"CTOC", b"ENCR", b"EQU2", b"EQUA",
+        b"ETCO", b"GEOB", b"GRID", b"IPLS", b"LINK", b"MCDI", b"MLLT", b"OWNE", b"PCNT", b"POPM",
+        b"POSS", b"PRIV", b"RBUF", b"RVA2", b"RVAD", b"RVRB", b"SEEK", b"SIGN", b"SYLT", b"SYTC",
+        b"UFID", b"USER", b"USLT",
+    ];
+    // All of the text and URL frames count: what they hold is known by the first letter.
+    matches!(id[0], b'T' | b'W') || OTHERS.iter().any(|&other| id == other)
+}
+
 fn is_id_byte(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit()
 }
 
 /// A frame's contents out of its `raw` bytes, given the second byte of its flags.
-/// (The first says only what to do with the frame when a tag or file is altered.)
+/// (The first says what to do with the frame when a tag or file is altered.)
 fn contents(
     raw: &[u8],
     major: u8,
@@ -313,6 +335,31 @@ mod tests {
         let (most, skipped) = read(&tag(3, 0, &body(MAX_FRAMES + 9)));
         assert_eq!(most.len(), MAX_FRAMES);
         assert_eq!(skipped, ["all after the first 4096 frames"]);
+    }
+
+    /// The first flag byte says so, of frames this program does not know.
+    #[test]
+    fn a_frame_to_discard_from_a_changed_tag_is() {
+        let with = |mut frame: Vec<u8>, status: u8| {
+            frame[8] = status;
+            frame
+        };
+        for (major, discard, others) in [(3, 0x80, 0x60), (4, 0x40, 0x30)] {
+            for id in [b"XABC", b"PRIV", b"USER", b"TIT2", b"WXXX", b"CHAP"] {
+                let name = std::str::from_utf8(id).unwrap();
+                let read = |status| frames(&tag(major, 0, &with(v23(id, 0, b"ab"), status)));
+                assert_eq!(read(others), one(name, b"ab"), "{name}");
+                let left = if id == b"XABC" {
+                    vec![]
+                } else {
+                    one(name, b"ab")
+                };
+                assert_eq!(read(discard), left, "{name}");
+            }
+        }
+        // Those after it are read.
+        let body = [with(v23(b"XABC", 0, b"1"), 0x80), v23(b"PRIV", 0, b"2")].concat();
+        assert_eq!(frames(&tag(3, 0, &body)), one("PRIV", b"2"));
     }
 
     /// A refusal is of one frame, and says which.

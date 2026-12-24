@@ -79,6 +79,10 @@ pub fn parse(body: &[u8]) -> Comments {
     comments
 }
 
+fn nameless(comment: &[u8], skipped: &mut Skipped) {
+    skipped.add(|| format!("the comment {}: it has no field name", shown(comment)));
+}
+
 fn parse_into(body: &[u8], out: &mut Comments) -> Result<usize> {
     let vendor_len = read_u32_le(body, 0)? as usize;
     let mut pos = 4 + vendor_len;
@@ -90,12 +94,16 @@ fn parse_into(body: &[u8], out: &mut Comments) -> Result<usize> {
         let comment = body.get(pos..pos + clen).ok_or(FormatError::Malformed)?;
         pos += clen;
         let Some(eq) = comment.iter().position(|&b| b == b'=') else {
+            if !comment.is_empty() {
+                nameless(comment, &mut out.skipped);
+            }
             continue;
         };
         let (field, value) = (&comment[..eq], &comment[eq + 1..]);
         // A comment whose field name is empty (e.g. "=value") is malformed and
         // must not become an empty-key tag. The first-`=` split is preserved.
         if field.is_empty() {
+            nameless(comment, &mut out.skipped);
             continue;
         }
         if let (Ok(field), Ok(value)) = (std::str::from_utf8(field), std::str::from_utf8(value)) {
@@ -215,14 +223,16 @@ mod tests {
     #[test]
     fn a_bad_comment_is_passed_over_by_itself() {
         let mut body = 0u32.to_le_bytes().to_vec();
-        let comments: [&[u8]; 5] = [
+        let comments: [&[u8]; 7] = [
             b"TITLE=x",
             b"COMMENT=\xE9",
             b"F\xFFO=y",
             b"none",
+            b"=nameless",
+            b"",
             b"ARTIST=y",
         ];
-        body.extend_from_slice(&5u32.to_le_bytes());
+        body.extend_from_slice(&7u32.to_le_bytes());
         for c in comments {
             body.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
             body.extend_from_slice(c);
@@ -232,14 +242,19 @@ mod tests {
         let got = parse(&body);
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(got.tags, [pair("title", "x"), pair("artist", "y")]);
-        let why = ["COMMENT: it is not UTF-8", "F\\xffO: it is not UTF-8"];
+        let why = [
+            "COMMENT: it is not UTF-8",
+            "F\\xffO: it is not UTF-8",
+            "the comment none: it has no field name",
+            "the comment =nameless: it has no field name",
+        ];
         assert_eq!(got.skipped, why);
         assert_eq!(got.end, Some(len));
 
         // Cut inside the last comment: those before it are kept.
         let cut = parse(&body[..len - 1]);
         assert_eq!(cut.tags, [pair("title", "x")]);
-        assert_eq!((cut.skipped.all().len(), cut.end), (3, None));
+        assert_eq!((cut.skipped.all().len(), cut.end), (5, None));
     }
 
     #[test]

@@ -102,7 +102,8 @@ fn a_file_of_a_kind_not_served_is_refused_by_name() {
             prune: true,
             ..ScanOptions::default()
         };
-        let (preview, tracks) = crate::preview_prune(&db, dir.path(), &prune).unwrap();
+        let (preview, tracks) =
+            crate::preview_prune(&db, dir.path(), &prune, &BTreeSet::new()).unwrap();
         assert_eq!(db.list_tracks().unwrap().len(), 1, "{name}");
         let path = std::fs::canonicalize(&path).unwrap();
         assert_eq!(tracks.len(), 1, "{name}");
@@ -114,6 +115,70 @@ fn a_file_of_a_kind_not_served_is_refused_by_name() {
         let logged = log_capture::messages_containing(&format!("kind-{name}"));
         assert!(logged.iter().any(|m| m.contains(why)), "{name}: {logged:?}");
     }
+}
+
+/// A row that 1.3.0 stored for such a file, unchanged since, is refused by every pass,
+/// as nothing gives it the values a probe would have.
+#[test]
+fn an_unchanged_file_not_served_is_refused_by_every_revalidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(dir.path()).unwrap().join("adts.mp3");
+    std::fs::write(&path, [0xFF, 0xF1, 0x50, 0x80]).unwrap();
+    let stamp = BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap());
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    db.upsert_track(&musefs_db::NewTrack {
+        backing_path: path.clone(),
+        format: Format::Mp3,
+        audio_offset: 0,
+        audio_length: 4,
+        backing_size: stamp.size,
+        backing_mtime_ns: stamp.mtime_ns,
+        backing_ctime_ns: stamp.ctime_ns,
+        backing_ino: None,
+    })
+    .unwrap();
+    let mut opts = ScanOptions::default();
+    for _ in 0..2 {
+        let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+        assert_eq!((stats.failed, stats.unchanged), (1, 0));
+        let (_, tracks) = crate::preview_prune(&db, dir.path(), &opts, &BTreeSet::new()).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, path);
+    }
+    opts.prune = true;
+    let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+    assert_eq!((stats.failed, stats.pruned), (1, 1));
+}
+
+/// A file read in part that the store then rejects is not stored with problems.
+#[test]
+fn a_rejected_file_is_not_also_stored_in_part() {
+    log_capture::install();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("m.db");
+    let db = musefs_db::Db::open(&store).unwrap();
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER t BEFORE INSERT ON tags WHEN NEW.value = 'poison' \
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+    for (name, title) in [("part-kept", &b"\0kept"[..]), ("part-poison", b"\0poison")] {
+        let tag = id3(&[(b"TIT2", 0, title), (b"TPE1", 0x80, b"\0\0\0\x01x")]);
+        let file = dir.path().join(format!("{name}.mp3"));
+        std::fs::write(file, [&tag[..], &MPEG].concat()).unwrap();
+    }
+    let stats = crate::scan_directory(&db, dir.path()).unwrap();
+    assert_eq!((stats.scanned, stats.failed), (1, 1));
+    let in_part = |name: &str| {
+        log_capture::messages_containing(name)
+            .iter()
+            .filter(|m| m.contains("TPE1"))
+            .count()
+    };
+    assert_eq!(in_part("part-kept.mp3"), 1);
+    assert_eq!(in_part("part-poison.mp3"), 0);
 }
 
 /// A file that does not parse may be a download in progress: a prune leaves its row, and
@@ -140,7 +205,7 @@ fn a_file_that_only_fails_to_parse_is_not_pruned() {
     big.set_len(MAX_PROBE_BYTES + 1).unwrap();
 
     let opts = ScanOptions::default();
-    let (stats, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
+    let (stats, tracks) = crate::preview_prune(&db, dir.path(), &opts, &BTreeSet::new()).unwrap();
     assert_eq!((stats.failed, stats.pruned), (2, 1));
     assert!(tracks[0].path.ends_with("gone.wav"));
     assert_eq!(tracks[0].reason, crate::PruneReason::Gone);
