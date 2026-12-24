@@ -26,9 +26,10 @@ def test_build_pairs_maps_core_tags(sample_artist, sample_album, sample_track):
         "discnumber": ["1"],
         "date": ["1998-04-20"],
         "musicbrainz_artistid": ["artist-mbid"],
-        "musicbrainz_albumid": ["release-group-mbid"],
-        "musicbrainz_trackid": ["track-mbid"],
-        "musicbrainz_releasetrackid": ["recording-mbid"],
+        "musicbrainz_albumid": ["release-mbid"],
+        "musicbrainz_releasegroupid": ["release-group-mbid"],
+        "musicbrainz_trackid": ["recording-mbid"],
+        "musicbrainz_releasetrackid": ["track-mbid"],
         "genre": ["Electronic", "IDM"],
     }
 
@@ -252,3 +253,13 @@ def test_records_for_paths_no_art_when_album_missing_from_map(
     )
 
     assert records[0].art is None
+
+
+@pytest.mark.parametrize("releases", [None, [], [{"foreignReleaseId": "r", "monitored": False}]])
+def test_an_album_with_no_monitored_release_gets_no_release_id(
+    releases, sample_album, sample_artist
+):
+    album = {**sample_album, "releases": releases}
+    keys = [key for key, _ in build_pairs(track={}, album=album, artist=sample_artist)]
+    assert "musicbrainz_albumid" not in keys
+    assert "musicbrainz_releasegroupid" in keys

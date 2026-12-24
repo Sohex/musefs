@@ -38,7 +38,8 @@ class LibraryMissing(Exception):  # noqa: N818
         self.tracks = tracks
         super().__init__(
             f"refusing to prune: none of the {tracks} stored tracks has its file, as when "
-            f"a drive is not mounted; pass allow_all=True if they are gone for good"
+            f"a drive is not mounted; pass confirm=True if they are gone for good, and "
+            f"recursive=True if their folders are gone too"
         )
 
 

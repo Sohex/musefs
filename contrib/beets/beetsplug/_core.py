@@ -314,7 +314,7 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
 
     Returns ``(records, managed_writes)`` where ``managed_writes`` is a list of
     ``(item, managed_keys)`` the caller persists *after a successful commit* via
-    ``persist_managed``.
+    ``persist_managed``, leaving out any whose record was not written.
 
     ``musefs_managed`` is an *accumulating* set (keys ever managed): each record's
     ``delete_keys`` is ``prev - keys(M)`` and the persisted set is the union

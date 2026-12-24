@@ -154,6 +154,12 @@ fn read_at_streams_art_image_segments() {
             ctime_ns: 0,
             ino: None,
         },
+        row_stamp: BackingStamp {
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            ino: None,
+        },
         mtime: musefs_core::VirtualMtime {
             secs: 0,
             content_version: 0,

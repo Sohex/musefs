@@ -249,6 +249,7 @@ fn revalidate_with_progress_reports_unchanged() {
         &[backing.path().to_path_buf()],
         false,
         false,
+        false,
         0,
         false,
         false,

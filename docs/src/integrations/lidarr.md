@@ -121,6 +121,50 @@ runs the doctor preflight first (skip with `--skip-lidarr-preflight`), then
 queries all Lidarr artists and syncs their known track files into the musefs
 DB.
 
+## Tags it writes
+
+Each sync replaces a track's text tags with these. A field Lidarr has no value
+for is left out.
+
+| Tag | From Lidarr |
+| --- | ----------- |
+| `title` | track title |
+| `tracknumber`, `discnumber` | track number, medium number |
+| `artist`, `albumartist` | artist name, the same in both |
+| `album`, `date` | album title, release date |
+| `genre` | the album's genres, then the artist's |
+| `musicbrainz_trackid` | the recording |
+| `musicbrainz_releasetrackid` | the track on that release |
+| `musicbrainz_albumid` | the release Lidarr has selected for the album |
+| `musicbrainz_releasegroupid` | the release group, which is what Lidarr calls an album |
+| `musicbrainz_artistid` | the artist |
+| `musefs_lidarr_managed` | always `1`; see *Ownership marker* under [Notes](#notes) |
+
+The MusicBrainz tags have the names Picard and beets use, where
+`musicbrainz_trackid` is the recording and not the track.
+
+### MusicBrainz ids changed in 2.0.0
+
+Earlier versions wrote three of these ids under the wrong names:
+
+| Tag | Before 2.0.0 | From 2.0.0 |
+| --- | ------------ | ---------- |
+| `musicbrainz_trackid` | release track | recording |
+| `musicbrainz_releasetrackid` | recording | release track |
+| `musicbrainz_albumid` | release group | release |
+| `musicbrainz_releasegroupid` | not written | release group |
+
+A track keeps the old values, and the mount serves them, until it is next synced.
+To correct everything at once, run this after upgrading both musefs and the
+plugin:
+
+```bash
+musefs-lidarr-sync --all
+```
+
+If your mount's `--template`, or anything that reads the served files, uses one of
+these tags, expect its value to change. Files on disk are not touched.
+
 ## Migrating an existing Lidarr library
 
 The forward path above (new import → import script symlink → sync) works
@@ -190,7 +234,7 @@ binary are importable/on `PATH`.
 
 ## Notes
 
-- **Tags are fully replaced** with Lidarr's view on every sync (scanner-written
+- **Tags are fully replaced** with [Lidarr's view](#tags-it-writes) on every sync (scanner-written
   binary tags always survive — see the
   [external-writer contract](../architecture/store.md#the-external-writer-contract)).
 - **Cover art:** each album's Lidarr cover is fetched and written as the front
@@ -202,7 +246,7 @@ binary are importable/on `PATH`.
   older one.
 - **Deletions prune by MusicBrainz id, scoped to rows this plugin owns.** On an
   Album/Artist delete, the sync removes the matching store rows
-  (`musicbrainz_albumid` / `musicbrainz_artistid`) so the mount stops presenting
+  (`musicbrainz_releasegroupid` / `musicbrainz_artistid`) so the mount stops presenting
   them. The backing audio is never touched — pruning only drops the store rows,
   not the files Lidarr keeps in the backing directory. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
@@ -210,26 +254,31 @@ binary are importable/on `PATH`.
   then the path the store holds, so after a rename the sync removes the row of
   the old path once its file is gone. With symlinks the stored path is the
   downloaded file, which a rename does not move.
-- **An upgrade in symlink mode leaves the old track behind.** The upgrade is a new
-  download and gets a track of its own, and Lidarr does not say which file it
-  replaced. The old download's track stays beside it while that file exists, so
-  the mount shows both, one of them with ` (2)` in its name. Delete the old
-  download, then run `musefs revalidate --prune` over the downloads directory.
-  In hardlink mode the new file takes the old one's name and its track.
-- **Deleting a finished download** tells the sync nothing. With symlinks the
-  audio itself is gone, and `musefs revalidate --prune` drops its track. With
-  hardlinks the audio is still there, but removing the other link changes the
-  file's ctime, so it fails to open until `musefs revalidate` re-probes it. If
-  your client deletes downloads by itself, run one on a schedule: the
-  [systemd timer](systemd.md) does.
+- **An upgrade replaces the old track.** With symlinks the upgrade is a new
+  download with a track of its own, so the sync removes the old download's: a row
+  this plugin wrote, for the same album, that is not a file Lidarr has now, and
+  whose recordings are all on files it does have. Those files must be there and in
+  the store. The download itself is not touched, but a later `musefs scan` over the downloads directory adds it back as a
+  track of its own if it is still there. With hardlinks the new file takes the old
+  one's name, and its track.
+- **One Lidarr to a store.** Two that share a store and have the same album would
+  remove each other's tracks, on an upgrade as on an album delete. Give each its own
+  store. If you need two to share one,
+  [open an issue](https://github.com/Sohex/musefs/issues) and support for it can be
+  added.
+- **Deleting a finished download** tells the sync nothing. With hardlinks the
+  mount goes on serving the library's copy. With symlinks the audio itself is
+  gone, and `musefs revalidate --prune` drops its track, with `--recursive` if the
+  download's folder went with it.
 - **Ownership marker.** Every track the sync writes is stamped with a
-  `musefs_lidarr_managed=1` tag, and a delete only removes rows carrying that
-  marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's
+  `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
+  marker. Without it, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a
   `MUSEFS_LIDARR_MANAGED` Vorbis comment / a `TXXX` frame / an iTunes freeform
-  atom). A track imported under an older plugin version (before the marker
+  atom). Neither a scan nor the Picard plugin stores it, so a file copied out of the mount and scanned
+  is not taken for one of the plugin's. A track imported under an older plugin version (before the marker
   existed) is treated as unmanaged and is left in place on delete — re-sync it to
   stamp the marker.
 - **CI coverage:** a fast smoke (real Lidarr exec path + mocked API) gates PRs,

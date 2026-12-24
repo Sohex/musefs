@@ -166,6 +166,12 @@ def test_hidden_vars_skipped(fake_metadata):
     assert keys == {"title"}
 
 
+def test_the_lidarr_plugins_marker_is_not_copied(fake_metadata):
+    """A file copied out of a mount has it, and that plugin deletes rows by it."""
+    for name in ("musefs_lidarr_managed", "MUSEFS_LIDARR_MANAGED"):
+        assert map_fields(fake_metadata(title="Keep", **{name: "1"})) == [("title", "Keep")]
+
+
 def test_extra_fields_override_verbatim(fake_metadata):
     # The options-page map adds/overrides a store key, last-wins, value verbatim
     # (no role-fold, no zero-drop). Other fields' natural mapping is unaffected.

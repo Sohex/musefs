@@ -500,6 +500,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A file whose other hard link is removed keeps serving** (#830). That moves the
+  file's ctime, and the mount refused it until a `revalidate`. When ctime is all
+  that changed, the mount now checks the file's fingerprint and serves it if it
+  matches.
+
+- **`scan` no longer stores the Lidarr plugin's ownership marker** from a file
+  copied out of a mount, which let the plugin delete that file's row (#829).
+
+- **`revalidate --prune` no longer deletes a track another scan has just moved.** A
+  scan that found the file at its new path between the prune's check and its delete
+  lost the track, and its tags with it.
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** A file named as a target now reads its own row, so a plugin syncing
   hundreds of files into a large store does not run into its time limit.
@@ -715,11 +727,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `comment` beside `id3:COMM:XXX:`, were written as two frames, of which readers
   keep one. They now share it.
 
-- **`revalidate --prune` refuses when every track under a target is gone.** That is
-  what an unmounted drive looks like, and the prune deleted all of its tracks and
-  their edited tags. It now deletes nothing and exits `1`; `--prune-all` overrides.
-  `musefs_common.prune_missing` raises `LibraryMissing` the same way, with
-  `allow_all`.
+- **`revalidate --prune` keeps what an unmounted drive would have taken.** The prune
+  deleted the tracks, and the edited tags, of every file it did not find. It now
+  deletes a track only when its file is gone from a folder that still has something
+  in it, and otherwise keeps it, says so and exits `2`. `--recursive` also deletes the
+  tracks of folders that are gone, and `--confirm` those where only an empty folder is
+  left, or one that cannot be listed. A track takes both when its folder is gone and
+  the one above is empty. When every track under a target is gone it deletes nothing and exits `1`,
+  unless `--confirm` is given. `musefs_common.prune_missing` does the same over a whole
+  store, with `recursive` and `confirm`, and raises `LibraryMissing`.
 
 - **Ogg and Opus files with bytes in no page can be read.** A truncated file, one
   with an ID3v1 or APE tag appended, or one damaged between two pages scanned, then

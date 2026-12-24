@@ -32,8 +32,8 @@ pub enum CoreError {
     /// A prune found no stored track's file under its root.
     #[error(
         "refusing to prune {root}: none of the {tracks} track(s) stored under it has its \
-         file there, as when a drive is not mounted. If they are gone for good, pass \
-         --prune-all as well. Nothing was deleted"
+         file there, as when a drive is not mounted. Nothing was deleted. If they are gone \
+         for good, add --confirm, and --recursive if their folders are gone too"
     )]
     LibraryMissing {
         root: std::path::PathBuf,

@@ -294,6 +294,48 @@ fn revalidate_prune_spares_a_refused_file_rewritten_since_the_refusal() {
     assert!(db.list_tracks().unwrap().is_empty());
 }
 
+/// A scan that finds a moved file gives the row its new path. One landing after a
+/// prune found the old path gone keeps the row, and its curated tags.
+#[test]
+fn a_prune_spares_a_row_a_scan_pointed_at_its_moved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let store = root.join("store.db");
+    let db = musefs_db::Db::open(&store).unwrap();
+    let mp3 = |n: u8| {
+        let mut bytes = vec![0xFF, 0xFB, 0x90, 0x00];
+        bytes.extend((0..=255u8).cycle().take(4000).map(|i| i.wrapping_mul(n)));
+        bytes
+    };
+    let (old, new) = (root.join("old.mp3"), root.join("new.mp3"));
+    std::fs::write(&old, mp3(7)).unwrap();
+    std::fs::write(root.join("other.mp3"), mp3(11)).unwrap();
+    crate::scan_directory(&db, &root).unwrap();
+    let id = db.get_track_by_path(&old).unwrap().unwrap().id;
+    std::fs::rename(&old, root.join("new.tmp")).unwrap();
+
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            clear_hook(&BEFORE_PRUNE_REFUSED_HOOK);
+        }
+    }
+    let (from, to, at) = (root.join("new.tmp"), new.clone(), store);
+    set_hook(&BEFORE_PRUNE_REFUSED_HOOK, move || {
+        std::fs::rename(&from, &to).unwrap();
+        crate::scan_directory(&musefs_db::Db::open(&at).unwrap(), &to).unwrap();
+    });
+    let _guard = HookGuard;
+
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let stats = crate::revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!(stats.pruned, 0);
+    assert_eq!(db.get_track(id).unwrap().unwrap().backing_path, new);
+}
+
 /// An Opus header region over 4 MiB, from a comment carrying a long text tag,
 /// plus one audio page. Returns the bytes and the header region's length.
 ///

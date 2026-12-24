@@ -18,7 +18,7 @@ class SkippedPath:
 
 # Ownership marker stamped on every track this plugin writes. ``prune_deleted``
 # matches a Lidarr album/artist deletion to store rows by MusicBrainz id, but a
-# scanner-seeded ``musicbrainz_albumid`` (read from the file's own native tags)
+# scanner-seeded ``musicbrainz_releasegroupid`` (read from the file's own native tags)
 # is an indistinguishable text tag. The marker scopes deletion to rows Lidarr
 # actually managed (#546). It is a normal text tag, so it DOES appear in served
 # files (e.g. a ``MUSEFS_LIDARR_MANAGED`` Vorbis comment) — see the Lidarr docs.
@@ -55,9 +55,19 @@ def _track_pairs(track: dict) -> list[tuple[str, str]]:
     _append(pairs, "title", track.get("title"))
     _append(pairs, "tracknumber", track.get("trackNumber") or track.get("absoluteTrackNumber"))
     _append(pairs, "discnumber", track.get("mediumNumber"))
-    _append(pairs, "musicbrainz_trackid", track.get("foreignTrackId"))
-    _append(pairs, "musicbrainz_releasetrackid", track.get("foreignRecordingId"))
+    # The tag called "trackid" holds the recording, and the track on a release is
+    # "releasetrackid": Picard's naming, which every reader follows.
+    _append(pairs, "musicbrainz_trackid", track.get("foreignRecordingId"))
+    _append(pairs, "musicbrainz_releasetrackid", track.get("foreignTrackId"))
     return pairs
+
+
+def _release_mbid(album: dict) -> str | None:
+    """The id of the release Lidarr has the album as, the one its tracks are from."""
+    for release in album.get("releases") or []:
+        if release.get("monitored"):
+            return release.get("foreignReleaseId")
+    return None
 
 
 def _album_artist_pairs(album: dict, artist: dict) -> list[tuple[str, str]]:
@@ -70,7 +80,9 @@ def _album_artist_pairs(album: dict, artist: dict) -> list[tuple[str, str]]:
     _append(pairs, "album", album.get("title"))
     _append(pairs, "date", _date(album.get("releaseDate")))
     _append(pairs, "musicbrainz_artistid", artist.get("foreignArtistId") or artist.get("mbId"))
-    _append(pairs, "musicbrainz_albumid", album.get("foreignAlbumId"))
+    # Lidarr's album is a release group; the tag called "albumid" holds the release.
+    _append(pairs, "musicbrainz_albumid", _release_mbid(album))
+    _append(pairs, "musicbrainz_releasegroupid", album.get("foreignAlbumId"))
 
     seen_genres = set()
     for genre in list(album.get("genres") or []) + list(artist.get("genres") or []):

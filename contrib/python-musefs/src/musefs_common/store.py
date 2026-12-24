@@ -233,7 +233,68 @@ def _backing_is_gone(track_id, path, unreadable):
     return False
 
 
-def prune_missing(conn, track_ids=None, *, unreadable=None, allow_all=False):
+_GONE_TOO = "gone too"
+
+
+def _vanished_folder(path):
+    """``(highest, state, own_is_gone)`` where the folder of ``path`` is missing or
+    empty, or cannot be listed, else None. ``highest`` is the highest folder of which
+    that holds along with all below it, and ``state`` says which it is."""
+    highest = None
+    folder = os.path.dirname(path)
+    while folder != os.path.dirname(folder):
+        try:
+            with os.scandir(folder) as entries:
+                if any(True for _ in entries):
+                    break
+            state = "empty, as when a drive is not mounted"
+        except FileNotFoundError:
+            state = _GONE_TOO
+        except OSError as exc:
+            state = f"there but cannot be listed ({exc.strerror})"
+        highest = folder, state
+        folder = os.path.dirname(folder)
+    if highest is None:
+        return None
+    return (*highest, _is_absent(os.path.dirname(path)))
+
+
+def _is_absent(path):
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _kept_with_its_folder(path, folders, recursive, confirm):
+    """Why a pass over every track keeps the one at ``path``, whose file is gone, or
+    None if it does not. ``folders`` remembers what was found of each folder."""
+    own = os.path.dirname(path)
+    if own not in folders:
+        folders[own] = _vanished_folder(path)
+    if folders[own] is None:
+        return None
+    highest, state, own_is_gone = folders[own]
+    # An empty folder is what an unmounted drive leaves, and one that cannot be listed
+    # has not shown that the storage is there: both take the caller's word for it.
+    needs = [
+        flag
+        for flag, needed, given in (
+            ("recursive", own_is_gone, recursive),
+            ("confirm", state != _GONE_TOO, confirm),
+        )
+        if needed and not given
+    ]
+    if not needs:
+        return None
+    flags = " and ".join(f"{flag}=True" for flag in needs)
+    return f"{highest} is {state}; pass {flags} if it was deleted for good"
+
+
+def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, confirm=False):
     """Delete track rows whose backing file is confirmed gone; return the count.
 
     "Confirmed" is the whole point: a path counts as missing only when
@@ -251,19 +312,44 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, allow_all=False):
 
     A pass over every track that finds all of them gone deletes nothing and raises
     ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
-    way. ``allow_all=True`` deletes them. Tracks named in ``track_ids`` are the
-    caller's to judge.
+    way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
+    one whose folder is gone, and ``confirm=True`` says the storage has been seen to
+    be there, which deletes where only an empty folder is
+    left, or one that cannot be listed, or nothing at all.
+    Tracks named in ``track_ids`` are the caller's to judge.
 
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
     message)`` for each row kept because its path could not be stat'd; a pass
     that pruned nothing can then tell an intact library from an unreachable one.
     """
     rows = list(_rows_to_prune(conn, track_ids))
-    gone = [(track_id,) for track_id, path in rows if _backing_is_gone(track_id, path, unreadable)]
-    if track_ids is None and gone and len(gone) == len(rows) and not allow_all:
+    gone = [
+        (track_id, path_param(path))
+        for track_id, path in rows
+        if _backing_is_gone(track_id, path, unreadable)
+    ]
+    if track_ids is None and gone and len(gone) == len(rows) and not confirm:
         raise LibraryMissing(len(gone))
-    conn.executemany("DELETE FROM tracks WHERE id = ?", gone)
-    return len(gone)
+    if track_ids is None:
+        # After every path was looked at, and with another look after the folder: a
+        # drive that comes or goes meanwhile then shows in one or the other.
+        folders = {}
+        known = []
+        for track_id, raw in gone:
+            path = path_value(raw)
+            why = _kept_with_its_folder(path, folders, recursive, confirm)
+            if why is None:
+                if _backing_is_gone(track_id, path, unreadable):
+                    known.append((track_id, raw))
+            elif unreadable is not None:
+                unreadable.append((track_id, path, why))
+        gone = known
+    # By path too: a scan can point a row at its moved file while the paths are being
+    # looked at, and the path found gone is then not that row's any more.
+    return sum(
+        conn.execute("DELETE FROM tracks WHERE id = ? AND backing_path = ?", row).rowcount
+        for row in gone
+    )
 
 
 def replace_tags(conn, track_id, pairs):

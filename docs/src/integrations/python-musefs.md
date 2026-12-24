@@ -82,7 +82,9 @@ leave it to a deliberate act: `musefs revalidate --prune`, or `prune_missing` in
 a command the user runs for it.
 
 For a dry run, pass `dry_run=True` to `sync_files` and `conn.rollback()` instead
-of committing — `SyncStats` still reports what *would* change.
+of committing — `SyncStats` still reports what *would* change. Each record is
+written and undone, so one the store would reject is reported as rejected. The
+connection holds the write lock until that rollback.
 
 `run_scan` reads the scanner's three-state exit code and returns a `ScanResult`:
 `0` is a clean run, and `2` is a **partial success** — the batch completed and
@@ -269,7 +271,8 @@ for a custom write loop)
 - `image_dimensions(data)` → `(width, height)` or `None` — read from a PNG
   `IHDR` or JPEG start-of-frame header without decoding; `None` for anything
   else, including a malformed header or a zero dimension.
-- `prune_missing(conn, track_ids=None, *, unreadable=None, allow_all=False)` → count — delete
+- `prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False,
+  confirm=False)` → count — delete
   tracks whose backing file is *confirmed* gone (every track, or just
   `track_ids`). Only a `FileNotFoundError` from `os.stat` counts as gone: a path
   that cannot be stat'd for any other reason (a parent directory's permissions,
@@ -277,9 +280,14 @@ for a custom write loop)
   would take that track's plugin-written tags and art with it. Pass a list as
   `unreadable` to collect `(track_id, backing_path, message)` for every row kept
   that way, so a pass that pruned nothing can be told from one that could not
-  look. A pass over every track that finds all of them gone raises
-  `LibraryMissing` and deletes nothing, because an unmounted drive looks the same;
-  `allow_all=True` deletes them.
+  look. A pass over every track also keeps, and collects there, one whose folder went
+  with its file, because an unmounted drive looks the same: `recursive=True` deletes
+  those whose folder is gone, and `confirm=True` those where only an empty folder is
+  left, or one that cannot be listed. One whose folder is gone, and the folder above
+  empty, takes both. A pass that finds all of them gone raises `LibraryMissing` and deletes nothing
+  without `confirm=True`. The flags do what `musefs revalidate`'s
+  [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
+  do. Tracks named in `track_ids` are yours to judge, and are not held to this.
 - `delete_tracks(conn, track_ids)` → count — unconditionally delete the given
   track rows (intent-based, unlike `prune_missing`'s on-disk existence check);
   their `tags` and `track_art` rows cascade away.

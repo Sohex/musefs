@@ -4,7 +4,7 @@ from conftest import JPEG, PNG, insert_track, text_tags
 from test_image_dimensions import APP0, jpeg, png, sof
 
 from musefs_common import ArtImage, Record, SyncStats, connect, sync_files, sync_one
-from musefs_common.constants import MAX_ART_BYTES
+from musefs_common.constants import MAX_ART_BYTES, MAX_TAG_VALUE_LEN
 from musefs_common.store import replace_tags
 
 
@@ -100,6 +100,25 @@ def test_sync_one_dry_run_counts_without_writing(db_path):
         assert stats.art_linked == 1
         assert conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM track_art").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_a_dry_run_reports_what_the_store_would_reject(db_path):
+    records = [
+        Record(key="/m/a.flac", pairs=[("title", "x" * (MAX_TAG_VALUE_LEN + 1))], art=None),
+        Record(key="/m/a.flac", pairs=[("title", "T")], art=[ArtImage(JPEG, "image/jpeg")]),
+    ]
+    conn, _ = _seed(db_path)
+    try:
+        conn.commit()
+        dry = sync_files(conn, records, dry_run=True)
+        conn.rollback()
+        for table in ("tags", "art", "track_art"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        real = sync_files(conn, records)
+        assert dry == real
+        assert (real.synced, real.skipped_invalid) == (1, 1)
     finally:
         conn.close()
 

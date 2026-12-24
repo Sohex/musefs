@@ -7,6 +7,7 @@ pytest.importorskip("beets")
 from beets.library import Item  # noqa: E402
 from conftest import FakeItem, insert_track  # noqa: E402
 from musefs_common import (
+    MAX_TAG_VALUE_LEN,
     connect,  # noqa: E402
     path_value,
 )
@@ -404,6 +405,35 @@ def _text_tags(db_path, tid):
     )
     conn.close()
     return rows
+
+
+@pytest.mark.parametrize("why", ["rejected", "no track"])
+def test_a_record_that_was_not_written_claims_no_keys(db_path, tmp_path, monkeypatch, why):
+    """Keys recorded for it would have the next sync delete the file's own tags."""
+    p = tmp_path / "a.flac"
+    p.write_bytes(b"")
+    real = os.path.realpath(str(p))
+    if why == "rejected":
+        tid = _seed_track_with_tag(db_path, real, "composer", "keep")
+    item = FakeItem(str(p).encode(), artist="A", composer="x" * (MAX_TAG_VALUE_LEN + 1))
+    if why == "no track":
+        item["composer"] = "fine"
+    plugin = MusefsPlugin()
+    monkeypatch.setattr(
+        plugin,
+        "config",
+        FakeConfigView({"db": db_path, "fields": {}, "write_path": False}),
+        raising=False,
+    )
+    assert plugin._sync(db_path, [item]).synced == 0
+    assert not getattr(item, "musefs_managed", "")
+
+    if why == "no track":
+        tid = _seed_track_with_tag(db_path, real, "composer", "keep")
+    item["composer"] = ""
+    assert plugin._sync(db_path, [item]).synced == 1
+    assert _text_tags(db_path, tid)["composer"] == "keep"
+    assert "composer" not in item.musefs_managed.split(",")
 
 
 def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch):

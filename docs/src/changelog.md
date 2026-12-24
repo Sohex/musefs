@@ -971,6 +971,31 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **A file whose other hard link is removed keeps serving**
+  ([#830](https://github.com/Sohex/musefs/issues/830)). ctime is part of the
+  freshness stamp, and removing a link or a `chmod` moves it without touching the
+  bytes, so every `getattr`, `open` and read failed with `EIO` until a
+  `revalidate`: a hard-linked library lost each file as its download was deleted.
+  Where size, mtime and inode still agree, a resolve now probes the file once and
+  serves it if its fingerprint is the stored one, the proof `revalidate` already
+  keeps `content_version` by. A held handle recovers the same way. The stamp it
+  vouched for is kept in the cached layout (`ResolvedFile::stamp`, beside the new
+  `row_stamp`); the store is not written. A row with no fingerprint is still
+  refused.
+
+- **`scan` no longer stores the Lidarr plugin's ownership marker**
+  ([#829](https://github.com/Sohex/musefs/issues/829)). The plugin deletes rows by
+  its `musefs_lidarr_managed` tag, which is served like any other. A file copied
+  out of a mount carried it, so scanning the copy made its row look like the
+  plugin's, and a Lidarr album delete removed it.
+
+- **`revalidate --prune` no longer deletes a track another scan has just moved.** It
+  collected the tracks whose file was gone and then deleted them by id. A scan
+  running at the same time that found the file at its new path had by then given
+  that track the new path, so the delete took a live track and its curated tags.
+  The delete (`Db::delete_track_as_read`) now also requires the path and stamp the
+  prune read.
+
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and
   the set of tracks with structural blocks (`revalidate`), so a run cost targets
@@ -1297,11 +1322,15 @@ see the [Release notes](release-notes.md).
   `comment` beside `id3:COMM:XXX:`, were written as two frames, of which readers
   keep one. They now share it.
 
-- **`revalidate --prune` refuses when every track under a target is gone.** That is
-  what an unmounted drive looks like, and the prune deleted all of its tracks and
-  their edited tags. It now deletes nothing and exits `1`; `--prune-all` overrides.
-  `musefs_common.prune_missing` raises `LibraryMissing` the same way, with
-  `allow_all`.
+- **`revalidate --prune` keeps what an unmounted drive would have taken.** The prune
+  deleted the tracks, and the edited tags, of every file it did not find. It now
+  deletes a track only when its file is gone from a folder that still has something
+  in it, and otherwise keeps it, says so and exits `2`. `--recursive` also deletes the
+  tracks of folders that are gone, and `--confirm` those where only an empty folder is
+  left, or one that cannot be listed. A track takes both when its folder is gone and
+  the one above is empty. When every track under a target is gone it deletes nothing and exits `1`,
+  unless `--confirm` is given. `musefs_common.prune_missing` does the same over a whole
+  store, with `recursive` and `confirm`, and raises `LibraryMissing`.
 
 - **Ogg and Opus files with bytes in no page can be read.** A truncated file, one
   with an ID3v1 or APE tag appended, or one damaged between two pages scanned, then

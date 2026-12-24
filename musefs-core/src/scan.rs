@@ -547,6 +547,9 @@ pub struct RevalidateStats {
     pub updated: u64,
     pub unchanged: u64,
     pub pruned: u64,
+    /// Tracks a prune left although their file is gone, because its folder is
+    /// missing or empty too. See [`revalidate_with`].
+    pub kept: u64,
     pub failed: u64,
     pub raced: u64,
 }
@@ -1356,6 +1359,39 @@ fn probe_file_caught(
     }
 }
 
+/// The stamp to serve `track` at when ctime is all that has moved since it was
+/// scanned, or `None` when the file is no longer the one the row describes.
+///
+/// The proof is the one `revalidate` goes by when it keeps `content_version`
+/// across such a change: the fingerprint covers the audio bounds, the tags, the
+/// art and samples of the audio, so an equal one means the stored layout still
+/// fits the file. A rewrite between the samples, at the same size and with its
+/// mtime put back, passes here as it does there. A row with no fingerprint has
+/// nothing to be checked against.
+pub(crate) fn same_content(
+    track: &musefs_db::Track,
+    row_stamp: &BackingStamp,
+) -> Option<BackingStamp> {
+    let stored = track.fingerprint.as_deref()?;
+    let outcome = probe_file_caught(
+        &track.backing_path,
+        WINDOW,
+        ChecksumTier::Fingerprint,
+        &InodeKeeping::default(),
+    );
+    let Ok(ProbeOutcome::Probed(_, probed_at, checksums)) = outcome else {
+        return None;
+    };
+    // The probe's own stamp, not the caller's: it is the one the bytes just read
+    // were held to.
+    let moved = BackingStamp {
+        ctime_ns: probed_at.ctime_ns,
+        ..*row_stamp
+    };
+    let same = checksums.fingerprint.as_deref() == Some(stored) && moved.matches_live(&probed_at);
+    same.then_some(moved)
+}
+
 /// The per-format metadata dispatch for one already-opened backing file, over
 /// its first `file_len` bytes. Split out of `probe_file` so the fstat-sandwich
 /// wrapper stays legible. Never reads the audio payload (M4A uses the seek
@@ -1703,10 +1739,13 @@ pub struct ScanOptions {
     /// whose file is present but refused as unsupported (#747), then GC
     /// orphaned art. Off by default.
     pub prune: bool,
-    /// With `prune`, delete the tracks even when none under the root has its file,
-    /// which otherwise fails as
+    /// With `prune`, also delete the tracks whose folder is gone along with the file.
+    pub prune_recursive: bool,
+    /// With `prune`, the caller has seen to it that the storage is there: also delete
+    /// the tracks that went with a folder now empty, and those of a root where no
+    /// track has its file, which otherwise fails as
     /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
-    pub prune_all: bool,
+    pub prune_confirmed: bool,
 }
 
 impl Default for ScanOptions {
@@ -1721,7 +1760,8 @@ impl Default for ScanOptions {
             strictness: MatchStrictness::Auto,
             force: false,
             prune: false,
-            prune_all: false,
+            prune_recursive: false,
+            prune_confirmed: false,
         }
     }
 }
@@ -1770,6 +1810,11 @@ fn payload_weight(p: &Probed) -> u64 {
 fn key_passes_floor(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b >= 0x20)
 }
+
+/// The tag the Lidarr plugin marks its own rows with, and deletes rows by. It is
+/// served like any other, so a file copied out of a mount carries it, and only the
+/// plugin may say a row is Lidarr's: a scan never stores it (#829).
+const LIDARR_MARKER: &str = "musefs_lidarr_managed";
 
 /// `key` as the store can hold it: each run of control characters is a space, or
 /// nothing at either end. `None` when that leaves no name.
@@ -2293,6 +2338,9 @@ fn ingest_into(
         let Some(key) = named_key(abs_path, &key) else {
             continue;
         };
+        if key.eq_ignore_ascii_case(LIDARR_MARKER) {
+            continue;
+        }
         let ordinal = next_ordinal(&mut ordinals, &key);
         tags.push(Tag::new(&key, &value, ordinal));
     }
@@ -3179,8 +3227,11 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// for the next revalidation) rather than re-probed or pruned.
 ///
 /// With `prune`, a root under which every stored track's file is gone fails, and
-/// nothing is deleted, unless `prune_all` is set: that is what a library that is not
-/// mounted looks like.
+/// nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
+/// not mounted looks like. A track whose file is gone from a folder that still has
+/// something in it is deleted. One whose folder went too takes `prune_recursive`, and
+/// one below a folder left empty, as an unmounted drive's is, `prune_confirmed`; without
+/// them it is kept, and counted in `kept`.
 ///
 /// With `prune`, a track whose file is present but refused as unsupported
 /// (chained Ogg an older binary stored) is deleted as well, provided the file
@@ -3188,6 +3239,116 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// for that pass: the file was refused.
 pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<RevalidateStats> {
     revalidate_in(db, root, opts, &Arc::default())
+}
+
+/// Whether `path` is confirmed absent, and not just out of reach.
+fn is_gone(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What a prune has to be told before it deletes a track whose file is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneNeeds {
+    /// `prune_recursive`: the track's folder is gone as well.
+    recursive: bool,
+    /// `prune_confirmed`: what is left of its folders is an empty one, or one that
+    /// cannot be listed.
+    confirmed: bool,
+    /// Which of the two, for the report.
+    unlistable: bool,
+}
+
+impl PruneNeeds {
+    fn met_by(self, opts: &ScanOptions) -> bool {
+        (!self.recursive || opts.prune_recursive) && (!self.confirmed || opts.prune_confirmed)
+    }
+
+    fn flags(self) -> &'static str {
+        match (self.recursive, self.confirmed) {
+            (true, false) => "--recursive",
+            (false, true) => "--confirm",
+            _ => "--recursive --confirm",
+        }
+    }
+}
+
+/// The highest folder above `path`, up to `root`, that is missing or empty along with
+/// every folder below it, and what deleting the track then needs. `None` when the
+/// folder `path` is in has something in it.
+///
+/// `has_entries` remembers the folders already looked at. One that cannot be listed
+/// has not shown that the storage is there, so it takes the same word for it as an
+/// empty one.
+fn vanished_folder(
+    path: &Path,
+    root: &Path,
+    has_entries: &mut HashMap<PathBuf, bool>,
+) -> Option<(PathBuf, PruneNeeds)> {
+    let folder = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .take_while(|dir| {
+            !*has_entries.entry(dir.to_path_buf()).or_insert_with(|| {
+                std::fs::read_dir(dir)
+                    .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+            })
+        })
+        .last()?;
+    let confirmed = !is_gone(folder);
+    let needs = PruneNeeds {
+        recursive: path.parent().is_some_and(is_gone),
+        confirmed,
+        unlistable: confirmed && std::fs::read_dir(folder).is_err(),
+    };
+    Some((folder.to_path_buf(), needs))
+}
+
+/// The tracks a prune left, counted by the folder [`vanished_folder`] names.
+#[derive(Default)]
+struct Kept(BTreeMap<PathBuf, (u64, PruneNeeds)>);
+
+impl Kept {
+    fn add(&mut self, folder: PathBuf, needs: PruneNeeds) {
+        // `recursive` is each track's; the rest is the folder's own.
+        let (tracks, all) = self.0.entry(folder).or_insert((0, needs));
+        *tracks += 1;
+        all.recursive |= needs.recursive;
+    }
+
+    fn tracks(&self) -> u64 {
+        self.0.values().map(|(tracks, _)| tracks).sum()
+    }
+
+    /// What to say of them, with what would delete them. Bounded, since every album
+    /// of a library can have lost its own folder.
+    fn report(&self) -> Vec<String> {
+        const NAMED: usize = 10;
+        let mut lines: Vec<String> = self
+            .0
+            .iter()
+            .take(NAMED)
+            .map(|(folder, (tracks, needs))| {
+                format!(
+                    "kept {tracks} track(s) whose files are gone, because {} is {}; if they \
+                     were deleted for good, add {}",
+                    folder.display(),
+                    if needs.unlistable {
+                        "there but cannot be listed"
+                    } else if needs.confirmed {
+                        "empty, as when a drive is not mounted"
+                    } else {
+                        "gone too"
+                    },
+                    needs.flags()
+                )
+            })
+            .collect();
+        if self.0.len() > NAMED {
+            lines.push(format!("and in {} more folder(s)", self.0.len() - NAMED));
+        }
+        lines
+    }
 }
 
 /// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
@@ -3374,6 +3535,7 @@ fn revalidate_pass<M>(
     }
 
     let mut pruned = Vec::new();
+    let mut kept = Kept::default();
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
@@ -3398,20 +3560,34 @@ fn revalidate_pass<M>(
                 continue;
             }
             stored += 1;
-            if let Err(e) = std::fs::metadata(&track.backing_path)
-                && e.kind() == std::io::ErrorKind::NotFound
-            {
-                gone.push((track.id, track.backing_path));
+            if is_gone(&track.backing_path) {
+                gone.push(track);
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
         // under it reads as deleted. Before anything is.
-        if stored > 0 && gone.len() as u64 == stored && !opts.prune_all {
+        if stored > 0 && gone.len() as u64 == stored && !opts.prune_confirmed {
             return Err(crate::error::CoreError::LibraryMissing {
                 root: root.to_path_buf(),
                 tracks: stored,
             });
         }
+
+        // One of several drives leaves an empty folder too, or none, so only a file
+        // whose folder still has something in it is known to have been deleted. The
+        // files were all looked at first, and are again after their folder: a drive
+        // that comes or goes meanwhile then shows in one or the other.
+        let mut has_entries = HashMap::new();
+        gone.retain(|track| {
+            if let Some((folder, needs)) =
+                vanished_folder(&track.backing_path, root, &mut has_entries)
+                && !needs.met_by(opts)
+            {
+                kept.add(folder, needs);
+                return false;
+            }
+            is_gone(&track.backing_path)
+        });
 
         // A stored file this build refuses to serve — a chained Ogg an older
         // binary accepted (#722) — can be neither re-probed nor rescanned into a
@@ -3421,27 +3597,39 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        let mut prune = |id: i64, path: PathBuf, reason: PruneReason| -> Result<()> {
+        let mut prune = |track: musefs_db::Track, reason: PruneReason| -> Result<()> {
+            let path = &track.backing_path;
             if let Some(writer) = writer {
-                writer.delete_track(id)?;
+                if !writer.delete_track_as_read(&track)? {
+                    log::info!("kept {}: another scan updated it", path.display());
+                    return Ok(());
+                }
                 log::info!("pruned {}: {reason}", path.display());
             }
-            pruned.push(PrunedTrack { path, reason });
+            pruned.push(PrunedTrack {
+                path: track.backing_path,
+                reason,
+            });
             Ok(())
         };
         for Refused { path, stamp, why } in refused {
+            // The row before the file: a scan that has since stored a new file here
+            // then shows in one or the other.
+            let Some(track) = db.get_track_by_path(&path)? else {
+                continue;
+            };
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.
             let as_refused = std::fs::metadata(&path).is_ok_and(|meta| {
                 BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
             });
-            if as_refused && let Some(track) = db.get_track_by_path(&path)? {
-                prune(track.id, path, PruneReason::Unsupported(why))?;
+            if as_refused {
+                prune(track, PruneReason::Unsupported(why))?;
             }
         }
-        for (id, path) in gone {
-            prune(id, path, PruneReason::Gone)?;
+        for track in gone {
+            prune(track, PruneReason::Gone)?;
         }
         if let Some(writer) = writer {
             writer.gc_orphan_art()?;
@@ -3454,11 +3642,15 @@ fn revalidate_pass<M>(
         );
     }
 
+    for line in kept.report() {
+        log::warn!("{line}");
+    }
     log_failure_summaries(&failures);
     let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
         pruned: pruned.len() as u64,
+        kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
     };

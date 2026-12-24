@@ -11,6 +11,7 @@ from .sync import (
     collect_all_payloads,
     collect_event_payloads,
     config_from_env,
+    managed_rows,
     prune_deleted,
     sync_event_with_payloads,
 )
@@ -70,6 +71,7 @@ def run(
                 doctor_rc = _doctor(client)
                 if doctor_rc != 0:
                     return doctor_rc
+            rows_before = managed_rows(sync_config)
             payloads = collect_all_payloads(client=client)
             event = LidarrEvent(
                 event_type=EventType.ALBUM_DOWNLOAD,
@@ -78,6 +80,7 @@ def run(
             )
             stats = sync_runner(
                 config=sync_config,
+                rows_before=rows_before,
                 event=event,
                 track_files=payloads.track_files,
                 tracks=payloads.tracks,
@@ -132,9 +135,11 @@ def run(
             if doctor_rc != 0:
                 return doctor_rc
 
+        rows_before = managed_rows(sync_config)
         payloads = collect_event_payloads(client=client, event=event)
         stats = sync_runner(
             config=sync_config,
+            rows_before=rows_before,
             event=event,
             track_files=payloads.track_files,
             tracks=payloads.tracks,

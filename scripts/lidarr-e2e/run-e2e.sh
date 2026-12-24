@@ -14,9 +14,9 @@
 # Deterministic and network-free (the metadata server is mocked too). Needs
 # docker/podman + /dev/fuse + ffmpeg/ffprobe + fuse3 + a built musefs binary.
 #
-# LINK_MODE=hardlink runs the other link mode, and goes on to replace the file
-# with an upgrade: the sync then scans for itself (autoscan), and the mount must
-# serve the new audio under the name the store already has.
+# It then replaces the file with an upgrade, and the mount must show the track
+# once, with the new audio. LINK_MODE=hardlink runs the other link mode, and goes
+# on to delete the finished download, which the mount must keep serving.
 #
 # Usage: [LINK_MODE=symlink|hardlink] scripts/lidarr-e2e/run-e2e.sh /path/to/musefs
 set -uo pipefail
@@ -63,21 +63,14 @@ SHA_BEFORE="$(sha256sum "$BACKING" | awk '{print $1}')" || fail "sha256 of backi
 cp "$HERE/import_wrapper.sh" "$HERE/sync_wrapper.sh" "$W/bin/"; chmod +x "$W/bin/"*.sh
 printf 'export MUSEFS_LIDARR_API_KEY=%s\nexport MUSEFS_LIDARR_LINK_MODE=%s\n' "$KEY" "$LINK_MODE" > "$W/bin/env.sh"
 
-if [ "$LINK_MODE" = symlink ]; then
-  # Host pre-registers the backing track so the in-container sync (autoscan off)
-  # finds it by realpath; downloads are bind-mounted at the same path in-container.
-  "$MUSEFS" scan "$W/downloads" --db "$W/store/store.db" >/dev/null 2>&1 || fail "host scan"
-else
-  # The sync runs the binary itself. It is linked against the host's glibc and the
-  # container is musl, so it goes in with its loader and libraries.
-  mkdir "$W/bin/lib"; cp "$MUSEFS" "$W/bin/lib/musefs"
-  for l in $(ldd "$MUSEFS" | grep -o '/[^ ]*'); do cp -L "$l" "$W/bin/lib/"; done
-  LOADER="$(basename "$(ldd "$MUSEFS" | grep -o '/[^ ]*ld-linux[^ ]*' | head -n1)")"
-  [ -n "$LOADER" ] || fail "no glibc loader in ldd $MUSEFS"
-  printf '#!/bin/sh\nexec /musefs/bin/lib/%s --library-path /musefs/bin/lib /musefs/bin/lib/musefs "$@"\n' "$LOADER" > "$W/bin/musefs"
-  chmod +x "$W/bin/musefs"
-  printf 'export MUSEFS_LIDARR_AUTOSCAN=1\nexport MUSEFS_BIN=/musefs/bin/musefs\n' >> "$W/bin/env.sh"
-fi
+# The sync runs the binary itself. It is linked against the host's glibc and the
+# container is musl, so it goes in with its loader and libraries.
+mkdir "$W/bin/lib"; cp "$MUSEFS" "$W/bin/lib/musefs"
+for l in $(ldd "$MUSEFS" | grep -o '/[^ ]*'); do cp -L "$l" "$W/bin/lib/"; done
+LOADER="$(basename "$(ldd "$MUSEFS" | grep -o '/[^ ]*ld-linux[^ ]*' | head -n1)")"
+[ -n "$LOADER" ] || fail "no glibc loader in ldd $MUSEFS"
+printf '#!/bin/sh\nexec /musefs/bin/lib/%s --library-path /musefs/bin/lib /musefs/bin/lib/musefs "$@"\n' "$LOADER" > "$W/bin/musefs"
+chmod +x "$W/bin/musefs"
 
 # One mount holds the downloads and the library: a hard link cannot cross two.
 echo "=== mocks ==="
@@ -184,7 +177,13 @@ t={k.lower():v for k,v in json.load(open(sys.argv[1]))["format"].get("tags",{}).
 aa=t.get("album_artist") or t.get("albumartist")
 assert t.get("artist")=="Komiku", f"served artist={t.get('artist')!r}"
 assert aa=="Komiku", f"served albumartist={aa!r} (expected Komiku, supplied by Lidarr)"
+# The recording is "trackid", and the track on the release is "releasetrackid".
+ids=(t.get("musicbrainz_trackid"),t.get("musicbrainz_releasetrackid"))
+assert ids==("c6c102b4-755a-4fff-ab96-f2bbd6d39deb","7fe0e7ac-d373-4c34-9a47-f4582ed345ef"), f"served MusicBrainz ids={ids}"
 assert (t.get("date") or "").startswith("2020-05-03"), f"served date={t.get('date')!r} (expected Lidarr's 2020-05-03)"
+# Likewise the release is "albumid"; what Lidarr calls the album is the release group.
+ids=(t.get("musicbrainz_albumid"),t.get("musicbrainz_releasegroupid"))
+assert ids==("59d2fc91-8a6a-45da-9e12-51b01d2a50d7","0520eabc-e117-48ce-b229-a6ea84c349aa"), f"served MusicBrainz album ids={ids}"
 print("  [ok] served file carries Lidarr-supplied metadata absent from the backing file:")
 print("       artist=%r albumartist=%r date=%r title=%r" % (t.get("artist"), aa, t.get("date"), t.get("title")))
 PY
@@ -197,34 +196,39 @@ streams=json.load(open(sys.argv[1])).get("streams",[])
 assert any(s.get("disposition",{}).get("attached_pic") for s in streams), "no attached_pic stream"
 print("  [ok] served file carries embedded cover art")
 PY
-if [ "$LINK_MODE" = hardlink ]; then
-  echo "=== upgrade ==="
-  audio(){ ffmpeg -hide_banner -loglevel error -i "$1" -map 0:a -f md5 -; }
-  fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""
-  # The same track with different audio, imported over the first the way Lidarr's
-  # own download handling does it: replacing what the album has.
-  NEW="$W/downloads/Komiku-upgrade/01 - The calling.flac"; mkdir -p "$(dirname "$NEW")"
-  ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af volume=0.5 -map_metadata 0 "$NEW" || fail "ffmpeg upgrade"
-  [ "$(audio "$BACKING")" != "$(audio "$NEW")" ] || fail "the upgrade has the same audio"
-  CMD=$(curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$(dirname "$NEW")" \
-    --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" |
-    jq1 "json.dumps({'name':'ManualImport','importMode':'copy','replaceExistingFiles':True,'files':[{'path':x['path'],'artistId':x['artist']['id'],'albumId':x['album']['id'],'albumReleaseId':x['albumReleaseId'],'trackIds':[t['id'] for t in x['tracks']],'quality':x['quality']} for x in d]})")
-  STAMP="$(stat -c %i "$LIBFILE")"
-  api -X POST "$B/command" -d "$CMD" >/dev/null
-  synced(){ python3 - "$W/store/store.db" "$LIBFILE" <<'PY'
+echo "=== upgrade ==="
+audio(){ ffmpeg -hide_banner -loglevel error -i "$1" -map 0:a -f md5 -; }
+fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""
+# The same track with different audio, imported over the first the way Lidarr's
+# own download handling does it: replacing what the album has.
+NEW="$W/downloads/Komiku-upgrade/01 - The calling.flac"; mkdir -p "$(dirname "$NEW")"
+ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af volume=0.5 -map_metadata 0 "$NEW" || fail "ffmpeg upgrade"
+[ "$(audio "$BACKING")" != "$(audio "$NEW")" ] || fail "the upgrade has the same audio"
+CMD=$(curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$(dirname "$NEW")" \
+  --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" |
+  jq1 "json.dumps({'name':'ManualImport','importMode':'copy','replaceExistingFiles':True,'files':[{'path':x['path'],'artistId':x['artist']['id'],'albumId':x['album']['id'],'albumReleaseId':x['albumReleaseId'],'trackIds':[t['id'] for t in x['tracks']],'quality':x['quality']} for x in d]})")
+STAMP="$(stat -L -c %i "$LIBFILE")"
+api -X POST "$B/command" -d "$CMD" >/dev/null
+synced(){ python3 - "$W/store/store.db" "$LIBFILE" <<'PY'
 import os,sqlite3,sys
 rows=sqlite3.connect(sys.argv[1]).execute("SELECT backing_ino FROM tracks").fetchall()
 sys.exit(0 if [r[0] % 2**64 for r in rows]==[os.stat(sys.argv[2]).st_ino] else 1)
 PY
-  }
-  for _ in $(seq 1 30); do [ -e "$LIBFILE" ] && [ "$(stat -c %i "$LIBFILE")" != "$STAMP" ] && synced && break; sleep 1; done
-  [ "$LIBFILE" -ef "$NEW" ] || fail "Lidarr did not replace the library entry"
-  synced || fail "the sync did not re-probe the replaced file"
-  reown "$W/store"
-  "$MUSEFS" mount "$W/mnt" --db "$W/store/store.db" & MOUNT_PID=$!
-  for _ in $(seq 1 30); do mountpoint -q "$W/mnt" && break; sleep 1; done
-  SERVED="$(find "$W/mnt" -name '*.flac')"; [ "$(printf '%s\n' "$SERVED" | grep -c .)" = 1 ] || fail "expected one served file: $SERVED"
-  [ "$(audio "$SERVED")" = "$(audio "$NEW")" ] || fail "the mount does not serve the upgraded audio"
-  echo "  [ok] the mount serves the upgraded file under the same name"
+}
+for _ in $(seq 1 30); do [ -e "$LIBFILE" ] && [ "$(stat -L -c %i "$LIBFILE")" != "$STAMP" ] && synced && break; sleep 1; done
+[ "$LIBFILE" -ef "$NEW" ] || fail "Lidarr did not replace the library entry"
+synced || fail "the store does not hold the upgrade, and only it"
+reown "$W/store"
+"$MUSEFS" mount "$W/mnt" --db "$W/store/store.db" & MOUNT_PID=$!
+for _ in $(seq 1 30); do mountpoint -q "$W/mnt" && break; sleep 1; done
+SERVED="$(find "$W/mnt" -name '*.flac')"; [ "$(printf '%s\n' "$SERVED" | grep -c .)" = 1 ] || fail "expected one served file: $SERVED"
+[ "$(audio "$SERVED")" = "$(audio "$NEW")" ] || fail "the mount does not serve the upgraded audio"
+echo "  [ok] the mount serves the upgrade, and only it"
+if [ "$LINK_MODE" = hardlink ]; then
+  # What a download client does when it is done seeding. The other name goes, which
+  # moves the file's ctime, and Lidarr sends no event for it.
+  rm "$NEW"
+  [ "$(audio "$SERVED")" = "$(audio "$LIBFILE")" ] || fail "the mount stopped serving the file when its download was deleted"
+  echo "  [ok] still served once the download is deleted"
 fi
 echo "lidarr-e2e ($LINK_MODE): PASS"

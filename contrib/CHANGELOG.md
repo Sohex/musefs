@@ -46,11 +46,16 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Changed
 
-- **`prune_missing` refuses when every stored track's file is gone.** An unmounted
-  drive looks the same, and the pass deleted the whole store. It now deletes
-  nothing and raises the new `LibraryMissing`; `allow_all=True` overrides. A pass
-  given `track_ids` is unchanged. `beet musefs --revalidate` fails the same way,
-  from `musefs revalidate --prune`.
+- **`prune_missing` keeps what an unmounted drive would have taken.** A pass over the
+  whole store deleted the row of every file it did not find. It now keeps a track
+  whose folder is gone or empty too, and collects it in `unreadable`:
+  `recursive=True` deletes those whose folder is gone, and `confirm=True` those where
+  only an empty folder is left, or one that cannot be listed. A track takes both when
+  its folder is gone and the one above is empty. When every file is gone it deletes nothing and raises
+  the new `LibraryMissing`, unless `confirm=True`. A pass given `track_ids` is
+  unchanged. `beet musefs --revalidate` keeps and reports the same tracks, through
+  `musefs revalidate --prune`, and goes on with the sync; it fails when every file is
+  gone.
 
 - **`replace_track_art` takes a fourth element per row: the mime.** Rows are now
   `(art_id, picture_type, description, mime)`. From schema v4 the MIME type
@@ -140,6 +145,41 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **Lidarr: the two MusicBrainz track ids are no longer swapped.** The recording id
+  was written as `musicbrainz_releasetrackid` and the release track's id as
+  `musicbrainz_trackid`, the reverse of what Picard, beets and every reader use.
+  `musefs-lidarr-sync --all` corrects the tracks already synced.
+
+- **Lidarr: `musicbrainz_albumid` is the release's id.** It held the release
+  group's, which is what Lidarr calls an album; that now goes in
+  `musicbrainz_releasegroupid`. `--all` corrects these too. Album deletes still
+  find rows that have not been synced since.
+
+- **Picard: the Lidarr plugin's ownership marker is not copied** from a file that
+  came out of a mount. The Lidarr plugin deletes rows by it (musefs #829).
+
+- **Lidarr: an upgrade in symlink mode no longer leaves the old track in the
+  mount** (musefs #829). The upgrade is a new download with a row of its own, so
+  the mount showed the track twice. After each sync the plugin now deletes the rows
+  it wrote for that album whose file Lidarr no longer has and whose recordings are
+  all on files it does have and that are there, and prints each path. Downloads are not touched. Two
+  Lidarrs must not share a store.
+
+- **A prune no longer races another writer.** `prune_missing` deleted by id after
+  looking at the path, so a row a scan had meanwhile pointed at its moved file went
+  too; it now deletes by id and path. A Lidarr album or artist delete reads which
+  rows are its own and deletes them in one write transaction.
+
+- **beets: a sync claims only the tags it wrote.** The plugin remembers which keys
+  it has written, to delete them once beets drops them. It also remembered those of
+  a record the store had rejected, or had no track for, so a later sync could delete
+  a tag that came from the file.
+
+- **A dry run reports what the store would reject.** `sync_one` and `sync_files`
+  counted every record as synced under `dry_run=True` without the store seeing it.
+  They now write each record and roll it back. `beet musefs -n` needs the store to be
+  writable, as the sync does.
 
 - **Picard and Lidarr syncs re-probe a file that changed on disk.** Both ran only
   `musefs scan`, which since 1.2.0 leaves a file already in the store alone. A

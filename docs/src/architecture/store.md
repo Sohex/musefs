@@ -505,7 +505,8 @@ revalidate pass via `beet musefs --revalidate`). The `prune_missing` helper in
 `musefs_common` implements the same by-existence delete for writers that prefer
 to own pruning themselves; like `revalidate --prune` it deletes only on a
 confirmed "not found", keeps any row whose path it merely failed to stat, and
-refuses when every file is gone. Link-tree writers (e.g. the Lidarr integration) never
+needs telling before it deletes the rows of a folder that is gone or empty, or of
+[a whole library](../guide/maintenance.md#what-a-prune-keeps). Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
 source-reported album/artist deletion removes the rows carrying the matching
 MusicBrainz id.

@@ -128,7 +128,82 @@ def test_prune_missing_refuses_when_every_file_is_gone(db_path, tmp_path):
             prune_missing(conn)
         assert exc.value.tracks == 2
         assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 2
-        assert prune_missing(conn, allow_all=True) == 2
+        assert prune_missing(conn, recursive=True, confirm=True) == 2
+    finally:
+        conn.close()
+
+
+def test_prune_missing_keeps_the_tracks_of_a_folder_that_vanished(db_path, tmp_path):
+    """One drive of several is offline."""
+    for folder in ("online", "unmounted"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "online" / "there.flac").write_bytes(b"x")
+    names = ["online/there", "online/deleted", "unmounted/artist/a", "ejected/b"]
+    conn = connect(db_path)
+    try:
+        ids = [insert_track(conn, str(tmp_path / f"{name}.flac")) for name in names]
+        conn.commit()
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 1
+        a, b = (str(tmp_path / name) for name in ("unmounted/artist/a.flac", "ejected/b.flac"))
+        kept.sort()
+        assert [(track_id, path) for track_id, path, _ in kept] == [(ids[2], a), (ids[3], b)]
+        assert f"{tmp_path / 'unmounted'} is empty" in kept[0][2]
+        assert "pass recursive=True and confirm=True" in kept[0][2]
+        assert f"{tmp_path / 'ejected'} is gone too; pass recursive=True if" in kept[1][2]
+
+        assert prune_missing(conn, confirm=True) == 0
+        # A caller that names the tracks has judged them.
+        assert prune_missing(conn, [ids[3]]) == 1
+        insert_track(conn, b)
+        assert prune_missing(conn, recursive=True) == 1
+        assert prune_missing(conn, recursive=True, confirm=True) == 1
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(ids[0],)]
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list a 0o300 directory")
+def test_prune_missing_keeps_the_tracks_of_a_folder_it_cannot_list(db_path, tmp_path):
+    (tmp_path / "there.flac").write_bytes(b"x")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "other.flac").write_bytes(b"x")
+    conn = connect(db_path)
+    try:
+        insert_track(conn, str(tmp_path / "there.flac"))
+        insert_track(conn, str(locked / "gone.flac"))
+        conn.commit()
+        locked.chmod(0o300)
+        kept = []
+        assert prune_missing(conn, unreadable=kept) == 0
+        assert f"{locked} is there but cannot be listed (" in kept[0][2]
+        assert "pass confirm=True" in kept[0][2]
+        assert prune_missing(conn, confirm=True) == 1
+    finally:
+        locked.chmod(0o700)
+        conn.close()
+
+
+def test_prune_missing_keeps_a_row_pointed_elsewhere_meanwhile(db_path, monkeypatch):
+    conn = connect(db_path)
+    try:
+        track_id = conn.execute(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+            "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+            (path_param("/gone/a.flac"),),
+        ).lastrowid
+
+        def gone_then_moved(*_args):
+            conn.execute(
+                "UPDATE tracks SET backing_path = ? WHERE id = ?",
+                (path_param("/moved/a.flac"), track_id),
+            )
+            return True
+
+        monkeypatch.setattr("musefs_common.store._backing_is_gone", gone_then_moved)
+        assert prune_missing(conn, [track_id]) == 0
+        assert conn.execute("SELECT id FROM tracks").fetchall() == [(track_id,)]
     finally:
         conn.close()
 

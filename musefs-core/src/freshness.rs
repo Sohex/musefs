@@ -139,6 +139,21 @@ impl BackingStamp {
             }
     }
 
+    /// This stamp at `live`'s ctime, if ctime is all that has moved since it was
+    /// recorded.
+    ///
+    /// ctime moves without the bytes when a file's other hard link is removed, or
+    /// on a `chmod`. It also moves when a file is rewritten at the same size and
+    /// its mtime put back, so this alone vouches for nothing: see
+    /// [`same_content`](crate::scan::same_content).
+    pub(crate) fn at_ctime_of(&self, live: &BackingStamp) -> Option<BackingStamp> {
+        let moved = BackingStamp {
+            ctime_ns: live.ctime_ns,
+            ..*self
+        };
+        (self.ctime_ns != live.ctime_ns && moved.matches_live(live)).then_some(moved)
+    }
+
     /// Whole-second mtime for the FUSE `getattr` display surface (never the raw
     /// nanosecond value, which would advertise a ~10^18-second timestamp).
     ///
@@ -434,6 +449,37 @@ impl Drop for NoInodes {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn at_ctime_of_answers_only_when_ctime_alone_moved() {
+        let row = BackingStamp {
+            size: 10,
+            mtime_ns: 2,
+            ctime_ns: 3,
+            ino: Some(4),
+        };
+        let moved = BackingStamp { ctime_ns: 9, ..row };
+        assert_eq!(row.at_ctime_of(&moved), Some(moved));
+        assert_eq!(row.at_ctime_of(&row), None, "nothing moved");
+        for other in [
+            BackingStamp { size: 11, ..moved },
+            BackingStamp {
+                mtime_ns: 5,
+                ..moved
+            },
+            BackingStamp {
+                ino: Some(5),
+                ..moved
+            },
+            BackingStamp { ino: None, ..moved },
+        ] {
+            assert_eq!(row.at_ctime_of(&other), None, "{other:?}");
+        }
+        // An inode the row never recorded decides nothing, and stays unrecorded.
+        let unrecorded = BackingStamp { ino: None, ..row };
+        let at = unrecorded.at_ctime_of(&moved).unwrap();
+        assert_eq!((at.ctime_ns, at.ino), (9, None));
+    }
 
     #[test]
     fn from_metadata_captures_ns_and_display_secs() {

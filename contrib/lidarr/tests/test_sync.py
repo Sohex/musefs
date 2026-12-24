@@ -1,5 +1,9 @@
+import io
 import os
+import sqlite3
+import sys
 
+import pytest
 from musefs_common import (
     MAX_TAG_VALUE_LEN,
     SCAN_TIMEOUT_SECONDS,
@@ -7,10 +11,12 @@ from musefs_common import (
     ScanResult,
     connect,
     path_param,
+    path_value,
     realpath_key,
     track_id_for_path,
 )
 from musefs_common.contract import normalize_rows
+from musefs_common.store import replace_tags, track_ids_by_tag
 
 from musefs_lidarr.errors import LidarrApiError
 from musefs_lidarr.events import EventType, LidarrEvent
@@ -22,6 +28,9 @@ from musefs_lidarr.sync import (
     collect_all_payloads,
     collect_event_payloads,
     config_from_env,
+    managed_rows,
+    prune_deleted,
+    prune_superseded,
     scan_if_enabled,
     sync_event_with_payloads,
     sync_records,
@@ -253,14 +262,15 @@ def test_sync_records_writes_tags(
         "title": ["Wildlife Analysis"],
         "tracknumber": ["1"],
         "discnumber": ["1"],
-        "musicbrainz_trackid": ["track-mbid"],
-        "musicbrainz_releasetrackid": ["recording-mbid"],
+        "musicbrainz_trackid": ["recording-mbid"],
+        "musicbrainz_releasetrackid": ["track-mbid"],
         "artist": ["Boards of Canada"],
         "albumartist": ["Boards of Canada"],
         "album": ["Music Has the Right to Children"],
         "date": ["1998-04-20"],
         "musicbrainz_artistid": ["artist-mbid"],
-        "musicbrainz_albumid": ["release-group-mbid"],
+        "musicbrainz_albumid": ["release-mbid"],
+        "musicbrainz_releasegroupid": ["release-group-mbid"],
         "genre": ["Electronic", "IDM"],
         MANAGED_KEY: [MANAGED_VALUE],
     }
@@ -456,6 +466,7 @@ def test_sync_event_with_payloads_scans_then_syncs(
 
     stats = sync_event_with_payloads(
         config=config,
+        rows_before={},
         event=event,
         track_files=[sample_track_file],
         tracks=[sample_track],
@@ -663,7 +674,9 @@ def test_collect_album_art_logs_and_skips_fetch_failure(sample_album, sample_art
     assert "album 20" in capsys.readouterr().err
 
 
-def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path):
+# The second is where versions before 2.0.0 put the release group.
+@pytest.mark.parametrize("album_key", ["musicbrainz_releasegroupid", "musicbrainz_albumid"])
+def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path, album_key):
     from musefs_common import connect
     from musefs_common.store import replace_tags
 
@@ -687,8 +700,8 @@ def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path):
             "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
             (path_param("/m/b.flac"),),
         ).lastrowid
-        replace_tags(conn, a, [("musicbrainz_albumid", "rg-1"), (MANAGED_KEY, MANAGED_VALUE)])
-        replace_tags(conn, b, [("musicbrainz_albumid", "rg-2"), (MANAGED_KEY, MANAGED_VALUE)])
+        replace_tags(conn, a, [(album_key, "rg-1"), (MANAGED_KEY, MANAGED_VALUE)])
+        replace_tags(conn, b, [(album_key, "rg-2"), (MANAGED_KEY, MANAGED_VALUE)])
         conn.commit()
     finally:
         conn.close()
@@ -858,3 +871,294 @@ def test_sync_rename_prune_refuses_on_schema_mismatch(db_path, make_track, tmp_p
         assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+@pytest.fixture
+def upgrade(db_path, tmp_path, sample_album, sample_artist):
+    """An album whose one track was synced from ``old`` and now from ``new``, each
+    a download behind the library's symlink."""
+    library = tmp_path / "library"
+    library.mkdir()
+    link = library / "01.flac"
+    track = {
+        "id": 40,
+        "trackFileId": 30,
+        "foreignTrackId": "track-mbid",
+        "foreignRecordingId": "recording-mbid",
+        "title": "Wildlife Analysis",
+    }
+
+    class Upgrade:
+        config = SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, autoscan=False)
+
+        def __init__(self):
+            self.link = link
+            self.tracks = [track]
+            self.albums = {20: sample_album}
+
+        def add_row(self, name):
+            path = tmp_path / name
+            path.write_bytes(os.fsencode(name))
+            conn = connect(db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+                    "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+                    (path_param(str(path)),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            return path
+
+        def files(self):
+            return [{"id": 30, "albumId": 20, "artistId": 10, "path": str(link)}]
+
+        def sync(self, name):
+            rows_before = managed_rows(self.config)
+            path = self.add_row(name)
+            link.unlink(missing_ok=True)
+            link.symlink_to(path)
+            files = self.files()
+            sync_event_with_payloads(
+                config=self.config,
+                rows_before=rows_before,
+                event=LidarrEvent(
+                    event_type=EventType.ALBUM_DOWNLOAD,
+                    raw_type="AlbumDownload",
+                    paths=[f["path"] for f in files],
+                ),
+                track_files=files,
+                tracks=self.tracks,
+                albums_by_id=self.albums,
+                artists_by_id={10: sample_artist},
+            )
+            return path
+
+        def tag(self, name, pairs):
+            conn = connect(db_path)
+            try:
+                track_id = track_id_for_path(conn, str(tmp_path / name))
+                replace_tags(conn, track_id, pairs)
+                conn.commit()
+            finally:
+                conn.close()
+
+        def prune(self, **kw):
+            args = {
+                "config": self.config,
+                "rows_before": managed_rows(self.config),
+                "track_files": self.files(),
+                "tracks": self.tracks,
+                "albums_by_id": self.albums,
+            }
+            return prune_superseded(**{**args, **kw})
+
+        def names(self):
+            conn = connect(db_path)
+            try:
+                return sorted(
+                    os.path.basename(path_value(raw))
+                    for (raw,) in conn.execute("SELECT backing_path FROM tracks")
+                )
+            finally:
+                conn.close()
+
+    return Upgrade()
+
+
+MANAGED = (MANAGED_KEY, MANAGED_VALUE)
+OLD_TAGS = [
+    ("musicbrainz_releasegroupid", "release-group-mbid"),
+    ("musicbrainz_trackid", "recording-mbid"),
+]
+
+
+def test_an_upgrade_drops_the_old_downloads_row_and_keeps_its_file(upgrade, capsys):
+    old = upgrade.sync("old.flac")
+    assert upgrade.names() == ["old.flac"]
+    upgrade.sync("new.flac")
+
+    assert upgrade.names() == ["new.flac"]
+    assert old.read_bytes() == b"old.flac"
+    assert f"removed store row for {old}" in capsys.readouterr().err
+
+
+def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch):
+    upgrade.sync("new.flac")
+    name = os.fsdecode(b"old\xff.flac")
+    assert os.fsencode(name) == b"old\xff.flac"
+    try:
+        upgrade.add_row(name)
+    except OSError as exc:
+        pytest.skip(f"filesystem will not accept a non-UTF-8 filename: {exc}")
+    upgrade.tag(name, [*OLD_TAGS, MANAGED])
+    raw = io.BytesIO()
+    monkeypatch.setattr(
+        "sys.stderr", io.TextIOWrapper(raw, encoding="utf-8", errors="backslashreplace")
+    )
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
+    assert upgrade.prune() == 1
+    sys.stderr.flush()
+    assert name.encode("utf-8", errors="backslashreplace") in raw.getvalue()
+    assert upgrade.names() == ["new.flac"]
+
+
+@pytest.mark.parametrize(
+    "old_tags",
+    [
+        [*OLD_TAGS, MANAGED],
+        # Written before 2.0.0, which had these ids under the wrong names.
+        [
+            ("musicbrainz_albumid", "release-group-mbid"),
+            ("musicbrainz_releasetrackid", "recording-mbid"),
+            MANAGED,
+        ],
+        # Another release of the album: the recording is what stays the same.
+        [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-on-another-release"), MANAGED],
+    ],
+)
+def test_superseded_rows_are_matched_by_either_id(upgrade, old_tags):
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", old_tags)
+    assert upgrade.prune() == 1
+    assert upgrade.names() == ["new.flac"]
+
+
+@pytest.mark.parametrize(
+    "kept_tags",
+    [
+        pytest.param(OLD_TAGS, id="not written by this plugin"),
+        pytest.param(
+            [("musicbrainz_releasegroupid", "another"), OLD_TAGS[1], MANAGED], id="another album"
+        ),
+        pytest.param(
+            [OLD_TAGS[0], ("musicbrainz_trackid", "another"), MANAGED],
+            id="a track with no new file",
+        ),
+        pytest.param(
+            [*OLD_TAGS, ("musicbrainz_trackid", "another"), MANAGED],
+            id="one file for two tracks, one of them with no new file",
+        ),
+        pytest.param([OLD_TAGS[0], MANAGED], id="no ids to go by"),
+        pytest.param(
+            [
+                *OLD_TAGS,
+                ("musicbrainz_releasetrackid", "track-mbid"),
+                ("musicbrainz_releasetrackid", "another"),
+                MANAGED,
+            ],
+            id="one file for two tracks, one with no recording id and no new file",
+        ),
+    ],
+)
+def test_a_row_nothing_replaced_is_kept(upgrade, kept_tags):
+    upgrade.sync("new.flac")
+    upgrade.add_row("kept.flac")
+    upgrade.tag("kept.flac", kept_tags)
+    assert upgrade.prune() == 0
+    assert upgrade.names() == ["kept.flac", "new.flac"]
+
+
+def test_a_missing_library_tree_does_not_look_like_an_upgrade(upgrade):
+    """With the links gone, every file Lidarr names resolves to its library path,
+    which is no row's, so every row looks replaced by a file the store lacks."""
+    upgrade.sync("only.flac")
+    upgrade.link.unlink()
+    assert upgrade.prune() == 0
+    assert upgrade.names() == ["only.flac"]
+
+
+def test_a_replacement_whose_file_is_gone_replaces_nothing(upgrade):
+    """Its row outlives a deleted download, and the old file may still play."""
+    new = upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    new.unlink()
+    assert upgrade.prune() == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
+
+
+def test_an_album_lidarr_has_no_files_for_is_left_alone(upgrade):
+    upgrade.sync("only.flac")
+    assert upgrade.prune(track_files=[]) == 0
+    assert upgrade.names() == ["only.flac"]
+
+
+@pytest.mark.parametrize("delete", ["upgrade", "album delete"])
+def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatch, delete):
+    """Another tagger's sync drops the marker, so one landing between the marker
+    being read and the delete would lose what it had just written."""
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    blocked = []
+
+    def read_then_retag(conn, *args):
+        ids = track_ids_by_tag(conn, *args)
+        other = connect(upgrade.config.db_path)
+        try:
+            other.execute("PRAGMA busy_timeout = 0")
+            other.execute("DELETE FROM tags WHERE key = ?", (MANAGED_KEY,))
+            other.commit()
+        except sqlite3.OperationalError as err:
+            blocked.append(str(err))
+        finally:
+            other.close()
+        return ids
+
+    monkeypatch.setattr("musefs_lidarr.sync.track_ids_by_tag", read_then_retag)
+    if delete == "upgrade":
+        assert upgrade.prune() == 1
+    else:
+        event = LidarrEvent(
+            event_type=EventType.ALBUM_DELETED,
+            raw_type="AlbumDeleted",
+            album_mbid="release-group-mbid",
+        )
+        assert prune_deleted(config=upgrade.config, event=event) == 2
+    assert blocked
+    assert set(blocked) == {"database is locked"}
+
+
+def test_a_sync_with_old_payloads_keeps_a_row_written_since(upgrade):
+    """A long ``--all`` asks Lidarr, then an upgrade event runs start to finish. The
+    row it wrote is for a file the first sync's payloads do not have."""
+    old = upgrade.sync("old.flac")
+    rows_before = managed_rows(upgrade.config)
+    payloads = [{"id": 30, "albumId": 20, "artistId": 10, "path": str(old)}]
+    upgrade.add_row("new.flac")
+    upgrade.tag("new.flac", [*OLD_TAGS, MANAGED])
+
+    assert upgrade.prune(rows_before=rows_before, track_files=payloads) == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    # The payloads alone would have it go.
+    assert upgrade.prune(track_files=payloads) == 1
+
+
+def test_a_row_pointed_at_another_file_since_is_kept(upgrade):
+    upgrade.sync("new.flac")
+    old = upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    rows_before = managed_rows(upgrade.config)
+    conn = connect(upgrade.config.db_path)
+    try:
+        conn.execute(
+            "UPDATE tracks SET backing_path = ? WHERE backing_path = ?",
+            (path_param(f"{old}.moved"), path_param(str(old))),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert upgrade.prune(rows_before=rows_before) == 0
+
+
+@pytest.mark.parametrize("made", ["absent", "empty"])
+def test_managed_rows_before_the_first_scan(tmp_path, made):
+    path = tmp_path / "musefs.db"
+    if made == "empty":
+        path.touch()
+    config = SyncConfig(db_path=str(path), link_mode=LinkMode.SYMLINK)
+    assert managed_rows(config) == {}
+    assert path.exists() == (made == "empty")

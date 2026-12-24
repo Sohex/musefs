@@ -161,13 +161,15 @@ A few plugins ignore that gate or are redundant in this mode:
   network share, an offline drive, a momentary realpath divergence — can never
   mass-delete plugin metadata. Run `beet musefs --revalidate` (or `musefs
   revalidate --prune`) while the library is available to clear stale rows left
-  by a move or an on-disk delete. If every track's file is gone it refuses, as
-  that is what an unmounted library looks like; `musefs revalidate --prune
-  --prune-all` deletes them.
+  by a move or an on-disk delete. It keeps the tracks of a folder that is gone or
+  empty, and says so, since an unmounted library looks the same; see [what takes a flag
+  of its own](../guide/maintenance.md#what-a-prune-keeps).
 - **Removals are not auto-pruned.** `beet remove` / `beet remove -d` does not
   prune the store; run `beet musefs --revalidate` afterwards to drop the rows whose
-  backing file is now gone. A bare `beet remove` (which keeps the file on disk)
-  leaves a servable row in place even then — musefs can still serve those bytes.
+  backing file is now gone. If `beet remove -d` took the album's folder as well, run
+  `musefs revalidate --prune --recursive` instead. A bare `beet remove` (which keeps
+  the file on disk) leaves a servable row in place even then — musefs can still serve
+  those bytes.
 - **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
   garbage-collects them.
 - **Schema version:** the plugin refuses to run if the DB's `user_version`

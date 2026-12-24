@@ -420,6 +420,7 @@ fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
     };
     assert_eq!(run("scan", &[&root], &[]).0, Some(0));
     std::fs::remove_file(inner.join("gone.flac")).unwrap();
+    std::fs::write(inner.join("cover.jpg"), b"x").unwrap();
 
     let dry = ["--prune", "--dry-run"];
     // By itself, or first, the folder may be a drive that is not mounted.
@@ -485,7 +486,68 @@ fn a_refused_prune_goes_on_to_the_next_target() {
     );
     assert_eq!(count(&db, "tracks"), 3, "only the one gone from `here`");
 
-    let (code, stderr) = run("revalidate", &roots, &["--prune", "--prune-all"]);
+    let (code, stderr) = run("revalidate", &roots, &["--prune", "--confirm"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// One of a target's drives is offline: its tracks stay, the run says which folders and
+/// how to go on, and does not pass for a clean one.
+#[test]
+fn a_prune_reports_the_folders_it_kept_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let root = dir.path().join("music");
+    let albums: Vec<PathBuf> = (0..12).map(|n| root.join(format!("album{n:02}"))).collect();
+    for album in &albums {
+        std::fs::create_dir_all(album).unwrap();
+        std::fs::write(album.join("a.flac"), make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut musefs = musefs();
+        let out = musefs
+            .args([args[0].as_ref(), root.as_os_str()])
+            .args(&args[1..])
+            .arg("--db")
+            .arg(&db)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run(&["scan"]).0, Some(0));
+    std::fs::remove_file(albums[0].join("a.flac")).unwrap();
+    for album in &albums[1..11] {
+        std::fs::remove_dir_all(album).unwrap();
+    }
+    for args in [
+        &["revalidate", "--prune", "--dry-run"][..],
+        &["revalidate", "--prune", "--quiet"],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_eq!(stderr.matches("kept 1 track(s)").count(), 10, "{stderr}");
+        assert!(stderr.contains("album00 is empty, as when"), "{stderr}");
+        assert!(stderr.contains("album01 is gone too"), "{stderr}");
+        assert!(stderr.contains("and in 1 more folder(s)"), "{stderr}");
+        assert!(stderr.contains("add --confirm"), "{stderr}");
+        assert!(stderr.contains("add --recursive"), "{stderr}");
+        assert_eq!(count(&db, "tracks"), 12);
+    }
+    std::fs::create_dir(&albums[1]).unwrap();
+    std::fs::write(albums[1].join("cover.jpg"), b"x").unwrap();
+    let (code, stderr) = run(&["revalidate", "--prune"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(!stderr.contains("more folder(s)"), "{stderr}");
+    assert_eq!(
+        count(&db, "tracks"),
+        11,
+        "album01 is there, without its track"
+    );
+
+    let (code, stderr) = run(&["revalidate", "--prune", "--recursive", "--confirm"]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(count(&db, "tracks"), 1);
 }
@@ -590,7 +652,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "--dry-run"], None);
     assert_eq!((code, &*stdout), (Some(1), ""), "{stderr}");
     assert!(stderr.contains("would refuse to prune 2 of 2"), "{stderr}");
-    let all = ["revalidate", "--prune", "--prune-all", "--dry-run"];
+    let all = ["revalidate", "--prune", "--confirm", "--dry-run"];
     let (code, stdout, stderr) = run(&db, &all, None);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("kept.flac: the file is gone"), "{stdout}");

@@ -28,8 +28,12 @@ of files that changed on disk, and deletes the rows of files that are gone or
 that this version [refuses as
 unsupported](../guide/scanning.md#files-musefs-does-not-serve), taking their
 curated tags with them. It adds no new files; run `musefs scan` over the library
-for those. If the library is on a drive that is not mounted, the unit fails and
-deletes nothing.
+for those. If the library, or part of it, is on a drive that is not mounted, those
+tracks are kept and the unit fails. It also fails, and keeps them, after you delete a
+whole folder: run the prune by hand with `--recursive` then, as [the maintenance
+page](../guide/maintenance.md#what-a-prune-keeps) describes. Do not put
+`--recursive` or `--confirm` in the unit, where nobody has checked that the drives are
+there.
 
 ```bash
 systemctl --user enable --now musefs-scan.timer
@@ -106,7 +110,7 @@ sandboxing is possible. The two units differ sharply:
 - **Settings.** `musefs.conf.example` is a commented example of the common
   `MUSEFS_*` mount/scan variables; it leaves some out, such as
   `MUSEFS_WORKERS` and `MUSEFS_CHECKSUM`. Every scalar `mount`, `scan` and
-  `revalidate` flag except `--dry-run` and `--prune-all` has a `MUSEFS_*` form —
+  `revalidate` flag except `--dry-run`, `--recursive` and `--confirm` has a `MUSEFS_*` form —
   uppercase the long flag, dashes to underscores. Explicit flags override env vars;
   `--fallback` and scan targets are command-line only (set them in
   `ExecStart`).

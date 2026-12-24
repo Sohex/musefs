@@ -966,6 +966,114 @@ fn probe_reports_unparseable_with_its_reason() {
     }
 }
 
+/// The folder named is the highest with nothing in it, so one drive is one line, and
+/// never one above the root.
+#[test]
+fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("mount")).unwrap();
+    std::fs::create_dir_all(root.join("artist/album")).unwrap();
+    std::fs::write(root.join("artist/album/cover.jpg"), b"x").unwrap();
+    std::fs::create_dir(root.join("artist/emptied")).unwrap();
+    let named = |path: &str, below: &str| {
+        super::vanished_folder(&root.join(path), &root.join(below), &mut HashMap::new())
+            .map(|(dir, needs)| (dir.strip_prefix(root).unwrap().to_path_buf(), needs.flags()))
+    };
+    let both = "--recursive --confirm";
+    assert_eq!(named("mount/a/b/t.flac", ""), Some(("mount".into(), both)));
+    assert_eq!(
+        named("ejected/a/t.flac", ""),
+        Some(("ejected".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/other/t.flac", ""),
+        Some(("artist/other".into(), "--recursive"))
+    );
+    assert_eq!(
+        named("artist/emptied/t.flac", ""),
+        Some(("artist/emptied".into(), "--confirm"))
+    );
+    assert_eq!(named("artist/album/t.flac", ""), None);
+    assert_eq!(
+        named("mount/a/t.flac", "mount"),
+        Some(("mount".into(), both)),
+        "not above the root"
+    );
+}
+
+/// A folder that can be entered but not listed shows a file is gone, and nothing about
+/// the storage. The report must not call it empty.
+#[test]
+fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (_, needs) =
+        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    assert!(needs.confirmed && !needs.unlistable, "{needs:?}");
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("other.flac"), b"x").unwrap();
+    let set = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o300);
+    let listable = std::fs::read_dir(&locked).is_ok();
+    let found = super::vanished_folder(&locked.join("gone.flac"), dir.path(), &mut HashMap::new());
+    set(0o700);
+    if listable {
+        return; // root lists it anyway
+    }
+    let (folder, needs) = found.unwrap();
+    assert_eq!(folder, locked);
+    assert_eq!(needs.flags(), "--confirm");
+    let mut kept = super::Kept::default();
+    kept.add(folder, needs);
+    let line = &kept.report()[0];
+    assert!(
+        line.contains("locked is there but cannot be listed; if"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_prune_reports_what_it_kept_by_folder() {
+    let needs = |recursive, confirmed| super::PruneNeeds {
+        recursive,
+        confirmed,
+        unlistable: false,
+    };
+    let mut kept = super::Kept::default();
+    assert!(kept.report().is_empty());
+    // One track of the drive lay in its top folder, one in an album.
+    kept.add("/m/drive".into(), needs(false, true));
+    kept.add("/m/drive".into(), needs(true, true));
+    kept.add("/m/drive".into(), needs(false, true));
+    for n in 0..9 {
+        kept.add(format!("/m/x{n}").into(), needs(true, false));
+    }
+    let lines = kept.report();
+    assert_eq!(
+        lines[0],
+        "kept 3 track(s) whose files are gone, because /m/drive is empty, as when a drive \
+         is not mounted; if they were deleted for good, add --recursive --confirm"
+    );
+    assert_eq!(
+        lines[1],
+        "kept 1 track(s) whose files are gone, because /m/x0 is gone too; if they were \
+         deleted for good, add --recursive"
+    );
+    assert_eq!(lines.len(), 10, "all ten folders, and no line for the rest");
+    kept.add("/m/y".into(), needs(true, false));
+    kept.add("/m/z".into(), needs(true, false));
+    assert_eq!(kept.report().len(), 11);
+    assert_eq!(kept.report()[10], "and in 2 more folder(s)");
+    assert_eq!(kept.tracks(), 14);
+}
+
 #[test]
 fn revalidate_buckets_unchanged_and_prunes_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -989,7 +1097,7 @@ fn revalidate_buckets_unchanged_and_prunes_missing() {
         dir.path(),
         &ScanOptions {
             prune: true,
-            prune_all: true,
+            prune_confirmed: true,
             ..Default::default()
         },
     )
