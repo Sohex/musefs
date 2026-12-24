@@ -84,8 +84,10 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
   ([#809](https://github.com/Sohex/musefs/issues/809)). Their text and pictures are
   ingested as a fallback, by [the rules for a FLAC](flac.md#leading-id3-tags): the
   stream's own comments win per key, and its pictures as a whole. An ID3v1 tag at
-  the end of such a file is dropped without being read. Without an ID3v2 tag in
-  front, one is served as part of the audio, like any other bytes in no page.
+  the end of such a file is dropped without being read, provided a page ends where
+  it starts: audio can hold `TAG` in the same place, and none of it is dropped.
+  Without an ID3v2 tag in front, or such a page, one is served as part of the audio,
+  like any other bytes in no page.
 
 ## How synthesis works
 

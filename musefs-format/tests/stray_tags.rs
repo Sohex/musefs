@@ -4,6 +4,7 @@
 use musefs_format::fuzz_check::fixtures::{
     ape_tag, id3v1_trailer, id3v24_text_tag, m4a, ogg_flac, ogg_opus, ogg_vorbis, wav_in,
 };
+use musefs_format::ogg::page_test_support::lace_packet_pub;
 use musefs_format::wav::ByteOrder;
 use musefs_format::{Extent, FormatError, mp3, mp4, ogg, wav};
 
@@ -53,21 +54,40 @@ fn an_ogg_probe_asks_for_the_whole_tag() {
 }
 
 #[test]
-fn an_id3v1_tag_is_dropped_only_behind_an_id3v2_tag() {
-    let tail = [&b"audio"[..], &id3v1_trailer()].concat();
-    assert_eq!(ogg::without_id3v1(b"ID3", &tail), b"audio");
-    assert_eq!(ogg::without_id3v1(b"OggS", &tail), tail);
-    assert_eq!(ogg::without_id3v1(b"ID3", &tail[..100]), &tail[..100]);
-    let other = [7; 200];
-    assert_eq!(ogg::without_id3v1(b"ID3", &other), other);
-    // One that would start before the audio does is not a trailer.
-    let headers = ogg::read_header(&ogg_opus()).unwrap().audio_offset;
-    let headers = &ogg_opus()[..usize::try_from(headers).unwrap()];
-    let mut overlapping = [id3(), headers.to_vec()].concat();
-    let whole = ogg::locate_audio(&overlapping).unwrap();
-    assert_eq!(whole.audio_length, 0);
-    overlapping.extend(id3v1_trailer());
-    assert_eq!(ogg::locate_audio(&overlapping).unwrap(), whole);
+fn an_id3v1_tag_is_dropped_only_behind_an_id3v2_tag_and_a_page() {
+    let file = ogg_opus();
+    let plain = ogg::locate_audio(&file).unwrap();
+    let length = |parts: &[&[u8]]| ogg::locate_audio(&parts.concat()).unwrap().audio_length;
+    let v1 = id3v1_trailer();
+    assert_eq!(length(&[&id3(), &file, &v1]), plain.audio_length);
+    assert_eq!(length(&[&file, &v1]), plain.audio_length + 128);
+    let other = [7; 128];
+    assert_eq!(length(&[&id3(), &file, &other]), plain.audio_length + 128);
+    // Behind a page cut short, it may as well be audio.
+    let cut = &file[..file.len() - 1];
+    assert_eq!(length(&[&id3(), cut, &v1]), plain.audio_length + 127);
+    // With no audio at all.
+    let headers = &file[..usize::try_from(plain.audio_offset).unwrap()];
+    assert_eq!(length(&[&id3(), headers, &v1]), 0);
+}
+
+/// Audio that holds `TAG` just where an ID3v1 tag would start loses none of its bytes,
+/// and does not hide a chain.
+#[test]
+fn a_final_page_that_reads_like_an_id3v1_tag_is_whole() {
+    let serial = ogg::read_header(&ogg_opus()).unwrap().serial;
+    let mut packet = vec![7; 300];
+    packet[172..175].copy_from_slice(b"TAG");
+    let last = |serial| lace_packet_pub(serial, 9, false, 0, &packet).0;
+    let file = [id3(), ogg_opus(), last(serial)].concat();
+    assert!(file[file.len() - 128..].starts_with(b"TAG"));
+    let found = ogg::locate_audio(&file).unwrap();
+    assert_eq!(found.audio_offset + found.audio_length, file.len() as u64);
+    let chained = [id3(), ogg_opus(), last(serial + 1)].concat();
+    assert_eq!(
+        ogg::locate_audio(&chained).unwrap_err(),
+        FormatError::Malformed
+    );
 }
 
 #[test]

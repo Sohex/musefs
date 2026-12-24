@@ -1458,7 +1458,7 @@ struct OggTail {
 
 /// Read the last [`ogg::MAX_PAGE_BYTES`] of the file (or all of it, if shorter),
 /// which is wide enough to hold the final page whole whatever its size. `front` is the
-/// start of the file: where [`ogg::without_id3v1`] will look for a trailer, there is
+/// start of the file: where [`ogg::classify_end`] will look for a trailer, there is
 /// room for one too.
 fn read_ogg_tail(file: &std::fs::File, file_len: u64, front: &[u8]) -> std::io::Result<OggTail> {
     use std::os::unix::fs::FileExt;
@@ -1505,8 +1505,10 @@ fn probe_prefix(
     } else if has_ogg_ext(path) {
         match ogg::read_metadata_bounded(prefix, file_len) {
             Ok(Extent::Complete(header)) => {
-                let tail = ogg_tail.map(|t| (ogg::without_id3v1(prefix, &t.bytes), t.start));
-                let audio_end = tail.map_or(file_len, |(tail, start)| start + tail.len() as u64);
+                let (audio_end, chaining) = ogg_tail
+                    .map_or((file_len, ogg::Chaining::Unknown), |t| {
+                        ogg::classify_end(prefix, &t.bytes, t.start, header.serial)
+                    });
                 let Some(audio_length) = audio_end.checked_sub(header.audio_offset) else {
                     return Probe::Skip(UNPARSEABLE);
                 };
@@ -1517,11 +1519,11 @@ fn probe_prefix(
                 // Matched exhaustively rather than compared with `==`: `Chaining`
                 // stays exhaustive so that a verdict added to it has to be placed
                 // here, as refused or served, instead of being served by default.
-                match tail.map(|(tail, start)| ogg::classify_tail(tail, start, header.serial)) {
-                    Some(ogg::Chaining::Chained) => {
+                match chaining {
+                    ogg::Chaining::Chained => {
                         return Probe::Unsupported("chained Ogg (more than one logical bitstream)");
                     }
-                    Some(ogg::Chaining::Single | ogg::Chaining::Unknown) | None => {}
+                    ogg::Chaining::Single | ogg::Chaining::Unknown => {}
                 }
                 Probe::Done(ogg_probed(
                     path,

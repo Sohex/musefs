@@ -48,6 +48,11 @@ pub(crate) fn len_from_footer(block: &[u8]) -> Option<u64> {
     (flags & IS_HEADER == 0).then_some(header + size)
 }
 
+/// Does the footer `block` opens with say that its tag has a header?
+pub(crate) fn footer_has_header(block: &[u8]) -> bool {
+    parse(block).is_some_and(|(_, flags)| flags & HAS_HEADER != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +64,8 @@ mod tests {
         let len = tag.len() as u64;
         assert_eq!(len_from_header(&tag), Some(len));
         assert_eq!(len_from_footer(&tag[tag.len() - BLOCK_LEN..]), Some(len));
+        assert!(footer_has_header(&tag[tag.len() - BLOCK_LEN..]));
+        assert!(!footer_has_header(b"APETAGEX"));
         // Neither end passes for the other.
         assert_eq!(len_from_footer(&tag), None);
         assert_eq!(len_from_header(&tag[tag.len() - BLOCK_LEN..]), None);
@@ -68,6 +75,7 @@ mod tests {
         assert_eq!(bare.len(), 19 + BLOCK_LEN);
         let footer = &bare[bare.len() - BLOCK_LEN..];
         assert_eq!(len_from_footer(footer), Some(bare.len() as u64));
+        assert!(!footer_has_header(footer));
     }
 
     #[test]

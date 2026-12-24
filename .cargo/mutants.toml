@@ -137,7 +137,7 @@ exclude_re = [
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2702:46:',
+'musefs-core/src/scan\.rs:2704:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -162,30 +162,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2832:22:',
+'musefs-core/src/scan\.rs:2834:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2926:33:',
+'musefs-core/src/scan\.rs:2928:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2926:48:',
+'musefs-core/src/scan\.rs:2928:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2926:63:',
+'musefs-core/src/scan\.rs:2928:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2940:37:',
+'musefs-core/src/scan\.rs:2942:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2942:41:',
+'musefs-core/src/scan\.rs:2944:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2942:56:',
+'musefs-core/src/scan\.rs:2944:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2942:71:',
+'musefs-core/src/scan\.rs:2944:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2927:21:',
+'musefs-core/src/scan\.rs:2929:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:2943:29:',
+'musefs-core/src/scan\.rs:2945:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -207,9 +207,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_in" rows=2
-'musefs-core/src/scan\.rs:3153:29:',
+'musefs-core/src/scan\.rs:3155:29:',
     # guard: op="+" fn="revalidate_in" rows=1
-'musefs-core/src/scan\.rs:3283:29: replace \+ with -',
+'musefs-core/src/scan\.rs:3285:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_binary_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -403,17 +403,6 @@ exclude_re = [
     # (`ceiling = min(form_end, buf.len())` clamps the walk to the declared RIFF form.)
     # The sole match guard in walk_chunks, so description-anchored.
     'replace match guard next <= ceiling as u64 with true in walk_chunks',
-
-    # fuzz_check fixtures::wav RIFF-size sum `4 + fmt_chunk.len() + data_chunk.len()`
-    # `+`->`*`: the computed `riff_size` is written into the RIFF header's size field,
-    # but NO in-workspace WAV parser reads it — `riff_wave_start` only checks the
-    # "RIFF"/"WAVE" magic (bytes 0-3 / 8-11, never the 4-7 size word) and `walk_chunks`
-    # ignores it entirely, walking chunk-to-chunk by each chunk's own declared length.
-    # So any value the mutated sum produces is unobservable through the format API the
-    # in-diff gate builds. The two `+` in fixtures::wav are this one expression; both
-    # `+` elsewhere are absent (`samples.len() * 2` is `*`), so description-anchored.
-    # guard: count=2
-    'replace \+ with \* in fixtures::wav',
 
     # truncate_bytes char-boundary back-off loop `while end > 0 && ...`, `>`->`>=`:
     # equivalent. `end` is usize so `end >= 0` is always true, but byte 0 is always a

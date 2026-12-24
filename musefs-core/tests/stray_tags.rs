@@ -159,6 +159,12 @@ fn a_chained_ogg_between_id3_tags_is_still_refused() {
     assert_eq!(probe(&second, "opus"), None);
     let tagged = [id3(), second.clone(), id3v1_trailer()].concat();
     assert_eq!(probe(&tagged, "opus"), None);
+    // With `TAG` in its last page, just where an ID3v1 tag would start.
+    let mut packet = vec![7; 300];
+    packet[172..175].copy_from_slice(b"TAG");
+    let page = lace_packet_pub(0x4321, 9, false, 0, &packet).0;
+    let tagged = [id3(), ogg_opus(), page].concat();
+    assert_eq!(probe(&tagged, "opus"), None);
     // With a last page as long as one can be with a whole packet in it.
     let page = lace_packet_pub(0x4321, 9, false, 0, &vec![7; 65_024]).0;
     assert_eq!(page.len(), 65_306);

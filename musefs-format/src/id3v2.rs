@@ -156,10 +156,9 @@ pub(crate) fn appended_tag_start(
             up_to: file_len - footer_start,
         };
     };
-    if !is_footer(footer) {
+    let Some(tag_len) = len_from_footer(footer) else {
         return Extent::Complete(None);
-    }
-    let tag_len = (HEADER_LEN + FOOTER_LEN) as u64 + u64::from(synchsafe_decode(&footer[6..]));
+    };
     let Some(start) = end.checked_sub(tag_len) else {
         return Extent::Complete(None);
     };
@@ -168,8 +167,18 @@ pub(crate) fn appended_tag_start(
             up_to: file_len - start,
         };
     };
-    let copies_it = &header[..3] == b"ID3" && header[3..] == footer[3..];
-    Extent::Complete(copies_it.then_some(start))
+    Extent::Complete(is_copied_by(header, footer).then_some(start))
+}
+
+/// The length of the tag whose 10-byte footer is `footer`, both ends included.
+pub(crate) fn len_from_footer(footer: &[u8]) -> Option<u64> {
+    let both_ends = (HEADER_LEN + FOOTER_LEN) as u64;
+    is_footer(footer).then(|| both_ends + u64::from(synchsafe_decode(&footer[6..])))
+}
+
+/// Is `footer` a copy of `header`, all but the identifier?
+pub(crate) fn is_copied_by(header: &[u8], footer: &[u8]) -> bool {
+    &header[..3] == b"ID3" && header[3..] == footer[3..]
 }
 
 /// A footer's own fields, per §3.4: the `3DI` identifier, version `$04` and a
