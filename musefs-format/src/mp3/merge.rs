@@ -761,6 +761,23 @@ mod tests {
         assert_eq!(tags_of(&merge(&[popm, update])), expected);
     }
 
+    /// One `UFID` "with the same 'Owner identifier'", so a later MusicBrainz one
+    /// replaces an earlier, with a NUL in either identifier or neither.
+    #[test]
+    fn an_update_musicbrainz_ufid_overrides_the_earlier_one() {
+        let ufid = |id: &[u8]| {
+            let body = [super::super::MUSICBRAINZ_UFID_OWNER.as_bytes(), b"\0", id].concat();
+            tag_v23(&[(b"UFID", body)])
+        };
+        let key = "musicbrainz_trackid";
+        let m = merge(&[ufid(b"old\0id"), ufid(b"new")]);
+        assert_eq!(tags_of(&m), sorted(&[(key, "new")]));
+        assert!(m.binary_tags.is_empty());
+        let m = merge(&[ufid(b"old"), ufid(b"new\0id")]);
+        assert_eq!(tags_of(&m), sorted(&[(key, "id"), (key, "new")]));
+        assert!(m.binary_tags.is_empty());
+    }
+
     /// The guard passes a tag whose frames are well laid out; one may still not
     /// decode, here for its text encoding. Unflagged v2.4, it would otherwise
     /// replace the tag before it with nothing.

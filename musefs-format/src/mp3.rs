@@ -802,15 +802,6 @@ pub fn read_binary_tags(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<(String, St
     (opaque, promoted)
 }
 
-/// A `UFID` identifier without the NULs some writers end it with.
-fn trimmed_identifier(identifier: &[u8]) -> &[u8] {
-    let len = identifier
-        .iter()
-        .rposition(|&b| b != 0)
-        .map_or(0, |i| i + 1);
-    &identifier[..len]
-}
-
 /// Classify one ID3v2 frame body into opaque-passthrough or promoted-text.
 fn classify_binary_frame(
     id: &[u8],
@@ -840,22 +831,19 @@ fn classify_binary_frame(
         }
         b"UFID" => {
             // <owner>\0<identifier>. MusicBrainz owner promotes; others opaque.
-            match body.iter().position(|&b| b == 0) {
-                // An identifier with a NUL in it is no MusicBrainz id, and text
-                // values cannot carry one; a padded one is trimmed.
-                Some(nul)
-                    if &body[..nul] == MUSICBRAINZ_UFID_OWNER.as_bytes()
-                        && !trimmed_identifier(&body[nul + 1..]).contains(&0) =>
-                {
-                    promoted.push((
-                        "musicbrainz_trackid".to_string(),
-                        String::from_utf8_lossy(trimmed_identifier(&body[nul + 1..])).into_owned(),
-                    ));
-                }
-                _ => opaque.push(EmbeddedBinaryTag {
+            // Always promoted, so that one field never has two forms: a NUL
+            // separates values here as in text, though ID3 gives it no meaning.
+            let identifier = body
+                .strip_prefix(MUSICBRAINZ_UFID_OWNER.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"\0"));
+            if let Some(identifier) = identifier {
+                let identifier = String::from_utf8_lossy(identifier);
+                push_values(promoted, "musicbrainz_trackid", &identifier);
+            } else {
+                opaque.push(EmbeddedBinaryTag {
                     key: "UFID".to_string(),
                     payload: body.to_vec(),
-                }),
+                });
             }
         }
         _ => {
@@ -2607,19 +2595,21 @@ mod tests {
         );
     }
 
-    /// A MusicBrainz `UFID` padded with NULs is trimmed; one with a NUL inside is
-    /// no MusicBrainz id and stays opaque.
+    /// A MusicBrainz `UFID` is promoted whatever its identifier holds. Kept opaque,
+    /// it would be served beside the one rebuilt from an edited row.
     #[test]
-    fn a_ufid_identifier_never_promotes_a_nul() {
+    fn a_musicbrainz_ufid_is_always_promoted() {
         let classify = |identifier: &[u8]| {
             let body = [MUSICBRAINZ_UFID_OWNER.as_bytes(), b"\0", identifier].concat();
             let (mut opaque, mut promoted) = (Vec::new(), Vec::new());
             classify_binary_frame(b"UFID", &body, &mut opaque, &mut promoted);
-            (opaque.len(), promoted.into_iter().map(|(_, v)| v).collect())
+            assert!(opaque.is_empty());
+            assert!(promoted.iter().all(|(k, _)| k == "musicbrainz_trackid"));
+            promoted.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
         };
-        assert_eq!(classify(b"mbid"), (0, vec!["mbid".to_string()]));
-        assert_eq!(classify(b"mbid\0\0"), (0, vec!["mbid".to_string()]));
-        assert_eq!(classify(b"mb\0id"), (1, vec![]));
+        assert_eq!(classify(b"mbid"), ["mbid"]);
+        assert_eq!(classify(b"mbid\0\0"), ["mbid"]);
+        assert_eq!(classify(b"mb\0id"), ["mb", "id"]);
     }
 
     /// A vocabulary key in two spellings is one field, so one frame, with the
