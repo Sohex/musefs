@@ -20,6 +20,12 @@ Ctrl-C).
 > hard-fails (and crash-loops under `Restart=`). Seed the store with an initial
 > `scan`, or order the mount after it — see
 > [`contrib/systemd`](../integrations/systemd.md).
+>
+> The same happens to a mount started over a store an older musefs left: 2.0.0
+> refuses it until `musefs migrate --db <store>` upgrades it (see
+> [Maintenance](maintenance.md#upgrading-the-store-musefs-migrate)). Until the
+> revalidate that follows has run, `mount` also prints a warning with the number
+> of tracks still waiting.
 
 > **Mounting at an arbitrary path may be denied by AppArmor.** On distros that
 > ship an AppArmor profile for `fusermount3` (Ubuntu 24.04+ / libfuse ≥ 3.17),
@@ -78,13 +84,17 @@ any tag key in the store works):
   `N/M` (common in M4A) has only its leading number padded: `3/12` becomes
   `03_12`, the `/` being sanitized to `_` like any other field. The spec goes
   after the *last* `:` in the braces and applies to whichever field of a
-  fallback chain wins (`${track|trackno:02}`); it also pads a per-field
+  fallback chain wins (`${track|trackno:02}`), so write it once: a spec on an
+  earlier field of the chain is rejected. It also pads a per-field
   `--fallback` value, but not `--default-fallback`. Only the braced form takes
   a spec — `$tracknumber:02` is still `$tracknumber` followed by the text
   `:02`. Widths go up to 255, and a malformed spec (`${title:2x}`) or a spec on
   a `$!{…}` path field is rejected at mount time like any other template error.
-  A tag key that itself contains a colon is reached by ending the braces with an
-  empty spec: `${my:key:}`.
+  A tag key that itself contains a colon is reached by adding one more colon, an
+  empty spec, before the closing brace: `${my:key:}`. That includes the MP3
+  comment and lyrics keys, some of which already end in a colon: a comment with
+  a language and no description is stored as `id3:COMM:eng:`, so write
+  `${id3:COMM:eng::}`.
 - A missing field resolves in order: the field's value, then a **per-field
   fallback** from `--fallback FIELD=VALUE` (repeatable, e.g. `--fallback
   albumartist='Unknown Artist'`), then `--default-fallback`. Per-field

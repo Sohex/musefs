@@ -25,6 +25,7 @@ const MAX_FORMAT_WIDTH: usize = 255;
 /// [`crate::CoreError::InvalidTemplate`] when `Musefs::open` parses a bad
 /// `--template`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum TemplateError {
     /// `[...]` sections nested deeper than `limit`.
     #[error("template nesting exceeds the maximum depth of {limit}")]
@@ -52,6 +53,14 @@ pub enum TemplateError {
     /// A format spec asked for a width beyond `limit`.
     #[error("template format width {width} exceeds the maximum of {limit}")]
     FormatWidthTooLarge { width: String, limit: usize },
+    /// A candidate before the last in a `${a|b}` chain carries its own format
+    /// spec, e.g. `${track:02|trackno:02}`. One spec, after the last candidate,
+    /// covers the chain; read as part of the name it would never match a tag.
+    #[error(
+        "template has a format spec inside a fallback chain, in {candidate:?} (write it once, \
+         after the last field, e.g. ${{track|trackno:02}})"
+    )]
+    FormatSpecInsideChain { candidate: String },
     /// A `$!{path}` field carries a format spec, which has no defined meaning
     /// for a multi-segment path.
     #[error("template format specs are not supported on '$!{{}}' path fields")]
@@ -137,7 +146,7 @@ enum Part {
 impl Template {
     /// Parse a beets-style template. Returns `Err` for a template that cannot
     /// produce valid path components: control/NUL bytes in literal text
-    /// (#275), `[...]` nesting deeper than [`MAX_SECTION_DEPTH`] (#304), an
+    /// (#275), `[...]` nesting deeper than `MAX_SECTION_DEPTH` (#304), an
     /// unterminated `${`/`$!{` field (no closing `}`), or an unclosed `[`
     /// section (no closing `]`).
     ///
@@ -329,6 +338,17 @@ fn parse_braced_field(
         Some((names, spec)) => (names, FormatSpec::parse(spec)?),
         None => (content.as_str(), None),
     };
+    if let Some((earlier, _last)) = names.rsplit_once('|') {
+        for candidate in earlier.split('|') {
+            if let Some((_, suffix)) = candidate.rsplit_once(':')
+                && matches!(FormatSpec::parse(suffix), Ok(Some(_)))
+            {
+                return Err(TemplateError::FormatSpecInsideChain {
+                    candidate: candidate.to_string(),
+                });
+            }
+        }
+    }
     Ok((
         names.split('|').map(str::to_ascii_lowercase).collect(),
         spec,

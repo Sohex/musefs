@@ -519,6 +519,45 @@ fn trailing_colon_escapes_a_tag_key_containing_a_colon() {
     ));
 }
 
+/// One spec covers a whole chain. Repeated on an earlier candidate it would
+/// become part of that candidate's name and never match, so it is refused.
+#[test]
+fn a_spec_on_an_earlier_candidate_is_refused() {
+    for (t, bad) in [
+        ("${track:02|trackno:02}", "track:02"),
+        ("${track:02|trackno:}", "track:02"),
+        ("${a|track:03|trackno:02}", "track:03"),
+    ] {
+        assert!(
+            matches!(
+                Template::parse(t),
+                Err(TemplateError::FormatSpecInsideChain { candidate }) if candidate == bad
+            ),
+            "{t}"
+        );
+    }
+    // A colon that starts no spec is part of the key, in any position.
+    let f = fields(&[("a:b", "4")]);
+    let path = parse("${a:b|trackno:02}").render(&f, &BTreeMap::new(), "Unknown", "flac");
+    assert_eq!(path, "04.flac");
+    // As is one ending an earlier key.
+    let f = fields(&[("id3:comm:eng:", "val")]);
+    let path = parse("${id3:COMM:eng:|comment:}").render(&f, &BTreeMap::new(), "Unknown", "flac");
+    assert_eq!(path, "val.flac");
+}
+
+/// An MP3 comment with a language and no description is stored under a key that
+/// itself ends in a colon, so it takes a second one. With only its own, the key
+/// loses it to the empty spec and the lookup misses, which the 2.0.0 upgrade
+/// steps warn about.
+#[test]
+fn a_key_ending_in_a_colon_takes_a_second_one() {
+    let f = fields(&[("id3:comm:eng:", "val")]);
+    let render = |t: &str| parse(t).render(&f, &BTreeMap::new(), "Unknown", "flac");
+    assert_eq!(render("${id3:COMM:eng::}"), "val.flac");
+    assert_eq!(render("${id3:COMM:eng:}"), "Unknown.flac");
+}
+
 #[test]
 fn malformed_specs_are_rejected() {
     for bad in [

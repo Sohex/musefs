@@ -12,7 +12,165 @@ see the [Release notes](release-notes.md).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-09-14
+
 ### Added
+
+- **Zero-padding in path templates**
+  ([#799](https://github.com/Sohex/musefs/pull/799)). `${tracknumber:02}` renders
+  track `3` as `03`. The spec is `0<width>`, up to 255, after the last `:` in a
+  braced field, and pads the leading digits of whichever field of a fallback
+  chain wins. A braced key that itself contains a colon now needs one more before
+  the closing brace; see the
+  [upgrade steps](release-notes.md#upgrading-from-v130).
+
+- **Big-endian RIFX WAV files scan and serve**
+  ([#770](https://github.com/Sohex/musefs/issues/770)). `riff_wave_start` required
+  the literal `RIFF` and every size was decoded little-endian, so a `RIFX` file,
+  the big-endian WAVE variant, was refused as not a WAV. A `wav::ByteOrder` is now
+  read from the magic, and the chunk walk, the INFO subchunk reader and the
+  structural read decode sizes with it. Synthesis writes `RIFX` with every size
+  big-endian: the form, `fmt `/`fact`, the INFO subchunks, `id3 ` and `data`, as
+  libsndfile writes it; the `fmt `/`fact` payloads are carried untouched. Nothing
+  new is stored, because the serve path already re-reads `[0, audio_offset)` and
+  the magic is its first four bytes. libsndfile and sox read the served file
+  back correctly; FFmpeg decodes RIFX PCM byte-swapped and skips a big-endian
+  INFO list, a bug it shows equally on the untouched source file, and still reads
+  every tag from the `id3 ` chunk.
+
+- **QuickTime keyed metadata is read from M4A files**
+  ([#771](https://github.com/Sohex/musefs/issues/771)). The MP4 reader only knew the
+  iTunes `moov/udta/meta/ilst`. QuickTime's own model — a `meta` with the `mdta`
+  handler, a `keys` table, and an `ilst` whose items are 1-based indexes into it
+  — was never ingested, wherever it occurs: Apple's movie-level `moov/meta`,
+  ffmpeg's `-movflags use_metadata_tags` `moov/udta/meta`, and the track-level
+  `trak/meta` and `trak/mdia/meta` the QuickTime File Format allows and Apple
+  devices write.
+  - `read_tags` fills in the keys the iTunes `ilst` does not carry from every
+    keyed `meta`, in the order movie, `udta`, track, media. Well-known
+    `com.apple.quicktime.*` keys, and ffmpeg's `album_artist`, `track` and
+    `disc`, fold onto the canonical vocabulary; any other key keeps its verbatim
+    name, as an unknown `----` name does.
+  - Precedence is all-or-nothing per key, compared case-insensitively: the
+    `ilst` wins, then the first keyed item that yields a value. An item yields
+    one value, since its `data` boxes are alternative representations: the
+    first default-locale one, else the last, decoded from UTF-8, UTF-16BE, the
+    big-endian integer types and finite floats. Other types are dropped.
+  - `com.apple.quicktime.artwork` holding a JPEG or PNG becomes the cover when
+    no `covr` yields one, under the same size cap.
+  - The iTunes `ilst` is read from the first non-`mdta` `meta` in `udta`, so an
+    ffmpeg keyed `meta` ahead of it no longer hides it.
+
+  A store scanned earlier gains keyed tags only through `scan --force`, which
+  replaces that file's curated tags and art; the
+  [M4A format page](formats/m4a.md#quicktime-keyed-metadata) says why nothing
+  does it automatically.
+
+- **An owed revalidate is reported until it runs**
+  ([#705](https://github.com/Sohex/musefs/issues/705)). `migrate` counts the
+  tracks the upgrade left needing a revalidate, but it prints that count once,
+  and the line scrolls away while the gap stays. Until those rows are re-probed,
+  a moved file is not recognised and a file replaced in place is caught on fewer
+  fields.
+  - `mount`, `scan` and `revalidate` now each print a warning while any track
+    has neither a `fingerprint` nor a recorded inode. The count comes from the
+    new `Db::count_tracks_awaiting_revalidate`.
+  - A default-tier probe writes at least one of the two, so the count reaches
+    zero as a revalidate re-probes each row. That holds where no inode is
+    recorded too — FAT and exFAT, SMB, FUSE and overlayfs mounts — because the
+    default tier writes the fingerprint. A track scanned there at `--checksum=none` records neither
+    and stays counted until a default-tier revalidate.
+  - A file the revalidate cannot re-probe, such as a chained Ogg, stays counted
+    until `revalidate --prune` removes it, which the warning says.
+
+- **`musefs migrate --repair`, and the row-rejection pre-flight it exists for.**
+  The 2.0.0 migration tightens constraints an existing store can already
+  violate — an embedded NUL in a tag key or an art mime, a picture dimension
+  past `u32`, a value whose storage class is not what the Rust side reads. Such
+  a row aborts the migration, atomically, which is safe but a poor way to find
+  out: the upgrade can have been copying blobs for a while before it meets one.
+
+  So `migrate` now checks first, before anything is copied or written, and
+  reports what would be refused per table. It does **not** repair on its own —
+  dropping a row an external writer chose is exactly the class of thing that
+  must not happen unasked — so it stops and names `--repair`. With that flag the
+  rows are deleted *after* the snapshot is taken, so they are still in the copy
+  the user can go back to, and the report says plainly that deleting a track
+  takes its tags and art links with it.
+
+  The check does not describe the constraints a second time. It builds the
+  target tables using the migration itself — a scratch store migrated to the
+  target is by definition the shape this one is about to become — attaches them
+  to the store, and offers every row to them with `INSERT OR IGNORE`, which
+  skips exactly what a `CHECK`, `NOT NULL` or `UNIQUE` would refuse. What did
+  not arrive is the answer. A hand-written copy of the rules would have drifted
+  the first time one changed, and there were seven issues' worth of changes to
+  drift from.
+
+  Foreign keys are off for the pass, because `INSERT OR IGNORE` cannot help with
+  them: conflict resolution does not apply to foreign keys, so a violation
+  aborts the statement rather than skipping the row. That leaves one shape the
+  row-by-row pass cannot see — a child pointing at a parent that is not there,
+  which an external tool can leave behind with enforcement turned off, and which
+  fails the refill when the upgrade puts it back. A second pass covers it, and
+  covers the same question for a child whose parent this repair is about to
+  delete, since to a child those are the same thing.
+
+  So the count is what will actually go, children included, rather than only the
+  rows with something wrong of their own. Deletes run in an order the references
+  require: `tracks` first so its cascade takes what it owns, and `art` last,
+  because `track_art.art_id` references it with no `ON DELETE` clause and
+  deleting a refused blob while a link survives fails outright.
+
+  `--repair` refuses alongside `--no-snapshot`. The rows go for good, and the
+  snapshot is the only copy they survive in.
+
+- **`musefs migrate`.** The command the gated-migration refusal names: an
+  explicit, confirmed store upgrade. It refuses a store anything else has open, reports
+  the current version, the target version and what each pending step does, and
+  reports the free space the upgrade needs on each filesystem it writes to,
+  refusing up front rather than failing part-way through the transaction.
+  Before touching anything it writes a compacted copy of the store to
+  `<db>.v<version>.bak` with `VACUUM INTO`, which is what turns an irreversible
+  upgrade into a reversible one; `--snapshot PATH` moves it and `--no-snapshot`
+  skips it, and an existing destination is refused rather than overwritten.
+
+  The space check follows what the run really writes. Measured on a 377 MiB
+  store, an early pre-flight asked for twice the store while the run peaked at
+  about five times: checking the rows copies the store into SQLite's temporary
+  directory, which was not counted and is often a RAM-backed `/tmp`, and the
+  rebuild under the write-ahead log held both copies of every table in the log.
+  The rebuild now runs under a rollback journal, returning to WAL afterwards and
+  after a failure, so the store's filesystem peaks at three times the store
+  rather than four, and a vacuum's temporary copy halves. Killed at six points
+  during a run, the store rolled its hot journal back to the old version with
+  integrity intact, and a rerun completed. The pre-flight sums each phase's
+  copies per filesystem, told apart by device, finds the temporary directory as
+  SQLite does, checks the row check's own space before it runs, counts a vacuum
+  offer when it will be put to a terminal, and names the flags that lower a
+  shortfall.
+
+  The snapshot is written to `<dest>.partial-<pid>-<seq>-<nanos>` beside it,
+  synced, hard-linked to its final name (which, unlike `rename`, refuses an
+  existing file), and the directory synced. A filesystem without hard links gets
+  a rename that refuses an existing file in the same step,
+  `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on
+  macOS; where there is none, as under FreeBSD, `migrate` takes no snapshot,
+  leaves nothing under its name, and names `--snapshot PATH` and `--no-snapshot`.
+  So a `migrate` killed mid-copy never leaves a torn file under the snapshot's
+  name for someone to restore from, a file created under that name meanwhile is
+  never replaced, and a rerun removes the leftover temporary copy, and only a
+  file of exactly that name's shape, and says so.
+  Afterwards it reports that the store grew and offers a vacuum, and reports
+  how many tracks lost the fingerprint this upgrade retires and offers a
+  `revalidate` over the directory the library shares, which recomputes them.
+  Prompts come from `dialoguer`, the console-rs sibling of the `indicatif`
+  dependency the scan progress bar already uses, so a question is lifted clear
+  of a live progress frame by the same path a log record takes. Off a terminal
+  nothing blocks on stdin: the upgrade needs `--yes` or it refuses and names
+  the flag, and the two offers decline themselves unless `--vacuum` or
+  `--revalidate` asked for them
+  ([#705](https://github.com/Sohex/musefs/issues/705)).
 
 - `readdirplus` is implemented, folding the per-entry `lookup` into the
   directory read: a client that stats what it lists — `ls -l`, every media
@@ -28,6 +186,25 @@ see the [Release notes](release-notes.md).
   reply pages. `musefs_readdirplus_total` reports whether the kernel is sending
   the op at all
   ([#667](https://github.com/Sohex/musefs/issues/667)).
+
+  An entry is never sent with attributes that are not the file's own. The
+  kernel hands a dirent's attributes to the inode it already holds under that
+  name whatever their timeout, so a size-0 placeholder for an entry whose
+  resolution was dropped over the pool's cap, or whose `getattr` failed,
+  truncated its page cache, and a process with the file mapped died of `SIGBUS`.
+  The reply page now ends before such an entry and the kernel asks again from
+  its cookie. A page's first entry runs in place over the cap, so a listing
+  always progresses. One that fails again as a page's first is sent with the
+  attributes last replied for that inode and a zero timeout, which the kernel
+  already holds; an inode with none recorded gets a size past `i64::MAX`, which
+  the kernel refuses to link since Linux 5.5 (and 5.4.3, 4.19.89, 4.14.159,
+  4.9.207, 4.4.207 and 3.16.85), so the name is listed and nothing is cached.
+  Those attributes are recorded only once the kernel negotiates `readdirplus`,
+  and a record goes at the kernel's `FORGET`, which Linux sends for every lookup
+  count a reply hands it. The record is bounded by the file inodes the kernel
+  caches, at about 150 to 300 bytes each. A kernel without `readdirplus`, such as
+  FreeBSD's, keeps none, since it can answer a `lookup` it never links and never
+  forgets.
 
 - `--trust-backing-mtime` skips the backing re-stat that `getattr` performs on
   a metadata-cache hit, serving the cached size and mtime instead. Off by
@@ -57,13 +234,6 @@ see the [Release notes](release-notes.md).
   extension exists — was counted as `unparseable` at scan time
   ([#672](https://github.com/Sohex/musefs/issues/672)).
 
-- `Musefs::drain_prefetch` waits for the Phase-2 prefetch pool to finish every
-  job it accepted, or a timeout to elapse. Serving never needs it — prefetch is
-  fire-and-forget there — but sampling the prefetch counters without it misses
-  reads still in flight, and a caller that owns the backing filesystem itself
-  (the latency-injecting mount the read benches use) can otherwise tear it down
-  under a worker mid-read and park that thread in uninterruptible sleep (#671).
-
 - `musefs_readahead_prefetch_reads_total` and
   `musefs_readahead_prefetch_bytes_total`
   ([#671](https://github.com/Sohex/musefs/issues/671)) report the positioned
@@ -79,8 +249,9 @@ see the [Release notes](release-notes.md).
   existing `musefs_dir_handles` gauge cannot stand in for it: saturation is
   bursty, and a walk that produced 7,525 rejections never showed a gauge sample
   above 593. It is also the signal that the stateless path from
-  [#616](https://github.com/Sohex/musefs/issues/616) is in use and directories are being rebuilt on every
-  `readdir`.
+  [#616](https://github.com/Sohex/musefs/issues/616) is in use and directories
+  are being rebuilt for each enumeration rather than served from a handle's
+  snapshot.
 
 - `musefs_serve_warns_suppressed_total`
   ([#653](https://github.com/Sohex/musefs/issues/653)), a monotonic counter of
@@ -95,7 +266,465 @@ see the [Release notes](release-notes.md).
   ([#650](https://github.com/Sohex/musefs/issues/650)) the counter covers the
   synthesis warns too, not just the FUSE errno path.
 
+- `--workers` (env `MUSEFS_WORKERS`) sizes the FUSE worker pool explicitly
+  ([#631](https://github.com/Sohex/musefs/issues/631)). The default stays auto,
+  twice the CPU count, because the work is I/O-bound, but each worker lazily
+  opens its own read-only SQLite connection, so steady-state memory scales with
+  the pool rather than with the library alone. A many-core host serving few
+  concurrent readers can now cap that component instead of paying for
+  connections it never uses.
+
+- `musefs_process_resident_bytes` (Linux) reports the whole process's resident
+  set, and `musefs_sqlite_memory_bytes` what SQLite holds across all connections
+  ([#631](https://github.com/Sohex/musefs/issues/631)). SQLite allocates through
+  libc rather than the global allocator, so the jemalloc `musefs_alloc_*` gauges
+  never saw it: a full-library walk grew the process by hundreds of megabytes
+  while those gauges barely moved, and the metrics surface could not say how
+  much memory the daemon was using.
+
 ### Changed
+
+- **The published crates no longer ship tests that cannot build outside the
+  repository.** Cargo strips path-only dev-dependencies at publish, so the
+  integration tests of `musefs-db`, `musefs-core`, `musefs-fuse` and
+  `musefs-cli`, and `musefs-core`'s benches, which reach sibling crates or a
+  `test-support` feature that way, failed to compile from the published
+  tarball, and `musefs-format`'s `fuzzing`-gated property tests compiled to
+  nothing. Those crates now exclude `tests/` (and `musefs-core` its `benches/`),
+  with the reason in each manifest; `musefs` keeps its tests, which build.
+
+- **The serve path no longer zero-fills buffers a read is about to overwrite**
+  ([#670](https://github.com/Sohex/musefs/issues/670)). Each backing-audio
+  segment and Ogg audio page a read touched was zero-filled and then overwritten
+  by the positioned read, and each read-ahead window, whether a read or the
+  background prefetch filled it, was allocated zeroed and then filled — about 1.7 µs per 128 KiB segment and 69 µs per 8 MiB window as
+  measured in the issue, roughly 18% of a page-cached fill. Those reads now land
+  in the buffer's uninitialized spare capacity instead, committed by one audited
+  `unsafe` `set_len` covering only the bytes `pread` reports initialized, and a
+  read served from a cached window is copied straight into the output. Against
+  high-latency backing the I/O dominates and nothing visible changes; against
+  page-cached or NVMe reads it is one of the few costs left on the path.
+  `musefs-core` now depends on `rustix` directly.
+
+- **The public enums a downstream crate matches on are `#[non_exhaustive]`**
+  ([#708](https://github.com/Sohex/musefs/issues/708)). Until now adding a
+  variant to any of them was a breaking change, so the next audio format or
+  error case would have cost a 3.0.0. A `match` on one of these outside its
+  crate now needs a wildcard arm:
+  - errors: `DbError`, `CoreError`, `FormatError`, `LayoutError`,
+    `TemplateError`;
+  - `Format`, so a new audio format is a minor release;
+  - scan and mount inputs: `ChecksumTier`, `MatchStrictness`, `Mode`,
+    `NodeKind`, and the `ScanProgress` events;
+  - `musefs-cli`'s `Command`, `CliMode`, `ChecksumMode` and `MatchMode`.
+
+  Deliberately left exhaustive, because a new variant there should fail to
+  compile rather than reach a wildcard: `Segment`, which `read_at` splices audio
+  bytes from; `Extent`, a two-state probe protocol; `ogg::Codec` and
+  `Mp4ScanError`, which the scanner and reader translate variant by variant; and
+  `WarnDecision`, which `serve_warn!` matches inside other crates. Where the
+  workspace itself lost an exhaustive check across a crate boundary, it has a
+  stand-in: a test fails as soon as `Format` gains a variant, naming the
+  synthesis dispatch to add it to, and `musefs-fuse` maps a `CoreError` it has
+  not placed to
+  `EIO`, the collapse it already documents for structural errors.
+
+- **Public structs that grow are `#[non_exhaustive]` too**
+  ([#743](https://github.com/Sohex/musefs/issues/743)). #708 did it for enums,
+  but adding a field to a public struct with public fields was just as breaking.
+  A non-exhaustive struct cannot be built with a literal outside its crate at
+  all — not even with `..Default::default()` — so the split follows who builds
+  each one. Outside its crate, build a marked configuration struct with
+  `default()` and assign the fields you change.
+  - Configuration a caller fills in from defaults: `ScanOptions`, `MountConfig`
+    (which gains a `Default` matching a bare `musefs mount`, pinned by a test),
+    `FuseConfig`, and `musefs-cli`'s `Cli`, `MountArgs` and `MigrateArgs`.
+  - Results no other crate builds: `ScanStats`, `RevalidateStats`,
+    `CoreTelemetry`, `ProcessStats`, `metrics::Snapshot` and the tree's `Node`;
+    `Track`, `TrackIdentity`, `Tag`, `Art`, `ArtMeta`, `BinaryTagRow`,
+    `ChangelogRead` and `PendingStep`; and the format scanners' results —
+    `FlacScan`, `FlacMeta`, `Mp3Bounds`, `Mp4Bounds`, `Mp4Scan`, `BoxHeader`,
+    `OversizeDrop`, `OggHeader`, `OggScan`, `PageHeader`, `PictureDrop`,
+    `B64Window` and `WavBounds`.
+  - `DbPool` and `ChecksumWrite`, which other crates build but never match, and
+    `TableRejections`, a result; it and `Rejections` are re-exported beside
+    `PendingMigration`, since they were reachable through its methods but could
+    not be named.
+
+  Deliberately left exhaustive: the structs another crate builds field by field
+  in production — the store's write inputs (`NewTrack`, `NewArt`, `TrackArt`,
+  `BinaryTag`, `StructuralBlock`), the synthesis inputs (`ArtInput`,
+  `BinaryTagInput`, `TagInput`, `MetadataBlock`, `OggArt`), and the telemetry
+  `musefs-fuse` and the binary fill in. A new field on one of those is a value
+  every producer must supply, and the compile error is what makes each one do
+  it — the reason `Segment` stayed exhaustive. So a new store column remains a
+  breaking change for Rust code that writes rows. Also left: the value types
+  tests build directly (`Attr`, `VirtualMtime`, `BackingStamp`, `ResolvedFile`,
+  `WavScan`, `EmbeddedPicture`, `EmbeddedBinaryTag`). And `ogg::Chaining`: the
+  scanner decides from it whether a file is refused or served, and now matches it
+  exhaustively, so a new verdict fails to compile there rather than being served
+  by default. The contributing conventions record the deliberately exhaustive
+  list.
+
+- **Rust crate API.** Beyond the `#[non_exhaustive]` marking, the crates'
+  public API follows the store and the fixes below: paths are `PathBuf`, picture
+  metadata moves from `Art`/`NewArt` to `TrackArt` (and `ArtInput` and
+  `EmbeddedPicture` gain `depth` and `colors`), `BackingStamp` gains an inode
+  compared through `matches_live`, and `Attr` and `ResolvedFile` report a
+  `VirtualMtime`. Checksum writes take a `ChecksumWrite`; `Db::open` refuses a
+  gated store with `StoreNeedsMigration`, and `PendingMigration` drives
+  `musefs migrate`; `StoreInUse` names its operation; `ArtDigestMismatch`,
+  `DerivedStateStale`, `TrackIdentity` (replacing
+  `Db::track_version_and_path`), `refresh_embedded_art`/`EmbeddedArt` and
+  `count_tracks_awaiting_revalidate` are new, as are
+  `Db::upsert_track_with_checksums` and `BulkWriter::upsert_track_with_checksums`,
+  `DbError::WrongStorageClass`, `DbError::AmbiguousDuplicatePath`,
+  `limits::MAX_ROW_BYTES`, `DuplicatePath` with `Rejections::duplicates` and
+  `Rejections::relinked`, `TreeSnapshot::generation`, `musefs_cli::parse`, and
+  for MP3 `mp3::read_metadata`/`Mp3Metadata` (every
+  ID3v2 tag at either end, merged), `mp3::locate_trailer`/`Mp3Trailer` and
+  `Mp3Bounds::id3v2_tags`. `Segment::OggAudio`,
+  `FuseTelemetry`, `render_prometheus`, the virtual tree's name types and
+  `DbError::FieldTooLarge` change shape too. The
+  [release notes](release-notes.md#upgrading-from-v130) list every break.
+
+- **`tracks` is rebuilt by the 2.0.0 store migration.** This is the step that
+  makes the upgrade gated: `musefs migrate` runs it, and afterwards the store no
+  longer opens with an older musefs. It is one rebuild because SQLite can add
+  neither `AUTOINCREMENT` nor a column type nor a changed `CHECK` in place, and
+  `tracks` is the only table with children — three tables reference it
+  `ON DELETE CASCADE` and thirteen triggers are on it or name it — so it is the
+  expensive, once-only event every `tracks` schema change in this release rides.
+
+  The rebuild keeps foreign keys enforced throughout. With enforcement on,
+  `DROP TABLE` performs an implicit `DELETE` that cascades into the children and
+  fires their delete triggers, so the migration drops all thirteen triggers up
+  front, copies the parent and the three children into holding tables, recreates
+  `tracks` under its final name (no `ALTER TABLE ... RENAME`, whose schema
+  reparse is what V3's `art_ad` dance existed for), refills, and recreates the
+  index and the triggers. `content_version` is carried across rather than
+  bumped — every cache keys on it, and from this release the served virtual
+  mtime derives from it, so an accidental bump would be visible outside musefs
+  for a migration that changed no audio.
+
+  What rides it:
+
+  - `tracks.id` becomes `INTEGER PRIMARY KEY AUTOINCREMENT`
+    ([#678](https://github.com/Sohex/musefs/issues/678)), which is what forces
+    the rebuild. Without it SQLite's default allocator hands a deleted rowid
+    back out, and the incremental refresh treats a track id as a persistent
+    identity: a pruned track and a freshly ingested replacement collided on the
+    reused id, the format *and* the initial `content_version` (a fresh ingest
+    bumps a fixed number of times for two files of the same shape), so
+    `partition_changelog` classified the whole substitution as unchanged. The
+    mount kept listing the pruned track and never showed the new one until it
+    was remounted. Reading the ghost returned `EIO` rather than the wrong audio,
+    because the backing stamp guard still failed closed.
+
+    An id that is an identity must also not change, and nothing refused
+    `UPDATE tracks SET id = …`
+    ([#762](https://github.com/Sohex/musefs/issues/762)). Foreign keys stop it
+    for a track with children, but a childless track — a file with no tags, art
+    or structural blocks — rekeyed freely, including onto an id that had been
+    deleted, which is #678's reuse through a different door. And
+    `tracks_changelog_au` logged only `NEW.id`, so the refresh classified the
+    new id as an addition and never saw the old one leave: the mount listed a
+    ghost for the old id beside the rekeyed track. `tracks_reject_rekey` now
+    refuses a changed id, in the shape of #717's reparent refusals, and the
+    changelog trigger logs `OLD.id` and, only when it differs, `NEW.id` — so
+    the refresh is correct on its own terms against a writer that drops the
+    refusal, while an ordinary update still spends one ring slot rather than two.
+  - `tracks.backing_path` becomes a `BLOB`
+    ([#680](https://github.com/Sohex/musefs/issues/680)), and so does the Rust
+    model — see the Fixed entry below for the half that stops the mangling. The
+    refill casts, which is what preserves identity:
+    SQLite never compares a `TEXT` value equal to a `BLOB`, so a refill that
+    copied the column unchanged would leave every existing row unreachable to a
+    byte-binding reader while the unique index failed to fire, silently giving
+    each track a second row. A `typeof` `CHECK` pins the storage class, since
+    declaring the column `BLOB` is an affinity and would still accept `TEXT`
+    through the same door
+    ([#718](https://github.com/Sohex/musefs/issues/718)).
+
+    The column gains an upper bound as well, 64 KiB
+    ([#758](https://github.com/Sohex/musefs/issues/758)). It had none, and every
+    reader loads the whole path — `get_track` on every resolve, `track_identity`
+    on `getattr`, `list_backing_paths` for every row at once during a scan — so
+    a crafted but schema-valid store chose the size of that allocation, before
+    the OS could refuse a path no one can open. The ceiling is portable rather
+    than a platform's `PATH_MAX`, which the store's one shape cannot encode, and
+    nothing past the OS limit could be served anyway. Every reader checks
+    `length(backing_path)` before reading the value, which is the half that
+    protects a store written with its constraints off; a scanned path over the
+    cap fails that one file.
+  - `tracks.backing_ino` is added
+    ([#674](https://github.com/Sohex/musefs/issues/674)). On filesystems that
+    truncate sub-second timestamps — ext3, HFS+, some SMB and NFS mounts — a
+    same-size in-place rewrite inside the granularity window left all three
+    stamp fields identical and the freshness guard passed on changed bytes. The
+    inode catches the *replacement* shape, which is what almost every tagger
+    actually does (write a temporary file, rename over the original). Zero is
+    the sentinel for "not yet known", matching the `backing_ctime_ns`
+    precedent, so an upgraded store is not taken dark. The guard arms as
+    `musefs revalidate` re-probes each row, and for every row a scan newly
+    ingests. It joins `tracks_geometry_au`'s bump set, since a changed
+    inode means the backing file was replaced.
+
+    It is recorded only where the filesystem's inode numbers are known to
+    survive a remount ([#757](https://github.com/Sohex/musefs/issues/757)). A
+    recorded number that changes fails every serve of an untouched file until a
+    revalidate rewrites the row, after every remount, while an absent one only
+    weakens detection of a same-size replacement inside the timestamp
+    granularity; so the decision is an allowlist, and an unknown filesystem, or
+    one that cannot be asked, records none. On Linux it is the `statfs` `f_type`
+    of ext2/3/4, btrfs, XFS, ZFS, F2FS, bcachefs, JFS, ReiserFS, NTFS, HFS+,
+    tmpfs, SquashFS, EROFS, ISO 9660, UDF, NFS and CephFS; on macOS and FreeBSD
+    the `f_fstypename` of APFS, HFS+, UFS, ext2fs, tmpfs, ZFS and NFS. Left off:
+    FAT and exFAT, which number a file each time it enters the inode cache;
+    SMB and CIFS, whose `noserverino` the kernel can fall back to by itself;
+    FUSE mounts without `use_ino` (sshfs's default, `exfat-fuse`, many `rclone`
+    and `s3fs` mounts); 9p, vboxsf, and overlayfs over any of these — `statfs`
+    cannot see those mount options. The question is asked once per filesystem
+    per pass, keyed by the `st_dev` of a stat the caller already took, because
+    NFS and SMB clients do not cache `statfs` and a query per file was a network
+    round trip per file on the mounts where a scan is slowest. `revalidate` asks
+    it before re-probing a row with no inode, so a library where none is
+    recorded converges. No device number is recorded beside the inode: the
+    kernel reassigns device numbers across reboots, which would fail a whole
+    library at once. FAT and exFAT are documented as not recommended for backing
+    storage.
+  - The lower bounds on `backing_mtime_ns` and `backing_ctime_ns` are dropped
+    ([#696](https://github.com/Sohex/musefs/issues/696)), so a file dated before
+    1970 — an archival rip, a restored backup, anything whose mtime came from
+    the original media's metadata — reaches the mount instead of probing
+    cleanly and then dying at a `CHECK` as a failed file.
+  - Storage-class constraints land on every column
+    ([#718](https://github.com/Sohex/musefs/issues/718)). SQLite's declared
+    types are affinities, so a row satisfying every `CHECK` could still be a
+    Rust conversion failure — which surfaces as a store-wide error rather than
+    as the malformed row it is.
+  - Both checksum columns ban an embedded NUL
+    ([#693](https://github.com/Sohex/musefs/issues/693)). `length()` on `TEXT`
+    counts characters only up to the first NUL, so 64 valid hex characters
+    followed by NUL and any amount of anything satisfied `length() = 64` while
+    storing something that is not a 64-character identity.
+  - Every fingerprint is retired
+    ([#691](https://github.com/Sohex/musefs/issues/691)), and every
+    `content_hash` with it ([#689](https://github.com/Sohex/musefs/issues/689)),
+    folded into the refill rather than run as a statement of their own — the
+    refill rewrites every row anyway. The fingerprint's input domain changed (it
+    now includes sampled audio), so an old value claims something this build no
+    longer produces and could not match a new one either. A `content_hash`'s
+    meaning did not change, but before #689 a fingerprint-tier rescan of a
+    rewritten file kept the old bytes' hash, so no stored value can be trusted
+    to describe its file. `musefs migrate` reports how many rows are owed a
+    `revalidate` and offers to run one, which recomputes the fingerprints —
+    until then those rows cannot be move-recovered — and
+    `musefs revalidate --checksum=full` recomputes the hashes.
+
+  The refill nulls both checksum columns for every row rather than aborting on
+  one: they are scanner-owned and a revalidate recomputes them, which is the case
+  the sanitize-only-under-a-flag policy carves out, and it means no stored value
+  can fail their tightened `CHECK`s. Every other tightened column is structural
+  or `NOT NULL`, so a row violating one fails the migration. The failure is
+  atomic — every step runs in one transaction, so nothing is half-applied and
+  the store is exactly as it was.
+
+  **External writers break here.** The path column changes type under every
+  query, and because SQLite never compares `TEXT` equal to `BLOB` the failure is
+  silent: a lookup binding a string matches nothing instead of erroring. The
+  `contrib` helpers gained `path_param`/`path_value` and encode at the boundary;
+  third-party writers must do the same.
+
+- **`tags` and `track_art` are rebuilt by the same migration**, for four reasons
+  that each needed a `CHECK` or a key SQLite cannot alter in place.
+
+  **The ordinal space splits in two**
+  ([#663](https://github.com/Sohex/musefs/issues/663)). `tags`' primary key was
+  `(track_id, key, ordinal)`, which did not discriminate on `value_blob`, so a
+  track's text rows and its binary rows were numbered in one space per key. The
+  scanner is not affected — it writes both classes together — but an external
+  writer that rewrites the text rows alone is, and that is exactly what both
+  `contrib` helpers do: they scope their `DELETE` to `value_blob IS NULL` so
+  scanner-written binary payloads survive a sync. Such a writer could land a text
+  row on an ordinal a binary row already held and get
+  `UNIQUE constraint failed`. The primary key is replaced by a unique index on
+  `(track_id, key, ordinal, (value_blob IS NULL))`: the expression yields 0 or 1
+  and never NULL, so uniqueness is per class while one row of each may share a
+  triple. The rowid is deliberately untouched: a binary tag payload is addressed
+  by it from the served layout.
+
+  One index rather than the two partial ones the issue sketched, because a
+  partial index can only serve a query whose `WHERE` implies its predicate.
+  Every Rust reader constrains `value_blob`, but `tags_for_track` in the
+  `contrib` helpers deliberately does not — it reads both classes at once — and
+  against two partial indexes that plans as `SCAN tags` plus a temp B-tree for
+  the `ORDER BY`, where the primary key used to serve it. A query-plan test now
+  pins every read shape to an index.
+
+  **Row ownership becomes immutable**
+  ([#717](https://github.com/Sohex/musefs/issues/717)). `tags_au` and
+  `track_art_au` bumped only `NEW.track_id`, so moving a row between tracks left
+  the *old* owner serving a stale synthesized header under a `content_version`
+  that still matched — and for binary tags, a cached layout still holding a rowid
+  that had moved to another track, which is the wrong-row class #502 hardened
+  against. Two `BEFORE UPDATE OF track_id` triggers now refuse the reparent, the
+  way `art_reject_content_update` already refuses art mutation. No writer needs
+  it: both `contrib` helpers replace by delete-then-insert, and moving a tag
+  between tracks is not one edit to one thing — two tracks change, and
+  delete-then-insert says so. The two `_au` bumps widen to
+  `WHERE id IN (OLD.track_id, NEW.track_id)` anyway, so the invalidation is
+  correct on its own terms rather than only because something else forbids the
+  case it mishandled — which matters against a writer that drops triggers
+  through `writable_schema`. Naming `track_id` in a `SET` list without changing
+  it is not a reparent and still works.
+
+  **The picture metadata moves to the link**
+  ([#716](https://github.com/Sohex/musefs/issues/716)).
+  `track_art` gains `mime`, `width`, `height`, `depth` and `colors`, and `art`
+  gives the first three up in the same step. `art` is
+  deduplicated on `sha256(data)` but owned those columns, which is the wrong
+  functional dependency: they describe one file's `PICTURE`/`APIC` block, not the
+  bytes every file shares. Since `upsert_art` is `ON CONFLICT(sha256) DO
+  NOTHING`, whichever occurrence was ingested first permanently chose them for
+  every track referencing the blob — so two files holding byte-identical art
+  served whichever one the scan happened to reach first, *including its declared
+  MIME type*. A library holding the same cover as FLAC and MP3 hits this
+  routinely, because `APIC` carries no dimensions and `PICTURE` does. `depth` and
+  `colors` are new storage for values FLAC's parser already reads and discards.
+
+  The backfill copies the shared `art` values to every link, because the true
+  per-embedding ones were destroyed at ingest; a `revalidate` restores them for every picture a file embeds itself — the pass `musefs migrate` offers once it finishes. Then
+  `art` is rebuilt without them — see the `art` rebuild below, whose ordering
+  constraint is what makes the window for that exist. What is left on the row is
+  the content and its identity: `id`, `sha256`, `byte_len`, `data`.
+
+  External writers using the `contrib` Python library see one change:
+  `upsert_art(conn, data, mime)` is now `upsert_art(conn, data)`. The argument
+  was already ignored whenever the image had been seen before — that is what
+  `ON CONFLICT(sha256) DO NOTHING` means — and there is no longer a column for
+  it to write. `replace_track_art`, which gained the mime in the previous step of
+  this same release, is now where it goes.
+
+  **And both tables gain the constraint work**: storage classes pinned
+  ([#718](https://github.com/Sohex/musefs/issues/718)) — including upper bounds
+  tying the geometry to the Rust model's `Option<u32>` — and an embedded NUL
+  banned in the tag key and the art description
+  ([#693](https://github.com/Sohex/musefs/issues/693)). #693's ban on the art
+  mime arrives with the column at its new home, and there is only the one home.
+
+- **`structural_blocks` is rebuilt as well**
+  ([#732](https://github.com/Sohex/musefs/issues/732)) — the fourth and last of
+  the rebuilds, and what makes "every core table pins its storage classes" true
+  rather than nearly true. It
+  was the one table V4 would otherwise have left alone — its shape does not
+  change — and so the last place a schema-valid row could still reach the reader
+  as a `rusqlite` conversion failure: a non-integral `REAL` `ordinal` or a `TEXT`
+  `body` is what affinity will not convert, and each surfaced as a store-wide
+  error rather than as the malformed row it is. (`kind` needs no such check: its
+  `IN` list is strictly stronger, since no non-`TEXT` value compares equal to
+  either name.) The value checks were always there and still are; what was
+  missing was the storage class that lets them be the thing that fires.
+
+  "Non-integral" is the whole of it, and worth saying: `INTEGER` affinity
+  converts an exactly-integral `REAL` — `1.0` is stored as the integer 1 and is
+  not a violation at all. A storage-class `CHECK` earns its keep only on what
+  affinity cannot convert, which is precisely the set that reaches Rust as a
+  conversion failure rather than as a wrong value.
+
+  Low severity on its own — `structural_blocks` is outside the editable
+  contract, so reaching it needs a writer that ignores that. It is here on
+  timing: the migration **already** holds this table's rows while `tracks` is
+  rebuilt and refills them afterwards, so the empty window and the copy both
+  exist and this cost a drop and a create. Left for a future major it would have
+  cost a gated migration of its own, for a robustness fix nobody would schedule
+  one for.
+
+  **Its rows become immutable too**
+  ([#759](https://github.com/Sohex/musefs/issues/759)). The table had insert and
+  delete triggers only, on V1's reasoning that the owned writer replaces by
+  delete-then-insert and no `UPDATE` path exists. That is true of musefs and not
+  of SQL: rewriting a row's `body` changed a served FLAC-header input without
+  bumping `content_version`, and changing its `track_id` moved one between
+  tracks without bumping either owner, so a cached layout kept serving the old
+  header. `structural_blocks_reject_update` now refuses every update — there is
+  no legitimate one to let through — the way art content and tag and link
+  ownership already are, and a new `structural_blocks_au` bumps both the old and
+  the new owner for a writer that drops the refusal. V1's other claim, that the
+  over-bump from a byte-identical re-probe is harmless churn, stopped holding
+  once the served mtime derived from `content_version`
+  ([#725](https://github.com/Sohex/musefs/issues/725)); V1's text is
+  frozen, so the correction lives in V4's comments.
+
+- **The `track_changes` ring is recreated with its storage class pinned**
+  ([#760](https://github.com/Sohex/musefs/issues/760)). It kept V1's
+  `track_id INTEGER NOT NULL` with no `typeof`, the one internal table the
+  storage-class work left out, and the refresh reads the column straight into an
+  `i64`. A text, real or blob row past a mount's watermark was therefore a
+  conversion error, and an error — unlike a gap — advances no watermark: every
+  later poll re-read the same window and failed on the same row, so the mount
+  stopped picking up external edits until 8192 further changes pruned it or the
+  mount restarted. The migration drops and recreates the ring with
+  `CHECK (typeof(track_id) = 'integer')` instead of carrying its contents: it is
+  derived state, the step is gated so no mount holds a watermark into it, and a
+  mount takes its watermark from whatever is there. The reader does not rely on
+  the `CHECK` either. `changelog_since` skips such a row and reports it in
+  `ChangelogRead::malformed`, and the refresh treats that as a gap and falls back
+  to a full rebuild.
+
+- **A stored digest must be lowercase hex**
+  ([#761](https://github.com/Sohex/musefs/issues/761)). `art.sha256`,
+  `tracks.fingerprint` and `tracks.content_hash` were constrained to 64 NUL-free
+  characters, not to the form every musefs writer produces. Dedup matches the
+  digest as text, so an external writer filing identical bytes under an
+  uppercase digest stored the image a second time: `ON CONFLICT(sha256)` never
+  fired, #724's byte comparison never ran, and #746's per-embedding restore
+  missed the link. Each `CHECK` gains `NOT GLOB '*[^0-9a-f]*'` — `GLOB` is
+  case-sensitive, so one clause refuses uppercase and non-hex alike — beside the
+  NUL test it keeps, since `GLOB` stops at an embedded NUL. The two track columns
+  cost nothing, as the refill nulls both. An `art` row that fails is not
+  lowercased, because a lowercase row for the same bytes may already exist: it
+  goes through the pre-flight like any other refused row, reported with the links
+  that point at it, and `--repair` deletes both after the snapshot.
+
+- **`art` is rebuilt by the same migration** — the third of the four, and the
+  one with an ordering constraint the others did not have. `track_art.art_id`
+  references `art(id)` with **no** `ON DELETE CASCADE`, so with foreign keys
+  enforced `DROP TABLE art` fails outright while any link row exists. The only
+  point in the migration where the table can be replaced at all is after
+  `track_art` has been recreated and before the children are refilled, which is
+  exactly where it sits. It is also the expensive step: every image blob is
+  copied twice and the store transiently holds about its own size again, which
+  is what `musefs migrate`'s free-space pre-flight checks before starting.
+
+  `art_reject_content_update` comes back with the row's **key** in its guard
+  ([#719](https://github.com/Sohex/musefs/issues/719)). `UPDATE art SET id = …`
+  changes none of the content columns, so the `WHEN` clause was false and the
+  trigger never fired. With foreign keys on, the update fails on its own — but
+  this store deliberately defends against writers that turn them off, and under
+  that model the id change orphaned every link while nothing bumped
+  `content_version`: `art_ad` is `AFTER DELETE` only, so the one trigger that
+  fans out to referencing tracks never saw it, and a cached layout kept serving.
+  If the old id were later reused by an unrelated row, that layout would point
+  at the wrong image.
+
+  The same rebuild is where `art` sheds `mime`, `width` and `height`
+  ([#716](https://github.com/Sohex/musefs/issues/716)) — the backfill above has
+  already taken their values to the link, and the holding copy of the old table
+  is what it reads them from, since the real one has stopped having them by then.
+
+  Storage classes are pinned here too
+  ([#718](https://github.com/Sohex/musefs/issues/718)), and `sha256` gains the
+  NUL ban ([#693](https://github.com/Sohex/musefs/issues/693)), because a
+  64-character prefix followed by NUL and anything satisfied a `length() = 64`
+  identity check, which for a content address is the whole meaning of the column.
+
+  The refill is straight rather than sanitizing: `art` carries no scanner-owned
+  column a rescan could recompute, so there is nothing the
+  sanitize-only-under-a-flag policy would let this step null on its own. A row
+  the tightened constraints reject fails the migration, atomically, the way it
+  does for the rebuilds above.
+
 
 - Directory handles on the same directory share one listing instead of copying
   it each. `opendir` took a private snapshot per handle, so the table's memory
@@ -121,7 +750,7 @@ see the [Release notes](release-notes.md).
   NFS modes also disable NFS LOCALIO for the run: on Linux 6.12+ a loopback mount
   negotiates local I/O and bypasses the RPC transport, so `tc netem` on `lo` had
   no effect on the data path and every "NFS" row measured local disk at GB/s
-  (#671).
+  ([#671](https://github.com/Sohex/musefs/issues/671)).
 
 - **Behavior change.** A scan that hits a DB constraint violation on one file
   now runs to completion instead of stopping there
@@ -139,42 +768,55 @@ see the [Release notes](release-notes.md).
   exit code and that summary are the signals to key on. The engineering is in
   Fixed below. See [Scanning](guide/scanning.md#scan) and
   [Exit codes](guide/troubleshooting.md#exit-codes).
+
+- **Migrations are classified transparent or gated.** Every schema step up to
+  1.3.0 was applied as a side effect of opening the store. That is right for a
+  step whose cost and consequences nobody notices, and wrong for one that
+  rewrites data the user did not ask to have rewritten, transiently needs the
+  store's size again in free disk, or ends compatibility with the binary they
+  were running yesterday. Each entry in `MIGRATIONS` now declares which it is.
+  An open that finds a gated step pending applies nothing — not even the
+  transparent steps ahead of it, each of which would already lock the previous
+  release out ([#749](https://github.com/Sohex/musefs/issues/749)) — and
+  refuses with `DbError::StoreNeedsMigration`, which names the `musefs migrate`
+  command. That is the opposite direction from `StoreTooNew` and carries the
+  opposite remedy — upgrade the store, not the binary — so the two are separate
+  variants with separate messages. Nothing is stored: the binary owns the
+  classification, so a user jumping from 1.2 straight to 2.1 is still gated on
+  the step that needs it. A store being *created* is exempt, having no data to
+  endanger, or `scan` could never build a new library. The consequence for two
+  callers is visible: `mount` and `vacuum` stop upgrading an older store
+  implicitly, and `vacuum`'s help text, which advertised that it did, no longer
+  says so. `MIGRATION_V4` is the first gated step
+  ([#706](https://github.com/Sohex/musefs/issues/706)).
+
+  Which release a step came from is recorded alongside it, and the contract
+  that follows is enforced by a `const` assertion rather than by review: **a
+  gated step may only be introduced by a major release**, so musefs will not
+  build if one is added to a minor or a patch. That turns the classification
+  into something a user can act on without knowing what a `user_version` is —
+  crossing a major boundary may ask for `musefs migrate`, and a minor or patch
+  upgrade never will. The converse is not asserted: a major release is free to
+  carry only transparent steps, as `MIGRATION_V3` does.
+
 - The `tags.value` cap rises from 256 KiB to 16 MiB − 1, and
   `track_art.description` from 1 KiB to 8 KiB (schema `MIGRATION_V3`). The new
   tag cap is FLAC's 24-bit metadata-block ceiling — the largest tag synthesis
   could ever serve — so the store no longer refuses a tag the format itself can
-  carry. Existing stores upgrade in place, and automatically, on the next
-  `musefs scan` or `musefs mount`: both open the store read-write and run the
-  migration, which only widens the constraints and so carries every existing row
-  across. No rescan of audio is needed and nothing has to be regenerated.
+  carry. The step only widens constraints, so it carries every existing row across
+  and needs no rescan. On its own it would apply on any open, but in 2.0.0 it
+  sits ahead of the gated migration, so `musefs migrate` applies it with the rest
+  ([#749](https://github.com/Sohex/musefs/issues/749)).
+
 - A backing file whose metadata exceeds a store limit now fails **that file**
-  instead of being stored with the offending part quietly dropped. Oversize
-  embedded art and binary tags were previously omitted from an otherwise-stored
-  track with only a `warn` to show for it, which is easy to lose in a scan of
-  ten thousand files and leaves a mount silently missing data. Such a file is
-  now logged with its path, what was too big, its size and the limit, counted
-  `failed`, and skipped; the rest of the directory scans normally.
-- The virtual tree interns each node name into one shared `Arc<str>` rather than
-  storing it separately in `Node.name`, `Node.rendered_name`, the `children` key
-  and both `rendered_children` keys ([#617](https://github.com/Sohex/musefs/issues/617)). Measured over 200,000
-  tracks / 222,001 nodes: ~1713 to ~1284 bytes per track (~84 MiB, -25%), with
-  tree build 10-15% faster from the removed allocations. A case-insensitive
-  mount saves more, since `folded_children` held a sixth copy. The tuning guide
-  gained a "Memory footprint" section. The full rendered paths were still stored
-  twice at this point; the next entry shares those as well.
-- Each entry's rendered path is stored once and shared between the inode
-  allocator's map key and `TrackRenderState.path`, rather than allocated
-  independently by each ([#629](https://github.com/Sohex/musefs/issues/629)). Measured over 200,000 tracks with
-  41-byte paths: 1150 to 1078 bytes per track (-6%); with 137-byte paths the
-  saving is -14%. What it removes is exactly one whole path per track, so the
-  gain tracks path length and template depth rather than track count — a flat
-  `--template` gains little. Sharing is conditional: a disambiguated leaf keeps
-  its own allocation, since keying it on the path its bare-named sibling already
-  interned would collapse two nodes onto one inode.
-- Full tree rebuilds and the head of every scan read projected columns instead
-  of materializing a whole `Track` per row ([#621](https://github.com/Sohex/musefs/issues/621)) — roughly 40 MB of
-  transient allocation on a 200,000-track store, on a path already holding a
-  pool connection.
+  instead of being stored with the offending part quietly dropped
+  ([#644](https://github.com/Sohex/musefs/issues/644)). Oversize embedded art
+  and binary tags were previously omitted from an otherwise-stored track with
+  only a `warn` to show for it, which is easy to lose in a scan of ten thousand
+  files and leaves a mount silently missing data. Such a file is now logged with
+  its path, what was too big, its size and the limit, counted `failed` (under
+  `oversize`), and skipped; the rest of the directory scans normally.
+
 - The serve-path warn rate limiter is process-wide instead of FUSE-local
   ([#650](https://github.com/Sohex/musefs/issues/650)). It bounds failure warns
   to a burst of 10 per 30-second window, but it lived in `musefs-fuse` and was
@@ -190,10 +832,7 @@ see the [Release notes](release-notes.md).
   each record still takes its target from the call site's own module and
   per-crate `RUST_LOG` filtering (`RUST_LOG=warn,musefs_fuse=debug`) reaches
   exactly what it did before.
-- `readdir`'s unknown-`fh` fallback runs on the worker pool instead of inline on
-  the fuser dispatch thread ([#623](https://github.com/Sohex/musefs/issues/623)), matching the offload every other
-  blocking operation already used. This matters more now that over-cap `opendir`
-  makes that fallback the normal path for large directories.
+
 - Scan failures are now broken down by reason and their per-file warnings capped
   ([#651](https://github.com/Sohex/musefs/issues/651)). A scan that ends
   `failed 37` also logs `failed 37: unparseable=30, io=5, oversize=2` (and
@@ -208,7 +847,789 @@ see the [Release notes](release-notes.md).
   every healthy scan only teaches operators to tune warnings out. The `skipped`
   count itself is unchanged and still printed in the per-target summary.
 
+- Worker read connections cap their SQLite page cache at 512 KiB rather than
+  SQLite's default of about 2 MiB
+  ([#631](https://github.com/Sohex/musefs/issues/631)). The serve path opens one
+  connection per worker thread, twice the CPU count by default, so the default
+  cache multiplied into hundreds of megabytes of steady-state RSS after a
+  full-library enumeration. The cap saved about 110 MB on a 200,000-track walk
+  with 64 workers, with no measured latency change. The tuning guide now
+  documents the post-enumeration steady state as the number to size a host
+  against, and the transparent-hugepage inflation some distributions'
+  `THP=always` default adds on top.
+
+- An in-place store schema upgrade announces itself
+  ([#649](https://github.com/Sohex/musefs/issues/649)). `Db::open` applies a
+  transparent migration on every open, so an older store was rewritten
+  irreversibly on the first `musefs scan` after a binary upgrade with nothing
+  said about it, and the first the user heard of it was `StoreTooNew` when they
+  ran the older build again. The announcement is at `warn`, once per store per
+  schema bump so it is in the scrollback when it is needed, and names both
+  versions; completion is at `info`. Creating a fresh store stays at `info`, and
+  opening an already-current store stays silent.
+
+- The virtual tree interns each node name into one shared `Arc<str>` rather than
+  storing it separately in `Node.name`, `Node.rendered_name`, the `children` key
+  and both `rendered_children` keys
+  ([#617](https://github.com/Sohex/musefs/issues/617)). Measured over 200,000
+  tracks / 222,001 nodes: ~1713 to ~1284 bytes per track (~84 MiB, -25%), with
+  tree build 10-15% faster from the removed allocations. A case-insensitive
+  mount saves more, since `folded_children` held a sixth copy. The tuning guide
+  gained a "Memory footprint" section. The full rendered paths were still stored
+  twice at this point; the next entry shares those as well.
+
+- Each entry's rendered path is stored once and shared between the inode
+  allocator's map key and `TrackRenderState.path`, rather than allocated
+  independently by each ([#629](https://github.com/Sohex/musefs/issues/629)).
+  Measured over 200,000 tracks with 41-byte paths: 1150 to 1078 bytes per track
+  (-6%); with 137-byte paths the saving is -14%. What it removes is exactly one
+  whole path per track, so the gain tracks path length and template depth rather
+  than track count — a flat `--template` gains little. Sharing is conditional: a
+  disambiguated leaf keeps its own allocation, since keying it on the path its
+  bare-named sibling already interned would collapse two nodes onto one inode.
+
+- Full tree rebuilds and the head of every scan read projected columns instead
+  of materializing a whole `Track` per row
+  ([#621](https://github.com/Sohex/musefs/issues/621)) — roughly 40 MB of
+  transient allocation on a 200,000-track store, on a path already holding a
+  pool connection.
+
+- `readdir`'s unknown-`fh` fallback runs on the worker pool instead of inline on
+  the fuser dispatch thread ([#623](https://github.com/Sohex/musefs/issues/623)),
+  matching the offload every other blocking operation already used. This matters
+  more now that over-cap `opendir` makes that fallback the normal path for large
+  directories.
+
+### Removed
+
+- **`scan --revalidate`**, deprecated since 1.2.0 in favour of the `revalidate`
+  subcommand, and its `MUSEFS_REVALIDATE` variable
+  ([#707](https://github.com/Sohex/musefs/issues/707)). The flag is now a usage
+  error. The variable is refused rather than ignored: clap never reads an
+  environment variable no flag declares, so a unit file still setting it would
+  have gone on running a full scan where it used to revalidate, and said
+  nothing. `scan` stops with a message naming the subcommand instead.
+  `musefs_cli::run_scan` loses its `revalidate` parameter. The `contrib`
+  packages have called the subcommand since their 1.2.0, so only a copy older
+  than that is affected.
+
+- **`scan --fast` and `--strict`, replaced by `--match=auto|fast|strict`**, and
+  `MUSEFS_FAST`/`MUSEFS_STRICT` by `MUSEFS_MATCH`
+  ([#709](https://github.com/Sohex/musefs/issues/709)). Match strictness has
+  three states, and two booleans spent a fourth on a combination the CLI had to
+  detect and reject; one value has no such combination, and takes the same
+  shape as `--checksum` beside it. `auto` is the default and behaves exactly as
+  passing neither flag did. The old flags are usage errors, and the old
+  variables are refused with the `MUSEFS_MATCH` value to use — ignoring
+  `MUSEFS_STRICT=true` would have quietly weakened how a moved file is
+  confirmed. `musefs_cli::run_scan` takes a `MatchMode` in place of the two
+  booleans.
+
+- **Test scaffolding is no longer published API**
+  ([#710](https://github.com/Sohex/musefs/issues/710)).
+  `musefs_core::scan_directory_full_oracle`, the `*_for_test` methods on
+  `Musefs` and `Db`, and `musefs_format::ogg::page_test_support` were `pub` so
+  the crates' own integration tests could reach them — most of them behind
+  `#[doc(hidden)]`, which keeps a symbol out of rustdoc but not out of semver,
+  and `Musefs::refresh_for_test` not even that. They are compiled for tests
+  only now: `musefs-core` and `musefs-db` each gain a `test-support` feature
+  their own test builds switch on, `page_test_support` joins `fuzz_check`
+  behind `musefs-format`'s `fuzzing`, and the five helpers only a crate's own
+  unit tests call are `pub(crate)`. Nothing outside the test suites called any
+  of them. `musefs_db::seed_store_at_version`, which builds a store at an old
+  schema version, was missed at first and followed under `musefs-db`'s
+  `test-support` ([#751](https://github.com/Sohex/musefs/issues/751)).
+
+  A sweep for public items whose only callers are tests gated the rest the same
+  way:
+  - `musefs-db`, behind `test-support`: `get_art` with `Art`, its only producer,
+    `get_art_meta`, `get_track_art`, `tags_grouped`, `read_binary_tag_chunk` and
+    `user_version`.
+  - `musefs-format`, behind `fuzzing`: `ogg::patch_page_header`, the oracle the
+    algebraic patcher is tested against, and `mp4::read_binary_tags`, which the
+    scanner reads through `read_binary_tags_reporting`.
+  - `musefs-core`, behind `test-support`: `metrics::reset`, `Musefs::read`,
+    `Musefs::parent`, `VirtualTree::track_id`, and the default-option shims
+    `scan_directory` and `revalidate`, which the CLI no longer uses. The
+    backing-read fault seam (`metrics::BackingFault`, `BackingFaultGuard`,
+    `set_backing_fault`, `set_fault_pread`) shipped under the published
+    `metrics` feature with only tests calling it; a `metrics` build no longer
+    carries it or its per-read atomic load.
+  - `musefs-fuse` gains a `test-support` feature for `spawn` and `spawn_with`,
+    the background-session mount only its e2e tests drive.
+
+  Kept public: what macros expand to, everything `fuzz/` uses, `read_at` and
+  `VirtualTree::build`, which the architecture docs name as the mechanism, and
+  `musefs_fuse::mount`.
+
 ### Fixed
+
+- **A FLAC or Ogg file over 64 MiB is no longer stored with its audio cut
+  short.** The bounded probe widened at most eight times, each to exactly what
+  the format asked for, then fell back to probing the whole buffer up to the
+  64 MiB ceiling. FLAC asks for the end of the next block header or body, so
+  each large block past the first window cost two widenings, and four or five
+  cover images exhausted them. `flac::locate_audio` and `ogg::locate_audio` take
+  the audio end from the buffer's length, so a file over the ceiling was stored
+  with its audio ending there, and the resolve check still passed: a 100 MiB
+  FLAC with five 100 KiB pictures stored an audio length of 66,596,802 bytes
+  instead of 104,345,538, and the mount served it truncated. The same fallback
+  ran the chained-Ogg check ([#722](https://github.com/Sohex/musefs/issues/722))
+  on the buffer's tail rather than the file's final page, and refused a chain
+  as unparseable rather than unsupported, which `revalidate --prune` cannot act
+  on.
+
+  Each widening now reads what the format asks for but at least double the
+  window, and only the bytes the window lacks, up to the ceiling. That bounds
+  the loop, so the dispatch always runs over every byte up to the ceiling
+  against the real file length, and the fallback is gone: over the same prefix
+  it could only agree, or mistake the prefix's end for the file's.
+
+  Nothing else about a row stored that way asks for a re-probe, so `revalidate`
+  now re-probes a FLAC or Ogg row for a file over the ceiling whose stored audio
+  stops more than 128 bytes short of the file. No correct probe of those
+  formats leaves out more than an ID3v1 trailer, so a correct row never matches,
+  and a re-probed one stops matching. The re-probe refreshes the bounds and
+  leaves curated tags and art alone. MP3 is left out, since its bounds may
+  legitimately exclude more.
+
+- **A refresh that hands a name to another track drops the kernel's cache for
+  it** ([#778](https://github.com/Sohex/musefs/issues/778)). Inodes are keyed by the
+  disambiguated path and never reused, so a name keeps its inode across
+  refreshes. When a refresh changed which track wins a name collision, `X.flac`
+  kept its inode while the track behind it changed, and the notifier reported
+  only a track whose `content_version` rose on a stable rendered path and the
+  old inode of a track that moved or was removed. The kernel kept the previous
+  track's attributes and, under `--keep-cache`, its pages: `stat` reported the
+  old size and reads returned the old bytes until the attribute timeout passed.
+  Both notifiers now also compare the old and new trees' inode-to-track mapping.
+  A full rebuild checks every track, which it already costs; the incremental
+  refresh checks only the tracks it re-inserted — added, moved, and every track
+  under a collision subtree it rebuilt — where a re-rank and its cascade can hand
+  an inode over. An inode whose track and content are unchanged is not
+  invalidated, since each invalidation drops the kernel's cache for it.
+
+- **A served M4A no longer carries the file's QuickTime keyed metadata beside
+  the store's tags** ([#771](https://github.com/Sohex/musefs/issues/771)). Synthesis
+  rebuilt `moov/udta` from the store but copied every other `moov` child
+  verbatim, so a `meta` with the `mdta` handler at the movie level, or inside a
+  kept `trak` or its `mdia`, survived beside the regenerated iTunes tags. After
+  an `artist` edit the served file carried the store's `©ART` and the original
+  keyed `artist` at once, and which one a player showed depended on the player.
+  `synthesize_layout` now drops those three, the places the QuickTime File
+  Format allows and the scan reads; a `meta` under any other handler, or nested
+  deeper, passes through. The walk is the reader's own lenient one, so what is
+  dropped is exactly what was ingested. The shrunk `mdia`, `trak` and `moov` are
+  re-emitted in the header width they were written with before the new `moov`
+  size is summed, so the chunk-offset delta comes from the final layout.
+  `fuzz_check::assert_mp4_single_metadata_system` checks it from the mp4 fuzz
+  target and a property test.
+
+- **An empty boolean environment variable reads as unset.**
+  `MUSEFS_QUIET= musefs scan …` exited `2`: clap hands a flag's variable to its
+  parser even when it is set to the empty string, and the boolean parser refuses
+  it. The same held for `MUSEFS_SKIP_ON_MISSING`, `MUSEFS_READ_AHEAD_PREFETCH`,
+  `MUSEFS_KEEP_CACHE`, `MUSEFS_TRUST_BACKING_MTIME`, `MUSEFS_CASE_INSENSITIVE`,
+  `MUSEFS_ALLOW_OTHER`, `MUSEFS_EXPOSE_METRICS`, `MUSEFS_FORCE`,
+  `MUSEFS_FOLLOW_SYMLINKS`, `MUSEFS_PRUNE` and `MUSEFS_YES`. An empty value is
+  how a systemd unit or an env file blanks a variable, and the retired-variable
+  check already read it as unset. The new `musefs_cli::parse`, which the binary
+  calls in place of `Cli::parse`, drops the environment source of every boolean
+  flag whose variable is set but empty, so the flag keeps its default. A
+  non-empty value that is not a boolean is still a usage error, and string flags
+  are left alone, since an empty value can be a real one there.
+
+- **A WAV whose waveform is a `LIST('wavl')` is refused by name**
+  ([#769](https://github.com/Sohex/musefs/issues/769)). RIFF also lets a WAVE
+  store its waveform as a `LIST('wavl')` of `data` and `slnt` chunks instead of
+  one top-level `data`, and the scan skipped such a file as unparseable. No
+  mainstream decoder plays that layout (FFmpeg, libsndfile, GStreamer and sox all
+  fail on it for want of a top-level `data` chunk), so serving it is not
+  worthwhile: it is now counted as `unsupported`, with the reason "WAVE waveform
+  stored as LIST('wavl')", on both the bounded and the over-ceiling probe paths,
+  and a stored row for a WAV later rewritten that way is removable by
+  `revalidate --prune`, like a chained Ogg. The WAV format page now states the
+  supported surface: RIFF and RIFX, `wavl` refused, RF64/BW64 out of scope.
+
+- **Upgrading a 1.0.0 store no longer drops long tags.** The schema step that
+  made `tags.value`'s cap count bytes (version 2, shipped in 1.1.0) rebuilt the
+  table at 256 KiB and filtered its refill to match, deleting every tag past it.
+  1.0.0's character-counted cap had admitted such a tag, and its read guard
+  counted characters too, so it was stored and served: a multibyte lyrics tag of
+  a few hundred kilobytes, for one. `musefs migrate` applies versions 2 to 4
+  together and its pre-flight checks rows only against version 4, which would
+  have kept the row, so the loss went unreported and survived only in the
+  snapshot. Since no step applies while a gated one is pending
+  ([#749](https://github.com/Sohex/musefs/issues/749)), version 2 now only ever
+  runs inside `migrate` beside version 3's widening, so it rebuilds at that
+  widened 16 MiB − 1 cap and a store still at version 1 keeps every tag. Stores
+  already past version 2 are unaffected.
+
+- **`musefs vacuum` no longer holds the store after being refused.** Claiming the
+  store sets exclusive locking mode before it tries the lock; when another
+  connection had the store open the claim failed, `vacuum` returned early, and
+  the connection stayed exclusive, so its next statement locked everything else
+  out ([#721](https://github.com/Sohex/musefs/issues/721)). The previous mode is
+  restored on the refused path too.
+
+- **A track deleted before the upgrade keeps its id retired.** The version 4
+  rebuild left `sqlite_sequence` at the highest id still standing, so a track
+  deleted from the top of the range before `musefs migrate` could have its id
+  handed out again while the old `track_changes` ring still named it
+  ([#678](https://github.com/Sohex/musefs/issues/678)). The sequence is now raised
+  to the highest integer id that ring holds, including when every track was
+  deleted. The identity check ignores `sqlite_%` tables, so a migrated store
+  still compares equal to a fresh one. A ring row naming id 9223372036854775807,
+  which the old ring accepted, is skipped rather than seeding the sequence at its
+  maximum, where the upgraded store could not have added another track.
+
+- **A rewrite that changes only a file's ctime invalidates its synthesized
+  file.** `tracks_geometry_au` bumped `content_version` on a change of format,
+  bounds, size, mtime or inode, but not ctime, so a same-size rewrite that put the
+  old mtime back left the served mtime unmoved, and under `--keep-cache` the
+  kernel kept serving pages from before it. A ctime change now bumps too, unless
+  a fingerprint or content hash that was already stored is written again
+  unchanged in the same statement: that proves the bytes, so a chmod or a link
+  change does not bring back the churn #757 removed. A first fingerprint proves
+  nothing and does not stop the bump. `Db::upsert_track_with_checksums` writes the
+  stamp and both checksums in one statement so the trigger can see both, and the
+  scanner's ingest and re-probe write through it, so a `revalidate` of such a
+  file bumps too.
+
+- **Reading a hostile store row is bounded where the value is loaded**
+  ([#693](https://github.com/Sohex/musefs/issues/693),
+  [#758](https://github.com/Sohex/musefs/issues/758)). The reader guards decided
+  from projected lengths, but `sqlite3_step` materializes every selected column
+  before any guard sees the row, so a crafted 200 MB value was loaded in full
+  (and a TEXT path with an early NUL passed `length()` while being loaded). Every
+  `Db` connection now sets `SQLITE_LIMIT_LENGTH` to `limits::MAX_ROW_BYTES`
+  (16 MiB + 1117 bytes, the widest record a schema-valid row makes), so SQLite
+  refuses a value past it with `SQLITE_TOOBIG` as the row is stepped. A store
+  still behind a gated upgrade gets no limit until `apply` has run, so the
+  pre-flight can report an oversized legacy row. The `backing_path` projections
+  check `typeof` before `length()`, so a path over its cap or not stored as a
+  BLOB is refused (`DbError::WrongStorageClass`) without being loaded; measured,
+  a path read now stays under 3 MiB of SQLite memory against a 12 MiB hostile
+  path.
+
+- **`musefs migrate --repair` is less destructive and all-or-nothing**
+  ([#705](https://github.com/Sohex/musefs/issues/705),
+  [#761](https://github.com/Sohex/musefs/issues/761)). A picture link to an art row
+  with a non-canonical digest now moves onto a correctly filed row holding
+  byte-identical data (`Rejections::relinked`) instead of being deleted with it.
+  The same path stored as both TEXT and BLOB, which the rebuild's cast makes
+  collide, is reported as a duplicate with both ids (`Rejections::duplicates`);
+  `--repair` keeps the row carrying tags or picture links (the older one when
+  neither does) and refuses with `DbError::AmbiguousDuplicatePath` when both do,
+  where it used to keep whichever the probe inserted first. And `repair` now only
+  plans: `apply` carries the deletes out inside the migration's own transaction,
+  so an upgrade that fails, on a full disk say, rolls them back too.
+
+  `migrate`'s output follows. Before the upgrade it says how many rows the
+  upgrade will delete, and only once the upgrade has succeeded does it report
+  them deleted, with the picture links moved onto identical art. The pre-flight
+  names each path stored twice, with both track ids and the one `--repair`
+  keeps, and refuses one with tags or picture links on both rows before the
+  snapshot is taken, where the refusal used to come after it and the snapshot's
+  file then blocked the rerun; `DuplicatePath` and
+  `DbError::AmbiguousDuplicatePath` carry the path for that. A failed upgrade
+  says where the snapshot is, and whether the store was rolled back.
+
+- **An MP3 that begins with more than one ID3v2 tag scans**
+  ([#767](https://github.com/Sohex/musefs/issues/767)). `mp3::locate_audio` and
+  its bounded twin called `id3v2::total_len` once, so `[ID3][ID3][MPEG…]` stepped
+  over the first tag and demanded a frame sync at the start of the second,
+  refusing the file as `NotMp3`, although `id3v2::leading_tags_len` already walked
+  such a run for FLAC. Both locators now step over the whole leading run; the
+  bounded one waits for the bytes that show the run has ended, so a window cut
+  inside a second tag's `ID3` widens instead of refusing.
+
+- **An appended ID3v2 tag is no longer served as audio, and is ingested**
+  ([#768](https://github.com/Sohex/musefs/issues/768)). ID3v2.4 lets a tag follow
+  the audio, requires it to carry a `3DI` footer, and lets a file carry tags at
+  both ends. musefs stepped over only a leading tag and a trailing ID3v1, so an
+  appended tag was stored as audio and served as audio, and its metadata never
+  reached the store; a file tagged at both ends served fresh metadata at the
+  front and the stale original at the end, where a v2.4 reader is told to look.
+  `mp3::locate_trailer` now walks back from the end of the file: a tag counts only
+  when its footer validates (`3DI`, version 4, the footer flag, a synchsafe size)
+  and matches the header its size points back to, up to 64 appended tags, with
+  one ID3v1 trailer allowed on either side of them and only tags after the frame
+  sync counted. The scan reads exactly the declared extents from the tail, within
+  the 64 MiB probe ceiling, and never the MPEG payload. Every tag at either end is
+  parsed within its own extent and merged in file order as ID3v2.4 §5 and §3.2
+  specify: a later tag replaces what came before unless its extended header sets
+  the update flag, in which case only the frames the ID3v2.4 frames document
+  calls unique override (text, `TXXX`, `COMM` and `USLT` by store key; `POPM` by
+  rating and play count together; `APIC` by description; binary frames by their
+  own rules). A tag the allocation guard will not parse contributes nothing and
+  discards nothing.
+  ID3v2.3 has no update flag, but its §4.19 makes every later tag an update of
+  the one before, so a later v2.2 or v2.3 tag now overrides only the frames it
+  carries and keeps everything else, where the scan used to read only the first
+  tag. `SEEK` frames are not
+  followed, and APEv2 tags remain out of scope.
+
+- **The published crates carry their license.** None of the six `.crate` files
+  included the MIT `LICENSE`, whose notice has to travel with the code; each
+  crate now ships it, through a `LICENSE` symlink to the workspace root's, which
+  cargo packages as the file's contents. `musefs-db`, `musefs-format`,
+  `musefs-core`, `musefs-fuse` and `musefs-cli` gained a `readme`, the four
+  library crates keywords and categories, and `musefs-db`, `musefs-format` and
+  `musefs-core` crate-level docs, so their crates.io and docs.rs pages are no
+  longer blank.
+
+- **A release can pass its gate after a re-run.** The release workflow's gate
+  discards check-runs that started before the release run did, so a green run
+  from the earlier push to `main` cannot stand in for the tag's own legs. It
+  took that cutoff from the run's `run_started_at`, which GitHub documents as
+  resetting on every re-run attempt: re-running CI's failed jobs and then the
+  release moved the cutoff past the check-runs that re-run had just produced,
+  and the gate timed out after 45 minutes. It now uses the run's `created_at`,
+  which stays at the tag push; the retry procedure in
+  [Releasing](contributing/releasing.md) says to re-run CI first.
+
+- **The bundled SQLite is now 3.54.1.** `rusqlite` 0.43 brings in the fix for
+  RUSTSEC-2026-0459 (CVE-2026-119375), where opening a crafted store beside a
+  crafted `-wal` file could return stale process memory. `rustix` 1.1.6 clears
+  RUSTSEC-2026-0486, in functions musefs does not call.
+
+- **The `bitmaps` advisories are cleared.** `imbl` 7.0.2 depends on
+  `imbl-sized-chunks` 0.2.0, which no longer uses `bitmaps`, so
+  RUSTSEC-2026-0247 (unmaintained) and RUSTSEC-2025-0167 (unsound, and
+  unreachable from musefs) no longer apply; their ignores are removed from
+  `deny.toml` and `.cargo/audit.toml`, where a leftover would have failed
+  `cargo deny`'s `advisory-not-detected` check. Both lockfiles changed only
+  those three crates.
+
+- **An open file no longer serves read-ahead cached before a backing rewrite**
+  once the row is restamped. A handle's read-ahead windows are keyed by backing
+  offset alone, and a read's post-read check validates the held descriptor
+  against the stamp its layout names. After an in-place rewrite of the backing
+  file (same inode), reads correctly failed with `BackingChanged`; but once
+  `musefs revalidate` or `scan --force` restamped the row, the handle re-resolved,
+  its descriptor matched the new stamp, and a read landing in a window cached
+  before the rewrite served those old bytes behind the new header — a file that
+  matched neither version, and with `--keep-cache` the `content_version` bump sent
+  the kernel straight to it. A handle publishing a layout resolved against a
+  different stamp now bumps its epoch (refusing a prefetch dispatched before the
+  rewrite), drops and uncharges its cached windows, and resets its prefetch
+  watermark, in that order, before the new layout is served. A re-tag, which
+  keeps the stamp, keeps the windows. The bug predates 2.0.0. The rule #682
+  settled, that a detected backing change outranks the read's own error, is now
+  pinned on both read paths too.
+
+- **`--follow-symlinks` judges a link by the file it points at**
+  ([#766](https://github.com/Sohex/musefs/issues/766)). The walk checked the
+  extension of the link's own name, but the worker canonicalized the path and
+  the probe dispatched on the target's: two namespaces for one decision. A
+  recursive scan therefore skipped `track -> song.flac` and
+  `notes.txt -> song.flac`, while the same link passed as the scan root was
+  ingested because the root is canonicalized before its extension is checked;
+  `song.flac -> notes` passed discovery only to fail at probe. The walk now
+  resolves each link it follows once, to its canonical path, and carries that
+  path onward: the target decides eligibility and the skip bucket, a followed
+  directory is descended by its resolved path, and dedup, the already-present
+  check, `revalidate` and the probe all use the resolved path, which is what is
+  stored. Nothing downstream resolves it again, so #684's single resolution
+  still holds. A link that cannot be resolved (dangling, looping, or retargeted
+  away mid-walk) counts as a `symlink` walk error.
+
+- **Re-probing an unchanged file no longer moves its served mtime**
+  ([#757](https://github.com/Sohex/musefs/issues/757)). A synthesized file's
+  modification time follows two values a re-probe wrote whether or not anything
+  had changed. Its whole second follows the row's `updated_at`, which every
+  re-probe stamped with the current time. Its nanoseconds follow
+  `content_version` ([#725](https://github.com/Sohex/musefs/issues/725)), which
+  every FLAC re-probe bumped by deleting and
+  re-inserting the track's `STREAMINFO`/`SEEKTABLE` rows. A revalidate over
+  unchanged files, to raise the checksum tier say, made every file look modified
+  to rsync, Syncthing and backup tools. A re-probe now stamps `updated_at` only
+  when a column it writes differs from what is stored, and leaves a
+  byte-identical block set alone. Any real difference, down to one byte or a
+  swapped ordinal, still records a change.
+
+- **A revalidate no longer keeps a `content_hash` its row cannot vouch for.**
+  Deciding whether an uncomputed checksum may be kept compared the stored stamp
+  with the live file the way serving does, where an unrecorded inode matches
+  any. That is too weak to prove the bytes are unchanged. Every row an upgraded
+  store starts with has no inode, and a hash a pre-#689 rescan left stale would
+  have survived the first revalidate and been treated as current from then on.
+  Such a row's uncomputed checksums are now cleared rather than kept
+  ([#689](https://github.com/Sohex/musefs/issues/689)).
+
+  The stronger proof asks only what the probe itself could record: the stored
+  and live stamps must agree on whether an inode is recorded, then on the rest.
+  Requiring a recorded inode everywhere would have meant that where musefs
+  records none, which no row there ever gets, a `scan --force` below the full
+  tier cleared the `content_hash` a `--checksum full` pass computed, and
+  `--checksum none` cleared the fingerprint too, disabling move recovery and
+  re-arming the owed-revalidate warning. An upgraded row on a filesystem that
+  keeps inodes still clears; an unchanged file where none is recorded keeps both
+  checksums. The upgrade cleared every checksum an older musefs wrote, so the
+  weaker proof there vouches for nothing stale.
+
+- **`musefs migrate` exits `2` when the revalidate it ran counted failures**
+  ([#750](https://github.com/Sohex/musefs/issues/750)). It discarded the count
+  and exited `0`, so `musefs migrate --yes --revalidate && …` treated a partial
+  revalidate as a clean one, while `musefs revalidate` run on its own exits `2`
+  for the same result. The store upgrade has succeeded either way, and the run
+  says so before exiting. `musefs_cli::run_migrate` returns the failure count.
+  An explicit `--revalidate` that cannot run, because the stored tracks share
+  no directory below `/`, now fails the command after the upgrade instead of
+  exiting `0`. `run_migrate` also refuses `--repair` with `--no-snapshot` itself,
+  rather than relying on the parser: called directly with both, it used to
+  delete the refused rows without a snapshot and then panic.
+
+- **A chained Ogg file stored by 1.3.0 no longer fails every revalidate for
+  good.** 2.0.0 refuses chained Ogg at scan time, which left the rows an older
+  binary stored with no way out: `revalidate` re-probed each one, was refused,
+  wrote nothing, and counted it in `failed` — exiting `2` — on every run, while
+  neither `scan --force` nor `--prune` (which only removed rows whose file was
+  gone) could remove it. `revalidate --prune` now also deletes a row whose
+  file is present but refused as unsupported, only for that refusal and only
+  while the file is unchanged since; without `--prune` the run says how many
+  there are. The failure breakdown gains an `unsupported` reason
+  ([#747](https://github.com/Sohex/musefs/issues/747)).
+
+- **A revalidate restores each file's own picture metadata.** The schema v4
+  migration can only copy one blob's MIME type and dimensions onto every link
+  to it, with FLAC's depth and colour count at 0, and said the real values
+  came back on a rescan — but the revalidate `musefs migrate` offers never
+  touched art, so only `scan --force`, which replaces curated tags and art,
+  restored them. A revalidate now restores the MIME type, dimensions, depth
+  and colours of every link whose image, picture type and description are one
+  the file embeds, and leaves every other link alone
+  ([#746](https://github.com/Sohex/musefs/issues/746)).
+
+- **Metadata work can no longer grow the worker-pool queue without bound.**
+  Reads were capped; `lookup`, `getattr`, `open`, `opendir` and directory
+  listings queued without limit. They now pass an admission gate of 4096 jobs,
+  and over it run on the submitting thread, which throttles the kernel instead
+  of refusing the call; a `readdirplus` reply page ends before an entry whose
+  attributes were not resolved, and the kernel asks again from there. Store
+  refreshes moved to a thread of their own. The new
+  `musefs_pool_over_cap_total` counter shows when the cap is met.
+  ([#694](https://github.com/Sohex/musefs/issues/694))
+
+- **A directory listed without a handle can no longer repeat or skip entries
+  when the library changes mid-listing**
+  ([#695](https://github.com/Sohex/musefs/issues/695)). Past the 1,024
+  directory-handle cap, which a parallel walker over a large mount routinely
+  reaches, each `readdir` page was rebuilt from whatever tree was current and
+  resumed at a plain index. A store change landing between two pages shifted
+  the entries under that index, so one enumeration could return an entry twice
+  or miss one. The first page of such an enumeration now pins its listing and
+  tags the cookies it returns with that generation, so every later page reads
+  the same listing. Up to 64 listings stay pinned. One evicted before its
+  enumeration finishes is rebuilt and resumed if the tree has not changed since.
+  If a refresh has replaced its generation, that `readdir` fails with `ESTALE`
+  rather than paging the new listing at the old position, and a new enumeration
+  of the directory succeeds.
+
+  A tag only ever moves forward. It was re-minted whenever a request's tree was
+  not the one the tag stood for, compared by address, which says whether two
+  trees are the same but not which is newer. A worker that loaded its tree just
+  before a refresh another enumeration had already tagged re-tagged the listing
+  back to the old generation, and once that enumeration's listing was evicted its
+  next page failed with `ESTALE` although nothing it was paging had changed. The
+  published tree now carries its place in publication order,
+  `TreeSnapshot::generation`; an older generation cannot replace the tag, and a
+  worker behind the current tag reloads before serving the page.
+
+- **A crafted `art` row can no longer hand one image's bytes to a file embedding
+  another** ([#724](https://github.com/Sohex/musefs/issues/724)). `art` is
+  deduplicated by `sha256`, and on a conflict the writers returned the row
+  already filed under the digest without looking at its bytes. Nothing in the
+  schema can tie the digest to the data, so a store holding a row whose `sha256`
+  names bytes it does not hold linked that row to every file embedding the real
+  image. Both writers now compare a conflicting row's bytes with the incoming
+  image before using it. `musefs scan` fails only the file that would link it,
+  counted under `rejected`, and compares each distinct row at most once per
+  scan, so a cover shared across an album costs one comparison; the `contrib`
+  helper `upsert_art` raises `ArtDigestMismatch`, which `sync_one` skips like a
+  constraint violation. A poisoned row nothing dedups onto is not detected, and
+  the readers still serve what a link points at.
+
+- **A backing file rewritten mid-read fails that read, not the next one**
+  ([#682](https://github.com/Sohex/musefs/issues/682)). Both read paths checked
+  the backing file against its stored stamp *before* reading from it, so an
+  in-place rewrite landing between the check and the positioned read returned
+  bytes from the new file spliced into the layout synthesized for the old one;
+  only the following read noticed. The check now runs after the bytes are
+  acquired, replacing the earlier one rather than adding a second stat, and a
+  detected change takes precedence over whatever the read itself reported,
+  since a rewrite can surface as a short read first. Bytes served from the
+  read-ahead window were acquired by an earlier read whose own check covered
+  them.
+
+- **A symlink retargeted during a `--follow-symlinks` scan can no longer store
+  one file's geometry against another file's path**
+  ([#684](https://github.com/Sohex/musefs/issues/684)). The scan probed the
+  walked name and then canonicalized it — two lookups of the same symlink — so a
+  retarget between them ingested a row whose stamp and bounds described one file
+  and whose path named another. It failed closed (every read refused it with
+  `BackingChanged`), but the track was permanently unreadable while the file
+  looked fine. The path is now resolved once and the probe reads what was
+  resolved. A probe failure under `--follow-symlinks` therefore names the
+  resolved target rather than the link.
+
+- **The backing-freshness guarantee is documented for the reads it actually
+  covers** ([#683](https://github.com/Sohex/musefs/issues/683)). The docs said
+  the held descriptor is re-stated on every read, and that re-tags keep cached
+  bytes from going stale. Both are true of what reaches musefs; with
+  `--keep-cache`, on by default, a read the kernel serves from its page cache
+  never does. So an in-place rewrite of a backing file behind a file that is
+  already open and cached is caught at the next open — which fails with `EIO` —
+  rather than on those cached reads, provided the rewrite moved the file's size,
+  mtime, ctime or inode; a same-size rewrite in place on a filesystem with
+  coarse timestamps can move none of them, and then no open catches it. The behaviour is unchanged and deliberate;
+  the architecture page and the tuning table now say so, and so do the
+  `--keep-cache` and `--trust-backing-mtime` help, which had claimed no stale
+  byte is ever served.
+
+- **`musefs vacuum` refuses a store a mount has open, as it always said it did**
+  ([#721](https://github.com/Sohex/musefs/issues/721)). It relied on `VACUUM`
+  failing on a busy lock, and in WAL mode a mount idle between reads holds none,
+  so it compacted the store underneath a live mount. It now claims the store the
+  way `musefs migrate` does — a claim that needs SQLite's shared-memory index to
+  itself, so an idle mount and a read-only connection both count — and holds it
+  until it is done. The one case it cannot see in advance is a process that has
+  opened the store but not yet read from it; that process is kept out from the
+  moment it tries.
+
+- **A crafted `structural_blocks.kind` is refused before it is read**
+  ([#715](https://github.com/Sohex/musefs/issues/715)). The reader checked the
+  value against its two-name allowlist only after materializing it, and a store
+  written under `PRAGMA ignore_check_constraints` can hold any length there, so a
+  hostile row cost its full size twice — once read, once more debug-escaped into
+  the error — before being rejected. The column is now bounded from its
+  character and byte lengths first, like every other text column the readers
+  guard, at a cap pinned by a test to the longest allowlisted kind.
+
+- **A synthesized file's mtime now moves whenever its bytes do, and a pre-epoch
+  backing file is stored and served.** Two fixes in the same type, because both are
+  about what the mount reports as a timestamp
+  ([#696](https://github.com/Sohex/musefs/issues/696),
+  [#725](https://github.com/Sohex/musefs/issues/725)).
+
+  The reported second is the later of the backing file's and the row's
+  `updated_at`, which triggers stamp in whole seconds. So two metadata edits
+  inside one wall-clock second left the same second behind, and a same-length
+  tag rewrite looked untouched to anything comparing size and mtime — rsync
+  without `--checksum`, Syncthing, media scanners. A backing mtime in the future
+  was worse: `max` meant it masked *every* metadata edit for as long as the skew
+  lasted. musefs itself was never wrong, because its caches key on
+  `content_version`; the contract presented outward was. The mount now reports
+  that same counter as the timestamp's nanoseconds, so a store change that
+  changes the synthesized bytes always moves the mtime. Nothing in the store
+  holds nanoseconds — the precision is derived where the timestamp is built, and
+  only in synthesis mode: `--mode structure-only` serves the backing file
+  verbatim, where a tag edit changes nothing and must not claim to.
+
+  Separately, `Attr`'s `mtime_secs` was a bare `i64` in which zero meant both
+  "synthetic directory" and "the Unix epoch", and the mount substituted the
+  mount time for anything at or below zero. A file whose mtime really was the
+  epoch therefore reported the wrong time, and every pre-epoch file would have
+  once v4 stopped refusing one. The field is an `Option` now, so the fallback
+  fires for the synthetic case and nothing else. A pre-epoch second is what
+  `--mode structure-only` reports; synthesis mode reports the later of it and
+  the row's `updated_at`, which is never before 1970.
+
+  What the virtual mtime promises is written down for the first time, in
+  [the serving model](architecture/serving.md).
+
+- Two audio files whose names differ only in bytes that are not valid UTF-8 are
+  no longer silently merged into one track
+  ([#680](https://github.com/Sohex/musefs/issues/680)). A filename on Unix is an
+  arbitrary byte string, and the scanner stored `to_string_lossy()` as the row's
+  identity — every invalid sequence became `U+FFFD`.
+
+  Two things followed, and the second is the serious one. The stored path did
+  not exist on disk, so the track could never be served: every resolve failed
+  its `metadata` call. And two distinct byte paths converged on the same
+  `U+FFFD`-bearing string, where `ON CONFLICT(backing_path) DO UPDATE` merged
+  them into a single row carrying one file's identity and the other's tags. The
+  scan reported success — nothing in the `skipped` or `failed` counts, no
+  warning, one track simply gone.
+
+  The extension filter offered no protection: `is_supported_audio` looks only at
+  the extension, so `bad\x80name.flac` probed fine and reached the insert with
+  its identity already mangled.
+
+  The models, the scanner's in-flight identity, the already-present set, the
+  retarget writer, the backing-path listing and the error variants that name a
+  file are all byte-typed now (`PathBuf`, which *is* bytes on Unix). Lossy
+  conversion survives only where a path is genuinely rendered for a person to
+  read: log lines, the progress bar's label, error messages.
+
+  One knock-on worth naming: `CoreError::BackingChanged` had been carrying a
+  `String` that was sometimes a path and sometimes a sentence. The sentences
+  moved to a new `CoreError::DerivedStateStale`, which travels with it
+  everywhere it matters — same errno, same retry, same attr-cache drop — but
+  says what it actually means.
+
+- The freshness guard no longer passes on changed bytes when the backing
+  filesystem has no sub-second timestamps
+  ([#674](https://github.com/Sohex/musefs/issues/674)). The column landed in
+  the 2.0.0 migration above; this is the half that writes and reads it.
+
+  `BackingStamp` was `(size, mtime_ns, ctime_ns)`. #276 had already strengthened
+  it past size plus whole-second mtime, with `ctime` as the adversarial backstop
+  a writer cannot set backward. The residual hole was filesystems that store no
+  sub-second times at all — ext3, HFS+, some SMB and NFS mounts truncating the
+  nanosecond fields — where a same-size replacement inside the granularity
+  window leaves all three fields identical to what was scanned. The guard
+  passed, and the reader was served a mix of new audio bytes and a metadata
+  region synthesized for the old content.
+
+  The inode closes the *replacement* shape: a new file moved over the old one
+  gets a fresh one. It does not close a true in-place rewrite, which is a POSIX
+  timestamp limitation rather than something musefs can fix — but the
+  replacement shape is what almost every tagger actually does, writing a
+  temporary file and renaming over the original. It does not help where musefs
+  records no inode either, because the filesystem's numbers can change across a
+  remount: FAT and exFAT, whose stamp stays size plus a coarse mtime, and SMB,
+  FUSE and overlayfs mounts ([#757](https://github.com/Sohex/musefs/issues/757)).
+
+  **A stored inode of zero means "not recorded", not "inode zero"** — the state
+  every row in an upgraded store starts in — and such a row is compared on the
+  other three fields alone. Failing closed on a field the store has nothing to
+  say about would take an entire library offline on the first serve after an
+  upgrade. `musefs revalidate` re-probes exactly the rows still holding
+  the sentinel and fills it in, which makes it the complete repopulation path
+  for an upgraded store alongside the structural-block and checksum backfills it
+  already covered.
+
+  The column stores the inode's **two's-complement bit pattern**, so a file
+  whose inode is above `i64::MAX` records a negative value. SQLite has no
+  unsigned 64-bit integer and `st_ino` is a full `u64`, so an encoding is
+  forced — and the alternative is not a lost guard but a failed scan: rusqlite
+  refuses the bind, and a bind failure is not a constraint violation, so the
+  scanner classifies it as fatal and the whole run aborts. That range is not
+  theoretical; FUSE and network filesystems synthesize inode numbers freely,
+  and several pooling and cloud-mount filesystems hash to produce them. The
+  encoding is a bijection and the column is only ever compared for equality, so
+  it costs nothing it is used for. The v4 `CHECK` therefore pins the storage
+  class without a lower bound.
+
+  The comparison is a named, asymmetric method rather than `==`: one side is
+  stored and may know nothing, the other is live and always knows, and the
+  sentinel rule is not transitive — a stamp with no recorded inode matches two
+  live files that do not match each other. Spelling that as equality would hand
+  the next reader an `==` that breaks the `Eq` contract.
+
+- Chained Ogg is now detected and skipped at scan time, and refused at serve
+  time ([#722](https://github.com/Sohex/musefs/issues/722)). A chain is complete
+  logical bitstreams concatenated end to end, which RFC 3533 allows and the docs
+  claimed musefs rejected. It did not: `validate_single_bitstream` walks pages
+  only up to `audio_offset`, which proves the *header* region carries one serial
+  and one beginning-of-stream page, and a chain's second stream necessarily
+  begins after the first stream's audio does. Everything from `audio_offset` to
+  EOF was taken as one audio region, and the serve path applied one constant
+  sequence delta across all of it with no serial check. That delta is zero only
+  while the synthesized header happens to occupy as many pages as the original,
+  so a tag edit that changed the page count shifted every page of the second
+  stream — whose own numbering restarts at zero by spec — with the first
+  stream's delta, recomputing each CRC to match. The output was corrupt in a way
+  that passed a page-level integrity check.
+
+  Detection is the file's final page: a chain's last page belongs to its last
+  stream, so a serial other than the header's proves chaining for the whole
+  well-formed-chain class. The scanner reads one page-sized window
+  (`ogg::MAX_PAGE_BYTES`) from the end of the file and classifies it
+  (`ogg::classify_tail`) — one bounded read per Ogg file, rather than the walk
+  over the whole audio region that a page-by-page check would cost. A file whose
+  final page does not end on its last byte, which is what truncation looks like,
+  is reported as indeterminate and still scans and serves as before.
+
+  Independently, `serve_ogg_window` now refuses a page whose serial is not the
+  resolved file's, so a row written by an older binary — or by an external
+  writer — fails closed instead of serving renumbered nonsense. The audio
+  segment carries the serial for that purpose. A chain whose streams all share
+  one serial (concatenated `ffmpeg -fflags +bitexact` output: out of spec per
+  RFC 7845, but real) passes both checks, so the serve path also refuses a page
+  with the beginning-of-stream flag set, which a single logical bitstream carries
+  only on its first page. It reads that header already, so the check costs no
+  I/O and no CRC budget; the scanner does not look, since that would take a walk
+  over the whole audio region. Existing rows keep their too-wide
+  bounds. No rescan fixes one, since the scanner now refuses the file;
+  `revalidate --prune` removes it ([#747](https://github.com/Sohex/musefs/issues/747)).
+
+- FLAC-in-Ogg files whose mapping header declares a header-packet count of zero
+  now ingest their tags and art, and synthesize correctly
+  ([#723](https://github.com/Sohex/musefs/issues/723)). The 16-bit count in
+  packet 0 is the number of metadata packets that follow, but both RFC 9639 and
+  Xiph's mapping define zero as *unknown* — one or more metadata packets still
+  follow. Reading it as "none" ended the header run at packet 0, so the real
+  `VORBIS_COMMENT`, and any `PICTURE`, `SEEKTABLE` or `CUESHEET`, landed inside
+  what the store then recorded as audio. They were never ingested, so the mount
+  served the file with no tags and no art — and worse, synthesis emitted a
+  mapping packet plus one terminal `VORBIS_COMMENT` followed immediately by
+  those same original metadata packets, replayed verbatim as audio and
+  renumbered, so a decoder met metadata blocks where audio frames must be.
+
+  An unknown count is now resolved by the rule the format itself defines:
+  metadata blocks run until one sets the last-block flag, and a `STREAMINFO`
+  flagged last ends the run at packet 0. A run that reaches the audio packet
+  without ever flagging its last block has no discoverable end and is malformed.
+  A *nonzero* count is still taken at its word: the mapping requires a count it
+  gives to be the true number of following packets, and reserves zero for the
+  unknown case, so a compliant encoder writing zero is exactly the input this
+  fixes rather than an exception to it. Synthesis additionally
+  clears `STREAMINFO`'s last-block flag, since the regenerated comment block
+  always follows it. An existing row keeps its wrong `audio_offset` until a
+  revalidate re-probes it, and the tags and art 1.3.0 never read from such a
+  file arrive only through `scan --force`. Until then it serves as 1.3.0 served
+  it: the serve path re-parses the stored header region, which for such a row
+  ends after the mapping packet, and reading a stored region lets the run end
+  at its last byte, so a `--checksum=none` revalidate that never re-probes the
+  row does not leave it returning `EIO`.
+
+- Both checksums are now derived inside the probe's stability transaction, from
+  the descriptor it already holds, instead of reopening the pathname afterwards.
+  The stamp was always captured first, so the skew was one-directional: a row
+  could record one generation's stamp, geometry and tags alongside a hash of the
+  next generation, or of a torn mid-write state. Serving failed closed on the
+  stamp later, but the value stored as the authoritative content identity was
+  garbage, and the retarget confirm — which decides an identity question and has
+  no such backstop — could compare a torn hash against a stored one. A file that
+  changes during hashing is now discarded as raced like any other, and the
+  retarget confirm refuses to answer unless the file still matches the stamp the
+  probe committed to. Separately, a `--checksum=full` run that cannot hash a
+  file now **fails** that file — counted in `failed` under a `checksum-failed`
+  bucket, and so reaching the exit-`2` signal — rather than committing a row one
+  tier below what the flag promised behind a warning nothing counted
+  ([#690](https://github.com/Sohex/musefs/issues/690)).
+
+- A row no longer claims a `content_hash` its bytes do not have. The checksum
+  write read a `None` argument as "leave the stored value alone", which is
+  right for a pass that computed nothing and wrong for a pass that watched the
+  file change, so a file rewritten in place and then re-probed at the
+  `fingerprint` tier kept the *previous* bytes' hash beside its new stamp,
+  geometry and tags. That broke the documented forensic identity and poisoned
+  move recovery: a later move of the rewritten file was refused on a hash
+  comparison it could never satisfy, orphaning the curated row. Each checksum
+  write now carries an explicit intent — keep, set, or clear — and a pass below
+  the `full` tier clears the column whenever it observes that the recorded bytes
+  changed, while still keeping a higher tier's value for a file that has not
+  changed. A `--match=fast` retarget, which confirms nothing by design, likewise no
+  longer inherits the departed file's hash
+  ([#689](https://github.com/Sohex/musefs/issues/689)).
+
+- A move no longer risks retargeting a curated row onto the wrong file. The
+  cheap `fingerprint` — the default tier — hashed only the probe's *parsed*
+  output, and structural blocks are FLAC-only, so for MP3, M4A, Ogg and WAV it
+  contained no audio bytes at all: two different files with the same tags, the
+  same art and an equal audio-region length shared one fingerprint. The default
+  strictness accepts a fingerprint-only candidate, so scanning such a file
+  where an orphaned row was the unique match moved that row's tags and art onto
+  audio they were never written for, silently. The fingerprint now folds in
+  three bounded windows of audio, sampled at the start, midpoint and end of the
+  audio region — at most 24 KiB of positioned reads per file against a
+  descriptor the probe already holds, so the tier still rides the probe rather
+  than becoming a whole-file pass
+  ([#691](https://github.com/Sohex/musefs/issues/691)).
 
 - A track that renders to `.musefs-metrics` or `.metadata_never_index` at the
   mount root no longer collides with the synthetic entry the FUSE layer injects
@@ -342,9 +1763,12 @@ see the [Release notes](release-notes.md).
   batch committable.
 - A scan no longer aborts on a backing file that carries the same tag key as
   both a text value and a binary payload
-  ([#659](https://github.com/Sohex/musefs/issues/659)). `tags`' primary key is
-  `(track_id, key, ordinal)`; it does not discriminate on `value_blob`, so a
-  track's text rows and binary rows occupy one ordinal space per key. `ingest`
+  ([#659](https://github.com/Sohex/musefs/issues/659)). `tags`' primary key was
+  `(track_id, key, ordinal)`; it did not discriminate on `value_blob`, so a
+  track's text rows and binary rows occupied one ordinal space per key. (The
+  2.0.0 migration replaces that key with a unique index that folds the class in,
+  so the two spaces are now independent —
+  [#663](https://github.com/Sohex/musefs/issues/663).) `ingest`
   numbered them independently — text rows from a per-key counter, binary rows
   from a single running index across the track — so a key present in both
   classes produced two rows at ordinal 0 and the ingest transaction failed with
@@ -403,8 +1827,8 @@ see the [Release notes](release-notes.md).
   neither the offending file nor what the number meant. Every cap the scanner
   can trip is now checked in one place before anything is written, and a
   violation fails only that file, with a message naming it. The same applies to
-  the `tags.key`, `art.mime` and `track_art.description` caps, which had the
-  identical unattributed-abort failure mode. Should a store write still fail
+  the `tags.key`, `track_art.mime` and `track_art.description` caps, which had
+  the identical unattributed-abort failure mode. Should a store write still fail
   fatally, the error now names the file it died on.
 - A FLAC whose tags outgrow what a `VORBIS_COMMENT` block can hold is rejected
   at scan time rather than stored and then served `EIO` on every read. This is
@@ -427,7 +1851,9 @@ see the [Release notes](release-notes.md).
   continues would simply present an incomplete library. Serving over-cap
   directories through the existing stateless fallback keeps listings complete
   and preserves the memory bound the cap was added for, at the cost of an O(N)
-  rebuild per `readdir`.
+  rebuild once per enumeration: since
+  [#695](https://github.com/Sohex/musefs/issues/695) the first page pins the
+  listing the later pages read.
 - Unmount helpers are resolved against `/usr/bin`, `/bin` and `/usr/local/bin`
   before falling back to a bare-name `PATH` lookup ([#620](https://github.com/Sohex/musefs/issues/620)). The
   mounting guide steers operators toward running as root for kernel passthrough
@@ -453,9 +1879,35 @@ see the [Release notes](release-notes.md).
   no longer logs `[Not Implemented]` per mount. The mount carries `RO` and, with
   `allow_other`, `DefaultPermissions`, so the kernel already enforces the
   presented mode bits.
+- A hostile store row can no longer smuggle an unbounded payload past a
+  character cap by hiding it behind an embedded NUL
+  ([#693](https://github.com/Sohex/musefs/issues/693)). SQLite permits U+0000 in
+  a `TEXT` value and stops counting characters at it, so the character-capped
+  `tags.key`, picture MIME type and `track_art.description` measured 1 for a
+  value of `"X\0"` followed by a hundred megabytes, and the reader guard that
+  exists to reject an over-cap field *before* it is materialized measured 1 too.
+  Every reader of those fields now also bounds the value's byte length against
+  the ceiling its character cap implies — four bytes per character, which UTF-8
+  already guarantees, so no legitimate value is narrowed — and a row already in
+  the store is rejected before the allocation rather than after. `get_art`, the
+  one reader that materializes a whole `art` row rather than streaming its blob,
+  bounds `sha256` the same way, since its `length(sha256) = 64` constraint a NUL
+  likewise satisfied, and bounds the image blob itself. Forbidding NUL in the
+  constraints themselves rides the 2.0.0 store migration (see Changed).
 
 ### Internal
 
+- CI gained three checks it never ran. The `check` job builds the docs with
+  rustdoc warnings denied, after 21 broken or private intra-doc links, an
+  unescaped `Option<Instant>` and a bare URL had accumulated unseen. A new
+  `msrv` job, required by `ci-ok`, runs `cargo check --workspace --all-targets`
+  on exactly the `rust-version` `Cargo.toml` declares; the comment there now
+  states the real floors (let-chains need 1.88 in the libraries, the tests 1.91)
+  instead of blaming a dependency that no longer forces it. And the `e2e` job
+  runs the kernel passthrough read test as root, with `MUSEFS_REQUIRE_PASSTHROUGH`
+  turning its skips into failures, so `structure_only_reads_are_kernel_passthrough`
+  is no longer a test that only ever skipped. No job installs `libfuse3-dev` or
+  `pkg-config` any more: fuser mounts in pure Rust and SQLite is bundled.
 - The `ogg_page` fuzz target round-trips the page machinery the serve path
   actually depends on — `verify_page_crc` and `patch_page_header_algebraic` —
   instead of only decoding a header ([#625](https://github.com/Sohex/musefs/issues/625)). Coverage against the
@@ -481,6 +1933,20 @@ see the [Release notes](release-notes.md).
   errors in the `deny` job. The promotion is scoped to the root graph, which is
   what the lists are authored against; the fuzz-lockfile scan in `audit.yml`
   allows the advisory diagnostic explicitly, since off that graph it is noise.
+- The v2.0.0 audit closed the test gaps it found where a regression would
+  otherwise pass. `musefs-cli`, excluded from mutation testing, gained
+  process-level tests for the owed-revalidate warning, `migrate --vacuum`, the
+  gated-store refusal leaving the store byte-identical, a retired variable set
+  to `false`, and `migrate`'s revalidate failures mapping to exit `2`. The FUSE
+  layer pins the [#694](https://github.com/Sohex/musefs/issues/694) pool routing
+  of every op through a route trace, the [#695](https://github.com/Sohex/musefs/issues/695)
+  `ESTALE` reply through a real mount, and the [#708](https://github.com/Sohex/musefs/issues/708)
+  errno map against every `CoreError` variant with no wildcard, so an unplaced
+  variant is visible rather than falling into `EIO`. A checksum read that fails
+  after the parse is driven through the probe to the scan's failure count
+  ([#690](https://github.com/Sohex/musefs/issues/690)), and the M4A keyed-metadata
+  path through the whole-file and bounded probes, synthesis and the interop
+  suite. Each was checked by breaking the code it pins.
 - Issue, pull-request and `CODEOWNERS` templates ([#627](https://github.com/Sohex/musefs/issues/627)). The PR
   checklist covers the steps that are easy to forget and silently break
   something: the pre-commit hook, `cargo +nightly fuzz build` after a
@@ -548,6 +2014,14 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **`-v`/`--verbose` flag:** a global verbosity flag (`-v` = info, `-vv` =
+  debug, `-vvv` = trace; default `warn`) on `scan` and `mount`, so diagnosing a
+  run no longer requires knowing the `RUST_LOG` env var. An explicit `RUST_LOG`
+  still takes precedence.
+- **`mount --dry-run`:** validate the `--template` and configuration and print a
+  sample of the paths the mount would expose (with total file and directory
+  counts), then exit without mounting — a way to check a template before
+  committing to a mount.
 - **Runtime telemetry (`.musefs-metrics`):** an opt-in `--expose-metrics` flag
   (env `MUSEFS_EXPOSE_METRICS`) surfaces a synthetic `.musefs-metrics` file at
   the mount root rendering Prometheus-format counters — getattr/read/open
@@ -587,6 +2061,20 @@ see the [Release notes](release-notes.md).
 - **`musefs vacuum` command:** compact the SQLite store, reclaiming free pages
   left by prunes, orphan-art GC, and the schema migration. Runs `VACUUM` + a WAL
   checkpoint and reports the space reclaimed; run it while unmounted (#566).
+
+### Changed
+
+- **Declared MSRV (`rust-version = "1.95"`):** the workspace now states a
+  minimum supported Rust version so a too-old toolchain fails with a clear cargo
+  message instead of mid-compile. It is best-effort and tracks recent stable
+  (the bundled-SQLite dependency requires it); not CI-gated.
+- **Supply-chain license gate:** a `deny.toml` + `cargo deny` CI job enforces a
+  permissive-license allow-list (and bans/sources), closing the gap left by the
+  advisory-only `cargo audit` check.
+- **Strict template validation:** an unclosed `[ … ]` section or an unterminated
+  `${` / `$!{` field is now rejected at mount time with an error naming the
+  problem, instead of silently folding the rest of the template into the open
+  construct — which turned a typo'd bracket into a surprising directory tree.
 
 ### Fixed
 
@@ -777,7 +2265,8 @@ First public release.
   `synthesis` / `structure-only` mount modes, auto-refresh, `scan` /
   `scan --revalidate`). Never published publicly; superseded by 0.2.0.
 
-[Unreleased]: https://github.com/Sohex/musefs/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Sohex/musefs/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Sohex/musefs/releases/tag/v2.0.0
 [1.3.0]: https://github.com/Sohex/musefs/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Sohex/musefs/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Sohex/musefs/releases/tag/v1.1.0

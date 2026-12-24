@@ -12,11 +12,13 @@ use std::time::{Duration, SystemTime};
 use threadpool::ThreadPool;
 
 use crate::convert::{assemble_dir_listing, make_attr, to_file_attr};
+#[cfg(any(test, feature = "test-support"))]
+use fuser::BackgroundSession;
 use fuser::{
-    AccessFlags, BackgroundSession, Config, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags,
-    ReplyAttr, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyXattr, Request, Session,
+    AccessFlags, Config, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, ReplyAttr,
+    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
+    ReplyXattr, Request, Session,
 };
 use musefs_core::CoreError;
 use musefs_core::Fh;
@@ -44,6 +46,7 @@ thread_local! {
 /// every entry. Distinct from `musefs_core::MountConfig`, which governs how the
 /// virtual tree is rendered.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FuseConfig {
     /// Entry/attr cache lifetime the kernel may trust before re-validating.
     /// Longer cuts `lookup`/`getattr` traffic but bounds how fast external DB
@@ -57,9 +60,11 @@ pub struct FuseConfig {
     pub max_background: u16,
     /// Keep the kernel page cache across opens (`FOPEN_KEEP_CACHE`). On by
     /// default (#432): the one measured storage win (~3× faster repeat-open on
-    /// HDD/NFS). An external re-tag auto-invalidates the affected inode on
-    /// refresh (`poll_refresh_notify` → `inval_inode`), so cached bytes are
-    /// dropped when content changes.
+    /// HDD/NFS). A store change that raises a track's `content_version`
+    /// invalidates its inode at the next refresh (`poll_refresh_notify` →
+    /// `inval_inode`). A backing file rewritten in place changes nothing in the
+    /// store, so pages cached before the rewrite stay readable from a file that
+    /// is already open; those reads never reach the daemon.
     pub keep_cache: bool,
     /// uid presented for every entry (the marker, synthetic dirs, real files).
     pub uid: u32,
@@ -84,6 +89,29 @@ pub struct FuseConfig {
     /// bounds the SQLite connection count — steady-state memory scales with it
     /// (#631). Lower it on memory-constrained or many-core hosts.
     pub workers: usize,
+    /// Test-only: the worker pool's metadata admission cap, in place of
+    /// `MAX_QUEUED_JOBS` (#694), so a mount test can put the pool over it on
+    /// demand. `None` keeps the real cap.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub pool_admission_cap: Option<usize>,
+    /// Test-only: the directory-handle cap, in place of `MAX_DIR_HANDLES`
+    /// (#616), so a mount test can serve every `opendir` statelessly. `None`
+    /// keeps the real cap.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub dir_handle_cap: Option<usize>,
+    /// Test-only: how many listings stateless enumerations keep pinned, in
+    /// place of `MAX_STATELESS_LISTINGS` (#695), so a mount test can evict one
+    /// on demand. `None` keeps the real cap.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub stateless_listing_cap: Option<usize>,
+    /// Test-only: record every job the mount hands its worker pool, with the
+    /// route it took (#694). `None` records nothing.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub route_trace: Option<RouteTrace>,
 }
 
 impl Default for FuseConfig {
@@ -100,6 +128,14 @@ impl Default for FuseConfig {
             allow_other: false,
             expose_metrics: false,
             workers: 0,
+            #[cfg(feature = "test-support")]
+            pool_admission_cap: None,
+            #[cfg(feature = "test-support")]
+            dir_handle_cap: None,
+            #[cfg(feature = "test-support")]
+            stateless_listing_cap: None,
+            #[cfg(feature = "test-support")]
+            route_trace: None,
         }
     }
 }
@@ -179,9 +215,20 @@ fn statfs_params() -> (u64, u64, u64, u64, u64, u32, u32, u32) {
 }
 
 /// Map a core error onto a POSIX errno for the FUSE reply. `Io` errors carry the
-/// underlying errno when present; everything structural collapses to `EIO`.
+/// underlying errno when present; everything structural collapses to `EIO`, and
+/// so does a variant `placed_errno` has not placed yet.
 pub fn errno(err: &CoreError) -> fuser::Errno {
-    match err {
+    placed_errno(err).unwrap_or(fuser::Errno::EIO)
+}
+
+/// The errno for a variant this mapping names, or `None` for one it does not.
+///
+/// `CoreError` is `#[non_exhaustive]` (#708), so the match needs a wildcard,
+/// and a variant added to `musefs-core` falls into it without a compile error.
+/// Keeping that fallback out of the named arms is what lets a test tell a
+/// variant deliberately mapped to `EIO` from one nobody has placed.
+fn placed_errno(err: &CoreError) -> Option<fuser::Errno> {
+    Some(match err {
         CoreError::NoEntry(_) | CoreError::TrackNotFound(_) => fuser::Errno::ENOENT,
         CoreError::IsDir(_) => fuser::Errno::EISDIR,
         CoreError::NotADir(_) => fuser::Errno::ENOTDIR,
@@ -191,6 +238,7 @@ pub fn errno(err: &CoreError) -> fuser::Errno {
             fuser::Errno::from_i32(source.raw_os_error().unwrap_or(libc::EIO))
         }
         CoreError::BackingChanged(_)
+        | CoreError::DerivedStateStale(_)
         | CoreError::Db(_)
         | CoreError::DbOpen { .. }
         | CoreError::Mp4MetadataTooLarge { .. }
@@ -205,7 +253,10 @@ pub fn errno(err: &CoreError) -> fuser::Errno {
         | CoreError::TrackMetadataTooLarge { .. }
         | CoreError::Format(_)
         | CoreError::InvalidTemplate(_) => fuser::Errno::EIO,
-    }
+        // A variant added after this list: `errno` collapses it to `EIO` until
+        // it is given a place above.
+        _ => return None,
+    })
 }
 
 /// Log a serve-path failure before it collapses to an errno reply, so the
@@ -246,30 +297,241 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// `musefs_pool_workers` keeps reading healthy (#669). Catching here keeps the
 /// worker, and therefore its connection, alive.
 ///
-/// This is a backstop, not the reply guarantee: fuser's reply objects send
-/// nothing when dropped, so a task that panics before replying still hangs the
-/// syscall. Reply-bearing tasks guard their synthesis with [`synth_outcome`] and
-/// reply *outside* that boundary, which is what answers the caller (#359, #533).
+/// This is a backstop, not the reply guarantee. fuser answers a reply dropped
+/// unsent with a bare `EIO` and a warning that names only the request id, so a
+/// task that panics before replying fails its syscall with the wrong errno and
+/// no record of what failed. Reply-bearing tasks guard their synthesis with
+/// [`synth_outcome`] and reply *outside* that boundary, which is what gives the
+/// caller the real errno and the log its cause (#359, #533).
 /// What reaches this boundary is the rest of the task body — the reply call
 /// itself, handle bookkeeping — and the poll-refresh tasks, which carry no reply
 /// at all. `op` labels the syscall in the log line.
 fn execute_guarded(pool: &ThreadPool, op: &'static str, work: impl FnOnce() + Send + 'static) {
-    pool.execute(move || {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-            log::error!(
-                "{op} worker task panicked outside the synthesis boundary: {}; worker retained",
-                panic_message(&*payload)
-            );
+    pool.execute(move || run_guarded(op, work));
+}
+
+/// Run `work` behind [`execute_guarded`]'s panic boundary on the calling thread,
+/// for a job [`Workers::submit`] runs in place because the queue is full.
+fn run_guarded(op: &'static str, work: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        log::error!(
+            "{op} worker task panicked outside the synthesis boundary: {}; worker retained",
+            panic_message(&*payload)
+        );
+    }
+}
+
+/// Cap on metadata jobs queued or running on the worker pool at once (#694).
+///
+/// `ThreadPool`'s queue is unbounded. Reads reserve against their own cap before
+/// queueing ([`MAX_INFLIGHT_READS`], #308); every other job used to queue with
+/// no bound at all. 4096 is many times what a pool of any sensible size drains
+/// between two kernel round trips, so an ordinary workload never meets it; what
+/// meets it is a backlog already too deep to be worth growing.
+const MAX_QUEUED_JOBS: usize = 4096;
+
+/// The admission cap a mount's pool runs with: [`MAX_QUEUED_JOBS`], unless a
+/// test forced another through `FuseConfig::pool_admission_cap`.
+#[cfg(feature = "test-support")]
+fn admission_cap(config: &FuseConfig) -> usize {
+    config.pool_admission_cap.unwrap_or(MAX_QUEUED_JOBS)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn admission_cap(_config: &FuseConfig) -> usize {
+    MAX_QUEUED_JOBS
+}
+
+/// Where a job a mount handed its worker pool went (#694), as a test-support
+/// [`RouteTrace`] records it.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PoolRoute {
+    /// Admitted and queued on the pool.
+    Queued,
+    /// Over the admission cap, run on the submitting thread.
+    InPlace,
+    /// Over the admission cap, dropped unrun.
+    Dropped,
+    /// A read, on its own lane past the metadata gate.
+    ReadLane,
+}
+
+/// Every job a mount handed its worker pool, as `(op label, route)`, in order.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub type RouteTrace = Arc<Mutex<Vec<(&'static str, PoolRoute)>>>;
+
+/// The directory-handle cap a mount runs with: [`MAX_DIR_HANDLES`], unless a
+/// test forced another through `FuseConfig::dir_handle_cap`.
+#[cfg(feature = "test-support")]
+fn configured_dir_handle_cap(config: &FuseConfig) -> usize {
+    config.dir_handle_cap.unwrap_or(MAX_DIR_HANDLES)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn configured_dir_handle_cap(_config: &FuseConfig) -> usize {
+    MAX_DIR_HANDLES
+}
+
+/// How many listings a mount's stateless enumerations keep pinned:
+/// [`MAX_STATELESS_LISTINGS`], unless a test forced another through
+/// `FuseConfig::stateless_listing_cap`.
+#[cfg(feature = "test-support")]
+fn configured_stateless_listing_cap(config: &FuseConfig) -> usize {
+    config
+        .stateless_listing_cap
+        .unwrap_or(MAX_STATELESS_LISTINGS)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn configured_stateless_listing_cap(_config: &FuseConfig) -> usize {
+    MAX_STATELESS_LISTINGS
+}
+
+/// The worker pool behind one admission gate for everything but reads (#694).
+/// Cloning shares the pool, the count and the counter.
+#[derive(Clone)]
+struct Workers {
+    pool: ThreadPool,
+    /// Metadata jobs queued or running.
+    admitted: Arc<AtomicUsize>,
+    /// Jobs that found `admitted` at the cap: run in place, or for a
+    /// `readdirplus` entry's attrs, not run at all (`musefs_pool_over_cap_total`).
+    over_cap: Arc<AtomicU64>,
+    cap: usize,
+    /// Test-only: where each job went (#694).
+    #[cfg(feature = "test-support")]
+    trace: Option<RouteTrace>,
+}
+
+/// Gives one [`Workers::admitted`] slot back when dropped: when its job ends,
+/// when it panics, or when a dead pool drops it without running it.
+struct AdmittedSlot(Arc<AtomicUsize>);
+
+impl Drop for AdmittedSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Workers {
+    fn new(pool: ThreadPool, cap: usize) -> Workers {
+        Workers {
+            pool,
+            admitted: Arc::new(AtomicUsize::new(0)),
+            over_cap: Arc::new(AtomicU64::new(0)),
+            cap,
+            #[cfg(feature = "test-support")]
+            trace: None,
         }
-    });
+    }
+
+    /// Test-only: record every job's route into `trace` (#694).
+    #[cfg(feature = "test-support")]
+    fn traced(mut self, trace: Option<RouteTrace>) -> Workers {
+        self.trace = trace;
+        self
+    }
+
+    /// Test-only: record where `op`'s job went, if a test asked for a trace.
+    /// Called before the job runs or is dropped, so the entry exists before
+    /// any reply the job sends can unblock the test's syscall.
+    #[cfg(feature = "test-support")]
+    fn record(&self, op: &'static str, route: PoolRoute) {
+        if let Some(trace) = &self.trace {
+            trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((op, route));
+        }
+    }
+
+    /// Take a slot if the queue has room, counting the refusal if not.
+    fn admit(&self) -> Option<AdmittedSlot> {
+        let count = self.admitted.fetch_add(1, Ordering::Relaxed) + 1;
+        let slot = AdmittedSlot(Arc::clone(&self.admitted));
+        if count > self.cap {
+            self.over_cap.fetch_add(1, Ordering::Relaxed);
+            None // `slot` drops here, giving the increment back
+        } else {
+            Some(slot)
+        }
+    }
+
+    /// Queue a metadata job, or — with the queue at its cap — run it on this
+    /// thread instead (#694).
+    ///
+    /// Running it here is the backpressure. From the dispatch thread it stops
+    /// fuser reading the next request until the job is done, so a backlog waits
+    /// in the kernel, which bounds it, rather than in an unbounded queue here.
+    /// Nothing is refused: a failed `lookup` or `getattr` fails the caller's
+    /// syscall outright, and refusing directory work is what #616 walked back.
+    fn submit(&self, op: &'static str, work: impl FnOnce() + Send + 'static) {
+        if let Some(slot) = self.admit() {
+            #[cfg(feature = "test-support")]
+            self.record(op, PoolRoute::Queued);
+            execute_guarded(&self.pool, op, move || {
+                let _slot = slot;
+                work();
+            });
+        } else {
+            #[cfg(feature = "test-support")]
+            self.record(op, PoolRoute::InPlace);
+            run_guarded(op, work);
+        }
+    }
+
+    /// Queue a job only if the queue has room, dropping it unrun otherwise, and
+    /// report which (#694). For work with a cheaper answer than running in place.
+    fn try_submit(&self, op: &'static str, work: impl FnOnce() + Send + 'static) -> bool {
+        let Some(slot) = self.admit() else {
+            #[cfg(feature = "test-support")]
+            self.record(op, PoolRoute::Dropped);
+            return false;
+        };
+        #[cfg(feature = "test-support")]
+        self.record(op, PoolRoute::Queued);
+        execute_guarded(&self.pool, op, move || {
+            let _slot = slot;
+            work();
+        });
+        true
+    }
+
+    /// Queue a read. Reads are admitted against their own cap before they get
+    /// here (#308), so they bypass this gate.
+    fn submit_read(&self, work: impl FnOnce() + Send + 'static) {
+        #[cfg(feature = "test-support")]
+        self.record("read", PoolRoute::ReadLane);
+        execute_guarded(&self.pool, "read", work);
+    }
+
+    fn max_count(&self) -> usize {
+        self.pool.max_count()
+    }
+
+    fn active_count(&self) -> usize {
+        self.pool.active_count()
+    }
+
+    fn queued_count(&self) -> usize {
+        self.pool.queued_count()
+    }
+
+    #[cfg(test)]
+    fn join(&self) {
+        self.pool.join();
+    }
 }
 
 /// Run metadata/handle/read synthesis under a panic boundary so a residual
 /// parser panic — one the format-layer alloc guards (`id3v2_alloc_safe` and
 /// friends) don't catch — becomes an errno reply instead of unwinding the pool
-/// worker. fuser's reply objects send nothing when dropped, so an unwound worker
-/// leaves the kernel waiting forever and the syscall hangs at 0% CPU with no
-/// error logged (#359). The same metadata synthesis runs behind `read`,
+/// worker. An unwound worker drops its reply unsent, which fuser answers with a
+/// bare `EIO` and a warning naming only the request id, so the caller gets no
+/// real errno and the log no cause (#359). The same metadata synthesis runs behind `read`,
 /// `lookup`, `getattr`, and `open` (all resolve a layout via `cache.resolve`),
 /// so every one of them must guard it, not just `read` (#533). The caller makes
 /// the reply *outside* this boundary on the returned outcome. A `CoreError` maps
@@ -361,16 +623,254 @@ struct DirHandles {
 /// The cap bounds memory, not correctness: an ordinary parallel walker (`bfs`,
 /// the default `find` on some distributions) blows past 1024 concurrent dir
 /// handles on a large mount, so over-cap opens must still *work* (#616). They
-/// are served statelessly via [`DIR_FH_STATELESS`] and counted, never refused.
+/// are served statelessly via [`DIR_FH_STATELESS`] and counted, never refused,
+/// and a stateless enumeration still pages a single generation's listing
+/// through [`StatelessListings`] (#695).
 const MAX_DIR_HANDLES: usize = 1024;
 
-/// The `opendir` fh that stores no snapshot: `readdir` treats an unknown fh as a
-/// cache miss and rebuilds the listing, and `releasedir` on it removes nothing.
-/// Handed out for the synthetic `.musefs-metrics` directory and for any open
-/// over `MAX_DIR_HANDLES` (#616), so a saturated table costs a client a rebuild
-/// per `readdir` rather than the directory itself. `dir_fh` starts at 1, so no
-/// real handle can collide with it.
+/// The `opendir` fh that stores no snapshot: `readdir` pages it through
+/// [`StatelessListings`], which pins the listing each enumeration started on
+/// (#695), and `releasedir` on it removes nothing. Handed out for the synthetic
+/// `.musefs-metrics` directory and for any open over `MAX_DIR_HANDLES` (#616),
+/// so a saturated table costs a client at most a rebuild per enumeration rather
+/// than the directory itself. `dir_fh` starts at 1, so no real handle can
+/// collide with it.
 const DIR_FH_STATELESS: u64 = 0;
+
+/// Bits of a directory cookie that hold the index of the next entry (#695). The
+/// bits above them hold the generation tag of the listing a stateless
+/// enumeration is paging. An admitted handle, whose listing cannot change under
+/// it, uses tag 0, so its cookies are exactly the indexes they always were. A
+/// cookie is opaque to the kernel and to readers; ext4 hands out 63-bit hash
+/// cookies, so a large one is ordinary.
+const COOKIE_INDEX_BITS: u32 = 32;
+
+/// The cookie that resumes a listing tagged `tag` at entry `next`.
+fn dir_cookie(tag: u32, next: usize) -> u64 {
+    let index = u32::try_from(next).expect("a directory listing has fewer than 2^32 entries");
+    (u64::from(tag) << COOKIE_INDEX_BITS) | u64::from(index)
+}
+
+/// Split a cookie into its generation tag and the index it resumes at.
+fn split_dir_cookie(offset: u64) -> (u32, usize) {
+    let tag = u32::try_from(offset >> COOKIE_INDEX_BITS).expect("the high half of a u64 fits u32");
+    (tag, usize_from(offset & u64::from(u32::MAX)))
+}
+
+/// Where a directory page starts: the listing index, and the generation tag its
+/// cookies carry (0 for a listing that cannot change under the cursor).
+#[derive(Clone, Copy)]
+struct PageStart {
+    index: usize,
+    tag: u32,
+}
+
+impl PageStart {
+    /// A page of a listing held for the whole enumeration, where the offset the
+    /// kernel hands back is the index itself.
+    fn untagged(offset: u64) -> PageStart {
+        PageStart {
+            index: usize_from(offset),
+            tag: 0,
+        }
+    }
+}
+
+/// How many listings stateless enumerations keep pinned (#695). Eviction alone
+/// costs an enumeration nothing while its generation is still current: the
+/// listing is rebuilt identically. Only a listing evicted *and* replaced by a
+/// refresh leaves the enumeration unresumable — see [`StatelessPage::Stale`].
+const MAX_STATELESS_LISTINGS: usize = 64;
+
+/// Listings pinned for enumerations served without a directory handle (#695).
+///
+/// A stateless fh cannot tell one enumeration from another, so nothing
+/// per-handle can hold the listing it is paging. Rebuilding each page from
+/// whatever generation was current let a refresh between two pages shift the
+/// entries under an index cookie: one enumeration could return an entry twice,
+/// or skip one. Instead the first page of an enumeration tags the current
+/// generation and pins its listing here, and every cookie it hands out carries
+/// the tag, so each later page reads the same listing.
+struct StatelessListings {
+    /// The [`TreeSnapshot::generation`] new enumerations are tagged with, and its
+    /// tag. It only ever advances: a generation number is never reused, so
+    /// nothing needs pinning, and it is ordered, so a worker still holding a
+    /// snapshot from before a refresh cannot re-tag the current generation back
+    /// to its own.
+    current: Option<(u64, u32)>,
+    /// The last tag minted. Tags start at 1; 0 means untagged.
+    last_tag: u32,
+    /// `((directory inode, tag), listing)`, least recently used first.
+    pinned: std::collections::VecDeque<((u64, u32), Arc<DirListing>)>,
+    /// How many listings `pinned` holds before it evicts:
+    /// [`MAX_STATELESS_LISTINGS`] outside a test that forced another.
+    cap: usize,
+}
+
+impl Default for StatelessListings {
+    fn default() -> StatelessListings {
+        StatelessListings::with_cap(MAX_STATELESS_LISTINGS)
+    }
+}
+
+impl StatelessListings {
+    /// The tag for `generation`: the current tag if it is the current
+    /// generation, a newly minted one if it is newer, and `None` if it is older.
+    ///
+    /// Older means the caller loaded its snapshot before a refresh that another
+    /// enumeration has since tagged. Minting for it would move `current` back,
+    /// and the enumeration paging the newer generation would then find its tag
+    /// replaced — refused as stale the moment its listing was evicted, though
+    /// nothing it was paging had changed.
+    fn tag_for(&mut self, generation: u64) -> Option<u32> {
+        match self.current {
+            Some((held, tag)) if held == generation => Some(tag),
+            Some((held, _)) if held > generation => None,
+            _ => {
+                self.last_tag = self.last_tag.checked_add(1).unwrap_or(1);
+                self.current = Some((generation, self.last_tag));
+                Some(self.last_tag)
+            }
+        }
+    }
+
+    /// The listing pinned for `(ino, tag)`, marked most recently used.
+    fn get(&mut self, ino: u64, tag: u32) -> Option<Arc<DirListing>> {
+        let at = self.pinned.iter().position(|(key, _)| *key == (ino, tag))?;
+        let entry = self.pinned.remove(at)?;
+        let listing = Arc::clone(&entry.1);
+        self.pinned.push_back(entry);
+        Some(listing)
+    }
+
+    /// An empty cache that pins at most `cap` listings.
+    fn with_cap(cap: usize) -> StatelessListings {
+        StatelessListings {
+            current: None,
+            last_tag: 0,
+            pinned: std::collections::VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// Pin `listing` for `(ino, tag)`, evicting the least recently used past the cap.
+    fn insert(&mut self, ino: u64, tag: u32, listing: Arc<DirListing>) {
+        self.pinned.retain(|(key, _)| *key != (ino, tag));
+        self.pinned.push_back(((ino, tag), listing));
+        while self.pinned.len() > self.cap {
+            self.pinned.pop_front();
+        }
+    }
+}
+
+/// What a stateless `readdir`/`readdirplus` cookie resolves to (#695).
+enum StatelessPage {
+    /// The listing to page, and where the page starts.
+    Page(Arc<DirListing>, PageStart),
+    /// The cookie belongs to an enumeration that can no longer be resumed: its
+    /// listing was evicted, and a refresh has since replaced the generation it
+    /// was paging. Its index points into a listing that no longer exists, and
+    /// applied to the current one it would repeat or skip entries. The reply is
+    /// [`stale_enumeration`]'s errno.
+    Stale,
+}
+
+/// The errno for a [`StatelessPage::Stale`] cookie, logged at the serve-path
+/// warn budget.
+///
+/// `ESTALE` rather than `EIO`: nothing failed to read. The enumeration's view of
+/// the directory is gone, which is what "stale file handle" means, and `ls`,
+/// `find` and scandir-style walkers report exactly that for the one directory
+/// and carry on. An `EIO` reads as a disk fault. Neither is retried by the
+/// kernel: the Linux VFS retries `ESTALE` only on path lookups, and `getdents`
+/// on an open directory is not one; the macOS and FreeBSD FUSE clients pass a
+/// `readdir` errno straight through. A new enumeration of the directory starts
+/// on the current generation and succeeds.
+fn stale_enumeration(op: &str, ino: u64) -> fuser::Errno {
+    serve_warn!(
+        "{op}({ino}) rejected: ESTALE — the enumeration's listing was evicted and \
+         the tree has changed since, so its cookie cannot be resumed"
+    );
+    fuser::Errno::ESTALE
+}
+
+/// Resolve a stateless `readdir`/`readdirplus` cookie (#695).
+///
+/// - An untagged offset — the first page of an enumeration — is served from
+///   `snapshot`'s generation, which is tagged and pinned so the rest of the
+///   enumeration stays on it.
+/// - A tagged cookie resumes the listing its tag pinned, whatever has been
+///   published since.
+/// - A tagged cookie whose listing was evicted, but whose tag is still the
+///   current generation's, gets that listing rebuilt and re-pinned: it is the
+///   same generation, so the index still means what it meant.
+/// - A tagged cookie whose listing was evicted and whose generation has been
+///   replaced is [`StatelessPage::Stale`]. Paging the new generation at the old
+///   index was exactly the duplicate-or-skip this cache exists to prevent.
+///
+/// `snapshot` is the one the worker loaded. If a refresh has published a newer
+/// generation and another enumeration has already tagged it, `snapshot` is
+/// behind the current tag, and `latest` supplies the newer tree instead — which
+/// is at least as new, because publication only moves forward.
+///
+/// `build` supplies a listing from the snapshot the page is on when one is not
+/// pinned already, and runs without the cache lock held.
+fn stateless_page<E>(
+    listings: &Mutex<StatelessListings>,
+    ino: u64,
+    offset: u64,
+    snapshot: &TreeSnapshot,
+    latest: impl FnOnce() -> TreeSnapshot,
+    build: impl FnOnce(&TreeSnapshot) -> Result<Arc<DirListing>, E>,
+) -> Result<StatelessPage, E> {
+    let (tag, index) = split_dir_cookie(offset);
+    let mut reloaded = None;
+    let current = {
+        let mut guard = listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tag != 0
+            && let Some(listing) = guard.get(ino, tag)
+        {
+            return Ok(StatelessPage::Page(listing, PageStart { index, tag }));
+        }
+        let current = if let Some(current) = guard.tag_for(snapshot.generation()) {
+            current
+        } else {
+            let fresh = latest();
+            let current = guard
+                .tag_for(fresh.generation())
+                .expect("a snapshot loaded after the current tag's is at least as new");
+            reloaded = Some(fresh);
+            current
+        };
+        if tag != 0 && tag != current {
+            return Ok(StatelessPage::Stale);
+        }
+        if let Some(listing) = guard.get(ino, current) {
+            return Ok(StatelessPage::Page(
+                listing,
+                PageStart {
+                    index,
+                    tag: current,
+                },
+            ));
+        }
+        current
+    };
+    let listing = build(reloaded.as_ref().unwrap_or(snapshot))?;
+    listings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ino, current, Arc::clone(&listing));
+    Ok(StatelessPage::Page(
+        listing,
+        PageStart {
+            index,
+            tag: current,
+        },
+    ))
+}
 
 /// The fh an `opendir` reply carries, given the [`try_admit_dir_handle`]
 /// outcome: the admitted snapshot id, or the stateless sentinel when the table
@@ -415,14 +915,24 @@ fn build_dir_listing(
     Ok(listing)
 }
 
-/// Answer a `readdir` with the page of `listing` starting at `offset`. Slicing
-/// from `offset` directly keeps a paginated enumeration O(n) rather than O(n^2):
-/// the skipped prefix is never re-walked (#442). The offset stored with each
-/// entry is the index of the *next* entry to return.
-fn reply_dir_page(mut reply: ReplyDirectory, listing: &[(u64, FileType, String)], offset: u64) {
-    let start = usize_from(offset).min(listing.len());
+/// Answer a `readdir` with the page of a listing held for the whole enumeration,
+/// starting at `offset`.
+fn reply_dir_page(reply: ReplyDirectory, listing: &[(u64, FileType, String)], offset: u64) {
+    reply_dir_entries(reply, listing, PageStart::untagged(offset));
+}
+
+/// Answer a `readdir` with the page of `listing` starting at `page`. Slicing from
+/// the start index directly keeps a paginated enumeration O(n) rather than
+/// O(n^2): the skipped prefix is never re-walked (#442). The cookie stored with
+/// each entry resumes at the *next* entry, under the page's tag.
+fn reply_dir_entries(
+    mut reply: ReplyDirectory,
+    listing: &[(u64, FileType, String)],
+    page: PageStart,
+) {
+    let start = page.index.min(listing.len());
     for (i, (child, kind, name)) in (start..).zip(&listing[start..]) {
-        if reply.add(INodeNo(*child), (i + 1) as u64, *kind, name) {
+        if reply.add(INodeNo(*child), dir_cookie(page.tag, i + 1), *kind, name) {
             break;
         }
     }
@@ -466,12 +976,75 @@ struct AttrStyle {
 }
 
 /// One entry's attrs and how long the kernel may trust them. The TTL is the
-/// mount's, except for an entry whose attrs could not be resolved: see
-/// [`unresolved_plus_entry`].
+/// mount's, except for an entry the kernel is meant to refuse: see
+/// [`unlinkable_plus_entry`].
 #[derive(Clone, Copy)]
 struct PlusEntry {
     attr: FileAttr,
     ttl: Duration,
+}
+
+/// What became of one entry's resolution. A slot left unset means it never
+/// ran: dropped over the pool's admission cap, or lost with a dropped task.
+#[derive(Clone, Copy)]
+enum Resolution {
+    /// The file's own attrs.
+    Resolved(PlusEntry),
+    /// The synthesis ran and failed; the error is already logged.
+    Failed,
+}
+
+/// How one entry of a finished round goes into the reply.
+#[derive(Clone, Copy)]
+enum PlusEmit {
+    /// With the file's own attrs.
+    Attrs(PlusEntry),
+    /// Listed without attrs of its own: sent with the attrs musefs last sent the
+    /// kernel for the inode, or failing those, attrs the kernel refuses to link.
+    /// See [`plus_entry_for`].
+    Unlinkable,
+}
+
+/// What a finished round sends: `emits`, one per entry from the round's start,
+/// and whether the reply page ends after them.
+struct RoundPlan {
+    emits: Vec<PlusEmit>,
+    ends_page: bool,
+}
+
+/// Decide what a finished round sends, from its slots in listing order.
+/// `opens_page` is whether the round's first entry is the reply page's first.
+///
+/// Nothing goes out with attrs that are not the file's own. The kernel applies
+/// a `readdirplus` entry's attrs to the inode it already holds under that name,
+/// whatever the TTL, so a placeholder size truncates the page cache of a file
+/// another process has open — and kills one that has it mapped with `SIGBUS`.
+/// So the page ends before the first entry without attrs, and the kernel asks
+/// again from that entry's cookie: a short page is harmless, where an empty one
+/// reads as the end of the directory and an error fails the whole `getdents`.
+///
+/// The exception is the page's own first entry, which has had its one attempt
+/// in place and cannot be deferred again without ending the page empty. If it
+/// has no attrs, it is listed [`PlusEmit::Unlinkable`], so the name still
+/// appears and the listing still moves on.
+fn plan_round(slots: &[Option<Resolution>], opens_page: bool) -> RoundPlan {
+    let mut emits = Vec::with_capacity(slots.len());
+    for (idx, slot) in slots.iter().enumerate() {
+        match slot {
+            Some(Resolution::Resolved(entry)) => emits.push(PlusEmit::Attrs(*entry)),
+            _ if idx == 0 && opens_page => emits.push(PlusEmit::Unlinkable),
+            _ => {
+                return RoundPlan {
+                    emits,
+                    ends_page: true,
+                };
+            }
+        }
+    }
+    RoundPlan {
+        emits,
+        ends_page: false,
+    }
 }
 
 /// A `readdirplus` reply being filled (#667). Rounds run strictly one after
@@ -484,9 +1057,17 @@ struct PlusFill {
     /// afterwards, so a stray second finish cannot double-reply.
     reply: Mutex<Option<ReplyDirectoryPlus>>,
     core: Arc<Musefs>,
-    pool: ThreadPool,
+    pool: Workers,
+    /// What the kernel may hold for each file inode: the fallback source for an
+    /// entry without attrs, and updated with every entry added.
+    sent: Arc<SentAttrs>,
     style: AttrStyle,
     expose_metrics: bool,
+    /// The generation tag every cookie of this fill carries (#695).
+    cookie_tag: u32,
+    /// Index into `listing` of the reply page's first entry: the one entry
+    /// resolved even over the admission cap, so that the page is never empty.
+    page_start: usize,
 }
 
 /// One round's resolutions: a slice of the listing, a slot per entry, and the
@@ -496,8 +1077,9 @@ struct PlusRound {
     /// Index into `fill.listing` of the first entry this round covers; the
     /// round covers `slots.len()` entries from there.
     start: usize,
-    /// One slot per entry, each set exactly once by the task that owns it.
-    slots: Vec<OnceLock<PlusEntry>>,
+    /// One slot per entry, each set at most once by the task that owns it, and
+    /// left unset if that task never ran.
+    slots: Vec<OnceLock<Resolution>>,
     /// Resolutions still to come, plus one held by the dispatcher until every
     /// task is queued.
     outstanding: AtomicUsize,
@@ -507,8 +1089,8 @@ struct PlusRound {
 /// completion, a panic caught by [`execute_guarded`], and a task a dead pool
 /// dropped without running (the shape [`PollPendingGuard`] guards against,
 /// #369). The last one out assembles the round, so a lost task costs that
-/// entry's attrs and never the reply — which, dropped unsent, would hang the
-/// syscall (#359).
+/// entry's attrs and never the reply — which, dropped unsent, fuser would
+/// answer with a bare `EIO` for the whole listing (#359).
 struct PlusSlot(Arc<PlusRound>);
 
 impl Drop for PlusSlot {
@@ -555,47 +1137,189 @@ fn inline_plus_entry(
     })
 }
 
-/// Stand-in attrs for an entry whose synthesis failed, or whose resolution was
-/// lost with a dropped task.
+/// A size no file can have: the kernel's `fuse_valid_size` rejects anything
+/// above `i64::MAX`.
+const UNLINKABLE_SIZE: u64 = u64::MAX;
+
+/// An entry that lists the name and gives the kernel nothing to cache, for a
+/// page's first entry whose attrs could not be resolved (see [`plan_round`]).
 ///
-/// The entry still has to appear, or the file vanishes from the listing — which
-/// is a worse answer than today's, where `readdir` lists it and the client's own
-/// `lookup` reports the error. A zero TTL is what preserves that: the kernel
-/// caches neither the entry nor these attrs, so the next access goes back to
-/// `lookup`/`getattr` and gets the real error. The protocol's own way of saying
-/// "no attrs for this one" — a zero `nodeid` — is not reachable through fuser's
-/// API, which derives both the nodeid and the dirent's inode from `attr.ino`,
-/// and a zero inode makes `readdir` skip the name entirely.
-fn unresolved_plus_entry(child: u64, kind: FileType, style: &AttrStyle) -> PlusEntry {
+/// The entry has to appear, or the file vanishes from the listing, where plain
+/// `readdir` lists it and the client's own `lookup` reports the error. But no
+/// attrs may go with it that are not the file's own: the kernel applies them to
+/// the inode it already holds for the name, whatever the TTL. The protocol's
+/// way of saying "no attrs for this one", a zero `nodeid`, is not reachable
+/// through fuser's API, which derives both the nodeid and the dirent's inode
+/// from `attr.ino`, and a zero inode makes `readdir` skip the name.
+///
+/// So the attrs are ones the kernel will not accept. It emits a
+/// `readdirplus` dirent before it links the entry, and `fuse_direntplus_link`
+/// runs `fuse_invalid_attr` before it touches the dcache or any inode. An
+/// out-of-range size fails that check, so the name is listed, nothing is
+/// linked, and the kernel sends a `FORGET` for an inode it never held.
+///
+/// The check arrived with "fuse: verify attributes" (eb59bd17, Linux 5.5) and
+/// was backported to 5.4.3, 4.19.89, 4.14.159, 4.9.207, 4.4.207 and 3.16.85. A
+/// kernel without it writes the size into an inode it already holds, as a
+/// negative `i_size`, and truncates that inode's page cache. So this entry is
+/// the last resort: [`fallback_plus_entry`] sends it only for an inode musefs
+/// has sent the kernel no attrs for, and the zero TTL is a second line of
+/// defence, sending the next access back to `lookup`.
+fn unlinkable_plus_entry(child: u64, kind: FileType, style: &AttrStyle) -> PlusEntry {
     let node = if kind == FileType::Directory {
         (FileType::Directory, style.dir_mode, 2)
     } else {
         (FileType::RegularFile, style.file_mode, 1)
     };
     PlusEntry {
-        attr: make_attr(child, 0, node, style.uid, style.gid, style.mount_time),
+        attr: make_attr(
+            child,
+            UNLINKABLE_SIZE,
+            node,
+            style.uid,
+            style.gid,
+            style.mount_time,
+        ),
         ttl: Duration::ZERO,
     }
 }
 
-/// Start filling `reply` with `listing` from `offset` (#667).
+/// The attrs musefs last sent the kernel for each file inode the kernel may still
+/// hold, so that an unresolvable `readdirplus` entry can repeat them rather than
+/// send a size an old kernel would apply (see [`fallback_plus_entry`]).
+///
+/// Recorded wherever a reply carries a file's attrs — `lookup`, `getattr`, and
+/// each `readdirplus` entry added to a page — before that reply goes out, so the
+/// kernel's `FORGET` for it always lands after the record. Dropped where the
+/// kernel stops holding them: at `FORGET`, and when a refresh invalidates the
+/// inode, whose attrs the kernel then discards. Directories are not recorded:
+/// their attrs are static, and a directory entry never needs the fallback.
+///
+/// Linux sends `FORGET` with the inode's whole lookup count when it evicts the
+/// inode (`fuse_evict_inode`), and with a count of one for an entry it was sent
+/// but could not link (`fuse_force_forget` after `fuse_direntplus_link` fails,
+/// or `fuse_lookup_name` when `fuse_iget` does). So every count a reply hands
+/// the kernel comes back, and the map holds at most the file inodes the kernel
+/// caches, which it sheds under memory pressure. The second kind can drop a
+/// record for an inode the kernel still holds through an earlier count. That
+/// costs the inode only its fallback, which then becomes the size the kernel
+/// refuses, and never keeps a record the kernel has let go.
+///
+/// Nothing is recorded until [`SentAttrs::start_recording`], which `init` calls
+/// only when the kernel negotiates `readdirplus`, the one op the record serves.
+/// FreeBSD's fusefs never does, and it can answer a `lookup` it then fails to
+/// link without ever sending `FORGET` (`fuse_vnop_lookup`), which would leave
+/// that inode's record behind for good.
+///
+/// An entry is a `u64` key and a 120-byte `FileAttr`: 129 bytes of table with
+/// its control byte, about 150 to 300 at the map's load factor, against the
+/// tree's own ~1.3 KB per track.
+///
+/// Two replies for one inode can reach the kernel in the other order from the
+/// one they were recorded in, so the record may be the earlier or the later of
+/// two real attr sets for the file. Either is the file's own, which is all the
+/// fallback needs: never the out-of-range size.
+#[derive(Default)]
+struct SentAttrs {
+    attrs: Mutex<std::collections::HashMap<u64, FileAttr>>,
+    recording: std::sync::atomic::AtomicBool,
+}
+
+impl SentAttrs {
+    /// The kernel negotiated `readdirplus`: from now on, replies are recorded.
+    fn start_recording(&self) {
+        self.recording.store(true, Ordering::Relaxed);
+    }
+
+    /// Note `attr` as what the kernel is about to hold, if it is a file's and
+    /// the fallback can ever be needed.
+    fn record(&self, attr: &FileAttr) {
+        if attr.kind == FileType::RegularFile && self.recording.load(Ordering::Relaxed) {
+            self.map().insert(attr.ino.0, *attr);
+        }
+    }
+
+    /// The kernel no longer holds attrs for `ino`.
+    fn forget(&self, ino: u64) {
+        self.map().remove(&ino);
+    }
+
+    /// The attrs last sent for `ino`, if the kernel may still hold them.
+    fn last(&self, ino: u64) -> Option<FileAttr> {
+        self.map().get(&ino).copied()
+    }
+
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, FileAttr>> {
+        self.attrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The entry for a page's first entry whose attrs could not be resolved: the
+/// attrs musefs last sent the kernel for that inode, with a zero TTL, or
+/// [`unlinkable_plus_entry`] when there are none.
+///
+/// If the kernel holds attrs for the inode at all, it holds `last_sent`, so
+/// linking them changes nothing on any kernel, and the zero TTL sends the next
+/// access back to `getattr` and its real error. Without them the kernel holds no
+/// attrs musefs sent, and the out-of-range size has nothing to overwrite.
+fn fallback_plus_entry(
+    last_sent: Option<FileAttr>,
+    child: u64,
+    kind: FileType,
+    style: &AttrStyle,
+) -> PlusEntry {
+    match last_sent {
+        Some(attr) if attr.ino == INodeNo(child) => PlusEntry {
+            attr,
+            ttl: Duration::ZERO,
+        },
+        _ => unlinkable_plus_entry(child, kind, style),
+    }
+}
+
+/// The attrs one planned entry goes out with: its own when it has them, the
+/// fallback when it has none.
+fn plus_entry_for(
+    emit: PlusEmit,
+    child: u64,
+    kind: FileType,
+    sent: &SentAttrs,
+    style: &AttrStyle,
+) -> PlusEntry {
+    match emit {
+        PlusEmit::Attrs(entry) => entry,
+        PlusEmit::Unlinkable => fallback_plus_entry(sent.last(child), child, kind, style),
+    }
+}
+
+/// Start filling `reply` with `listing` from `page` (#667).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one independent input of the fill; a struct would only rename them"
+)]
 fn start_plus_fill(
     core: &Arc<Musefs>,
-    pool: &ThreadPool,
+    pool: &Workers,
+    sent: &Arc<SentAttrs>,
     style: AttrStyle,
     expose_metrics: bool,
     listing: Arc<DirListing>,
-    offset: u64,
+    page: PageStart,
     reply: ReplyDirectoryPlus,
 ) {
-    let start = usize_from(offset).min(listing.len());
+    let start = page.index.min(listing.len());
     let fill = Arc::new(PlusFill {
         listing,
         reply: Mutex::new(Some(reply)),
         core: Arc::clone(core),
         pool: pool.clone(),
+        sent: Arc::clone(sent),
         style,
         expose_metrics,
+        cookie_tag: page.tag,
+        page_start: start,
     });
     spawn_plus_round(&fill, start);
 }
@@ -626,20 +1350,20 @@ fn spawn_plus_round(fill: &Arc<PlusFill>, start: usize) {
     for (idx, (child, kind, _)) in fill.listing[start..end].iter().enumerate() {
         let (child, kind) = (*child, *kind);
         if let Some(entry) = inline_plus_entry(child, kind, fill.expose_metrics, &fill.style) {
-            let _ = round.slots[idx].set(entry);
+            let _ = round.slots[idx].set(Resolution::Resolved(entry));
             continue;
         }
         round.outstanding.fetch_add(1, Ordering::Relaxed);
         let slot = PlusSlot(Arc::clone(&round));
         let style = fill.style;
-        execute_guarded(&fill.pool, "readdirplus", move || {
+        let resolve = move || {
             let round = &slot.0;
-            let entry = match synth_outcome(
+            let resolution = match synth_outcome(
                 "readdirplus",
                 child,
                 std::panic::AssertUnwindSafe(|| round.fill.core.getattr(child)),
             ) {
-                Ok(attr) => PlusEntry {
+                Ok(attr) => Resolution::Resolved(PlusEntry {
                     attr: to_file_attr(
                         &attr,
                         style.uid,
@@ -649,13 +1373,25 @@ fn spawn_plus_round(fill: &Arc<PlusFill>, start: usize) {
                         style.mount_time,
                     ),
                     ttl: style.ttl,
-                },
-                Err(_) => unresolved_plus_entry(child, kind, &style),
+                }),
+                Err(_) => Resolution::Failed,
             };
-            let _ = round.slots[idx].set(entry);
+            let _ = round.slots[idx].set(resolution);
             // `slot` drops here, counting this resolution out and, if it is the
             // last, assembling the round.
-        });
+        };
+        if start + idx == fill.page_start {
+            // The page's first entry runs here if the pool is over its
+            // admission cap (#694), like any other metadata job: a page has to
+            // carry at least one entry, since an empty reply reads as the end of
+            // the directory. Only this one, so a very wide directory still
+            // cannot chain round after round on one thread.
+            fill.pool.submit("readdirplus_attr", resolve);
+        } else {
+            // Over the cap every other entry is left unrun, and the page ends
+            // before it (see `plan_round`); the kernel asks again from there.
+            fill.pool.try_submit("readdirplus_attr", resolve);
+        }
     }
     drop(dispatching);
 }
@@ -675,17 +1411,16 @@ fn finish_plus_round(round: &PlusRound) {
         return;
     };
     let next = round.start + round.slots.len();
-    for (i, slot) in (round.start..).zip(&round.slots) {
+    let slots: Vec<Option<Resolution>> = round.slots.iter().map(|s| s.get().copied()).collect();
+    let plan = plan_round(&slots, round.start == fill.page_start);
+    for (i, emit) in (round.start..).zip(&plan.emits) {
         let (child, kind, name) = &fill.listing[i];
-        let entry = slot
-            .get()
-            .copied()
-            .unwrap_or_else(|| unresolved_plus_entry(*child, *kind, &fill.style));
-        // The stored offset is the index of the *next* entry, as in
-        // `reply_dir_page`: the kernel hands it back to resume from here.
+        let entry = plus_entry_for(*emit, *child, *kind, &fill.sent, &fill.style);
+        // The stored cookie resumes at the *next* entry, as in
+        // `reply_dir_entries`: the kernel hands it back to resume from here.
         if reply.add(
             INodeNo(*child),
-            (i + 1) as u64,
+            dir_cookie(fill.cookie_tag, i + 1),
             name,
             &entry.ttl,
             &entry.attr,
@@ -695,8 +1430,14 @@ fn finish_plus_round(round: &PlusRound) {
             // from the last accepted offset.
             return reply.ok();
         }
+        if let PlusEmit::Attrs(resolved) = emit {
+            // In the page now, so about to be what the kernel holds.
+            fill.sent.record(&resolved.attr);
+        }
     }
-    if next >= fill.listing.len() {
+    if plan.ends_page || next >= fill.listing.len() {
+        // Ended early, the page stops at the last entry sent, and the kernel's
+        // next request resumes at the first one held back.
         return reply.ok();
     }
     *fill
@@ -833,7 +1574,13 @@ fn reserve_read_slot(inflight: &Arc<AtomicUsize>, cap: usize) -> Option<ReadSlot
 /// backing read never stalls the dispatch thread or unrelated metadata ops.
 pub struct MusefsFs {
     core: Arc<Musefs>,
-    pool: ThreadPool,
+    /// Offloaded ops, behind the metadata admission gate (#694).
+    pool: Workers,
+    /// Store-refresh tasks, on a lane of their own (#694). A metadata backlog on
+    /// `pool` cannot delay them, and they never run in place on the dispatch
+    /// thread, where `poll_refresh_notify`'s `inval_inode` notifications would be
+    /// written to the very channel fuser is reading.
+    refresh: ThreadPool,
     uid: u32,
     gid: u32,
     mount_time: SystemTime,
@@ -861,6 +1608,8 @@ pub struct MusefsFs {
     /// leave a partially-observable map across a single lock acquisition. So even a
     /// poisoning panic can't tear a later `readdir`'s view; recovery is deliberate.
     dir_handles: Arc<Mutex<DirHandles>>,
+    /// Listings pinned for enumerations served on the stateless fh (#695).
+    stateless_listings: Arc<Mutex<StatelessListings>>,
     /// Monotonic dir-handle id (starts at 1; 0 stays [`DIR_FH_STATELESS`]).
     ///
     /// Unlike the file slab's generation-encoded keys (`facade.rs`, ABA-safe by
@@ -878,11 +1627,17 @@ pub struct MusefsFs {
     /// this is also the only signal that directories are being re-listed on every
     /// `readdir` — worth knowing before it shows up as CPU.
     dir_handle_rejections: Arc<AtomicU64>,
+    /// The directory-handle cap: `MAX_DIR_HANDLES` outside a test that forced
+    /// another (#616).
+    dir_handle_cap: usize,
     /// `readdirplus` calls served, surfaced as `musefs_readdirplus_total`. The
     /// op is negotiated at mount and `FUSE_READDIRPLUS_AUTO` lets the kernel
     /// choose per listing, so whether a mount is getting the folded-in lookups
     /// at all is otherwise unobservable from the daemon (#667).
     readdirplus_calls: Arc<AtomicU64>,
+    /// The attrs last sent the kernel for each file inode it may still hold: the
+    /// fallback for a `readdirplus` entry that cannot be resolved.
+    sent_attrs: Arc<SentAttrs>,
     /// In-flight foreground-read counter. `read` reserves a slot before enqueuing;
     /// over `MAX_INFLIGHT_READS` the read is rejected with `EAGAIN`, capping the
     /// otherwise-unbounded pool queue (#308).
@@ -911,15 +1666,27 @@ impl MusefsFs {
             n => n,
         };
         let structure_only = core.mode() == musefs_core::Mode::StructureOnly;
+        // Built before the struct literal, which moves `config`.
+        let pool = Workers::new(ThreadPool::new(workers), admission_cap(&config));
+        #[cfg(feature = "test-support")]
+        let pool = pool.traced(config.route_trace.clone());
+        let dir_handle_cap = configured_dir_handle_cap(&config);
+        let stateless_listings =
+            StatelessListings::with_cap(configured_stateless_listing_cap(&config));
         MusefsFs {
             core: Arc::new(core),
-            // `ThreadPool`'s queue is unbounded, so foreground reads are gated by
-            // `inflight_reads`/`MAX_INFLIGHT_READS` before submission (#308) and
-            // directory handles are capped at `MAX_DIR_HANDLES` (#307); both reject
-            // over-cap work rather than letting it grow process memory.
-            // `max_background` (set in `init`) separately caps the kernel's
-            // background/readahead requests.
-            pool: ThreadPool::new(workers),
+            // `ThreadPool`'s queue is unbounded, so nothing reaches it ungated:
+            // reads reserve against `MAX_INFLIGHT_READS` and get EAGAIN over it
+            // (#308); every other job goes through `Workers`' admission gate and
+            // runs in place over it (#694); directory handles are capped at
+            // `MAX_DIR_HANDLES` and degrade to the stateless fh over it (#307,
+            // #616). `max_background` (set in `init`) separately caps the
+            // kernel's background/readahead requests.
+            pool,
+            refresh: threadpool::Builder::new()
+                .num_threads(1)
+                .thread_name("musefs-refresh".to_string())
+                .build(),
             uid: config.uid,
             gid: config.gid,
             mount_time: SystemTime::now(),
@@ -928,9 +1695,12 @@ impl MusefsFs {
             poll_pending: Arc::new(AtomicBool::new(false)),
             passthrough: platform::passthrough::PassthroughState::new(structure_only),
             dir_handles: Arc::new(Mutex::new(DirHandles::default())),
+            stateless_listings: Arc::new(Mutex::new(stateless_listings)),
             dir_fh: Arc::new(AtomicU64::new(1)),
             dir_handle_rejections: Arc::new(AtomicU64::new(0)),
+            dir_handle_cap,
             readdirplus_calls: Arc::new(AtomicU64::new(0)),
+            sent_attrs: Arc::new(SentAttrs::default()),
             inflight_reads: Arc::new(AtomicUsize::new(0)),
             read_errors: Arc::new(AtomicU64::new(0)),
             metrics_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -942,7 +1712,7 @@ impl MusefsFs {
         Arc::clone(&self.notifier)
     }
 
-    /// Fire `poll_refresh` on the worker pool (off the dispatch thread), but only
+    /// Fire `poll_refresh` on the refresh lane (off the dispatch thread), but only
     /// when due: a cheap synchronous `poll_due()` check gates submission so a
     /// metadata-op storm doesn't flood the pool, and a `poll_pending` single-flight
     /// gate bounds in-flight poll tasks to one (#89). When keep-cache is enabled,
@@ -966,9 +1736,13 @@ impl MusefsFs {
         let core = Arc::clone(&self.core);
         if self.config.keep_cache {
             let notifier = Arc::clone(&self.notifier);
-            execute_guarded(&self.pool, "poll_refresh_notify", move || {
+            let sent = Arc::clone(&self.sent_attrs);
+            execute_guarded(&self.refresh, "poll_refresh_notify", move || {
                 let _guard = guard;
                 if let Err(e) = core.poll_refresh_notify(|ino| {
+                    // The kernel is about to discard what it holds for the
+                    // inode, so those attrs are no longer anything to preserve.
+                    sent.forget(ino);
                     if let Some(n) = notifier.get()
                         && let Err(inval_err) = n.inval_inode(INodeNo(ino), 0, 0)
                     {
@@ -979,7 +1753,7 @@ impl MusefsFs {
                 }
             });
         } else {
-            execute_guarded(&self.pool, "poll_refresh", move || {
+            execute_guarded(&self.refresh, "poll_refresh", move || {
                 let _guard = guard;
                 if let Err(e) = core.poll_refresh() {
                     log::warn!("poll_refresh failed: {e}");
@@ -1019,12 +1793,13 @@ impl MusefsFs {
             read_errors: self.read_errors.load(Ordering::Relaxed),
             dir_handles,
             dir_listings,
-            dir_handles_max: MAX_DIR_HANDLES as u64,
+            dir_handles_max: self.dir_handle_cap as u64,
             dir_handle_rejections: self.dir_handle_rejections.load(Ordering::Relaxed),
             readdirplus_calls: self.readdirplus_calls.load(Ordering::Relaxed),
             pool_workers: self.pool.max_count() as u64,
             pool_active: self.pool.active_count() as u64,
             pool_queued: self.pool.queued_count() as u64,
+            pool_over_cap: self.pool.over_cap.load(Ordering::Relaxed),
             passthrough: self
                 .passthrough
                 .telemetry()
@@ -1058,8 +1833,14 @@ impl Filesystem for MusefsFs {
         // for a bare `ls`, since each entry carries ~128 bytes of attrs and so
         // fewer of them fit in a page (#667). Requested separately: without the
         // handler below the kernel would never send the op anyway, and without
-        // AUTO it would send it for every listing.
-        let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
+        // AUTO it would send it for every listing. The attrs fallback serves only
+        // this op, so replies are recorded only if the kernel will send it.
+        if config
+            .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
+            .is_ok()
+        {
+            self.sent_attrs.start_recording();
+        }
         let _ = config.add_capabilities(InitFlags::FUSE_READDIRPLUS_AUTO);
         // Kernel passthrough (Linux-only) is requested by the platform module;
         // off Linux this is a no-op and reads are served through the daemon.
@@ -1097,6 +1878,7 @@ impl Filesystem for MusefsFs {
             return reply.error(fuser::Errno::ENOENT);
         };
         let core = Arc::clone(&self.core);
+        let sent = Arc::clone(&self.sent_attrs);
         let (uid, gid, fm, dm, mt, ttl) = (
             self.uid,
             self.gid,
@@ -1108,17 +1890,17 @@ impl Filesystem for MusefsFs {
         // `reply` stays outside the panic boundary so a residual synthesis panic
         // is answered (EIO) instead of unwinding the worker and hanging the
         // syscall (#359, #533).
-        execute_guarded(&self.pool, "lookup", move || {
+        self.pool.submit("lookup", move || {
             match synth_outcome(
                 "lookup",
                 child,
                 std::panic::AssertUnwindSafe(|| core.getattr(child)),
             ) {
-                Ok(attr) => reply.entry(
-                    &ttl,
-                    &to_file_attr(&attr, uid, gid, fm, dm, mt),
-                    Generation(0),
-                ),
+                Ok(attr) => {
+                    let attr = to_file_attr(&attr, uid, gid, fm, dm, mt);
+                    sent.record(&attr);
+                    reply.entry(&ttl, &attr, Generation(0));
+                }
                 Err(e) => reply.error(e),
             }
         });
@@ -1144,6 +1926,7 @@ impl Filesystem for MusefsFs {
             return reply.attr(&self.config.ttl, &attr);
         }
         let core = Arc::clone(&self.core);
+        let sent = Arc::clone(&self.sent_attrs);
         let (uid, gid, fm, dm, mt, ttl) = (
             self.uid,
             self.gid,
@@ -1155,13 +1938,17 @@ impl Filesystem for MusefsFs {
         // `reply` stays outside the panic boundary so a residual synthesis panic
         // is answered (EIO) instead of unwinding the worker and hanging the
         // syscall (#359, #533).
-        execute_guarded(&self.pool, "getattr", move || {
+        self.pool.submit("getattr", move || {
             match synth_outcome(
                 "getattr",
                 ino.0,
                 std::panic::AssertUnwindSafe(|| core.getattr(ino.0)),
             ) {
-                Ok(attr) => reply.attr(&ttl, &to_file_attr(&attr, uid, gid, fm, dm, mt)),
+                Ok(attr) => {
+                    let attr = to_file_attr(&attr, uid, gid, fm, dm, mt);
+                    sent.record(&attr);
+                    reply.attr(&ttl, &attr);
+                }
                 Err(e) => reply.error(e),
             }
         });
@@ -1204,7 +1991,7 @@ impl Filesystem for MusefsFs {
         let core = Arc::clone(&self.core);
         let flags = open_flags(self.config.keep_cache);
         let passthrough = self.passthrough.clone();
-        execute_guarded(&self.pool, "open", move || {
+        self.pool.submit("open", move || {
             // `open_handle` runs the same layout synthesis as `read`; guard it so a
             // residual panic replies EIO instead of unwinding the worker and hanging
             // `open` (#359, #533). `reply_open` below stays outside the boundary.
@@ -1237,8 +2024,9 @@ impl Filesystem for MusefsFs {
         let handles = Arc::clone(&self.dir_handles);
         let counter = Arc::clone(&self.dir_fh);
         let rejections = Arc::clone(&self.dir_handle_rejections);
+        let dir_handle_cap = self.dir_handle_cap;
         let expose_metrics = self.config.expose_metrics;
-        execute_guarded(&self.pool, "opendir", move || {
+        self.pool.submit("opendir", move || {
             // Pin the tree generation first: it names what a listing of this
             // directory would contain, so it is both what the build reads and
             // what the result is keyed by (#675).
@@ -1277,7 +2065,7 @@ impl Filesystem for MusefsFs {
                     &mut guard,
                     &counter,
                     &rejections,
-                    MAX_DIR_HANDLES,
+                    dir_handle_cap,
                     key,
                     snapshot,
                     listing,
@@ -1290,7 +2078,7 @@ impl Filesystem for MusefsFs {
                 // `musefs_dir_handle_rejections_total` is the operator-facing
                 // signal that the degraded path is in use (#626).
                 log::debug!(
-                    "opendir({ino}) over the {MAX_DIR_HANDLES}-handle cap: serving it statelessly",
+                    "opendir({ino}) over the {dir_handle_cap}-handle cap: serving it statelessly",
                     ino = ino.0
                 );
             }
@@ -1339,6 +2127,14 @@ impl Filesystem for MusefsFs {
             fh.0,
         );
         reply.ok();
+    }
+
+    /// The kernel evicted `ino`, or could not link an entry it was sent for it.
+    /// Either way the record goes, even if the kernel still holds the inode
+    /// through an earlier count (see `SentAttrs`). fuser's `batch_forget`
+    /// calls this per node.
+    fn forget(&self, _req: &Request, ino: INodeNo, _nlookup: u64) {
+        self.sent_attrs.forget(ino.0);
     }
 
     fn flush(
@@ -1443,7 +2239,7 @@ impl Filesystem for MusefsFs {
             return reply.data(&body[start..end]);
         }
         // Reserve a slot on the dispatch thread before enqueuing; over the cap,
-        // reject with EAGAIN so the unbounded pool queue can't grow (#308).
+        // reject with EAGAIN so reads cannot grow the pool queue (#308).
         let Some(slot) = reserve_read_slot(&self.inflight_reads, MAX_INFLIGHT_READS) else {
             self.read_errors.fetch_add(1, Ordering::Relaxed);
             // Rate-limited: a saturated client retries rejected reads in a tight
@@ -1456,7 +2252,7 @@ impl Filesystem for MusefsFs {
         };
         let core = Arc::clone(&self.core);
         let read_errors = Arc::clone(&self.read_errors);
-        execute_guarded(&self.pool, "read", move || {
+        self.pool.submit_read(move || {
             // `_slot` (named) holds the guard until the read completes or the
             // worker panics, then releases it. Do NOT simplify to bare `_`: that
             // drops the guard immediately, releasing the slot before the work
@@ -1525,31 +2321,39 @@ impl Filesystem for MusefsFs {
             // expensive (#623). `ReplyDirectory` is `Send`, so the worker answers.
             let core = Arc::clone(&self.core);
             let handles = Arc::clone(&self.dir_handles);
+            let stateless = Arc::clone(&self.stateless_listings);
             let expose_metrics = self.config.expose_metrics;
-            return execute_guarded(&self.pool, "readdir", move || {
-                // An over-cap open is exactly the case where some *other* handle
-                // usually holds this directory's listing already, so probe the
-                // index before walking the tree again (#675). A hit is the same
-                // listing the rebuild would produce: same directory, same
-                // generation.
-                let snapshot = core.tree_snapshot();
-                let cached = shared_listing(
-                    &handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    (snapshot.id(), ino.0),
-                );
-                if let Some(listing) = cached {
-                    return reply_dir_page(reply, &listing, offset);
-                }
-                match synth_outcome(
-                    "readdir",
-                    ino.0,
-                    std::panic::AssertUnwindSafe(|| {
-                        build_dir_listing(&snapshot, ino.0, expose_metrics)
-                    }),
-                ) {
-                    Ok(listing) => reply_dir_page(reply, &listing, offset),
+            return self.pool.submit("readdir", move || {
+                let loaded = core.tree_snapshot();
+                let latest = || core.tree_snapshot();
+                let page = stateless_page(&stateless, ino.0, offset, &loaded, latest, |snapshot| {
+                    // An over-cap open is exactly the case where some *other*
+                    // handle usually holds this directory's listing already, so
+                    // probe the index before walking the tree again (#675). A hit
+                    // is the listing the rebuild would produce: same directory,
+                    // same generation.
+                    if let Some(listing) = shared_listing(
+                        &handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        (snapshot.id(), ino.0),
+                    ) {
+                        return Ok(listing);
+                    }
+                    synth_outcome(
+                        "readdir",
+                        ino.0,
+                        std::panic::AssertUnwindSafe(|| {
+                            build_dir_listing(snapshot, ino.0, expose_metrics)
+                        }),
+                    )
+                    .map(Arc::new)
+                });
+                match page {
+                    Ok(StatelessPage::Page(listing, start)) => {
+                        reply_dir_entries(reply, &listing, start);
+                    }
+                    Ok(StatelessPage::Stale) => reply.error(stale_enumeration("readdir", ino.0)),
                     Err(e) => reply.error(e),
                 }
             });
@@ -1565,7 +2369,7 @@ impl Filesystem for MusefsFs {
     /// attrs: directories and the synthetic entries are filled inline, and the
     /// file entries fan out across the worker pool in rounds, since resolving a
     /// page serially on one worker would be slower for a threaded scanner than
-    /// the `lookup`s it replaces. See [`spawn_plus_round`].
+    /// the `lookup`s it replaces. See `spawn_plus_round`.
     fn readdirplus(
         &self,
         _req: &Request,
@@ -1583,10 +2387,11 @@ impl Filesystem for MusefsFs {
             return start_plus_fill(
                 &self.core,
                 &self.pool,
+                &self.sent_attrs,
                 style,
                 true,
                 Arc::new(metrics_dir::dir_listing()),
-                offset,
+                PageStart::untagged(offset),
                 reply,
             );
         }
@@ -1606,38 +2411,58 @@ impl Filesystem for MusefsFs {
             // spares it even that (#675).
             let core = Arc::clone(&self.core);
             let handles = Arc::clone(&self.dir_handles);
+            let stateless = Arc::clone(&self.stateless_listings);
             let pool = self.pool.clone();
-            return execute_guarded(&self.pool, "readdirplus", move || {
-                let snapshot = core.tree_snapshot();
-                let cached = shared_listing(
-                    &handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    (snapshot.id(), ino.0),
-                );
-                let listing = match cached {
-                    Some(listing) => listing,
-                    None => match synth_outcome(
+            let sent = Arc::clone(&self.sent_attrs);
+            return self.pool.submit("readdirplus", move || {
+                let loaded = core.tree_snapshot();
+                let latest = || core.tree_snapshot();
+                let page = stateless_page(&stateless, ino.0, offset, &loaded, latest, |snapshot| {
+                    if let Some(listing) = shared_listing(
+                        &handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        (snapshot.id(), ino.0),
+                    ) {
+                        return Ok(listing);
+                    }
+                    synth_outcome(
                         "readdirplus",
                         ino.0,
                         std::panic::AssertUnwindSafe(|| {
-                            build_dir_listing(&snapshot, ino.0, expose_metrics)
+                            build_dir_listing(snapshot, ino.0, expose_metrics)
                         }),
-                    ) {
-                        Ok(listing) => Arc::new(listing),
-                        Err(e) => return reply.error(e),
-                    },
-                };
-                start_plus_fill(&core, &pool, style, expose_metrics, listing, offset, reply);
+                    )
+                    .map(Arc::new)
+                });
+                match page {
+                    Ok(StatelessPage::Page(listing, start)) => {
+                        start_plus_fill(
+                            &core,
+                            &pool,
+                            &sent,
+                            style,
+                            expose_metrics,
+                            listing,
+                            start,
+                            reply,
+                        );
+                    }
+                    Ok(StatelessPage::Stale) => {
+                        reply.error(stale_enumeration("readdirplus", ino.0));
+                    }
+                    Err(e) => reply.error(e),
+                }
             });
         };
         start_plus_fill(
             &self.core,
             &self.pool,
+            &self.sent_attrs,
             style,
             expose_metrics,
             listing,
-            offset,
+            PageStart::untagged(offset),
             reply,
         );
     }
@@ -1709,11 +2534,16 @@ pub fn mount_with(
 }
 
 /// Background-session mount with default tuning; the handle's `Drop` unmounts.
+/// Test scaffolding, behind `test-support` (#710): the mount e2e tests drive a
+/// mount from the test thread with it.
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn(core: Musefs, mountpoint: &Path, fs_name: &str) -> std::io::Result<BackgroundSession> {
     spawn_with(core, mountpoint, fs_name, FuseConfig::default())
 }
 
 /// Background-session mount with explicit tuning; the handle's `Drop` unmounts.
+/// Test scaffolding, behind `test-support` (#710).
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn_with(
     core: Musefs,
     mountpoint: &Path,
@@ -1935,21 +2765,13 @@ mod tests {
     }
 
     fn test_fs() -> (tempfile::TempDir, MusefsFs) {
-        use musefs_core::{Mode, MountConfig, Musefs};
+        use musefs_core::{MountConfig, Musefs};
         let dir = tempfile::tempdir().unwrap();
-        let cfg = MountConfig {
-            template: "$artist/$title".to_string(),
-            fallbacks: std::collections::BTreeMap::new(),
-            default_fallback: "Unknown".to_string(),
-            mode: Mode::Synthesis,
-            // Zero interval => poll_due() is always true, isolating the gate.
-            poll_interval: std::time::Duration::ZERO,
-            case_insensitive: false,
-            read_ahead_budget: 64 * 1024 * 1024,
-            read_ahead_prefetch: false,
-            skip_on_missing: false,
-            trust_backing_mtime: false,
-        };
+        let mut cfg = MountConfig::default();
+        cfg.template = "$artist/$title".to_string();
+        // Zero interval => poll_due() is always true, isolating the gate.
+        cfg.poll_interval = std::time::Duration::ZERO;
+        cfg.case_insensitive = false;
         let core =
             Musefs::open(musefs_db::Db::open(dir.path().join("m.db")).unwrap(), cfg).unwrap();
         (dir, MusefsFs::new(core, FuseConfig::default()))
@@ -1957,20 +2779,12 @@ mod tests {
 
     #[test]
     fn explicit_workers_sets_pool_size() {
-        use musefs_core::{Mode, MountConfig, Musefs};
+        use musefs_core::{MountConfig, Musefs};
         let dir = tempfile::tempdir().unwrap();
-        let cfg = MountConfig {
-            template: "$artist/$title".to_string(),
-            fallbacks: std::collections::BTreeMap::new(),
-            default_fallback: "Unknown".to_string(),
-            mode: Mode::Synthesis,
-            poll_interval: std::time::Duration::ZERO,
-            case_insensitive: false,
-            read_ahead_budget: 64 * 1024 * 1024,
-            read_ahead_prefetch: false,
-            skip_on_missing: false,
-            trust_backing_mtime: false,
-        };
+        let mut cfg = MountConfig::default();
+        cfg.template = "$artist/$title".to_string();
+        cfg.poll_interval = std::time::Duration::ZERO;
+        cfg.case_insensitive = false;
         let core =
             Musefs::open(musefs_db::Db::open(dir.path().join("w.db")).unwrap(), cfg).unwrap();
         let fs = MusefsFs::new(
@@ -1988,6 +2802,64 @@ mod tests {
         let (_dir, fs) = test_fs(); // default config: workers == 0
         let auto = std::thread::available_parallelism().map_or(4, std::num::NonZero::get) * 2;
         assert_eq!(fs.pool.max_count(), auto);
+    }
+
+    /// #694: under the cap a job runs on a pool thread and holds its slot until
+    /// it ends; at the cap the next job runs on the caller, and `try_submit`
+    /// drops its job unrun — both counted.
+    #[test]
+    fn workers_queue_under_the_cap_and_run_in_place_over_it() {
+        let workers = Workers::new(ThreadPool::new(1), 1);
+        let (ids_tx, ids) = std::sync::mpsc::channel();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let tx = ids_tx.clone();
+        workers.submit("test", move || {
+            tx.send(std::thread::current().id()).unwrap();
+            parked.recv().unwrap();
+        });
+        assert_ne!(ids.recv().unwrap(), std::thread::current().id(), "queued");
+        assert_eq!(workers.admitted.load(Ordering::Relaxed), 1);
+
+        let tx = ids_tx.clone();
+        workers.submit("test", move || {
+            tx.send(std::thread::current().id()).unwrap();
+        });
+        assert_eq!(
+            ids.recv().unwrap(),
+            std::thread::current().id(),
+            "at the cap, run on the caller"
+        );
+        assert_eq!(workers.over_cap.load(Ordering::Relaxed), 1);
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        assert!(!workers.try_submit("test", move || flag.store(true, Ordering::SeqCst)));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "try_submit drops the job unrun"
+        );
+        assert_eq!(workers.over_cap.load(Ordering::Relaxed), 2);
+
+        release.send(()).unwrap();
+        workers.join();
+        assert_eq!(
+            workers.admitted.load(Ordering::Relaxed),
+            0,
+            "the slot comes back when its job ends"
+        );
+    }
+
+    #[test]
+    fn an_admitted_slot_comes_back_when_its_job_panics() {
+        let workers = Workers::new(ThreadPool::new(1), 4);
+        workers.submit("test", || panic!("boom"));
+        workers.join();
+        assert_eq!(workers.admitted.load(Ordering::Relaxed), 0);
+        assert!(
+            workers.try_submit("test", || {}),
+            "and the gate admits again"
+        );
+        workers.join();
     }
 
     #[test]
@@ -2022,13 +2894,21 @@ mod tests {
         let (_d, fs) = test_fs();
         // Simulate a poll already in flight; the gate must reject new submissions.
         fs.poll_pending.store(true, Ordering::SeqCst);
-        let queued = fs.pool.queued_count();
-        let active = fs.pool.active_count();
+        let queued = fs.refresh.queued_count();
+        let active = fs.refresh.active_count();
         for _ in 0..50 {
             fs.fire_poll_refresh();
         }
-        assert_eq!(fs.pool.queued_count(), queued, "no task should be queued");
-        assert_eq!(fs.pool.active_count(), active, "no task should be started");
+        assert_eq!(
+            fs.refresh.queued_count(),
+            queued,
+            "no task should be queued"
+        );
+        assert_eq!(
+            fs.refresh.active_count(),
+            active,
+            "no task should be started"
+        );
     }
 
     #[test]
@@ -2036,7 +2916,7 @@ mod tests {
         let (_d, fs) = test_fs();
         assert!(!fs.poll_pending.load(Ordering::SeqCst));
         fs.fire_poll_refresh(); // poll_due() true (zero interval): gate taken, task runs
-        fs.pool.join(); // block until the poll task completes
+        fs.refresh.join(); // block until the poll task completes
         assert!(
             !fs.poll_pending.load(Ordering::SeqCst),
             "guard must clear the gate after the task finishes"
@@ -2061,6 +2941,322 @@ mod tests {
                 .map(|(i, name)| (i as u64 + 2, FileType::RegularFile, (*name).to_string()))
                 .collect(),
         )
+    }
+
+    /// #695: tag 0 is the plain index a held listing always used, and a tag
+    /// rides above the index bits without disturbing it.
+    #[test]
+    fn an_untagged_cookie_is_the_index_it_always_was() {
+        assert_eq!(dir_cookie(0, 7), 7);
+        assert_eq!(split_dir_cookie(7), (0, 7));
+        let tagged = dir_cookie(5, 3);
+        assert_eq!(split_dir_cookie(tagged), (5, 3));
+        assert!(
+            tagged > u64::from(u32::MAX),
+            "the tag lives above the index"
+        );
+    }
+
+    #[test]
+    fn stateless_listings_tag_per_generation_and_evict_the_least_recently_used() {
+        let (_d, fs, snapshot) = test_snapshot();
+        let mut listings = StatelessListings::default();
+        let tag = listings.tag_for(snapshot.generation()).unwrap();
+        assert_ne!(tag, 0, "0 is reserved for untagged cookies");
+        assert_eq!(
+            listings.tag_for(fs.core.tree_snapshot().generation()),
+            Some(tag),
+            "the same generation keeps its tag"
+        );
+        let cap = u64::try_from(MAX_STATELESS_LISTINGS).unwrap();
+        for ino in 0..cap {
+            listings.insert(ino, tag, listing(&["a"]));
+        }
+        assert!(
+            listings.get(0, tag).is_some(),
+            "touching 0 makes 1 the oldest"
+        );
+        listings.insert(cap, tag, listing(&["a"]));
+        assert!(
+            listings.get(1, tag).is_none(),
+            "the least recently used goes"
+        );
+        assert!(listings.get(0, tag).is_some());
+        assert!(listings.get(cap, tag).is_some());
+    }
+
+    /// #695: a stateless enumeration that a refresh interrupts keeps paging the
+    /// listing it started on, so an entry inserted ahead of its cursor cannot
+    /// shift what the next page returns — no entry twice, none skipped. Paging
+    /// the new generation at the same index, as before, returned "b" again.
+    #[test]
+    fn a_refresh_between_stateless_pages_cannot_shift_the_enumeration() {
+        let (dir, fs) = test_fs();
+        let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+        let add = |title: &str| {
+            let id = db
+                .upsert_track(&musefs_db::NewTrack {
+                    backing_path: dir.path().join(format!("{title}.flac")),
+                    format: musefs_db::Format::Flac,
+                    audio_offset: 0,
+                    audio_length: 1,
+                    backing_size: 1,
+                    backing_mtime_ns: 0,
+                    backing_ctime_ns: 0,
+                    backing_ino: None,
+                })
+                .unwrap();
+            db.replace_tags(
+                id,
+                &[
+                    musefs_db::Tag::new("artist", "Art", 0),
+                    musefs_db::Tag::new("title", title, 0),
+                ],
+            )
+            .unwrap();
+        };
+        let names = |listing: &DirListing, from: usize| -> Vec<String> {
+            listing[from..]
+                .iter()
+                .map(|(_, _, name)| name.clone())
+                .collect()
+        };
+        add("b");
+        add("c");
+        assert!(fs.core.poll_refresh().unwrap());
+        let artist = fs
+            .core
+            .lookup(musefs_core::VirtualTree::ROOT, "Art")
+            .unwrap();
+        let listings = Mutex::new(StatelessListings::default());
+
+        let first = fs.core.tree_snapshot();
+        let (listing, page) = page_of(page_on(&fs, &listings, artist, 0, &first));
+        assert_eq!(page.index, 0);
+        let all = names(&listing, 0);
+        assert_eq!(all.len(), 4, "{all:?}");
+        let (b, c) = (all[2].clone(), all[3].clone());
+        assert!(b.starts_with('b') && c.starts_with('c'), "{all:?}");
+        // The kernel took ".", "..", b, and hands back the cookie after b.
+        let resume = dir_cookie(page.tag, 3);
+
+        add("a");
+        assert!(fs.core.poll_refresh().unwrap());
+        let second = fs.core.tree_snapshot();
+        let (listing, resumed) = page_of(page_on(&fs, &listings, artist, resume, &second));
+        assert_eq!(
+            resumed.tag, page.tag,
+            "the enumeration stays on its generation"
+        );
+        assert_eq!(
+            names(&listing, resumed.index),
+            [c],
+            "no b twice, no c skipped"
+        );
+
+        let (listing, fresh) = page_of(page_on(&fs, &listings, artist, 0, &second));
+        assert_ne!(
+            fresh.tag, page.tag,
+            "a new enumeration takes the new generation"
+        );
+        let now = names(&listing, 0);
+        assert_eq!(now.len(), 5, "{now:?}");
+        assert!(now[2].starts_with('a'), "{now:?}");
+    }
+
+    /// [`stateless_page`] as the handlers call it, over `fs`'s tree, for a
+    /// worker that loaded `loaded`.
+    fn page_on(
+        fs: &MusefsFs,
+        listings: &Mutex<StatelessListings>,
+        ino: u64,
+        offset: u64,
+        loaded: &TreeSnapshot,
+    ) -> StatelessPage {
+        stateless_page(
+            listings,
+            ino,
+            offset,
+            loaded,
+            || fs.core.tree_snapshot(),
+            |snapshot| build_dir_listing(snapshot, ino, false).map(Arc::new),
+        )
+        .unwrap()
+    }
+
+    /// #695: the current generation's tag only ever moves forward. A generation
+    /// older than the current one gets no tag at all, and leaves the current one
+    /// where it was.
+    #[test]
+    fn stateless_tags_only_ever_advance() {
+        let mut listings = StatelessListings::default();
+        let five = listings.tag_for(5).expect("the first generation is tagged");
+        assert_eq!(listings.tag_for(5), Some(five), "the same generation");
+        assert_eq!(
+            listings.tag_for(4),
+            None,
+            "an older generation must not take the tag"
+        );
+        assert_eq!(listings.tag_for(5), Some(five), "nor move it");
+        let six = listings.tag_for(6).expect("a newer generation is tagged");
+        assert_ne!(six, five, "a newer generation is a new tag");
+        assert_eq!(listings.tag_for(5), None, "and the old one stays behind it");
+    }
+
+    /// The page a [`stateless_page`] resolved to, failing the test on a stale one.
+    fn page_of(page: StatelessPage) -> (Arc<DirListing>, PageStart) {
+        match page {
+            StatelessPage::Page(listing, start) => (listing, start),
+            StatelessPage::Stale => panic!("expected a page, got a stale enumeration"),
+        }
+    }
+
+    /// Pin a cap's worth of other directories under `tag`, evicting every
+    /// listing pinned before them.
+    fn pin_a_cap_of_others(listings: &Mutex<StatelessListings>, tag: u32) {
+        let mut guard = listings.lock().unwrap();
+        for i in 0..u64::try_from(MAX_STATELESS_LISTINGS).unwrap() {
+            guard.insert(u64::MAX / 2 + i, tag, listing(&["other"]));
+        }
+    }
+
+    /// A track under artist "Art" titled `title`, in `dir`'s store.
+    fn add_art_track(dir: &std::path::Path, db: &musefs_db::Db, title: &str) {
+        let id = db
+            .upsert_track(&musefs_db::NewTrack {
+                backing_path: dir.join(format!("{title}.flac")),
+                format: musefs_db::Format::Flac,
+                audio_offset: 0,
+                audio_length: 1,
+                backing_size: 1,
+                backing_mtime_ns: 0,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        db.replace_tags(
+            id,
+            &[
+                musefs_db::Tag::new("artist", "Art", 0),
+                musefs_db::Tag::new("title", title, 0),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// #695: eviction alone does not cost an enumeration its place. A cookie
+    /// whose listing was evicted, with no refresh since, rebuilds that same
+    /// generation's listing and resumes at its index.
+    #[test]
+    fn an_evicted_listing_resumes_while_its_generation_is_current() {
+        let (dir, fs) = test_fs();
+        let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+        add_art_track(dir.path(), &db, "b");
+        add_art_track(dir.path(), &db, "c");
+        assert!(fs.core.poll_refresh().unwrap());
+        let artist = fs
+            .core
+            .lookup(musefs_core::VirtualTree::ROOT, "Art")
+            .unwrap();
+        let listings = Mutex::new(StatelessListings::default());
+
+        let snapshot = fs.core.tree_snapshot();
+        let (listing, page) = page_of(page_on(&fs, &listings, artist, 0, &snapshot));
+        let resume = dir_cookie(page.tag, 3);
+        pin_a_cap_of_others(&listings, page.tag);
+        assert!(
+            listings.lock().unwrap().get(artist, page.tag).is_none(),
+            "precondition: the enumeration's listing is evicted"
+        );
+
+        let same = fs.core.tree_snapshot();
+        let (rebuilt, resumed) = page_of(page_on(&fs, &listings, artist, resume, &same));
+        assert_eq!((resumed.tag, resumed.index), (page.tag, 3));
+        assert_eq!(*rebuilt, *listing, "the same generation's listing, rebuilt");
+    }
+
+    /// #695: a cookie whose listing was evicted *and* whose generation a refresh
+    /// has since replaced is refused as stale. Resuming the new generation at
+    /// the old index, as eviction used to, returned "b" a second time.
+    #[test]
+    fn an_evicted_listing_from_a_replaced_generation_is_refused_as_stale() {
+        let (dir, fs) = test_fs();
+        let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+        add_art_track(dir.path(), &db, "b");
+        add_art_track(dir.path(), &db, "c");
+        assert!(fs.core.poll_refresh().unwrap());
+        let artist = fs
+            .core
+            .lookup(musefs_core::VirtualTree::ROOT, "Art")
+            .unwrap();
+        let listings = Mutex::new(StatelessListings::default());
+
+        let first = fs.core.tree_snapshot();
+        let (_, page) = page_of(page_on(&fs, &listings, artist, 0, &first));
+        // The kernel took ".", "..", b, and hands back the cookie after b.
+        let resume = dir_cookie(page.tag, 3);
+        pin_a_cap_of_others(&listings, page.tag);
+
+        add_art_track(dir.path(), &db, "a");
+        assert!(fs.core.poll_refresh().unwrap());
+        let second = fs.core.tree_snapshot();
+        let outcome = page_on(&fs, &listings, artist, resume, &second);
+        assert!(
+            matches!(outcome, StatelessPage::Stale),
+            "an unresumable cookie must not be paged against the new generation"
+        );
+
+        let (_, fresh) = page_of(page_on(&fs, &listings, artist, 0, &second));
+        assert_ne!(fresh.tag, page.tag, "a new enumeration is unaffected");
+    }
+
+    /// A worker can start a fresh enumeration on a snapshot it loaded before a
+    /// refresh that another enumeration has already tagged. That must not
+    /// re-tag the current generation back to the old one: the enumeration on the
+    /// new generation would then find its tag replaced, and once its listing
+    /// was evicted its next page would be refused as stale although nothing it
+    /// was paging has changed.
+    #[test]
+    fn a_worker_on_an_older_snapshot_cannot_move_the_tag_backwards() {
+        let (dir, fs) = test_fs();
+        let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+        add_art_track(dir.path(), &db, "b");
+        add_art_track(dir.path(), &db, "c");
+        assert!(fs.core.poll_refresh().unwrap());
+        let artist = fs
+            .core
+            .lookup(musefs_core::VirtualTree::ROOT, "Art")
+            .unwrap();
+        let older = fs.core.tree_snapshot();
+        add_art_track(dir.path(), &db, "a");
+        assert!(fs.core.poll_refresh().unwrap());
+        let newer = fs.core.tree_snapshot();
+        let listings = Mutex::new(StatelessListings::default());
+
+        let (_, page) = page_of(page_on(&fs, &listings, artist, 0, &newer));
+        let resume = dir_cookie(page.tag, 3);
+        pin_a_cap_of_others(&listings, page.tag);
+
+        // The late worker: a fresh enumeration of another directory, on the
+        // pre-refresh snapshot it loaded. It is served the newer generation.
+        let root = musefs_core::VirtualTree::ROOT;
+        let (_, late) = page_of(page_on(&fs, &listings, root, 0, &older));
+        assert_eq!(
+            late.tag, page.tag,
+            "the late worker reloads onto the newer tree"
+        );
+
+        let (_, resumed) = page_of(page_on(&fs, &listings, artist, resume, &newer));
+        assert_eq!(
+            (resumed.tag, resumed.index),
+            (page.tag, 3),
+            "the current generation keeps its tag, so its enumeration resumes"
+        );
+    }
+
+    #[test]
+    fn a_stale_enumeration_replies_estale() {
+        assert_eq!(stale_enumeration("readdir", 7), fuser::Errno::ESTALE);
     }
 
     fn empty_dir_handles() -> DirHandles {
@@ -2470,31 +3666,267 @@ mod tests {
         );
     }
 
-    /// An entry whose attrs could not be resolved still has to appear, or the
-    /// file drops out of the listing entirely — worse than today, where
-    /// `readdir` lists it and the client's own `lookup` reports the error. The
-    /// zero TTL is what keeps that: the kernel caches neither the entry nor the
-    /// placeholder attrs, so the next access goes back to `lookup` (#667).
+    /// A page's first entry that cannot be resolved still has to be listed, or
+    /// the file drops out of the listing (#667) — but with attrs the kernel
+    /// refuses to link, never ones it would apply to an inode it holds (#694).
+    /// `fuse_valid_size` rejects any size above `i64::MAX`; a size of 0, the old
+    /// placeholder, truncated a mapped file's page cache.
     #[test]
-    fn unresolved_plus_entry_is_placeholder_attrs_the_kernel_may_not_cache() {
+    fn an_unlinkable_entry_lists_the_name_with_attrs_the_kernel_rejects() {
         let style = test_style();
-        let file = unresolved_plus_entry(9, FileType::RegularFile, &style);
-        assert_eq!(file.ttl, Duration::ZERO, "the kernel must not cache these");
+        let file = unlinkable_plus_entry(9, FileType::RegularFile, &style);
+        assert!(
+            file.attr.size > u64::try_from(i64::MAX).unwrap(),
+            "the size must fail the kernel's own validation, not pass as a real one"
+        );
+        assert_eq!(file.ttl, Duration::ZERO, "nothing for the kernel to cache");
         assert_eq!(
             file.attr.ino,
             INodeNo(9),
             "a zero inode would hide the name"
         );
         assert_eq!(file.attr.kind, FileType::RegularFile);
-        assert_eq!(file.attr.size, 0);
 
-        let dir = unresolved_plus_entry(7, FileType::Directory, &style);
+        let dir = unlinkable_plus_entry(7, FileType::Directory, &style);
         assert_eq!(
             dir.attr.kind,
             FileType::Directory,
             "type comes from readdir"
         );
+        assert!(dir.attr.size > u64::try_from(i64::MAX).unwrap());
         assert_eq!(dir.ttl, Duration::ZERO);
+    }
+
+    /// A regular file's attrs for inode `ino` with `size`, as a reply carries them.
+    fn file_attr(ino: u64, size: u64) -> FileAttr {
+        let style = test_style();
+        make_attr(
+            ino,
+            size,
+            (FileType::RegularFile, style.file_mode, 1),
+            style.uid,
+            style.gid,
+            style.mount_time,
+        )
+    }
+
+    /// The record holds the last attrs sent for a file inode until the kernel
+    /// forgets the inode or a refresh invalidates it, and never a directory's.
+    #[test]
+    fn sent_attrs_hold_the_last_file_attrs_until_forgotten() {
+        let style = test_style();
+        let sent = SentAttrs::default();
+        sent.start_recording();
+        assert!(sent.last(9).is_none(), "nothing sent yet");
+
+        sent.record(&file_attr(9, 100));
+        sent.record(&file_attr(9, 200));
+        assert_eq!(
+            sent.last(9).map(|attr| attr.size),
+            Some(200),
+            "the last reply is the one the kernel may hold"
+        );
+
+        sent.record(&make_attr(
+            7,
+            0,
+            (FileType::Directory, style.dir_mode, 2),
+            style.uid,
+            style.gid,
+            style.mount_time,
+        ));
+        assert!(sent.last(7).is_none(), "a directory is never recorded");
+
+        sent.forget(9);
+        assert!(sent.last(9).is_none(), "a forgotten inode has no fallback");
+        sent.forget(9);
+        assert!(sent.last(9).is_none(), "forgetting twice is harmless");
+    }
+
+    /// The record exists only for the `readdirplus` fallback, so where the kernel
+    /// did not negotiate `readdirplus` nothing is recorded. FreeBSD's fusefs is
+    /// one such kernel, and it can also answer a `lookup` it then never links and
+    /// never forgets, which would leave an entry behind for good.
+    #[test]
+    fn sent_attrs_record_nothing_until_readdirplus_is_negotiated() {
+        let sent = SentAttrs::default();
+        sent.record(&file_attr(9, 100));
+        assert!(
+            sent.last(9).is_none(),
+            "a kernel that never sends readdirplus never needs the fallback"
+        );
+
+        sent.start_recording();
+        sent.record(&file_attr(9, 100));
+        assert_eq!(
+            sent.last(9).map(|attr| attr.size),
+            Some(100),
+            "once readdirplus is negotiated, replies are recorded"
+        );
+    }
+
+    /// A page's first entry that cannot be resolved goes out with the attrs musefs
+    /// last sent for that inode and a zero TTL: if the kernel holds attrs for it at
+    /// all it holds those, so an old kernel without `fuse_invalid_attr` has nothing
+    /// to overwrite. Only an inode with no record gets the size the kernel refuses.
+    #[test]
+    fn an_unresolvable_first_entry_falls_back_to_the_attrs_last_sent() {
+        let style = test_style();
+        let entry = fallback_plus_entry(Some(file_attr(9, 4242)), 9, FileType::RegularFile, &style);
+        assert_eq!(entry.attr.size, 4242, "the size last sent");
+        assert_eq!(entry.attr.ino, INodeNo(9));
+        assert_eq!(entry.attr.kind, FileType::RegularFile);
+        assert_eq!(
+            entry.ttl,
+            Duration::ZERO,
+            "the next access goes back to getattr"
+        );
+
+        let unlinkable = unlinkable_plus_entry(9, FileType::RegularFile, &style);
+        let never_sent = fallback_plus_entry(None, 9, FileType::RegularFile, &style);
+        assert_eq!(
+            (never_sent.attr.size, never_sent.ttl),
+            (unlinkable.attr.size, Duration::ZERO),
+            "with no record, the size the kernel refuses"
+        );
+        let another_inode =
+            fallback_plus_entry(Some(file_attr(8, 4242)), 9, FileType::RegularFile, &style);
+        assert_eq!(
+            another_inode.attr.size, unlinkable.attr.size,
+            "another inode's attrs are never sent for this one"
+        );
+    }
+
+    /// An entry with attrs of its own goes out with them; only an entry without
+    /// attrs takes the record, and not once the record is forgotten, as it is when
+    /// a refresh invalidates the inode (#778): the kernel dropped those attrs.
+    #[test]
+    fn plus_entry_for_uses_the_record_only_for_an_entry_without_attrs() {
+        let style = test_style();
+        let sent = SentAttrs::default();
+        sent.start_recording();
+        sent.record(&file_attr(9, 4242));
+
+        let resolved = PlusEntry {
+            attr: file_attr(9, 5000),
+            ttl: style.ttl,
+        };
+        let passed = plus_entry_for(
+            PlusEmit::Attrs(resolved),
+            9,
+            FileType::RegularFile,
+            &sent,
+            &style,
+        );
+        assert_eq!(
+            (passed.attr.size, passed.ttl),
+            (5000, style.ttl),
+            "resolved attrs go out as resolved"
+        );
+
+        let fell_back = plus_entry_for(
+            PlusEmit::Unlinkable,
+            9,
+            FileType::RegularFile,
+            &sent,
+            &style,
+        );
+        assert_eq!((fell_back.attr.size, fell_back.ttl), (4242, Duration::ZERO));
+
+        sent.forget(9);
+        let invalidated = plus_entry_for(
+            PlusEmit::Unlinkable,
+            9,
+            FileType::RegularFile,
+            &sent,
+            &style,
+        );
+        assert_eq!(invalidated.attr.size, UNLINKABLE_SIZE);
+    }
+
+    /// A resolved entry for `plan_round`, told apart by its inode.
+    fn resolved(ino: u64) -> Resolution {
+        let style = test_style();
+        Resolution::Resolved(PlusEntry {
+            attr: make_attr(
+                ino,
+                4096,
+                (FileType::RegularFile, style.file_mode, 1),
+                style.uid,
+                style.gid,
+                style.mount_time,
+            ),
+            ttl: style.ttl,
+        })
+    }
+
+    /// A plan as `(inode per emitted entry, None for unlinkable; ends_page)`.
+    fn shape(plan: &RoundPlan) -> (Vec<Option<u64>>, bool) {
+        let emits = plan
+            .emits
+            .iter()
+            .map(|emit| match emit {
+                PlusEmit::Attrs(entry) => Some(entry.attr.ino.0),
+                PlusEmit::Unlinkable => None,
+            })
+            .collect();
+        (emits, plan.ends_page)
+    }
+
+    /// #694: a round whose every entry resolved goes out whole, and the fill
+    /// carries on to the next round.
+    #[test]
+    fn a_resolved_round_is_sent_whole_and_the_page_goes_on() {
+        let plan = plan_round(
+            &[Some(resolved(2)), Some(resolved(3)), Some(resolved(4))],
+            true,
+        );
+        assert_eq!(shape(&plan), (vec![Some(2), Some(3), Some(4)], false));
+        let later = plan_round(&[Some(resolved(5))], false);
+        assert_eq!(shape(&later), (vec![Some(5)], false));
+    }
+
+    /// #694: the page ends before the first entry with no attrs of its own,
+    /// whether its resolution never ran (over the admission cap) or ran and
+    /// failed. Nothing after it is sent, even entries that did resolve: the
+    /// kernel resumes from the cookie of the last entry sent.
+    #[test]
+    fn a_round_ends_the_page_before_its_first_entry_without_attrs() {
+        let unrun = plan_round(&[Some(resolved(2)), None, Some(resolved(4))], true);
+        assert_eq!(shape(&unrun), (vec![Some(2)], true), "never ran");
+
+        let failed = plan_round(
+            &[
+                Some(resolved(2)),
+                Some(Resolution::Failed),
+                Some(resolved(4)),
+            ],
+            false,
+        );
+        assert_eq!(shape(&failed), (vec![Some(2)], true), "ran and failed");
+
+        let at_round_start = plan_round(&[None, Some(resolved(3))], false);
+        assert_eq!(
+            shape(&at_round_start),
+            (vec![], true),
+            "a later round can end the page at its start: earlier rounds filled it"
+        );
+    }
+
+    /// #694: a page's first entry has had its attempt, so deferring it again
+    /// would leave the page empty, which the kernel reads as the end of the
+    /// directory. It is listed unlinkable, and the round goes on from there.
+    #[test]
+    fn a_page_first_entry_without_attrs_is_listed_unlinkable() {
+        let failed = plan_round(&[Some(Resolution::Failed), Some(resolved(3))], true);
+        assert_eq!(shape(&failed), (vec![None, Some(3)], false));
+
+        let lost = plan_round(&[None, Some(resolved(3)), None], true);
+        assert_eq!(
+            shape(&lost),
+            (vec![None, Some(3)], true),
+            "a lost first task is listed too, and later gaps still end the page"
+        );
     }
 
     #[test]
@@ -2550,12 +3982,59 @@ mod tests {
 
 #[cfg(test)]
 mod errno_tests {
-    use super::errno;
+    use super::{errno, placed_errno};
     use musefs_core::CoreError;
 
     #[test]
     fn handle_table_full_maps_to_enfile() {
         assert_eq!(errno(&CoreError::HandleTableFull).code(), libc::ENFILE);
+    }
+
+    /// #708: every `CoreError` variant has a place in the mapping, and the
+    /// place it is meant to have.
+    ///
+    /// `errno` needs a wildcard, so a variant added to `musefs-core` compiles
+    /// here without one. It fails this instead: core's sample list cannot leave
+    /// a variant out (its own test sees to that), and an unplaced one has no
+    /// `placed_errno`. The table below has no wildcard either, so a variant
+    /// moved out of the `EIO` arm, or a new one given an arm, has to be
+    /// recorded here as a decision.
+    #[test]
+    fn every_core_error_variant_is_placed_and_maps_as_intended() {
+        for err in CoreError::every_variant_for_test() {
+            let expected = match &err {
+                CoreError::NoEntry(_) | CoreError::TrackNotFound(_) => libc::ENOENT,
+                CoreError::IsDir(_) => libc::EISDIR,
+                CoreError::NotADir(_) => libc::ENOTDIR,
+                CoreError::HandleTableFull => libc::ENFILE,
+                // The OS errno passes through.
+                CoreError::Io(source) | CoreError::BackingIo { source, .. } => source
+                    .raw_os_error()
+                    .expect("the samples carry a real OS errno"),
+                CoreError::BackingChanged(_)
+                | CoreError::DerivedStateStale(_)
+                | CoreError::Db(_)
+                | CoreError::DbOpen { .. }
+                | CoreError::Mp4MetadataTooLarge { .. }
+                | CoreError::OrphanedArt { .. }
+                | CoreError::ArtTooLarge { .. }
+                | CoreError::InvalidPictureType { .. }
+                | CoreError::HeaderTooLarge { .. }
+                | CoreError::TrackFieldTooLarge { .. }
+                | CoreError::TrackMetadataTooLarge { .. }
+                | CoreError::Format(_)
+                | CoreError::InvalidTemplate(_) => libc::EIO,
+                other => panic!(
+                    "{other:?} is a CoreError variant this table does not know: decide \
+                     its errno, give it an arm in placed_errno, and record it here"
+                ),
+            };
+            let placed = placed_errno(&err).unwrap_or_else(|| {
+                panic!("{err:?} has no arm in placed_errno, so errno collapses it to EIO unplaced")
+            });
+            assert_eq!(placed.code(), expected, "{err:?}");
+            assert_eq!(errno(&err).code(), expected, "{err:?}");
+        }
     }
 }
 

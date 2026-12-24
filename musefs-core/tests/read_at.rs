@@ -16,13 +16,14 @@ fn setup() -> (tempfile::TempDir, Db, i64) {
     let db = Db::open_in_memory().unwrap();
     let id = db
         .upsert_track(&NewTrack {
-            backing_path: flac.to_string_lossy().into_owned(),
+            backing_path: flac.clone(),
             format: Format::Flac,
             audio_offset,
             audio_length,
             backing_size: meta.len(),
             backing_mtime_ns: common::real_mtime_ns(&flac),
             backing_ctime_ns: common::real_ctime_ns(&flac),
+            backing_ino: None,
         })
         .unwrap();
     db.replace_tags(id, &[Tag::new("title", "Real", 0)])
@@ -53,6 +54,57 @@ fn reading_whole_file_matches_total_len_and_splices_audio() {
     );
 }
 
+/// Scan an M4A carrying QuickTime keyed metadata, edit `artist` in the store, and
+/// read the whole served file (#771). It carries only the store's metadata: the
+/// keyed artist the store replaced is gone from its bytes, as is the keyed title
+/// the iTunes `©nam` outranked at scan time, and the audio is the original's,
+/// byte for byte.
+#[test]
+fn served_m4a_carries_only_the_stores_metadata_after_scanning_keyed_metadata() {
+    use musefs_format::fuzz_check::fixtures;
+    let dir = tempfile::tempdir().unwrap();
+    let audio: Vec<u8> = (0..128u8).collect();
+    std::fs::write(dir.path().join("keyed.m4a"), fixtures::m4a_keyed(&audio)).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    musefs_core::scan_directory(&db, dir.path()).unwrap();
+    let track = db.list_tracks().unwrap().remove(0);
+
+    let mut tags = db.get_tags(track.id).unwrap();
+    assert!(
+        tags.iter()
+            .any(|t| t.key == "artist" && t.value == "Keyed Artist"),
+        "the scan ingested the keyed artist: {tags:?}"
+    );
+    tags.retain(|t| t.key != "artist");
+    tags.push(Tag::new("artist", "New Artist", 0));
+    db.replace_tags(track.id, &tags).unwrap();
+
+    let resolved = HeaderCache::new(Mode::Synthesis)
+        .resolve(&db, track.id)
+        .unwrap();
+    let served = read_at(&resolved, &db, 0, resolved.total_len).unwrap();
+    for old in [&b"Keyed Artist"[..], b"Keyed Title"] {
+        assert!(
+            !served.windows(old.len()).any(|w| w == old),
+            "{} survived synthesis",
+            String::from_utf8_lossy(old)
+        );
+    }
+    let artists: Vec<(String, String)> = musefs_format::mp4::read_tags(&served)
+        .into_iter()
+        .filter(|(k, _)| k == "artist")
+        .collect();
+    assert_eq!(
+        artists,
+        vec![("artist".to_string(), "New Artist".to_string())]
+    );
+    let scan = musefs_format::mp4::read_structure(&served).unwrap();
+    assert_eq!(
+        &served[usize::try_from(scan.mdat_payload_offset).unwrap()..],
+        &audio[..]
+    );
+}
+
 #[test]
 fn reading_past_eof_returns_empty() {
     let (_dir, db, id) = setup();
@@ -78,12 +130,7 @@ fn read_at_streams_art_image_segments() {
     let db = Db::open_in_memory().unwrap();
     let art = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
     let art_id = db
-        .upsert_art(&musefs_db::NewArt {
-            mime: "image/png".to_string(),
-            width: None,
-            height: None,
-            data: art.clone(),
-        })
+        .upsert_art(&musefs_db::NewArt { data: art.clone() })
         .unwrap();
 
     let layout = RegionLayout::validated(vec![
@@ -105,8 +152,12 @@ fn read_at_streams_art_image_segments() {
             size: 0,
             mtime_ns: 0,
             ctime_ns: 0,
+            ino: None,
         },
-        mtime_secs: 0,
+        mtime: musefs_core::VirtualMtime {
+            secs: 0,
+            content_version: 0,
+        },
         last_page: std::sync::Mutex::new(None),
         cache_bytes: 0,
         // Splicing test: bypass the snapshot/version-recheck path (no real track
