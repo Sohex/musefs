@@ -3,6 +3,7 @@ use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
+use crate::skipped::Skipped;
 use crate::vorbiscomment::Comments;
 
 mod frame;
@@ -637,8 +638,8 @@ pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
 
 /// Like [`read_pictures`], but also says why each picture that could not be read was
 /// passed over: a bad one costs no other (#816).
-pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Vec<String>)> {
-    let mut skipped = Vec::new();
+pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Skipped)> {
+    let mut skipped = Skipped::default();
     let mut walker = BlockWalker::new(data)?;
     let mut out = Vec::new();
     while let Some(step) = walker.next_block() {
@@ -647,10 +648,9 @@ pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Vec
                 if head.block_type == BLOCK_PICTURE {
                     match parse_picture_block(body) {
                         Ok(picture) => out.push(picture),
-                        Err(_) => skipped.push(format!(
-                            "a picture ({} bytes): its block is malformed",
-                            body.len()
-                        )),
+                        Err(_) => skipped.add(|| {
+                            format!("a picture ({} bytes): its block is malformed", body.len())
+                        }),
                     }
                 }
             }

@@ -36,6 +36,7 @@ use std::ops::Range;
 use super::{Contents, Mp3Bounds, read_tag, rows_of};
 use crate::id3v2;
 use crate::input::{EmbeddedBinaryTag, EmbeddedPicture};
+use crate::skipped::Skipped;
 
 /// What the scan ingests from an MP3's ID3v2 tags, merged across all of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,7 +47,7 @@ pub struct Mp3Metadata {
     pub pictures: Vec<EmbeddedPicture>,
     pub binary_tags: Vec<EmbeddedBinaryTag>,
     /// What could not be read, one note for each frame or tag passed over.
-    pub skipped: Vec<String>,
+    pub skipped: Skipped,
 }
 
 /// Read every ID3v2 tag `bounds` located, and merge them in file order.
@@ -737,7 +738,7 @@ mod tests {
         );
         let leading = read_leading_text(&[&first[..], &broken].concat());
         assert_eq!(leading.tags, read_leading_text(&first).tags);
-        assert_eq!(leading.skipped.len(), 1, "{:?}", leading.skipped);
+        assert_eq!(leading.skipped.all().len(), 1, "{:?}", leading.skipped);
         assert_eq!(leading.pictures.len(), 1);
 
         // The rest of it is read.

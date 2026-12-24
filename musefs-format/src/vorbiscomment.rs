@@ -5,6 +5,7 @@
 use crate::bytes::read_u32_le;
 use crate::error::{FormatError, Result};
 use crate::input::TagInput;
+use crate::skipped::{Skipped, shown};
 
 pub(crate) const VENDOR: &str = "musefs";
 
@@ -60,7 +61,7 @@ pub(crate) fn build(tags: &[TagInput], is_valid: fn(&str) -> bool) -> Result<Vec
 pub struct Comments {
     pub tags: Vec<(String, String)>,
     /// Why each comment that could not be read was passed over.
-    pub skipped: Vec<String>,
+    pub skipped: Skipped,
     /// Where the list ends, when all of it is there.
     pub end: Option<usize>,
 }
@@ -73,7 +74,7 @@ pub fn parse(body: &[u8]) -> Comments {
         Ok(end) => comments.end = Some(end),
         Err(_) => comments
             .skipped
-            .push("the comment list is cut short".to_string()),
+            .add(|| "the comment list is cut short".to_string()),
     }
     comments
 }
@@ -103,7 +104,7 @@ fn parse_into(body: &[u8], out: &mut Comments) -> Result<usize> {
             out.tags.push((key, value.to_string()));
         } else {
             out.skipped
-                .push(format!("{}: it is not UTF-8", field.escape_ascii()));
+                .add(|| format!("{}: it is not UTF-8", shown(field)));
         }
     }
     Ok(pos)
@@ -238,7 +239,7 @@ mod tests {
         // Cut inside the last comment: those before it are kept.
         let cut = parse(&body[..len - 1]);
         assert_eq!(cut.tags, [pair("title", "x")]);
-        assert_eq!((cut.skipped.len(), cut.end), (3, None));
+        assert_eq!((cut.skipped.all().len(), cut.end), (3, None));
     }
 
     #[test]

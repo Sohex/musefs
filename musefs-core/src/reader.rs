@@ -529,9 +529,9 @@ fn read_with_optional_backing<M>(
 }
 
 /// The distinct user-defined keys in `inputs` that the Vorbis synthesis path
-/// drops because `is_valid`, the format's own rule, says they are not field names. Pure and unit-tested; the
-/// caller logs them so a silently-dropped key is observable. Deduped so a
-/// multi-valued bad key warns once, not once per value.
+/// drops because `is_valid`, the format's own rule, says they are not field
+/// names. Pure and unit-tested; the caller logs them so a silently-dropped key is
+/// observable. Deduped so a multi-valued bad key warns once, not once per value.
 fn invalid_vorbis_keys(
     inputs: &[musefs_format::TagInput],
     is_valid: fn(&str) -> bool,

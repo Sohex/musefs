@@ -197,13 +197,13 @@ fn metadata_that_cannot_be_read_is_left_out_and_logged() {
 }
 
 #[test]
-fn a_line_names_a_few_of_many_parts() {
-    let path = Path::new("x.mp3");
-    let parts = |n: usize| (1..=n).map(|i| format!("p{i}")).collect::<Vec<_>>();
-    assert_eq!(partial_metadata(path, &[]), None);
-    let line = |n| partial_metadata(path, &parts(n)).unwrap();
-    assert!(line(1).ends_with(": p1"));
-    assert!(line(5).ends_with(": p1; p2; p3; p4; p5"));
-    assert!(line(6).ends_with("; p5; and 1 more"));
-    assert!(line(9).ends_with("; p5; and 4 more"));
+fn a_file_read_whole_has_no_line() {
+    let mut skipped = Skipped::default();
+    assert_eq!(partial_metadata(Path::new("x.mp3"), &skipped), None);
+    skipped.add(|| "TIT2: it is odd".to_string());
+    let line = partial_metadata(Path::new("x.mp3"), &skipped).unwrap();
+    assert!(
+        line.starts_with("x.mp3: ") && line.ends_with(": TIT2: it is odd"),
+        "{line}"
+    );
 }

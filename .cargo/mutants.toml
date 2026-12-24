@@ -86,7 +86,7 @@ exclude_re = [
     # header. The `size + (size & 1)` operator at :35 and the `& 1` at :43 cannot
     # zero the advance (min 8) and stay IN scope (caught by that same test).
     # guard: op="+" fn="walk_chunks" rows=2
-    'musefs-format/src/wav\.rs:114:28:',
+    'musefs-format/src/wav\.rs:115:28:',
     # dirty_min_flip_ancestors (add-side walk) `id < introducing_id(child)`: the
     # `<`->`<=` boundary is unreachable-different. Equality needs the walked id to
     # BE the subtree's introducing id, which only a moved-in id can satisfy (pure
@@ -125,7 +125,7 @@ exclude_re = [
     # before the loop ended, so the ceiling branch is never reached at the boundary
     # and the mutant is equivalent.
     # guard: op=">" fn="probe_body" rows=3
-'musefs-core/src/scan\.rs:1484:41:',
+'musefs-core/src/scan\.rs:1486:41:',
     # `unparseable`'s diagnostic `file_len > MAX_PROBE_BYTES`: picks which of two
     # wordings the skip message carries (naming the probe ceiling, or not). It has
     # no effect on the returned verdict, its reason bucket, or any persisted state,
@@ -133,11 +133,11 @@ exclude_re = [
     # shim, like the metrics counters above. (Was in `probe_body` before #651 moved
     # the message out of the log call and into this helper.)
     # guard: op=">" fn="unparseable" rows=3
-'musefs-core/src/scan\.rs:1500:31:',
+'musefs-core/src/scan\.rs:1502:31:',
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2795:46:',
+'musefs-core/src/scan\.rs:2789:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -149,7 +149,7 @@ exclude_re = [
     # (`scan_bytes_read`), which lives behind the `metrics` feature the in-diff
     # gate does not build — the same class as the batching-cadence entries below.
     # guard: op="&&" fn="probe_body" rows=1
-'musefs-core/src/scan\.rs:1425:41:',
+'musefs-core/src/scan\.rs:1427:41:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
@@ -162,30 +162,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2932:22:',
+'musefs-core/src/scan\.rs:2926:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3032:33:',
+'musefs-core/src/scan\.rs:3026:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3032:48:',
+'musefs-core/src/scan\.rs:3026:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3032:63:',
+'musefs-core/src/scan\.rs:3026:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3046:37:',
+'musefs-core/src/scan\.rs:3040:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3048:41:',
+'musefs-core/src/scan\.rs:3042:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3048:56:',
+'musefs-core/src/scan\.rs:3042:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3048:71:',
+'musefs-core/src/scan\.rs:3042:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3033:21:',
+'musefs-core/src/scan\.rs:3027:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3049:29:',
+'musefs-core/src/scan\.rs:3043:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -207,9 +207,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:3291:29:',
+'musefs-core/src/scan\.rs:3285:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:3429:29: replace \+ with -',
+'musefs-core/src/scan\.rs:3423:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -378,7 +378,7 @@ exclude_re = [
     # wav data_bounds `fmt > data` -> `>=`: both are payload offsets of different
     # chunks of one walk, which always advances, so they are never equal. Equivalent.
     # guard: op=">" fn="data_bounds" rows=1
-    'musefs-format/src/wav\.rs:140:56: replace > with >= in data_bounds',
+    'musefs-format/src/wav\.rs:141:56: replace > with >= in data_bounds',
     # wav walk_chunks advance guard `next <= ceiling as u64` -> `true`: forcing
     # the guard true sets `pos = next` even when `next > ceiling`, but the loop's
     # `while pos + 8 <= ceiling` test is then immediately false (next can't wrap —
@@ -674,9 +674,9 @@ exclude_re = [
     # IS behavioral (a picture whose data fills the body exactly is valid) and stays
     # IN scope, so these two are pinned by line:col.
     # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:593:17: replace > with >= in parse_picture_block',
+    'musefs-format/src/flac\.rs:594:17: replace > with >= in parse_picture_block',
     # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:601:17: replace > with >= in parse_picture_block',
+    'musefs-format/src/flac\.rs:602:17: replace > with >= in parse_picture_block',
     # lace_chunks_to_segments `header_len = 27 + seg_count`, `+`->`*`: header_len
     # only sizes a `Vec::with_capacity` hint; the header is built by `extend`, so
     # any capacity is behavior-identical (the CACHE_ESTIMATED_ITEMS precedent). The

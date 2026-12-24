@@ -3500,6 +3500,20 @@ fn items_placed_by_file_offset_are_refused() {
         bx(b"meta", &[vec![0; 4], bx(b"hdlr", &hdlr), iloc].concat())
     };
     let short = |n: usize| bx(b"iloc", &iloc(2, 1, 1)[8..][..n]);
+    // Two items, of which `method` is the second's. Every size is given (offset 4,
+    // length 8, base 4, index 4), and what they measure is all ones, which misread is
+    // an impossible number of extents.
+    let two = |method: u8| {
+        let head = [1, 0, 0, 0, 0x48, 0x44, 0, 2];
+        let item = |method: u8, extents: u8| {
+            let head = [0, 1, 0, method, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, extents];
+            [&head[..], &vec![0xFF; usize::from(extents) * 16]].concat()
+        };
+        bx(
+            b"iloc",
+            &[&head[..], &item(1, 2), &item(method, 1)].concat(),
+        )
+    };
     for (iloc, refused) in [
         (iloc(0, 0, 1), true),
         (iloc(0, 0, 0), false),
@@ -3509,6 +3523,8 @@ fn items_placed_by_file_offset_are_refused() {
         (iloc(2, 0, 1), true),
         (iloc(2, 1, 2), false),
         (iloc(2, 2, 1), false),
+        (two(1), false),
+        (two(0), true),
         (short(20), true),
         (short(5), true),
         (short(0), true),
@@ -3563,7 +3579,10 @@ fn audio_that_is_not_in_the_mdat_is_refused() {
     assert_eq!(with(&[bx(b"alis", &[0, 0, 0, 1])], &[1]), None);
     assert_eq!(with(&[bx(b"alis", b"\0\0\0\0alias")], &[1]), why);
     for kind in [b"imdt", b"snim"] {
-        assert_eq!(with(&[bx(kind, &[0, 0, 0, 0, 0, 0, 0, 1])], &[1]), why);
+        // Whatever its flags say.
+        for body in [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0, 0, 0, 1]] {
+            assert_eq!(with(&[bx(kind, body)], &[1]), why);
+        }
     }
     // Only an entry that a sample description names.
     let both = [here, there];
@@ -3706,6 +3725,9 @@ fn text_directly_in_a_udta_is_read() {
     let packed = |lang| classic(b"\xa9nam", &[(lang, b"\x8E")]);
     assert_eq!(read(&[packed(0x3FF)]), tag_pairs(&[("title", "é")]));
     assert_eq!(read(&[packed(0x400)]), []);
+    // UTF-16 where a byte-order mark says so.
+    let utf16 = classic(b"\xa9nam", &[(0x15C7, b"\xFE\xFF\x20\xAC\0x"), (0, b"B")]);
+    assert_eq!(read(&[utf16]), tag_pairs(&[("title", "€x")]));
     // Blank, cut short, or of no known meaning.
     for atom in [
         nam(b""),
@@ -3730,6 +3752,44 @@ fn text_directly_in_a_udta_is_read() {
     assert_eq!(read(&[cprt(&utf16[..8])]), c);
     assert_eq!(read(&[cprt(&utf16[..9])]), c);
     assert_eq!(read(&[cprt(b"\xFF"), bx(b"cprt", b"\0\0"), cprt(b"")]), []);
+}
+
+/// UTF-16 text says so by its type. As UTF-8 it would be letters with NULs between.
+#[test]
+fn ilst_text_in_utf_16_is_read() {
+    let read = |type_code, text: &[u8]| {
+        read_tags_reporting(&moov_with_ilst(&bx(
+            b"\xa9nam",
+            &data_atom(type_code, text),
+        )))
+    };
+    let title = tag_pairs(&[("title", "Ti")]);
+    assert_eq!(read(2, b"\0T\0i"), (title.clone(), Skipped::default()));
+    // Some taggers leave the type out.
+    for type_code in [0, 1] {
+        assert_eq!(read(type_code, b"Ti"), (title.clone(), Skipped::default()));
+    }
+    for (type_code, text) in [(1, &b"\xE9"[..]), (2, b"\0T\0")] {
+        let (tags, skipped) = read(type_code, text);
+        assert_eq!(tags, []);
+        assert_eq!(skipped, ["title: it is not UTF-8 or UTF-16"]);
+    }
+}
+
+#[test]
+fn what_an_m4a_has_that_cannot_be_read_is_reported() {
+    let skipped = |udtas: &[&[u8]]| read_tags_reporting(&moov_with_udtas(udtas)).1;
+    let covr = |type_code| itunes_meta(&bx(b"covr", &data_atom(type_code, b"GIF89")));
+    assert_eq!(
+        skipped(&[&covr(12)]),
+        ["a picture (5 bytes): its type is not JPEG or PNG"]
+    );
+    assert!(skipped(&[&covr(13)]).is_empty() && skipped(&[&covr(14)]).is_empty());
+    let bad = classic(b"\xa9nam", &[(0x15C7, b"\xE9")]);
+    assert_eq!(skipped(&[&bad]), ["title, in `udta`: it is not text"]);
+    // Not missed where another place has it.
+    let good = itunes_meta(&bx(b"\xa9nam", &data_atom(1, b"T")));
+    assert!(skipped(&[&good, &bad]).is_empty());
 }
 
 #[test]

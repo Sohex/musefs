@@ -631,7 +631,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - WAV `INFO` text that is not UTF-8 is read as Windows-1252 instead of being mangled,
     and `ICOP` and `IPRT` are read ([#820](https://github.com/Sohex/musefs/issues/820)).
   - An M4A's tags are found in any `udta` box, and classic QuickTime text, `gnre` and
-    `cprt` are read. `copyright` is written as `cprt` ([#821](https://github.com/Sohex/musefs/issues/821)).
+    `cprt` are read. UTF-16 text is decoded as such. `copyright` is written as `cprt` ([#821](https://github.com/Sohex/musefs/issues/821)).
 - **Files that were served wrong, or accepted and then unreadable, are refused by name.**
   They count as `unsupported`, and `revalidate --prune` removes a row stored for one:
   AAC (ADTS) named `.mp3` ([#826](https://github.com/Sohex/musefs/issues/826)); an Ogg whose audio begins on the last header page,

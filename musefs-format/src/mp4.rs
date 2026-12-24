@@ -13,6 +13,7 @@ use crate::input::{
 };
 use crate::layout::{RegionLayout, Segment};
 use crate::size;
+use crate::skipped::Skipped;
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -795,7 +796,14 @@ fn number_total(value: &[u8]) -> String {
 ///
 /// Text directly in a `udta` ([`user_data::read_tags`], #821) fills in what is left.
 pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
-    let mut out = itunes_ilst(buf).map_or_else(Vec::new, read_ilst_tags);
+    read_tags_reporting(buf).0
+}
+
+/// Like [`read_tags`], but also reports the text and pictures that a file has and that
+/// neither it nor [`read_pictures_reporting`] can read.
+pub fn read_tags_reporting(buf: &[u8]) -> (Vec<(String, String)>, Skipped) {
+    let mut skipped = Skipped::default();
+    let mut out = itunes_ilst(buf).map_or_else(Vec::new, |ilst| read_ilst_tags(ilst, &mut skipped));
     let mut present: HashSet<String> = out.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
     for item in keyed_items(buf) {
         if item
@@ -814,18 +822,25 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         }
     }
     for (key, value) in user_data::read_tags(buf) {
-        if present.insert(key.to_string()) {
-            out.push((key.to_string(), value));
+        if present.contains(key) {
+            continue;
+        }
+        match value {
+            Some(value) => {
+                present.insert(key.to_string());
+                out.push((key.to_string(), value));
+            }
+            None => skipped.add(|| format!("{key}, in `udta`: it is not text")),
         }
     }
-    out
+    (out, skipped)
 }
 
 /// The text tags of an iTunes `ilst` payload (see [`read_tags`]). Freeform atoms
 /// come after every built-in one, so that a built-in atom's value is a shared
 /// key's first and synthesis returns it there. One that only repeats a built-in value
 /// is left out: taggers write `cprt` and a `COPYRIGHT` freeform side by side.
-fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
+fn read_ilst_tags(ilst: &[u8], skipped: &mut Skipped) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut custom = Vec::new();
     // iTunes' genre by number: an ID3v1 genre plus one. `©gen` is the same in words.
@@ -847,8 +862,20 @@ fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
             }
             let value = &dp[8..]; // skip [type 4][locale 4]
             if let Some(key) = text_key {
-                if let Ok(s) = std::str::from_utf8(value) {
-                    out.push((key.to_string(), s.to_string()));
+                let text = match dp[..4] {
+                    [0, 0, 0, 2] => utf16_be(value),
+                    _ => std::str::from_utf8(value).ok().map(str::to_string),
+                };
+                match text {
+                    Some(text) => out.push((key.to_string(), text)),
+                    None => skipped.add(|| format!("{key}: it is not UTF-8 or UTF-16")),
+                }
+            } else if &atom.kind == b"covr" {
+                if image_mime(u32::from_be_bytes([dp[0], dp[1], dp[2], dp[3]])).is_none() {
+                    skipped.add(|| {
+                        let len = value.len();
+                        format!("a picture ({len} bytes): its type is not JPEG or PNG")
+                    });
                 }
             } else if &atom.kind == b"gnre" {
                 if let Some(name) = value

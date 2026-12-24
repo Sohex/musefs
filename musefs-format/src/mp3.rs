@@ -13,6 +13,7 @@ use crate::input::{
 use crate::layout::{RegionLayout, Segment};
 use crate::probe::Extent;
 use crate::size;
+use crate::skipped::Skipped;
 
 mod frame;
 mod front;
@@ -602,7 +603,7 @@ struct Contents {
     pictures: Vec<EmbeddedPicture>,
     binary_tags: Vec<EmbeddedBinaryTag>,
     /// Why each frame that could not be read was passed over.
-    skipped: Vec<String>,
+    skipped: Skipped,
 }
 
 /// Read the ID3v2 tag at the front of `data`. The `id3` crate decodes text and

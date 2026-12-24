@@ -139,7 +139,7 @@ pub(super) fn convert_chapter(major: u8, id: &[u8], body: &[u8]) -> Result<Vec<u
     if skipped.is_empty() {
         Ok(out)
     } else {
-        Err(format!("in it, {}", skipped.join("; ")))
+        Err(format!("in it, {skipped}"))
     }
 }
 

@@ -220,7 +220,7 @@ fn payload_weight_sums_all_buffered_payloads() {
         data: vec![0u8; n],
     };
     let probed = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -237,7 +237,7 @@ fn payload_weight_sums_all_buffered_payloads() {
 
     // Empty → 0, distinguishes the →1 constant (which ignores the input).
     let empty = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -565,7 +565,7 @@ fn clone_probed(p: &Probed) -> Probed {
 #[test]
 fn fingerprint_is_deterministic_and_sensitive_to_content() {
     let p1 = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 100,
@@ -639,7 +639,7 @@ fn audio_sample_reads_three_bounded_windows() {
     bytes[16 + len - span] = 3; // last window
     std::fs::write(&path, &bytes).unwrap();
     let p = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 16,
         audio_length: len as u64,
@@ -959,7 +959,7 @@ fn checksum_tier_defaults_to_fingerprint() {
 
 fn empty_probed() -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1108,7 +1108,7 @@ fn refresh_structural_into_restores_the_files_picture_metadata_through_a_db() {
         ino: None,
     };
     let probed = |mime: &str, depth: u32| Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1162,7 +1162,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
         ino: None,
     };
     let seeded = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1195,7 +1195,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
     let id = db.list_tracks().unwrap()[0].id;
 
     let changed = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 12,
@@ -1282,7 +1282,7 @@ fn fingerprint_changes_with_picture_description() {
         data: vec![1, 2, 3],
     };
     let base = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 100,
@@ -1430,7 +1430,7 @@ fn a_checksum_that_cannot_be_produced_fails_the_file() {
         .open(&fifo)
         .unwrap();
     let probed = Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 4096,

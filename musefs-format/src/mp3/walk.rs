@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use crate::id3v2;
+use crate::skipped::Skipped;
 
 /// The most frames read out of a tag. The `id3` crate compares each frame it is
 /// given with all those before it: 40,000 of them, under 1 MiB, take it 17 seconds.
@@ -18,13 +19,14 @@ const MAX_FRAMES: usize = 4096;
 /// Call `visit` with the id and plain contents of every frame in the `ID3v2` tag at
 /// the front of `data`. Returns why each frame that could not be read was passed
 /// over, `visit`'s own refusals included.
-pub(super) fn walk(
-    data: &[u8],
-    visit: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
-) -> Vec<String> {
-    let whole = |why: &str| vec![format!("the ID3 tag: {why}")];
+pub(super) fn walk(data: &[u8], visit: impl FnMut(&[u8], &[u8]) -> Result<(), String>) -> Skipped {
+    let whole = |why: &str| {
+        let mut skipped = Skipped::default();
+        skipped.add(|| format!("the ID3 tag: {why}"));
+        skipped
+    };
     let Ok(Some(tag_end)) = id3v2::body_end(data) else {
-        return Vec::new();
+        return Skipped::default();
     };
     if !id3v2::frames_are_parseable(data) {
         return whole(&format!("version 2.{} is not known", data[3]));
@@ -77,8 +79,8 @@ pub(super) fn walk_frames(
     major: u8,
     unsynchronised: bool,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
-) -> Vec<String> {
-    let mut skipped = Vec::new();
+) -> Skipped {
+    let mut skipped = Skipped::default();
     let id_len = if major == 2 { 3 } else { 4 };
     let header_len = if major == 2 { 6 } else { 10 };
     let mut rest = frames;
@@ -87,7 +89,7 @@ pub(super) fn walk_frames(
     while rest.len() >= header_len && rest[0] != 0 {
         count += 1;
         if count > MAX_FRAMES {
-            skipped.push(format!("all after the first {MAX_FRAMES} frames"));
+            skipped.add(|| format!("all after the first {MAX_FRAMES} frames"));
             break;
         }
         let (header, after) = rest.split_at(header_len);
@@ -98,10 +100,12 @@ pub(super) fn walk_frames(
             _ => len_v24(&header[4..8], after),
         };
         let Some((raw, next)) = after.split_at_checked(len) else {
-            skipped.push(format!(
-                "{} and all after it: it is longer than the tag",
-                id.escape_ascii()
-            ));
+            skipped.add(|| {
+                format!(
+                    "{} and all after it: it is longer than the tag",
+                    id.escape_ascii()
+                )
+            });
             break;
         };
         rest = next;
@@ -111,7 +115,7 @@ pub(super) fn walk_frames(
             contents(raw, major, header[9], unsynchronised).map_err(str::to_string)
         };
         if let Err(why) = contents.and_then(|contents| visit(id, &contents)) {
-            skipped.push(format!("{}: {why}", id.escape_ascii()));
+            skipped.add(|| format!("{}: {why}", id.escape_ascii()));
         }
     }
     skipped
@@ -234,7 +238,7 @@ mod tests {
             frames.push((id.escape_ascii().to_string(), body.to_vec()));
             Ok(())
         });
-        (frames, skipped)
+        (frames, skipped.all())
     }
 
     /// `read`, given that nothing was skipped.

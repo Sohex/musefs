@@ -1220,7 +1220,9 @@ see the [Release notes](release-notes.md).
   - **M4A metadata** ([#821](https://github.com/Sohex/musefs/issues/821)). The `ilst` was looked for in the first `udta` only.
     Every one is searched, and `gnre`, `cprt`, classic QuickTime text atoms and the ISO
     `cprt` box are read. `copyright` is written as the `cprt` atom rather than a
-    freeform that players do not show.
+    freeform that players do not show. `ilst` text typed as UTF-16 was read as UTF-8,
+    which gave letters with NULs between them. Text and covers that cannot be read are
+    logged.
   - **M4A offsets** ([#822](https://github.com/Sohex/musefs/issues/822), [#823](https://github.com/Sohex/musefs/issues/823)). Synthesis moved only the chunk offsets. A
     `saio` box's are moved too, and a file with an `iloc` box that places items by file
     offset, or with a track whose samples are in another file or an `imda` box, is

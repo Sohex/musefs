@@ -2637,8 +2637,8 @@ mod page_test_support_tests {
     #[test]
     fn vorbis_body_empty_is_a_parseable_empty_comment() {
         let body = super::page_test_support::vorbis_body_empty();
-        let parsed = crate::vorbiscomment::parse(&body).tags;
-        assert!(parsed.is_empty());
+        let parsed = crate::vorbiscomment::parse(&body);
+        assert!(parsed.tags.is_empty() && parsed.skipped.is_empty());
     }
 
     /// Same contract, for the fixture that carries fields: the comments come back

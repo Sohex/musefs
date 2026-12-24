@@ -5,6 +5,7 @@ use crate::input::{BinaryTagInput, EmbeddedBinaryTag, EmbeddedPicture};
 use crate::mp3::Mp3Metadata;
 use crate::probe::Extent;
 use crate::size;
+use crate::skipped::Skipped;
 use std::collections::HashSet;
 
 /// The served audio bounds of a WAV: the `data` chunk's payload.
@@ -454,7 +455,7 @@ fn read_info_tags(
     body: &[u8],
     order: ByteOrder,
     code_page: u16,
-    skipped: &mut Vec<String>,
+    skipped: &mut Skipped,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut part = None;
@@ -473,7 +474,7 @@ fn read_info_tags(
                 Ok(value) if &id == b"IPRT" => part = Some((key.to_string(), value)),
                 Ok(value) => out.push((key.to_string(), value)),
                 Err(page) => {
-                    skipped.push(format!("{}: it is in code page {page}", id.escape_ascii()));
+                    skipped.add(|| format!("{}: it is in code page {page}", id.escape_ascii()));
                 }
             }
         }
@@ -1058,7 +1059,7 @@ mod tests {
             let info = build_info_payload(&tags, ByteOrder::Little)
                 .unwrap()
                 .unwrap();
-            let read = read_info_tags(&info[4..], ByteOrder::Little, 0, &mut Vec::new());
+            let read = read_info_tags(&info[4..], ByteOrder::Little, 0, &mut Skipped::default());
             assert_eq!(read, [("title".to_string(), value.to_string())]);
         }
     }
@@ -1480,7 +1481,7 @@ mod tests {
             let metadata = read_metadata(&wav_of(&chunks));
             let title = metadata.tags.iter().find(|(k, _)| k == "title");
             assert!(metadata.tags.contains(&("artist".into(), "plain".into())));
-            (title.map(|(_, v)| v.clone()), metadata.skipped)
+            (title.map(|(_, v)| v.clone()), metadata.skipped.all())
         };
         let is = |s: &str| (Some(s.to_string()), vec![]);
         for page in [None, Some(0), Some(1252), Some(28591), Some(65001)] {

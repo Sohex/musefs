@@ -66,11 +66,13 @@ segment model these layouts plug into, see
   binary atoms other than `trkn`/`disk`, the `tmpo`/`cpil`/`pgap` integer
   atoms, and `----` freeform.
 - `covr` ingestion accepts only JPEG (type 13) and PNG (type 14) artwork;
-  other type codes, and an image that states no type, are skipped. MP4 has no picture-type or description
-  fields: scanned art becomes "front cover" with an empty description, and
-  any non-PNG stored art is emitted with the JPEG type code.
-- Text in an `ilst` atom is read when its type says UTF-8 (1). The rare UTF-16 (2) is
-  not.
+  other type codes, and an image that states no type, are skipped, and the scan
+  logs it. MP4 has no picture-type or description fields: scanned art becomes
+  "front cover" with an empty description, and any non-PNG stored art is emitted
+  with the JPEG type code.
+- Text in an `ilst` atom is read as UTF-16 where its type says so (2) and as UTF-8
+  otherwise. Text that is neither is skipped, and the scan logs it. All of it is
+  served as UTF-8.
 - A `covr` image or binary `----` value larger than its size cap fails the
   whole file at scan time, counted under reason `oversize`. The size is checked
   before the payload is copied out of a potentially large `moov`, so the
@@ -108,8 +110,9 @@ fill in keys that neither the `ilst` nor keyed metadata (below) has
 ([#821](https://github.com/Sohex/musefs/issues/821)):
 
 - classic QuickTime text atoms, of the same names as iTunes' (`©nam`, `©ART`, …, and
-  `©cpy` for `copyright`). Of several languages the first is read. Text that is not
-  UTF-8 is read as Mac OS Roman where its language code is a Macintosh one;
+  `©cpy` for `copyright`). Of several languages the first is read, as UTF-16 where it
+  opens with a byte-order mark. Text that is not UTF-8 either is read as Mac OS Roman
+  where its language code is a Macintosh one;
 - the ISO `cprt` box, as `copyright`.
 
 They are served as iTunes atoms. The 3GPP boxes (`titl`, `perf` and the like) are not

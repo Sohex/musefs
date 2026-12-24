@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use musefs_db::convert::usize_from;
 use musefs_db::{ChecksumWrite, Db, EmbeddedArt, Format, NewArt, NewTrack, Tag, TrackArt};
 use musefs_format::{
-    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, flac, id3v2, mp3, mp4, ogg, wav,
+    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, Skipped, flac, id3v2, mp3, mp4, ogg,
+    wav,
 };
 
 use crate::byte_budget::ByteBudget;
@@ -877,8 +878,8 @@ pub(crate) struct Probed {
     binary_tags: Vec<EmbeddedBinaryTag>,
     /// FLAC STREAMINFO/SEEKTABLE as (kind, body) pairs; empty for other formats.
     structural_blocks: Vec<(String, Vec<u8>)>,
-    /// Why each tag or picture that could not be read is not among these.
-    skipped: Vec<String>,
+    /// The tags and pictures that could not be read, and so are not among these.
+    skipped: Skipped,
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
@@ -972,10 +973,9 @@ fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length:
     let comments = ogg::read_tags_reporting(prefix).unwrap_or_default();
     let (mut tags, mut skipped) = (comments.tags, comments.skipped);
     let (mut pictures, bad) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
-    skipped.extend(
-        bad.iter()
-            .map(|d| format!("a picture ({} bytes): {}", d.bytes, d.reason)),
-    );
+    for d in bad {
+        skipped.add(|| format!("a picture ({} bytes): {}", d.bytes, d.reason));
+    }
     fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: match codec {
@@ -999,7 +999,7 @@ fn fill_from_leading_id3(
     prefix: &[u8],
     tags: &mut Vec<(String, String)>,
     pictures: &mut Vec<EmbeddedPicture>,
-    skipped: &mut Vec<String>,
+    skipped: &mut Skipped,
 ) {
     if !id3v2::starts_with_tag(prefix) {
         return;
@@ -1049,6 +1049,7 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
     } else if has_ext(path, "m4a") || has_ext(path, "m4b") {
         let bounds = mp4::locate_audio(bytes).ok()?;
         let (pictures, art_drops) = mp4::read_pictures_reporting(bytes, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(bytes);
         let (binary_tags, bin_drops) = mp4::read_binary_tags_reporting(bytes, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). This oracle path
         // has no error channel, so it reports the same verdict as `None` — which
@@ -1061,11 +1062,11 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             format: Format::M4a,
             audio_offset: bounds.audio_offset,
             audio_length: bounds.audio_length,
-            tags: mp4::read_tags(bytes),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
-            skipped: Vec::new(),
+            skipped,
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
@@ -1385,6 +1386,7 @@ fn probe_body(
             }
         };
         let (pictures, art_drops) = mp4::read_pictures_reporting(&scan.moov, MAX_ART_BYTES);
+        let (tags, skipped) = mp4::read_tags_reporting(&scan.moov);
         let (binary_tags, bin_drops) =
             mp4::read_binary_tags_reporting(&scan.moov, MAX_BINARY_TAG_BYTES);
         // Oversize `covr`/`----` payloads fail the file (#644). Reported as
@@ -1401,11 +1403,11 @@ fn probe_body(
             format: Format::M4a,
             audio_offset: scan.mdat_payload_offset,
             audio_length: scan.mdat_payload_len,
-            tags: mp4::read_tags(&scan.moov),
+            tags,
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
-            skipped: Vec::new(),
+            skipped,
         }));
     }
 
@@ -1987,21 +1989,13 @@ fn storable_binary_tags(
 /// The line that says what of a file's metadata could not be read, or `None` when all
 /// of it was. Without it, a track appears with tags or art missing and no explanation
 /// (#673, #815, #816).
-fn partial_metadata(path: &Path, skipped: &[String]) -> Option<String> {
-    /// Enough to tell what is wrong with the file.
-    const SHOWN: usize = 5;
-    if skipped.is_empty() {
-        return None;
-    }
-    let mut line = format!(
-        "{}: stored without what could not be read of its metadata: {}",
-        path.display(),
-        skipped[..skipped.len().min(SHOWN)].join("; ")
-    );
-    if let Some(more) = skipped.len().checked_sub(SHOWN).filter(|&n| n > 0) {
-        line += &["; and ", &more.to_string(), " more"].concat();
-    }
-    Some(line)
+fn partial_metadata(path: &Path, skipped: &Skipped) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "{}: stored without what could not be read of its metadata: {skipped}",
+            path.display()
+        )
+    })
 }
 
 /// Build the [`CoreError`](crate::error::CoreError) for an mp4 payload the

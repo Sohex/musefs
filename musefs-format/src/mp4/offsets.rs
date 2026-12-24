@@ -7,8 +7,8 @@
 use std::ops::Range;
 
 use super::{
-    FormatError, Result, child_boxes, child_payloads, find_path, is_keyed_meta, meta_children,
-    read_u32_be, read_u64_be,
+    FormatError, Result, be_unsigned, child_boxes, child_payloads, find_path, is_keyed_meta,
+    meta_children, read_u32_be, read_u64_be,
 };
 use crate::convert::usize_from;
 
@@ -122,28 +122,32 @@ fn locates_by_file_offset(iloc: &[u8]) -> bool {
 
 fn items_by_file_offset(iloc: &[u8]) -> Option<bool> {
     let mut at = 0;
-    let mut take = |len: usize| -> Option<u64> {
+    let mut take = |len: usize| -> Option<&[u8]> {
         let bytes = iloc.get(at..at + len)?;
         at += len;
-        Some(bytes.iter().fold(0, |n, &b| n << 8 | u64::from(b)))
+        Some(bytes)
     };
-    let version = take(1)?;
+    let version = be_unsigned(take(1)?);
     take(3)?;
-    let sizes = take(2)?;
+    let sizes = be_unsigned(take(2)?);
     let nibble = |shift: u32| usize_from(sizes >> shift & 0xF);
-    let (offset, length, base) = (nibble(12), nibble(8), nibble(4));
-    let index = if version == 0 { 0 } else { nibble(0) };
+    // The last is reserved in version 0, where no item gets as far as its extents.
+    let (offset, length, base, index) = (nibble(12), nibble(8), nibble(4), nibble(0));
     let id_len = if version < 2 { 2 } else { 4 };
-    let items = take(id_len)?;
+    let items = be_unsigned(take(id_len)?);
     for _ in 0..items {
         take(id_len)?;
         // Of three ways to place an item, 0 is by file offset, and the only one in
         // version 0. The others count from `idat` and from another item.
-        let method = if version == 0 { 0 } else { take(2)? & 0xF };
+        let method = if version == 0 {
+            0
+        } else {
+            be_unsigned(take(2)?) & 0xF
+        };
         let by_file = method == 0;
         take(2)?;
         take(base)?;
-        let extents = take(2)?;
+        let extents = be_unsigned(take(2)?);
         if by_file && extents > 0 {
             return Some(true);
         }

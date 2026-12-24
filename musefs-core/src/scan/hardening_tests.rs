@@ -1238,7 +1238,7 @@ fn scan_ingests_binary_tags_and_promotes() {
 /// whole file (#644), asserted separately below.
 fn probed_with_mixed_binary_tags() -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1411,7 +1411,7 @@ fn picture_of_len(len: usize) -> EmbeddedPicture {
 
 fn probed_with_pictures(pictures: Vec<EmbeddedPicture>) -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1598,7 +1598,7 @@ fn check_storable_rejects_flac_tags_that_cannot_fit_a_comment_block() {
 
 fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1687,7 +1687,7 @@ fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
 /// mutants survive.
 fn probed_with_duplicate_structural_kind() -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1731,7 +1731,7 @@ fn ingest_assigns_sequential_structural_ordinals_per_kind() {
 /// primary key — both observable.
 fn probed_with_duplicate_tag_key() -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1802,7 +1802,7 @@ fn ingest_bulk_assigns_sequential_structural_ordinals_per_kind() {
 /// binary frame (`PRIV`, `GEOB`, `MCDI`) the tag also carries.
 fn probed_with_key_in_both_tag_classes() -> Probed {
     Probed {
-        skipped: Vec::new(),
+        skipped: Skipped::default(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1890,7 +1890,7 @@ fn ingest_numbers_binary_tags_per_key() {
                 ino: None,
             },
             Probed {
-                skipped: Vec::new(),
+                skipped: Skipped::default(),
                 format: musefs_db::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
