@@ -266,7 +266,8 @@ def test_sync_records_writes_tags(
         "album": ["Music Has the Right to Children"],
         "date": ["1998-04-20"],
         "musicbrainz_artistid": ["artist-mbid"],
-        "musicbrainz_albumid": ["release-group-mbid"],
+        "musicbrainz_albumid": ["release-mbid"],
+        "musicbrainz_releasegroupid": ["release-group-mbid"],
         "genre": ["Electronic", "IDM"],
         MANAGED_KEY: [MANAGED_VALUE],
     }
@@ -669,7 +670,9 @@ def test_collect_album_art_logs_and_skips_fetch_failure(sample_album, sample_art
     assert "album 20" in capsys.readouterr().err
 
 
-def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path):
+# The second is where versions before 2.0.0 put the release group.
+@pytest.mark.parametrize("album_key", ["musicbrainz_releasegroupid", "musicbrainz_albumid"])
+def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path, album_key):
     from musefs_common import connect
     from musefs_common.store import replace_tags
 
@@ -693,8 +696,8 @@ def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path):
             "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
             (path_param("/m/b.flac"),),
         ).lastrowid
-        replace_tags(conn, a, [("musicbrainz_albumid", "rg-1"), (MANAGED_KEY, MANAGED_VALUE)])
-        replace_tags(conn, b, [("musicbrainz_albumid", "rg-2"), (MANAGED_KEY, MANAGED_VALUE)])
+        replace_tags(conn, a, [(album_key, "rg-1"), (MANAGED_KEY, MANAGED_VALUE)])
+        replace_tags(conn, b, [(album_key, "rg-2"), (MANAGED_KEY, MANAGED_VALUE)])
         conn.commit()
     finally:
         conn.close()
@@ -959,7 +962,7 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
 
 MANAGED = (MANAGED_KEY, MANAGED_VALUE)
 OLD_TAGS = [
-    ("musicbrainz_albumid", "release-group-mbid"),
+    ("musicbrainz_releasegroupid", "release-group-mbid"),
     ("musicbrainz_trackid", "recording-mbid"),
 ]
 
@@ -997,8 +1000,12 @@ def test_a_superseded_path_that_is_not_utf8_is_removed_too(upgrade, monkeypatch)
     "old_tags",
     [
         [*OLD_TAGS, MANAGED],
-        # Written before 2.0.0, which had the two ids the wrong way round.
-        [OLD_TAGS[0], ("musicbrainz_releasetrackid", "recording-mbid"), MANAGED],
+        # Written before 2.0.0, which had these ids under the wrong names.
+        [
+            ("musicbrainz_albumid", "release-group-mbid"),
+            ("musicbrainz_releasetrackid", "recording-mbid"),
+            MANAGED,
+        ],
         # Another release of the album: the recording is what stays the same.
         [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-on-another-release"), MANAGED],
     ],
@@ -1016,7 +1023,7 @@ def test_superseded_rows_are_matched_by_either_id(upgrade, old_tags):
     [
         pytest.param(OLD_TAGS, id="not written by this plugin"),
         pytest.param(
-            [("musicbrainz_albumid", "another"), OLD_TAGS[1], MANAGED], id="another album"
+            [("musicbrainz_releasegroupid", "another"), OLD_TAGS[1], MANAGED], id="another album"
         ),
         pytest.param(
             [OLD_TAGS[0], ("musicbrainz_trackid", "another"), MANAGED],

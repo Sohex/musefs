@@ -40,6 +40,11 @@ _DROP_IF_ZERO = {
 }
 
 
+# The Lidarr plugin deletes store rows by this tag, and it is served, so a file
+# copied out of a mount has it. Copying it on would make the row look like Lidarr's.
+_LIDARR_MARKER = "musefs_lidarr_managed"
+
+
 class MusefsError(Exception):  # noqa: N818
     """A user-facing failure (binary missing, scan failed, DB absent)."""
 
@@ -77,16 +82,17 @@ def map_fields(metadata, extra_fields=None):
     """Map a Picard ``Metadata`` to a list of ``(store_key, value)`` pairs.
 
     Enumerates every populated tag via ``rawitems``, skipping Picard's hidden
-    ``~``-prefixed internals. Each non-empty value becomes its own row (the store
-    has set semantics); values sharing an output key accumulate, so multi-role
-    performers and multi-description comments all survive. Keys are canonicalized
-    by :func:`_output_key`; ``_DROP_IF_ZERO`` keys drop a zero value.
+    ``~``-prefixed internals and ``_LIDARR_MARKER``. Each non-empty value becomes
+    its own row (the store has set semantics); values sharing an output key
+    accumulate, so multi-role performers and multi-description comments all
+    survive. Keys are canonicalized by :func:`_output_key`; ``_DROP_IF_ZERO``
+    keys drop a zero value.
     ``extra_fields`` (the options-page ``picard_field -> store_key`` map) is a
     final override layer applied verbatim — no role-fold, no zero-drop.
     """
     emitted = {}  # store_key -> list[str], insertion-ordered, accumulating
     for name, values in metadata.rawitems():
-        if name.startswith("~"):
+        if name.startswith("~") or name.lower() == _LIDARR_MARKER:
             continue
         key, role = _output_key(name)
         for raw in values:

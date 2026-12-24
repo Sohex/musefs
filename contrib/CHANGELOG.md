@@ -146,6 +146,14 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   `musicbrainz_trackid`, the reverse of what Picard, beets and every reader use.
   `musefs-lidarr-sync --all` corrects the tracks already synced.
 
+- **Lidarr: `musicbrainz_albumid` is the release's id.** It held the release
+  group's, which is what Lidarr calls an album; that now goes in
+  `musicbrainz_releasegroupid`. `--all` corrects these too. Album deletes still
+  find rows that have not been synced since.
+
+- **Picard: the Lidarr plugin's ownership marker is not copied** from a file that
+  came out of a mount. The Lidarr plugin deletes rows by it (musefs #829).
+
 - **Lidarr: an upgrade in symlink mode no longer leaves the old track in the
   mount** (musefs #829). The upgrade is a new download with a row of its own, so
   the mount showed the track twice. After each sync the plugin now deletes the rows

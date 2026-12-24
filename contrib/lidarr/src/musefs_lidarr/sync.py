@@ -233,6 +233,11 @@ def sync_rename_prune(
         conn.close()
 
 
+# Where a row has the release group Lidarr calls an album. Versions before 2.0.0
+# wrote it as the release's id. MBIDs are unique, so looking in both is safe.
+ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
+
+
 def _track_mbids(conn, track_id: int) -> list[set[str]]:
     """The row's recording ids and release-track ids, one set for each tag.
 
@@ -277,8 +282,8 @@ def prune_superseded(
         # index to look one album up by.
         rows_by_album = defaultdict(list)
         for track_id, mbid in conn.execute(
-            "SELECT track_id, value FROM tags "
-            "WHERE key = 'musicbrainz_albumid' AND value_blob IS NULL"
+            "SELECT track_id, value FROM tags WHERE key IN (?, ?) AND value_blob IS NULL",
+            ALBUM_KEYS,
         ):
             if track_id in managed:
                 rows_by_album[mbid].append(track_id)
@@ -332,30 +337,30 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
 
     Lidarr never touches the backing files (it only unlinks its own symlink
     tree), so this is intent-based, not existence-based: rows are removed by
-    matching the stored ``musicbrainz_albumid`` / ``musicbrainz_artistid`` tag
+    matching the stored ``musicbrainz_releasegroupid`` / ``musicbrainz_artistid`` tag
     against the id Lidarr reports in the delete event. Returns the count deleted.
 
     Deletion is scoped to rows this plugin actually wrote, identified by the
-    ``MANAGED_KEY`` ownership marker (#546): a ``musicbrainz_albumid`` the
+    ``MANAGED_KEY`` ownership marker (#546): a ``musicbrainz_releasegroupid`` the
     *scanner* seeded from a file's own native tags is an indistinguishable text
     tag, and an unrelated Lidarr delete must not cascade away an unmanaged
     track's metadata.
 
     The caller guarantees the relevant MBID is present (see ``cli_sync``); an
-    album event matches ``musicbrainz_albumid``, an artist event
+    album event matches ``ALBUM_KEYS``, an artist event
     ``musicbrainz_artistid``.
     """
     if event.event_type is EventType.ALBUM_DELETED:
-        key, value = "musicbrainz_albumid", event.album_mbid
+        keys, value = ALBUM_KEYS, event.album_mbid
     else:
-        key, value = "musicbrainz_artistid", event.artist_mbid
+        keys, value = ("musicbrainz_artistid",), event.artist_mbid
 
     conn = connect(config.db_path)
     try:
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
-        matched = track_ids_by_tag(conn, key, value)
-        deleted = delete_tracks(conn, [tid for tid in matched if tid in managed])
+        matched = {tid for key in keys for tid in track_ids_by_tag(conn, key, value)}
+        deleted = delete_tracks(conn, sorted(matched & managed))
         conn.commit()
         return deleted
     except Exception:

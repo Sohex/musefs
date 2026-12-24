@@ -202,7 +202,7 @@ binary are importable/on `PATH`.
   older one.
 - **Deletions prune by MusicBrainz id, scoped to rows this plugin owns.** On an
   Album/Artist delete, the sync removes the matching store rows
-  (`musicbrainz_albumid` / `musicbrainz_artistid`) so the mount stops presenting
+  (`musicbrainz_releasegroupid` / `musicbrainz_artistid`) so the mount stops presenting
   them. The backing audio is never touched — pruning only drops the store rows,
   not the files Lidarr keeps in the backing directory. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
@@ -228,12 +228,12 @@ binary are importable/on `PATH`.
   [systemd timer](systemd.md) runs one on a schedule.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
-  marker. Without it, a `musicbrainz_albumid` the *scanner* seeded from a file's
+  marker. Without it, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a
   `MUSEFS_LIDARR_MANAGED` Vorbis comment / a `TXXX` frame / an iTunes freeform
-  atom). A scan does not store it, so a file copied out of the mount and scanned
+  atom). Neither a scan nor the Picard plugin stores it, so a file copied out of the mount and scanned
   is not taken for one of the plugin's. A track imported under an older plugin version (before the marker
   existed) is treated as unmanaged and is left in place on delete — re-sync it to
   stamp the marker.

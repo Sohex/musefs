@@ -393,14 +393,16 @@ will start failing with *the store is in use*; stop the mount around it.
 **External writers.** Upgrade the `contrib/` packages together with musefs:
 they open only a store at the new schema version, just as musefs 1.3.0 refuses
 the new one. The [contrib changelog](integrations/overview.md#contrib-changelog)
-has the package side. For anything writing to the store without them, this is
-what changed underneath:
+has the package side.
 
 If you use the Lidarr plugin, run `musefs-lidarr-sync --all` once afterwards. It
-corrects two MusicBrainz ids that earlier versions wrote under each other's names,
-and removes tracks that upgrades left behind in symlink mode. Do this only if one
+corrects MusicBrainz ids that earlier versions wrote under the wrong names, and
+removes tracks that upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
+
+For anything writing to the store without the packages, this is what changed
+underneath:
 
 - `tracks.backing_path` is a `BLOB` holding the filesystem's bytes, not text
   ([#680]), of at most 64 KiB ([#758]). Bind paths as bytes; a text value is

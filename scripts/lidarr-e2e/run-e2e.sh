@@ -181,6 +181,9 @@ assert aa=="Komiku", f"served albumartist={aa!r} (expected Komiku, supplied by L
 ids=(t.get("musicbrainz_trackid"),t.get("musicbrainz_releasetrackid"))
 assert ids==("c6c102b4-755a-4fff-ab96-f2bbd6d39deb","7fe0e7ac-d373-4c34-9a47-f4582ed345ef"), f"served MusicBrainz ids={ids}"
 assert (t.get("date") or "").startswith("2020-05-03"), f"served date={t.get('date')!r} (expected Lidarr's 2020-05-03)"
+# Likewise the release is "albumid"; what Lidarr calls the album is the release group.
+ids=(t.get("musicbrainz_albumid"),t.get("musicbrainz_releasegroupid"))
+assert ids==("59d2fc91-8a6a-45da-9e12-51b01d2a50d7","0520eabc-e117-48ce-b229-a6ea84c349aa"), f"served MusicBrainz album ids={ids}"
 print("  [ok] served file carries Lidarr-supplied metadata absent from the backing file:")
 print("       artist=%r albumartist=%r date=%r title=%r" % (t.get("artist"), aa, t.get("date"), t.get("title")))
 PY

@@ -23,6 +23,10 @@ def sample_album(sample_artist):
         "id": 20,
         "title": "Music Has the Right to Children",
         "foreignAlbumId": "release-group-mbid",
+        "releases": [
+            {"foreignReleaseId": "another-release-mbid", "monitored": False},
+            {"foreignReleaseId": "release-mbid", "monitored": True},
+        ],
         "releaseDate": "1998-04-20T00:00:00Z",
         "genres": ["Electronic"],
         "artist": sample_artist,
