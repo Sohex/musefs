@@ -80,7 +80,9 @@ settings (handy for testing).
 1. `musefs mount ~/mnt --db ~/musefs.db --template '$albumartist/$album/$tracknumber - $title'`
 2. In Picard, match/cluster an album as usual.
 3. Right-click the album/files → **Sync to musefs**.
-4. Browse `~/mnt` — the files show Picard's tags and cover, audio byte-identical.
+4. The plugin reports the result, or why it failed, in Picard's log (in the Help
+   menu), not on screen.
+5. Browse `~/mnt` — the files show Picard's tags and cover, audio byte-identical.
 
 ## Notes
 
@@ -127,8 +129,8 @@ required to work on the plugin.
 ### Tests against a real Picard
 
 The adapter (`musefs/__init__.py`) is tested against a real Picard, headless. CI runs
-all of it on Picard 2 and on Picard 3 for every pull request, and again before a
-release. There are two tiers:
+all of it on Picard 2 and on Picard 3 for every pull request that changes code, and
+again before a release. There are two tiers:
 
 - **Unit tests**, which import the plugin from the path. Without Picard they skip.
 - **`e2e`**, which runs the plugin the way you do. It copies the folder where this
@@ -158,7 +160,7 @@ missing or different Picard an error, which is how CI makes sure they ran.
 1. `cargo build` and create a store: `musefs scan /path/to/album --db /tmp/m.db`.
 2. Copy the plugin into Picard's plugins dir; enable it; set DB path `/tmp/m.db`.
 3. Load the album in Picard, change a tag (e.g. title), add a front cover.
-4. Right-click → **Sync to musefs**; confirm the status bar / log reports
+4. Right-click → **Sync to musefs**; confirm Picard's log reports
    `synced=N`.
 5. `musefs mount /tmp/mnt --db /tmp/m.db` and verify the mounted file carries the
    new tag and cover, with byte-identical audio.

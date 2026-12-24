@@ -4,10 +4,10 @@
 Single source of truth for the unified Python package version (decoupled from
 the Rust workspace version). Rewrites every pyproject.toml version, the
 __version__ in the packages that carry one, the Picard PLUGIN_VERSION constant and
-the version in its Picard 3 manifest,
-the pinned versions in the version-tripwire tests, the python-musefs dependency
-floor in the dependents, and re-vendors python-musefs into the Picard plugin so
-the vendored copy's __version__ stays in lockstep. Does not commit or tag.
+the version in its Picard 3 manifest, the pinned versions in the version-tripwire
+tests, the python-musefs dependency floor in the dependents, and re-vendors
+python-musefs into the Picard plugin so the vendored copy's __version__ stays in
+lockstep. Does not commit or tag.
 
 Usage: python scripts/bump_python_version.py <version>
 """

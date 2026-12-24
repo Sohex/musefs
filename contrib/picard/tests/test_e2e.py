@@ -96,7 +96,8 @@ def _mounted(db, mountpoint):
             process.wait()
 
 
-def test_a_file_synced_from_picard_is_served_with_its_tags(tmp_path):
+@pytest.mark.parametrize("select", ["file", "cluster"])
+def test_a_file_synced_from_picard_is_served_with_its_tags(tmp_path, select):
     from mutagen.flac import FLAC
     from picard import PICARD_VERSION
 
@@ -124,7 +125,7 @@ def test_a_file_synced_from_picard_is_served_with_its_tags(tmp_path):
     )
     env.update(HOME=str(home), QT_QPA_PLATFORM="offscreen", PYTHONSAFEPATH="1")
     run = subprocess.run(
-        [sys.executable, str(DRIVER), str(song), str(db), _musefs(), str(cover)],
+        [sys.executable, str(DRIVER), str(song), str(db), _musefs(), str(cover), select],
         cwd=str(home),
         env=env,
         stdout=subprocess.PIPE,

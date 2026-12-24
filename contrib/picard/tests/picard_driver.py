@@ -3,10 +3,10 @@
 ``test_e2e.py`` runs this in a process of its own, with HOME pointing at a temporary
 folder that has the plugin in it. It starts Picard through its ``main()``, enables the
 plugin, sets its options on its options page, loads a file, edits it, opens the
-context menu over it, and picks "Sync to musefs". It exits 0 once the plugin has
+context menu over it or its cluster, and picks "Sync to musefs". It exits 0 once the plugin has
 reported success.
 
-Usage: picard_driver.py <file> <db> <musefs binary> <cover image>
+Usage: picard_driver.py <file> <db> <musefs binary> <cover image> file|cluster
 """
 
 import logging
@@ -14,7 +14,7 @@ import os
 import sys
 import traceback
 
-AUDIO, DB, MUSEFS, COVER = sys.argv[1:]
+AUDIO, DB, MUSEFS, COVER, SELECT = sys.argv[1:]
 STEP_MS = 100
 LIMIT_MS = 30_000
 
@@ -101,8 +101,8 @@ def find_action(menu):
     return None
 
 
-def open_context_menu(tagger, file):
-    item = file.ui_item if V3 else file.item
+def open_context_menu(obj):
+    item = obj.ui_item if V3 else obj.item
     view = item.treeWidget()
     parent = item.parent()
     while parent:
@@ -155,7 +155,8 @@ def steps(tagger):
     edit(file)
     yield
     step("open the context menu")
-    QtCore.QTimer.singleShot(0, lambda: open_context_menu(tagger, file))
+    selected = file if SELECT == "file" else file.parent_item if V3 else file.parent
+    QtCore.QTimer.singleShot(0, lambda: open_context_menu(selected))
     while not pick():
         yield
     step("wait for the sync")
