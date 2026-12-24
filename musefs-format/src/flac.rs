@@ -3,6 +3,7 @@ use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
+use crate::vorbiscomment::Comments;
 
 mod frame;
 
@@ -489,7 +490,7 @@ pub fn synthesize_layout(
         idx += 1;
     }
 
-    let vc = crate::vorbiscomment::build(tags)?;
+    let vc = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_flac_key)?;
     if vc.len() as u64 > MAX_BLOCK_BODY {
         return Err(FormatError::TooLarge);
     }
@@ -556,12 +557,17 @@ pub fn synthesize_layout(
 /// `(FIELD, value)` pairs in order. Comments without a `=` are skipped. Returns
 /// an empty vec if there is no comment block. Used by the scanner to seed tags.
 pub fn read_vorbis_comments(data: &[u8]) -> Result<Vec<(String, String)>> {
+    Ok(read_vorbis_comments_reporting(data)?.tags)
+}
+
+/// Like [`read_vorbis_comments`], but also reports the comments passed over.
+pub fn read_vorbis_comments_reporting(data: &[u8]) -> Result<Comments> {
     let mut walker = BlockWalker::new(data)?;
     while let Some(step) = walker.next_block() {
         match step {
             BlockStep::Ready(head, body) => {
                 if head.block_type == BLOCK_VORBIS_COMMENT {
-                    return crate::vorbiscomment::parse(body);
+                    return Ok(crate::vorbiscomment::parse(body));
                 }
             }
             BlockStep::Truncated(..) | BlockStep::NeedHeader(_) => {
@@ -569,7 +575,7 @@ pub fn read_vorbis_comments(data: &[u8]) -> Result<Vec<(String, String)>> {
             }
         }
     }
-    Ok(Vec::new())
+    Ok(Comments::default())
 }
 
 /// Assemble a 24-bit big-endian block length from its three raw bytes.
@@ -626,13 +632,26 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
 /// Extract all PICTURE blocks from a complete FLAC file as embedded pictures, for
 /// scan-time art ingestion. Returns an empty vec if there are none.
 pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
+    Ok(read_pictures_reporting(data)?.0)
+}
+
+/// Like [`read_pictures`], but also says why each picture that could not be read was
+/// passed over: a bad one costs no other (#816).
+pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Vec<String>)> {
+    let mut skipped = Vec::new();
     let mut walker = BlockWalker::new(data)?;
     let mut out = Vec::new();
     while let Some(step) = walker.next_block() {
         match step {
             BlockStep::Ready(head, body) => {
                 if head.block_type == BLOCK_PICTURE {
-                    out.push(parse_picture_block(body)?);
+                    match parse_picture_block(body) {
+                        Ok(picture) => out.push(picture),
+                        Err(_) => skipped.push(format!(
+                            "a picture ({} bytes): its block is malformed",
+                            body.len()
+                        )),
+                    }
                 }
             }
             BlockStep::Truncated(..) | BlockStep::NeedHeader(_) => {
@@ -640,7 +659,7 @@ pub fn read_pictures(data: &[u8]) -> Result<Vec<EmbeddedPicture>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, skipped))
 }
 
 #[cfg(test)]
@@ -1246,9 +1265,12 @@ mod tests {
         // value so the body lands exactly on the limit; one more byte errors.
         // Mirrors the PICTURE/binary-tag boundary tests: the `>` accepts the
         // inclusive limit while the `>=` mutant rejects it.
-        let overhead = crate::vorbiscomment::build(&[TagInput::new("title", "")])
-            .unwrap()
-            .len() as u64;
+        let overhead = crate::vorbiscomment::build(
+            &[TagInput::new("title", "")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap()
+        .len() as u64;
         let at_limit = "x".repeat(crate::convert::usize_from(MAX_BLOCK_BODY - overhead));
         let tags = [TagInput::new("title", at_limit.as_str())];
         assert!(synthesize_layout(&[valid_streaminfo()], 0, 0, &tags, &[], &[]).is_ok());
@@ -1303,5 +1325,34 @@ mod tests {
             synthesize_layout(&[valid_streaminfo()], 0, 0, &[], &[mk(0x0100_0000)], &[]),
             Err(FormatError::TooLarge)
         );
+    }
+
+    /// #816.
+    #[test]
+    fn a_bad_picture_or_comment_does_not_cost_the_others() {
+        let good = picture_body(3, "image/png", "front", 1, 1, b"PNG");
+        let mut data = b"fLaC".to_vec();
+        push_block_header(&mut data, 0, 34, false).unwrap();
+        data.extend([0; 34]);
+        for body in [&good[..10], &good] {
+            push_block_header(&mut data, 6, body.len(), false).unwrap();
+            data.extend_from_slice(body);
+        }
+        let mut comments = vec![0, 0, 0, 0, 2, 0, 0, 0];
+        for comment in [&b"ARTIST=\xE9"[..], b"TITLE=x"] {
+            comments.extend_from_slice(&u32::try_from(comment.len()).unwrap().to_le_bytes());
+            comments.extend_from_slice(comment);
+        }
+        push_block_header(&mut data, 4, comments.len(), true).unwrap();
+        data.extend_from_slice(&comments);
+
+        let (pictures, skipped) = read_pictures_reporting(&data).unwrap();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].data, b"PNG");
+        assert_eq!(skipped, ["a picture (10 bytes): its block is malformed"]);
+        assert_eq!(read_pictures(&data).unwrap(), pictures);
+        let read = read_vorbis_comments_reporting(&data).unwrap();
+        assert_eq!(read.tags, [("title".to_string(), "x".to_string())]);
+        assert_eq!(read.skipped, ["ARTIST: it is not UTF-8"]);
     }
 }

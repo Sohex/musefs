@@ -11,9 +11,11 @@ model these layouts plug into, see
   `date`, `tracknumber`, …) map to their conventional Vorbis field names via
   the shared vocabulary (`musefs-format/src/tagmap.rs`); any other field
   round-trips verbatim by its own name. Multi-value fields keep their order.
-  User-defined keys that are not legal Vorbis field names (empty, containing `=`,
-  control characters, or non-ASCII bytes — i.e. outside ASCII `0x20`–`0x7D` minus
-  `=`) are dropped on synthesis and logged; they cannot round-trip by name.
+  User-defined keys that are not legal FLAC field names (empty, containing `=`,
+  control characters, or non-ASCII bytes — i.e. outside ASCII `0x20`–`0x7E` minus
+  `=`) are dropped on synthesis and logged; they cannot round-trip by name. (FLAC
+  allows `~`, which Ogg Vorbis and Opus do not: RFC 9639 §8.6,
+  [#825](https://github.com/Sohex/musefs/issues/825).)
 - **Binary metadata blocks.** `APPLICATION` and `CUESHEET` blocks are
   captured at scan time as binary tags (an `APPLICATION` payload includes its
   4-byte application id) and re-emitted on synthesis, streamed from the DB
@@ -77,6 +79,10 @@ a converter. musefs scans them rather than skipping them:
   tag, its fields are never parsed into tags — it is only excluded from the
   audio length so its 128 bytes are not served as audio. This mirrors MP3, where
   ID3v1 is likewise not read; populate those tags through the store instead.
+- **A comment that is not UTF-8, or a malformed `PICTURE` block, is left out by
+  itself** ([#816](https://github.com/Sohex/musefs/issues/816)). The rest of the file's tags and pictures are stored,
+  and the scan logs what is missing. Before 2.0.0 one of them cost the file all its
+  tags, or all its pictures.
 - `PADDING` blocks are dropped — the synthesized file carries no padding.
 - Metadata blocks of unknown/reserved types are dropped at scan time.
 - A `PICTURE` block whose picture type falls outside the standard `0`–`20`

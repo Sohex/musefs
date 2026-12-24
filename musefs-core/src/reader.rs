@@ -237,7 +237,7 @@ impl HeaderCache {
                                     .collect();
                                 (structural, &binary_tag_inputs)
                             };
-                        for key in invalid_vorbis_keys(&inputs) {
+                        for key in invalid_vorbis_keys(&inputs, musefs_format::is_valid_flac_key) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -323,7 +323,12 @@ impl HeaderCache {
                             .map(|meta| musefs_format::ogg::OggArt { meta })
                             .collect();
                         let src = crate::mapping::DbArtSource(db);
-                        for key in invalid_vorbis_keys(&inputs) {
+                        let is_valid = if track.format == Format::OggFlac {
+                            musefs_format::is_valid_flac_key
+                        } else {
+                            musefs_format::is_valid_vorbis_key
+                        };
+                        for key in invalid_vorbis_keys(&inputs, is_valid) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -524,15 +529,18 @@ fn read_with_optional_backing<M>(
 }
 
 /// The distinct user-defined keys in `inputs` that the Vorbis synthesis path
-/// drops because they are not valid field names. Pure and unit-tested; the
+/// drops because `is_valid`, the format's own rule, says they are not field names. Pure and unit-tested; the
 /// caller logs them so a silently-dropped key is observable. Deduped so a
 /// multi-valued bad key warns once, not once per value.
-fn invalid_vorbis_keys(inputs: &[musefs_format::TagInput]) -> Vec<&str> {
+fn invalid_vorbis_keys(
+    inputs: &[musefs_format::TagInput],
+    is_valid: fn(&str) -> bool,
+) -> Vec<&str> {
     let mut seen = HashSet::new();
     inputs
         .iter()
         .map(|t| t.key.as_str())
-        .filter(|k| !musefs_format::is_valid_vorbis_key(k))
+        .filter(|k| !is_valid(k))
         .filter(|k| seen.insert(*k))
         .collect()
 }
@@ -872,7 +880,15 @@ mod resolve_ogg_tests {
             TagInput::new("title", "S"),
         ];
         // Only the out-of-grammar key, deduped; valid keys are not flagged.
-        assert_eq!(invalid_vorbis_keys(&inputs), vec!["a=b"]);
+        assert_eq!(
+            invalid_vorbis_keys(&inputs, musefs_format::is_valid_vorbis_key),
+            vec!["a=b"]
+        );
+        // `~` is in FLAC's grammar and not in Vorbis's (#825).
+        let tilde = [TagInput::new("a~b", "c")];
+        let bad = |is_valid| invalid_vorbis_keys(&tilde, is_valid).len();
+        assert_eq!(bad(musefs_format::is_valid_flac_key), 0);
+        assert_eq!(bad(musefs_format::is_valid_vorbis_key), 1);
     }
 
     #[test]

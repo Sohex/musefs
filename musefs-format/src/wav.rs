@@ -2,6 +2,7 @@ use crate::bytes::{read_u32_be, read_u32_le};
 use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::input::{BinaryTagInput, EmbeddedBinaryTag, EmbeddedPicture};
+use crate::mp3::Mp3Metadata;
 use crate::probe::Extent;
 use crate::size;
 use std::collections::HashSet;
@@ -65,7 +66,7 @@ impl ByteOrder {
 /// the declared form. Both count from the start of `buf`: the container may stand
 /// behind a run of ID3v2 tags, which is stepped over (#809). Accepts `RIFF` and its
 /// big-endian twin `RIFX`; rejects RF64/BW64 (64-bit sizes in a `ds64` chunk, out of
-/// scope) and any non-`WAVE` form.
+/// scope) by name, and any non-`WAVE` form.
 fn riff_wave_start(buf: &[u8]) -> Result<(usize, u64, ByteOrder)> {
     let Extent::Complete(base) = id3v2::leading_tags_len(buf)? else {
         return Err(FormatError::NotWav);
@@ -77,6 +78,7 @@ fn riff_wave_start(buf: &[u8]) -> Result<(usize, u64, ByteOrder)> {
     let order = match &form[0..4] {
         b"RIFF" => ByteOrder::Little,
         b"RIFX" => ByteOrder::Big,
+        b"RF64" | b"BW64" => return Err(FormatError::Wav64),
         _ => return Err(FormatError::NotWav),
     };
     let riff_size = order
@@ -126,15 +128,19 @@ fn chunk_slice(buf: &[u8], offset: usize, len: u64) -> Option<&[u8]> {
 
 /// The `data` payload bounds out of a form-bounded walk of `buf`, shared by the
 /// full and the ceiling locators (each has already checked `form_end` against the
-/// bound it trusts). Requires both `fmt ` and a top-level `data`. A file with
+/// bound it trusts). Requires a `fmt ` and a top-level `data` after it, the order
+/// RIFF gives and the only one [`read_structure`] can read (#818). A file with
 /// `fmt ` whose waveform is a `LIST('wavl')` instead is refused by name (#769): no
 /// mainstream decoder plays one.
 fn data_bounds(buf: &[u8], form_end: u64) -> Result<WavBounds> {
     let chunks = walk_chunks(buf);
-    let has_fmt = chunks.iter().any(|(id, _, _)| id == b"fmt ");
+    let fmt = chunks.iter().find(|(id, _, _)| id == b"fmt ");
     let data = chunks.iter().find(|(id, _, _)| id == b"data");
-    match (has_fmt, data) {
-        (true, Some(&(_, off, len))) => {
+    match (fmt, data) {
+        (Some((_, fmt, _)), Some((_, data, _))) if fmt > data => {
+            Err(FormatError::WavFormatAfterData)
+        }
+        (Some(_), Some(&(_, off, len))) => {
             // `walk_chunks` bounds chunk headers to `form_end`; this additionally
             // rejects a `data` chunk whose payload spills past the form. (Each
             // caller bounds `form_end` by the buffer or the file, so a separate
@@ -148,7 +154,7 @@ fn data_bounds(buf: &[u8], form_end: u64) -> Result<WavBounds> {
                 audio_length: len,
             })
         }
-        (true, None)
+        (Some(_), None)
             if chunks
                 .iter()
                 .any(|&(id, off, _)| &id == b"LIST" && buf.get(off..off + 4) == Some(b"wavl")) =>
@@ -176,6 +182,10 @@ pub fn locate_audio(buf: &[u8]) -> Result<WavBounds> {
 /// preserved (the completing parse is exactly `locate_audio` on the full file).
 pub fn locate_audio_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<WavBounds>> {
     if (prefix.len() as u64) < file_len {
+        // Named by the first bytes, so the rest need not be read.
+        if riff_wave_start(prefix) == Err(FormatError::Wav64) {
+            return Err(FormatError::Wav64);
+        }
         return Ok(Extent::NeedMore { up_to: file_len });
     }
     Ok(Extent::Complete(locate_audio(prefix)?))
@@ -242,6 +252,7 @@ fn info_fourcc(key: &str) -> Option<&'static [u8; 4]> {
         "genre" => b"IGNR",
         "comment" => b"ICMT",
         "tracknumber" => b"ITRK",
+        "copyright" => b"ICOP",
         _ => return None,
     })
 }
@@ -369,8 +380,8 @@ pub fn synthesize_layout(
     Ok(RegionLayout::validated(segments)?)
 }
 
-/// RIFF `INFO` subchunk FourCC -> canonical (lowercase) tag key. Inverse of
-/// `info_fourcc`.
+/// RIFF `INFO` subchunk FourCC -> canonical (lowercase) tag key: every one
+/// `info_fourcc` gives, and others that mean the same.
 fn info_to_key(id: &[u8; 4]) -> Option<&'static str> {
     Some(match id {
         b"INAM" => "title",
@@ -379,7 +390,9 @@ fn info_to_key(id: &[u8; 4]) -> Option<&'static str> {
         b"ICRD" => "date",
         b"IGNR" => "genre",
         b"ICMT" => "comment",
-        b"ITRK" => "tracknumber",
+        // The second is ffmpeg's, among others.
+        b"ITRK" | b"IPRT" => "tracknumber",
+        b"ICOP" => "copyright",
         _ => return None,
     })
 }
@@ -392,10 +405,59 @@ fn find_id3_chunk<'a>(buf: &'a [u8], chunks: &[([u8; 4], usize, u64)]) -> Option
     chunk_slice(buf, off, len)
 }
 
+/// The code page of a WAV's `INFO` text, which a `CSET` chunk may name. RIFF makes it
+/// ISO 8859-1 otherwise, and where the chunk says 0.
+fn info_code_page(buf: &[u8], chunks: &[([u8; 4], usize, u64)], order: ByteOrder) -> u16 {
+    let cset = chunks
+        .iter()
+        .find(|(id, _, _)| id == b"CSET")
+        .and_then(|&(_, off, len)| chunk_slice(buf, off, len)?.first_chunk::<2>());
+    match (cset, order) {
+        (None, _) => 0,
+        (Some(&raw), ByteOrder::Little) => u16::from_le_bytes(raw),
+        (Some(&raw), ByteOrder::Big) => u16::from_be_bytes(raw),
+    }
+}
+
+/// Decode an `INFO` value, which ends at its first NUL. Many tools write UTF-8, which
+/// RIFF has no way to say, so text that is valid UTF-8 is taken for it. `Err` names
+/// a code page musefs cannot read.
+fn info_text(raw: &[u8], code_page: u16) -> std::result::Result<String, u16> {
+    let raw = raw.split(|&b| b == 0).next().unwrap_or_default();
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return Ok(text.to_string());
+    }
+    match code_page {
+        // Windows-1252 is ISO 8859-1 with characters in place of the C1 controls,
+        // and what Windows programs write for either.
+        0 | 1252 | 28591 | 65001 => Ok(raw.iter().map(|&b| windows_1252(b)).collect()),
+        other => Err(other),
+    }
+}
+
+fn windows_1252(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 /// Parse `LIST`/`INFO` subchunks into canonical `(key, value)` pairs. `body` is the
 /// INFO payload after the leading `"INFO"` FourCC; subchunk sizes are in `order`.
-fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
+/// Values that cannot be decoded are left out, and noted in `skipped`.
+fn read_info_tags(
+    body: &[u8],
+    order: ByteOrder,
+    code_page: u16,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let mut part = None;
     let mut pos = 0usize;
     while pos + 8 <= body.len() {
         let mut id = [0u8; 4];
@@ -407,34 +469,45 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
         let val_start = pos + 8;
         let val_end = val_start.saturating_add(size).min(body.len());
         if let Some(key) = info_to_key(&id) {
-            let raw = String::from_utf8_lossy(&body[val_start..val_end]);
-            let value = raw.trim_end_matches('\0').to_string();
-            out.push((key.to_string(), value));
+            match info_text(&body[val_start..val_end], code_page) {
+                Ok(value) if &id == b"IPRT" => part = Some((key.to_string(), value)),
+                Ok(value) => out.push((key.to_string(), value)),
+                Err(page) => {
+                    skipped.push(format!("{}: it is in code page {page}", id.escape_ascii()));
+                }
+            }
         }
-        pos = val_start + size + (size & 1);
+        pos = val_start.saturating_add(size + (size & 1));
+    }
+    // One number, however many ways it is written.
+    if !out.iter().any(|(key, _)| key == "tracknumber") {
+        out.extend(part);
     }
     out
 }
 
-/// Read WAV tags for scan-time seeding: an embedded `id3 ` chunk (full ID3v2) and a
-/// `LIST`/`INFO` chunk, merged per field with id3 taking precedence and INFO filling
-/// gaps, keys compared in any case as synthesis does. Walks chunk headers without reading the `data` payload.
+/// Everything scan-time seeding takes from a WAV: its embedded `id3 ` chunk (full
+/// ID3v2), and its `LIST`/`INFO` chunks, merged per field with id3 taking precedence
+/// and INFO filling gaps, keys compared in any case as synthesis does. Pictures and
+/// binary frames live only in the former. Walks chunk headers without reading the
+/// `data` payload.
 ///
 /// Every `LIST` of type `INFO` is read, wherever other `LIST` types (`adtl` cue
 /// labels) stand, in file order: a later one replaces the values of each key it
 /// carries and leaves the rest, as ffmpeg reads them (#775).
-pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
+pub fn read_metadata(buf: &[u8]) -> Mp3Metadata {
     let Ok((_, _, order)) = riff_wave_start(buf) else {
-        return Vec::new();
+        return Mp3Metadata::default();
     };
     let chunks = walk_chunks(buf);
-
-    let from_id3 = find_id3_chunk(buf, &chunks)
-        .map(crate::mp3::read_tags)
+    let mut metadata = find_id3_chunk(buf, &chunks)
+        .map(crate::mp3::read_one)
         .unwrap_or_default();
+    let code_page = info_code_page(buf, &chunks, order);
 
     // Last list first: a value stays unless a source already taken has its key.
-    let mut taken: HashSet<String> = from_id3
+    let mut taken: HashSet<String> = metadata
+        .tags
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
@@ -445,17 +518,23 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .filter(|(id, _, _)| id == b"LIST")
         .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
     {
-        let mut list = read_info_tags(body, order);
+        let mut list = read_info_tags(body, order, code_page, &mut metadata.skipped);
         list.retain(|(k, _)| !taken.contains(k));
         taken.extend(list.iter().map(|(k, _)| k.clone()));
         lists.push(list);
     }
 
-    let mut out = from_id3;
     // A blank value has replaced those before it, and is none itself.
     let from_info = lists.into_iter().rev().flatten();
-    out.extend(from_info.filter(|(_, v)| !v.is_empty()));
-    out
+    metadata
+        .tags
+        .extend(from_info.filter(|(_, v)| !v.is_empty()));
+    metadata
+}
+
+/// The text tags of [`read_metadata`], promoted values included.
+pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
+    read_metadata(buf).tags
 }
 
 /// Extract binary ID3 frames from a WAV's embedded `id3 ` chunk. Classification is
@@ -469,13 +548,9 @@ pub fn read_binary_tags(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<(String, St
     }
 }
 
-/// Read embedded pictures for scan-time art ingestion. Pictures live only in the
-/// embedded `id3 ` chunk (INFO has no picture mechanism).
+/// The pictures of [`read_metadata`].
 pub fn read_pictures(buf: &[u8]) -> Vec<EmbeddedPicture> {
-    let chunks = walk_chunks(buf);
-    find_id3_chunk(buf, &chunks)
-        .map(crate::mp3::read_pictures)
-        .unwrap_or_default()
+    read_metadata(buf).pictures
 }
 
 #[cfg(test)]
@@ -488,9 +563,8 @@ mod tests {
     /// a crafted WAV whose "ID3 " chunk body starts with "RIFF" (not "ID3"),
     /// but contains a nested ID3v2.3 tag deeper inside with a "TDA " frame
     /// declaring size 0xF6000000 (~4.1 GiB).  id3::Tag::read_from2 scans
-    /// forward and would OOM on the huge frame.  The alloc guard in
-    /// mp3::id3v2_alloc_safe must reject the chunk body (which does not start
-    /// with "ID3") before id3 is called.
+    /// forward and would OOM on the huge frame, so the chunk body (which does not
+    /// start with "ID3") must never reach it.
     #[test]
     fn wav_oom_crash_artifact_is_safe() {
         // Full 181-byte crash artifact.
@@ -646,11 +720,19 @@ mod tests {
             riff_wave_start(b"RIFX\0\0\0\x04WAVE"),
             Ok((12, 12, ByteOrder::Big))
         );
-        // Neither magic in another case, nor RF64/BW64, is a byte order musefs reads.
-        for magic in [b"rifx", b"RF64", b"BW64", b"XFIR"] {
+        // RF64 and BW64 are refused by name; a magic in another case is not one.
+        for (magic, error) in [
+            (b"rifx", FormatError::NotWav),
+            (b"XFIR", FormatError::NotWav),
+            (b"RF64", FormatError::Wav64),
+            (b"BW64", FormatError::Wav64),
+        ] {
             let mut buf = magic.to_vec();
             buf.extend_from_slice(b"\0\0\0\x04WAVE");
-            assert_eq!(riff_wave_start(&buf), Err(FormatError::NotWav));
+            assert_eq!(riff_wave_start(&buf).as_ref(), Err(&error));
+            if error == FormatError::Wav64 {
+                assert_eq!(locate_audio_bounded(&buf, 1 << 20), Err(error));
+            }
         }
     }
 
@@ -976,7 +1058,7 @@ mod tests {
             let info = build_info_payload(&tags, ByteOrder::Little)
                 .unwrap()
                 .unwrap();
-            let read = read_info_tags(&info[4..], ByteOrder::Little);
+            let read = read_info_tags(&info[4..], ByteOrder::Little, 0, &mut Vec::new());
             assert_eq!(read, [("title".to_string(), value.to_string())]);
         }
     }
@@ -1334,4 +1416,125 @@ mod tests {
     //  * synthesize_layout:227  `> → >=` only. Every synthesized chunk is
     //    word-aligned, so `riff_size` is always even; `riff_size == u32::MAX` (odd)
     //    is unreachable, the only point where `>` and `>=` differ.
+
+    fn info_list(pairs: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut p = b"INFO".to_vec();
+        for (id, v) in pairs {
+            p.extend_from_slice(*id);
+            p.extend_from_slice(&u32::try_from(v.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(v);
+            p.extend(std::iter::repeat_n(0, v.len() % 2));
+        }
+        p
+    }
+
+    fn wav_of(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"WAVE".to_vec();
+        for (id, v) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&u32::try_from(v.len()).unwrap().to_le_bytes());
+            body.extend_from_slice(v);
+            body.extend(std::iter::repeat_n(0, v.len() % 2));
+        }
+        let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+        [&b"RIFF"[..], &len, &body].concat()
+    }
+
+    fn pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = |&(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+        tags.iter().map(owned).collect()
+    }
+
+    /// #818: a `fmt ` that the front-only structure read could not find is refused by
+    /// every probe, not first when the file is opened.
+    #[test]
+    fn a_format_after_the_data_is_refused() {
+        let fmt = fmt_pcm();
+        let after = wav_of(&[(b"data", &[7; 64]), (b"fmt ", &fmt)]);
+        assert_eq!(locate_audio(&after), Err(FormatError::WavFormatAfterData));
+        let len = after.len() as u64;
+        let mut want = 12;
+        let bounded = loop {
+            match locate_audio_bounded(&after[..want], len) {
+                Ok(Extent::NeedMore { up_to }) => {
+                    assert!(up_to > want as u64 && up_to <= len);
+                    want = usize_from(up_to);
+                }
+                other => break other,
+            }
+        };
+        assert_eq!(bounded.unwrap_err(), FormatError::WavFormatAfterData);
+        // A second one there is no matter.
+        let both = wav_of(&[(b"fmt ", &fmt), (b"data", &[7; 64]), (b"fmt ", &fmt)]);
+        assert!(locate_audio(&both).is_ok());
+    }
+
+    /// #820.
+    #[test]
+    fn info_text_is_decoded_as_what_it_is() {
+        let read = |cset: Option<u16>, text: &[u8]| {
+            let list = info_list(&[(b"INAM", text), (b"IART", b"plain")]);
+            let page = cset.map(|p| [&p.to_le_bytes()[..], &[0; 6]].concat());
+            let mut chunks: Vec<(&[u8; 4], &[u8])> = vec![(b"LIST", &list)];
+            chunks.extend(page.iter().map(|p| (b"CSET", &p[..])));
+            let metadata = read_metadata(&wav_of(&chunks));
+            let title = metadata.tags.iter().find(|(k, _)| k == "title");
+            assert!(metadata.tags.contains(&("artist".into(), "plain".into())));
+            (title.map(|(_, v)| v.clone()), metadata.skipped)
+        };
+        let is = |s: &str| (Some(s.to_string()), vec![]);
+        for page in [None, Some(0), Some(1252), Some(28591), Some(65001)] {
+            assert_eq!(read(page, b"Bj\xF6rk \x80\x9F\xA0"), is("Björk €Ÿ\u{A0}"));
+            assert_eq!(read(page, "Björk".as_bytes()), is("Björk"));
+        }
+        // UTF-8 whatever it says; another code page's own is not guessed at.
+        assert_eq!(read(Some(932), "Björk".as_bytes()), is("Björk"));
+        let refused = vec!["INAM: it is in code page 932".to_string()];
+        assert_eq!(read(Some(932), b"\x83\x41"), (None, refused));
+        // It ends at its first NUL.
+        assert_eq!(read(None, b"one\0two\0"), is("one"));
+        assert_eq!(read(None, b"\0two"), (None, vec![]));
+    }
+
+    #[test]
+    fn a_code_page_is_in_the_byte_order_of_the_file() {
+        for (raw, order) in [([0xA4, 3], ByteOrder::Little), ([3, 0xA4], ByteOrder::Big)] {
+            let chunks = [(*b"LIST", 0, 0), (*b"CSET", 0, 2)];
+            assert_eq!(info_code_page(&raw, &chunks, order), 932);
+            assert_eq!(info_code_page(&raw, &chunks[..1], order), 0);
+        }
+    }
+
+    #[test]
+    fn info_copyright_and_part_are_read() {
+        let read = |fields| read_tags(&wav_of(&[(b"LIST", &info_list(fields))]));
+        assert_eq!(
+            read(&[(b"ICOP", b"(c) A")]),
+            pairs(&[("copyright", "(c) A")])
+        );
+        assert_eq!(read(&[(b"IPRT", b"7")]), pairs(&[("tracknumber", "7")]));
+        // One number, the more usual of the two, in either order.
+        let one = pairs(&[("tracknumber", "3")]);
+        assert_eq!(read(&[(b"IPRT", b"7"), (b"ITRK", b"3")]), one);
+        assert_eq!(read(&[(b"ITRK", b"3"), (b"IPRT", b"7")]), one);
+        assert_eq!(info_fourcc("copyright"), Some(b"ICOP"));
+    }
+
+    /// One read gives all that the separate ones do.
+    #[test]
+    fn everything_in_the_id3_chunk_is_read_at_once() {
+        // `POPM` and `PRIV`, and a frame that cannot be read.
+        let frames = b"POPM\0\0\0\x02\0\0\0\x80PRIV\0\0\0\x02\0\0o\0TIT2\0\0\0\x02\0\x40xx";
+        let size = u8::try_from(frames.len()).unwrap();
+        let id3 = [&b"ID3\x03\0\0\0\0\0"[..], &[size], frames].concat();
+        let list = info_list(&[(b"INAM", b"from info")]);
+        let wav = wav_of(&[(b"id3 ", &id3), (b"LIST", &list)]);
+        let metadata = read_metadata(&wav);
+        let tags = pairs(&[("rating", "128"), ("title", "from info")]);
+        assert_eq!(metadata.tags, tags);
+        assert_eq!(read_tags(&wav), tags);
+        assert_eq!(metadata.binary_tags, read_binary_tags(&wav).0);
+        assert_eq!(metadata.binary_tags.len(), 1);
+        assert_eq!(metadata.skipped, ["TIT2: it is encrypted"]);
+    }
 }

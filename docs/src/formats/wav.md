@@ -18,7 +18,8 @@ Only files named `.wav` are probed. Of those:
 | `RIFF`/`WAVE`, one top-level `data` chunk | Served. |
 | `RIFX`/`WAVE` (big-endian) | Served, as RIFX (below). |
 | Waveform stored as `LIST('wavl')` | Refused as **unsupported**, by name. |
-| `RF64` / `BW64` | Refused as unparseable: out of scope. |
+| `fmt ` chunk after `data` | Refused as **unsupported**, by name. |
+| `RF64` / `BW64` | Refused as **unsupported**, by name. |
 
 ### RIFX
 
@@ -55,7 +56,8 @@ and `slnt` (silence) chunks in place of one `data` chunk. No mainstream reader
 plays one. FFmpeg, libsndfile, GStreamer and sox all fail with no `data` chunk
 found, and mutagen opens it with a length of zero. musefs refuses such a file
 rather than serve a layout nothing can play: the scan logs `skipping <path>:
-WAVE waveform stored as LIST('wavl')` and counts it as `unsupported`.
+unsupported WAV layout: waveform stored as LIST('wavl')` and counts it as
+`unsupported`.
 
 That makes it a refusal of the file's shape, as for a chained Ogg: a stored WAV
 later rewritten as `LIST('wavl')` fails every `revalidate`, and
@@ -67,8 +69,17 @@ later rewritten as `LIST('wavl')` fails every `revalidate`, and
 
 RF64 and BW64 hold their sizes in a `ds64` chunk as 64-bit values, with the
 32-bit fields set to `0xFFFFFFFF`, so that a waveform can exceed 4 GiB. musefs
-reads and writes 32-bit sizes only: the magic is not accepted, and synthesis
-refuses a served file whose size would not fit (`TooLarge`).
+reads and writes 32-bit sizes only: the scan refuses the file as `unsupported`,
+naming the format, and synthesis refuses a served file whose size would not fit
+(`TooLarge`).
+
+### `fmt ` after `data`
+
+RIFF puts the `fmt ` chunk before the wave data, and musefs reads it from there when
+a file is opened. A file with the two the other way round used to scan and then fail
+every read; it is now refused by the scan ([#818](https://github.com/Sohex/musefs/issues/818)). A `fact` chunk after
+`data` is not looked for, and is dropped: it is only needed for compressed audio, and
+its writers put it in front.
 
 ### Other refusals
 
@@ -84,10 +95,11 @@ A file fails to parse, and is counted `unparseable`, when:
 
 - **All text tags**, via the embedded `id3 ` chunk (full ID3v2.4, exactly as
   for MP3: canonical frames, `TXXX` extension slot, frame-id passthrough).
-- **The INFO subset, twice.** Seven canonical keys also get a native
+- **The INFO subset, twice.** Eight canonical keys also get a native
   `LIST`/`INFO` subchunk for ID3-unaware readers: `title`→`INAM`,
   `artist`→`IART`, `album`→`IPRD`, `date`→`ICRD`, `genre`→`IGNR`,
-  `comment`→`ICMT`, `tracknumber`→`ITRK`.
+  `comment`→`ICMT`, `tracknumber`→`ITRK`, `copyright`→`ICOP`. An `IPRT`, which some
+  programs write for the track number, is read where there is no `ITRK`.
 - **Binary ID3 frames and promoted tags** (`POPM`→`rating`/`playcount`,
   MusicBrainz `UFID`→`musicbrainz_trackid`, opaque `PRIV`/`GEOB`/… byte-exact)
   — classification identical to MP3, only the chunk extraction differs.
@@ -104,19 +116,30 @@ payload, the probe reads the whole file up to the 64 MiB probe ceiling; only a
 larger file falls back to bounds taken from the `data` chunk header (see the
 lossy edge below).
 
+### Text in `INFO` chunks
+
+RIFF text is in ISO 8859-1, or in the code page a `CSET` chunk names, but many
+programs write UTF-8 and have no way to say so. A value that is valid UTF-8 is taken
+for it. Any other is read as Windows-1252, which is ISO 8859-1 with printable
+characters added, unless a `CSET` chunk names another code page. musefs does not
+convert those: the value is left out, and the scan's log line for the file says so.
+A value ends at its first NUL ([#820](https://github.com/Sohex/musefs/issues/820)).
+
+musefs writes UTF-8, as it always has.
+
 ## Lossy edges
 
 - **Non-structural chunks are dropped.** The synthesized front carries only
   `fmt `, `fact`, the new `LIST`/`INFO`, and the new `id3 ` chunk: cue
   points (`cue `), broadcast-wave metadata (`bext`), sampler loops (`smpl`),
   and any other chunk from the original front are not reproduced.
-- The INFO chunk carries only the seven-field vocabulary above, and only the
+- The INFO chunk carries only the eight-field vocabulary above, and only the
   first value of each key, the one the `id3 ` chunk serves first; readers that understand *only* INFO see just those.
   When no tag maps to an INFO field, the `LIST` chunk is omitted entirely.
   Everything still rides in the `id3 ` chunk.
 - All of MP3's ID3 lossy edges apply to the `id3 ` chunk: ID3v2.4-only
   output, placeholder-language `COMM`/`USLT` reset to `XXX`, `POPM` owner
-  dropped, ID3v1 ignored, the OOM-guard skips (the authoritative list lives in
+  dropped, ID3v1 ignored, the frames that cannot be read (the authoritative list lives in
   [MP3's lossy edges](mp3.md#lossy-edges)).
 - **Tags trailing a very large `data` payload are not seen.** When the `data`
   payload pushes any `LIST`/`INFO` or `id3 ` chunk beyond the scan probe
@@ -140,7 +163,7 @@ RIFF front, then serves the untouched payload:
  ┌──────────────────────────────────────────────┐ ┐
  │ █ RIFF/WAVE framing                  (Inline) │ │
  │ █ fmt  (+ fact), preserved           (Inline) │ │ regenerated
- │ █ LIST/INFO chunk (7-field subset)   (Inline) │ │ RIFF front
+ │ █ LIST/INFO chunk (8-field subset)   (Inline) │ │ RIFF front
  │ █ id3  chunk: ID3v2.4 text frames    (Inline) │ │ (metadata
  │ █   frame header + ▒ opaque body  (BinaryTag) │ │  written
  │ █   APIC framing + ▒ image bytes   (ArtImage) │ │  twice)
@@ -184,13 +207,13 @@ this at parse time:
 
 ## Quirks & invariants
 
-- A file must have both a `fmt ` chunk and a top-level `data` chunk to scan;
+- A file must have a `fmt ` chunk and, after it, a top-level `data` chunk to scan;
   the declared `data` size must lie within the file. A `LIST('wavl')` standing
   in for `data` is refused by name (see [the supported surface](#supported-surface)).
 - The served file keeps the source's byte order: `RIFX` in, `RIFX` out.
-- The ID3-in-WAV path inherits MP3's allocation-bomb guard
-  (`id3v2_alloc_safe`): a crafted `id3 ` chunk cannot OOM the scanner — this
-  exact vector was found by the `wav` fuzz target.
+- The ID3-in-WAV path shares MP3's frame walk, which bounds every frame by its
+  tag: a crafted `id3 ` chunk cannot OOM the scanner — this exact vector was found
+  by the `wav` fuzz target.
 - Byte-identical audio and front re-parseability are asserted by
   `musefs-format/tests/proptest_wav.rs` and the mutagen interop suite
   (`musefs-core/tests/interop_emit.rs`).

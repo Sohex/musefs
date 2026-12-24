@@ -18,6 +18,7 @@ use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
+use crate::vorbiscomment::Comments;
 
 /// The codec carried inside an Ogg logical bitstream that we synthesize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +194,9 @@ fn parse_header(data: &[u8], stored: bool) -> Result<OggHeader> {
         Codec::OggFlac => oggflac_header_packets(data, &first_pkt.data, stored)?,
     };
     let last = pkts.last().ok_or(FormatError::Malformed)?;
+    if last.rest_of_page != 0 {
+        return Err(FormatError::OggSharedHeaderPage);
+    }
     let audio_offset = last.end_offset as u64;
     validate_single_bitstream(data, audio_offset, serial)?;
     Ok(OggHeader {
@@ -235,18 +239,25 @@ fn comment_packet_index(header: &OggHeader) -> usize {
 
 /// Read existing `(FIELD, value)` tags from a complete file. Empty if none.
 pub fn read_tags(data: &[u8]) -> Result<Vec<(String, String)>> {
+    Ok(read_tags_reporting(data)?.tags)
+}
+
+/// Like [`read_tags`], but also reports the comments passed over.
+pub fn read_tags_reporting(data: &[u8]) -> Result<Comments> {
     let header = read_header(data)?;
     let idx = comment_packet_index(&header);
     if idx == 0 {
-        return Ok(Vec::new()); // no comment packet present
+        return Ok(Comments::default()); // no comment packet present
     }
     let body = comment_body(header.codec, &header.packets[idx])?;
-    let mut tags = crate::vorbiscomment::parse(body)?;
+    let mut comments = crate::vorbiscomment::parse(body);
     // Cover art rides in the comment as a base64 METADATA_BLOCK_PICTURE entry, but
     // it has its own channel (read_pictures). Excluding it keeps read_tags
     // text-only and prevents the art being stored — and re-synthesized — twice.
-    tags.retain(|(field, _)| !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE"));
-    Ok(tags)
+    comments
+        .tags
+        .retain(|(field, _)| !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE"));
+    Ok(comments)
 }
 
 use crate::input::EmbeddedPicture;
@@ -291,7 +302,7 @@ pub fn read_pictures_reporting(data: &[u8]) -> Result<(Vec<EmbeddedPicture>, Vec
                 return Ok((out, dropped));
             }
             let body = comment_body(header.codec, &header.packets[idx])?;
-            for (field, value) in crate::vorbiscomment::parse(body)? {
+            for (field, value) in crate::vorbiscomment::parse(body).tags {
                 if !field.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
                     continue;
                 }
@@ -506,6 +517,8 @@ pub fn read_metadata_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<OggH
     }
     match read_header(prefix) {
         Ok(header) => Ok(Extent::Complete(header)),
+        // The one failure that more of the file cannot mend.
+        Err(FormatError::OggSharedHeaderPage) => Err(FormatError::OggSharedHeaderPage),
         // `read_header` cannot distinguish a truncated front from genuine
         // corruption, so we widen optimistically; a real error resurfaces via the
         // `Err(e)` arm once `prefix` reaches `file_len` (and the caller's retry
@@ -533,11 +546,17 @@ pub fn synthesize_layout(
 ) -> Result<RegionLayout> {
     let arts: Vec<OggArt> = arts.to_vec();
     let packet_chunks = build_packets_with_art(header, tags, &arts)?;
+    // Opus says so (RFC 7845 §3), as Ogg does of any page no packet ends on. Vorbis
+    // (I, A.2) and FLAC (RFC 9639 §10.1) want 0 on every header page.
+    let unfinished = match header.codec {
+        Codec::Opus => u64::MAX,
+        Codec::Vorbis | Codec::OggFlac => 0,
+    };
     let mut segments: Vec<Segment> = Vec::new();
     let mut seq = 0u32;
     for (i, chunks) in packet_chunks.iter().enumerate() {
         let (segs, used) =
-            crate::ogg::page::lace_chunks_to_segments(header.serial, seq, i == 0, chunks, src)?;
+            page::lace_chunks_to_segments(header.serial, seq, i == 0, unfinished, chunks, src)?;
         segments.extend(segs);
         seq += used;
     }
@@ -617,12 +636,12 @@ fn build_packets_with_art(
             if header.codec == Codec::Opus {
                 Ok(vec![
                     vec![PayloadChunk::Bytes(header.packets[0].clone())],
-                    comment_packet_chunks(b"OpusTags", tags, arts, false)?,
+                    comment_packet_chunks(b"OpusTags", tags, arts, opus_extra(&header.packets[1]))?,
                 ])
             } else {
                 Ok(vec![
                     vec![PayloadChunk::Bytes(header.packets[0].clone())],
-                    comment_packet_chunks(b"\x03vorbis", tags, arts, true)?,
+                    comment_packet_chunks(b"\x03vorbis", tags, arts, &[0x01])?,
                     vec![PayloadChunk::Bytes(header.packets[2].clone())],
                 ])
             }
@@ -631,18 +650,29 @@ fn build_packets_with_art(
     }
 }
 
+/// What an `OpusTags` packet holds after its comments, if it is to be kept: anything
+/// may follow them, and is data rather than padding when the lowest bit of its first
+/// byte is set (RFC 7845 §5.2).
+fn opus_extra(packet: &[u8]) -> &[u8] {
+    comment_body(Codec::Opus, packet)
+        .ok()
+        .and_then(|body| body.get(crate::vorbiscomment::parse(body).end?..))
+        .filter(|extra| extra.first().is_some_and(|b| b & 1 == 1))
+        .unwrap_or_default()
+}
+
 /// Build a VorbisComment-style comment packet (Opus `OpusTags` / Vorbis
 /// `0x03vorbis`) as chunks: a leading `Bytes` chunk (magic + vendor + count + text
 /// comments + each art comment's framing and base64(prefix)), an `Art` chunk per
-/// image (base64 of the image), and — for Vorbis — a trailing framing-bit `Bytes`
-/// chunk.
+/// image (base64 of the image), and `trailing` as a last `Bytes` chunk: Vorbis's
+/// framing bit, or [`opus_extra`].
 fn comment_packet_chunks(
     magic: &[u8],
     tags: &[TagInput],
     arts: &[OggArt],
-    framing_bit: bool,
+    trailing: &[u8],
 ) -> Result<Vec<PayloadChunk>> {
-    let text_body = crate::vorbiscomment::build(tags)?; // vendor + count(text) + text comments
+    let text_body = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_key)?; // vendor + count(text) + text comments
     let vendor_len = u32::from_le_bytes(text_body[0..4].try_into().unwrap()) as usize;
     let count_pos = 4 + vendor_len;
     let text_count = u32::from_le_bytes(text_body[count_pos..count_pos + 4].try_into().unwrap());
@@ -678,9 +708,7 @@ fn comment_packet_chunks(
             art_total: art.meta.data_len.get(),
         });
     }
-    if framing_bit {
-        head.push(0x01);
-    }
+    head.extend_from_slice(trailing);
     if !head.is_empty() {
         chunks.push(PayloadChunk::Bytes(head));
     }
@@ -705,7 +733,7 @@ fn oggflac_packets_with_art(
         }
     }
 
-    let vc = crate::vorbiscomment::build(tags)?;
+    let vc = crate::vorbiscomment::build(tags, crate::vorbiscomment::is_valid_flac_key)?;
     if vc.len() as u64 > crate::flac::MAX_BLOCK_BODY {
         return Err(FormatError::TooLarge);
     }
@@ -716,11 +744,11 @@ fn oggflac_packets_with_art(
     let following_count = structural.len() + 1 + arts.len();
     let count = u16::try_from(following_count).map_err(|_| FormatError::TooLarge)?;
 
-    let mut block_packets: Vec<Vec<PayloadChunk>> = Vec::new();
+    // The comment comes first after the mapping packet (RFC 9639 §10.1).
+    let mut block_packets = vec![vec![PayloadChunk::Bytes(comment)]];
     for s in &structural {
         block_packets.push(vec![PayloadChunk::Bytes(s.clone())]);
     }
-    block_packets.push(vec![PayloadChunk::Bytes(comment)]);
     for art in arts {
         let prefix = picture_prefix(art.meta)?;
         let body_len = size::checked_add(prefix.len() as u64, art.meta.data_len.get())?;
@@ -778,7 +806,7 @@ pub mod page_test_support {
 
     /// An empty VorbisComment body (vendor + zero comments), for fixtures.
     pub fn vorbis_body_empty() -> Vec<u8> {
-        crate::vorbiscomment::build(&[]).unwrap()
+        crate::vorbiscomment::build(&[], crate::vorbiscomment::is_valid_key).unwrap()
     }
 
     /// A VorbisComment body carrying `comments` in order, for fixtures that need
@@ -792,7 +820,7 @@ pub mod page_test_support {
             .iter()
             .map(|(k, v)| crate::input::TagInput::new(k, v))
             .collect();
-        crate::vorbiscomment::build(&inputs).unwrap()
+        crate::vorbiscomment::build(&inputs, crate::vorbiscomment::is_valid_key).unwrap()
     }
 }
 
@@ -864,8 +892,11 @@ mod tests {
     #[test]
     fn read_tags_opus() {
         // Build an OpusTags packet with one real comment via the shared builder.
-        let body =
-            crate::vorbiscomment::build(&[crate::input::TagInput::new("title", "Sun")]).unwrap();
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", "Sun")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
         let mut tags_pkt = b"OpusTags".to_vec();
         tags_pkt.extend_from_slice(&body);
         let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
@@ -894,10 +925,13 @@ mod tests {
         block.push(0xAB);
         let pic_value = base64::engine::general_purpose::STANDARD.encode(&block);
 
-        let body = crate::vorbiscomment::build(&[
-            crate::input::TagInput::new("title", "Sun"),
-            crate::input::TagInput::new("METADATA_BLOCK_PICTURE", &pic_value),
-        ])
+        let body = crate::vorbiscomment::build(
+            &[
+                crate::input::TagInput::new("title", "Sun"),
+                crate::input::TagInput::new("METADATA_BLOCK_PICTURE", &pic_value),
+            ],
+            crate::vorbiscomment::is_valid_key,
+        )
         .unwrap();
         let mut tags_pkt = b"OpusTags".to_vec();
         tags_pkt.extend_from_slice(&body);
@@ -945,7 +979,9 @@ mod tests {
             .map(|(k, v)| crate::input::TagInput::new(k, v))
             .collect();
         let mut tags_pkt = b"OpusTags".to_vec();
-        tags_pkt.extend_from_slice(&crate::vorbiscomment::build(&inputs).unwrap());
+        tags_pkt.extend_from_slice(
+            &crate::vorbiscomment::build(&inputs, crate::vorbiscomment::is_valid_key).unwrap(),
+        );
         let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
         let (mut data, _) = build_header(7, &[&head, &tags_pkt]);
         let (audio, _) = lace_packet(7, 2, false, 960, &[0u8; 50]);
@@ -1106,7 +1142,7 @@ mod tests {
         let h = read_header(&header_bytes).unwrap();
         assert_eq!(h.codec, Codec::Opus);
         let body = comment_body(Codec::Opus, &h.packets[1]).unwrap();
-        let tags = crate::vorbiscomment::parse(body).unwrap();
+        let tags = crate::vorbiscomment::parse(body).tags;
         assert_eq!(tags, vec![("album".to_string(), "Geogaddi".to_string())]);
         let (offset, len) = audio_seg.expect("expected OggAudio segment");
         assert_eq!(offset, scan.audio_offset);
@@ -1183,7 +1219,9 @@ mod tests {
         id.push(0xB8); // blocksizes
         id.push(0x01); // framing bit
         let mut comment = b"\x03vorbis".to_vec();
-        comment.extend_from_slice(&crate::vorbiscomment::build(&[]).unwrap());
+        comment.extend_from_slice(
+            &crate::vorbiscomment::build(&[], crate::vorbiscomment::is_valid_key).unwrap(),
+        );
         comment.push(0x01);
         let (bytes, _) = crate::ogg::page::build_header(55, &[&id, &comment, setup]);
         bytes
@@ -1224,7 +1262,7 @@ mod tests {
         assert_eq!(h.codec, Codec::Vorbis);
         assert_eq!(h.packets[2], setup); // setup preserved byte-for-byte
         let body = comment_body(Codec::Vorbis, &h.packets[1]).unwrap();
-        let tags = crate::vorbiscomment::parse(body).unwrap();
+        let tags = crate::vorbiscomment::parse(body).tags;
         assert_eq!(tags, vec![("artist".to_string(), "Autechre".to_string())]);
     }
 
@@ -1333,7 +1371,11 @@ mod tests {
 
         // An existing VORBIS_COMMENT (type 4, last) to be replaced.
         let mut old_vc = Vec::new();
-        let body = crate::vorbiscomment::build(&[crate::input::TagInput::new("x", "old")]).unwrap();
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("x", "old")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
         crate::flac::push_block_header(&mut old_vc, 4, body.len(), true).unwrap();
         old_vc.extend_from_slice(&body);
 
@@ -1555,15 +1597,12 @@ mod tests {
         assert_eq!(u16::from_be_bytes([h.packets[0][7], h.packets[0][8]]), 2);
         // SEEKTABLE preserved
         assert!(h.packets.iter().skip(1).any(|p| (p[0] & 0x7F) == 3));
-        // exactly one VORBIS_COMMENT, with the new tag, flagged last
-        let vc = h
-            .packets
-            .iter()
-            .skip(1)
-            .find(|p| (p[0] & 0x7F) == 4)
-            .unwrap();
-        assert_eq!(vc[0] & 0x80, 0x80);
-        let tags = crate::vorbiscomment::parse(&vc[4..]).unwrap();
+        // One VORBIS_COMMENT, with the new tag, which the mapping puts first (#819);
+        // only the last block is flagged as that.
+        let kinds: Vec<u8> = h.packets[1..].iter().map(|p| p[0]).collect();
+        assert_eq!(kinds, [4, 3 | 0x80]);
+        let vc = &h.packets[1];
+        let tags = crate::vorbiscomment::parse(&vc[4..]).tags;
         assert_eq!(
             tags,
             vec![("title".to_string(), "Kaini Industries".to_string())]
@@ -1602,8 +1641,11 @@ mod tests {
     }
 
     fn vorbis_comment_block(last: bool, title: &str) -> Vec<u8> {
-        let body =
-            crate::vorbiscomment::build(&[crate::input::TagInput::new("title", title)]).unwrap();
+        let body = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", title)],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap();
         let mut blk = Vec::new();
         crate::flac::push_block_header(&mut blk, 4, body.len(), last).unwrap();
         blk.extend_from_slice(&body);
@@ -2285,9 +2327,12 @@ mod tests {
             header_pages: 1,
             audio_offset: 0,
         };
-        let overhead = crate::vorbiscomment::build(&[crate::input::TagInput::new("title", "")])
-            .unwrap()
-            .len() as u64;
+        let overhead = crate::vorbiscomment::build(
+            &[crate::input::TagInput::new("title", "")],
+            crate::vorbiscomment::is_valid_key,
+        )
+        .unwrap()
+        .len() as u64;
         let at_limit = "x".repeat(crate::convert::usize_from(
             crate::flac::MAX_BLOCK_BODY - overhead,
         ));
@@ -2466,6 +2511,121 @@ mod tests {
             max.get()
         );
     }
+
+    /// Lay `packets` out on one page, whatever Ogg's codecs ask.
+    fn one_page(bos: bool, seq: u32, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
+        let mut page = b"OggS\0".to_vec();
+        page.push(if bos { 2 } else { 0 });
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&0x1234u32.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(u8::try_from(packets.len()).unwrap());
+        page.extend(packets.iter().map(|p| u8::try_from(p.len()).unwrap()));
+        page.extend(packets.concat());
+        let crc = crate::ogg::crc::crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    /// #819: audio on the page a header ends on cannot be served from page boundaries.
+    #[test]
+    fn a_header_page_shared_with_audio_is_refused() {
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+        let tags = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00";
+        let front = one_page(true, 0, 0, &[head]);
+        let rest = one_page(false, 2, 1920, &[&[0xFC; 40]]);
+        let file = |second: &[&[u8]]| [&front[..], &one_page(false, 1, 0, second), &rest].concat();
+        assert!(locate_audio(&file(&[tags])).is_ok());
+
+        let shared = file(&[tags, &[0xFC; 40]]);
+        let refused = Some(FormatError::OggSharedHeaderPage);
+        assert_eq!(locate_audio(&shared).err(), refused);
+        assert_eq!(read_metadata(&shared).err(), refused);
+        let len = shared.len() as u64;
+        // With the page in view, and with too little of it to tell.
+        assert_eq!(read_metadata_bounded(&shared, len).err(), refused);
+        assert!(matches!(
+            read_metadata_bounded(&shared[..front.len() + 30], len),
+            Ok(Extent::NeedMore { .. })
+        ));
+    }
+
+    /// The header pages synthesis writes for `header`: each one's granule position,
+    /// whether a packet ends on it, and the packets.
+    fn written(header: &OggHeader, tags: &[TagInput]) -> (Vec<(u64, bool)>, Vec<Vec<u8>>) {
+        let layout = synthesize_layout(header, 0, 1, tags, &[], &MapArtSource::default()).unwrap();
+        let mut bytes = Vec::new();
+        for segment in layout.segments() {
+            if let Segment::Inline(b) = segment {
+                bytes.extend_from_slice(b);
+            }
+        }
+        let mut pages = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let page = parse_page(&bytes, at).unwrap();
+            let last_lace = bytes[at + page.header_len - 1];
+            pages.push((page.granule, last_lace < 255));
+            at += page.total_len();
+        }
+        (pages, read_header(&bytes).unwrap().packets)
+    }
+
+    /// #819: "no packet ends here" is −1 in Opus, and 0 in Vorbis and FLAC headers.
+    #[test]
+    fn unfinished_header_pages_have_the_granule_their_codec_asks_for() {
+        let long = [TagInput::new("title", &"x".repeat(150_000))];
+        let opus = read_header(&opus_headers()).unwrap();
+        let (pages, _) = written(&opus, &long);
+        assert!(pages.len() > 3);
+        for (granule, ends) in pages {
+            assert_eq!(granule, if ends { 0 } else { u64::MAX });
+        }
+        let (pages, _) = written(&read_header(&oggflac_headers()).unwrap(), &long);
+        assert!(pages.iter().any(|&(_, ends)| !ends));
+        assert!(pages.iter().all(|&(granule, _)| granule == 0));
+    }
+
+    /// #819: RFC 7845 §5.2.
+    #[test]
+    fn data_after_the_opus_comments_is_kept_when_marked_so() {
+        let mut header = read_header(&opus_headers()).unwrap();
+        let bare = header.packets[1].len();
+        let tags = [TagInput::new("title", "new")];
+        let (_, plain) = written(&header, &tags);
+        for (extra, kept) in [
+            (&b""[..], &b""[..]),
+            (b"\x01data", b"\x01data"),
+            (b"\x03", b"\x03"),
+            (b"\x00padding", b""),
+            (b"\x02\x01", b""),
+        ] {
+            header.packets[1].truncate(bare);
+            header.packets[1].extend_from_slice(extra);
+            let (_, packets) = written(&header, &tags);
+            assert_eq!(packets[1], [&plain[1][..], kept].concat());
+        }
+        // A list with no certain end has nothing certain after it.
+        let cut = b"OpusTags\x00\x00\x00\x00\x02\x00\x00\x00\x01";
+        assert_eq!(opus_extra(cut), b"");
+    }
+
+    /// #816.
+    #[test]
+    fn a_bad_comment_does_not_cost_the_others() {
+        let mut tags = b"OpusTags\x00\x00\x00\x00\x02\x00\x00\x00".to_vec();
+        for comment in [&b"ARTIST=\xE9"[..], b"TITLE=x"] {
+            tags.extend_from_slice(&u32::try_from(comment.len()).unwrap().to_le_bytes());
+            tags.extend_from_slice(comment);
+        }
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+        let (data, _) = build_header(0x1234, &[&head[..], &tags]);
+        let comments = read_tags_reporting(&data).unwrap();
+        assert_eq!(comments.tags, [("title".to_string(), "x".to_string())]);
+        assert_eq!(comments.skipped, ["ARTIST: it is not UTF-8"]);
+        assert_eq!(read_tags(&data).unwrap(), comments.tags);
+    }
 }
 
 #[cfg(test)]
@@ -2477,7 +2637,7 @@ mod page_test_support_tests {
     #[test]
     fn vorbis_body_empty_is_a_parseable_empty_comment() {
         let body = super::page_test_support::vorbis_body_empty();
-        let parsed = crate::vorbiscomment::parse(&body).unwrap();
+        let parsed = crate::vorbiscomment::parse(&body).tags;
         assert!(parsed.is_empty());
     }
 
@@ -2488,7 +2648,7 @@ mod page_test_support_tests {
     fn vorbis_body_with_round_trips_its_comments() {
         let body =
             super::page_test_support::vorbis_body_with(&[("TITLE", "Sun"), ("ARTIST", "Boc")]);
-        let parsed = crate::vorbiscomment::parse(&body).unwrap();
+        let parsed = crate::vorbiscomment::parse(&body).tags;
         assert_eq!(
             parsed,
             vec![

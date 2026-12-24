@@ -214,8 +214,8 @@ external writer cannot persist them:
   explicit `instr(key, char(0)) = 0` from schema v4, because an embedded NUL
   terminates SQLite's `length()`/`GLOB` and a key like `a\0b` slipped the older
   `CHECK` — see **The NUL blind spot** below). Additionally, only keys within the Vorbis
-  field-name grammar (ASCII `0x20`–`0x7D`, excluding `=`) survive FLAC/Ogg
-  synthesis — others are dropped and logged. MP3/M4A custom keys may use the
+  field-name grammar (ASCII `0x20`–`0x7D`, excluding `=`; FLAC, in Ogg too, also
+  allows `~`) survive FLAC/Ogg synthesis — others are dropped and logged. MP3/M4A custom keys may use the
   wider set (e.g. `=`, `:`, spaces, non-ASCII).
 - a `value_blob` over `MAX_BINARY_TAG_BYTES`;
 - an `art.byte_len` that is negative or over `MAX_ART_BYTES`;

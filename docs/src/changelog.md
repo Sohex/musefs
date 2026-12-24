@@ -1162,13 +1162,66 @@ see the [Release notes](release-notes.md).
   the update flag, in which case only the frames the ID3v2.4 frames document
   calls unique override (text, `TXXX`, `COMM` and `USLT` by store key; `POPM` by
   rating and play count together; `APIC` by description; binary frames by their
-  own rules). A tag the allocation guard will not parse contributes nothing and
+  own rules). A tag that cannot be read whole contributes what can be and
   discards nothing.
   ID3v2.3 has no update flag, but its §4.19 makes every later tag an update of
   the one before, so a later v2.2 or v2.3 tag now overrides only the frames it
   carries and keeps everything else, where the scan used to read only the first
   tag. `SEEK` frames are not
   followed, and APEv2 tags remain out of scope.
+
+- **Every format was audited against its specification**, and what differed is fixed.
+  - **ID3v2.3 dates** ([#814](https://github.com/Sohex/musefs/issues/814)). `TYER`, `TDAT` and `TIME` were stored under their own
+    ids, so `$date` was empty for a v2.3 file and an edit to `date` was served as a
+    `TDRC` beside the old `TYER`. A tag's v2.3 dates are now merged into the `TDRC` they
+    amount to before it is stored (`mp3/legacy.rs`), and `TORY` into `TDOR`. Rows an
+    earlier scan stored are converted the same way when served, unless the track has a
+    `date`. `TRDA` and `TSIZ` are dropped.
+  - **ID3 tags musefs passed over whole** ([#815](https://github.com/Sohex/musefs/issues/815)). The allocation guard refused a tag
+    for unsynchronisation, a v2.3 extended header, any frame flag, or a `CHAP`, `CTOC`
+    or malformed frame, and the `id3` crate gave up a tag at the first frame it could
+    not decode. musefs now walks the frames itself (`mp3/walk.rs`), undoes what the
+    flags did, and gives the crate one frame at a time. A frame that is encrypted,
+    compressed or undecodable is left out alone. v2.4 frame sizes written as plain
+    numbers, as iTunes did, are read. Chapters are kept, with the frames inside them
+    rewritten for v2.4 and their byte offsets marked as not given.
+  - **One bad comment or picture** ([#816](https://github.com/Sohex/musefs/issues/816)). A comment that was not UTF-8 emptied a
+    FLAC's or Ogg's whole tag list, and one malformed `PICTURE` block lost every
+    picture. Each is now skipped by itself. A scan logs one line for a file it read
+    only in part, saying what is missing, and counts them in a `stored with problems`
+    summary; it is not a failure.
+  - **Frames that do not belong in the served ID3 tag** ([#817](https://github.com/Sohex/musefs/issues/817)). `ASPI`, `SEEK` and
+    `RBUF`, which count bytes in the original file, and `RVAD` and `EQUA`, which v2.4
+    does not define, were copied into it. They are dropped, from existing stores too.
+    `IPLS` is served as `TIPL`, and `TIPL`/`TMCL` are kept as they are instead of being
+    split into text values that lost which role went with which name.
+  - **Genre references** ([#824](https://github.com/Sohex/musefs/issues/824)): `(17)`, `17`, `(4)Eurodisco`, `RX` and `CR` are
+    stored as names, from a table of our own of all 192.
+  - **MPEG headers** ([#826](https://github.com/Sohex/musefs/issues/826)). Any two bytes of sync passed for MP3 audio, so an ADTS
+    file named `.mp3` was served behind an ID3 tag. The first header may now hold no
+    reserved value, and ADTS is refused as `unsupported`.
+  - **WAV** ([#818](https://github.com/Sohex/musefs/issues/818), [#820](https://github.com/Sohex/musefs/issues/820)). A `fmt ` chunk after `data` scanned and then failed
+    every read, and is refused by the scan. `INFO` text that is not UTF-8 is decoded as
+    Windows-1252, unless a `CSET` chunk names another code page, in which case it is
+    left out and logged; it ends at its first NUL. `ICOP` is read and written, and
+    `IPRT` read where there is no `ITRK`. RF64 and BW64 are refused by name.
+  - **Ogg** ([#819](https://github.com/Sohex/musefs/issues/819)). A file whose audio begins on the page that ends its headers lost
+    that audio, and is refused as `unsupported`. In Ogg FLAC the comment packet follows
+    the mapping packet, a page on which no `OpusTags` packet ends has the granule
+    position −1, and data after the comments of an `OpusTags` packet is kept when it
+    is marked so.
+  - **M4A metadata** ([#821](https://github.com/Sohex/musefs/issues/821)). The `ilst` was looked for in the first `udta` only.
+    Every one is searched, and `gnre`, `cprt`, classic QuickTime text atoms and the ISO
+    `cprt` box are read. `copyright` is written as the `cprt` atom rather than a
+    freeform that players do not show.
+  - **M4A offsets** ([#822](https://github.com/Sohex/musefs/issues/822), [#823](https://github.com/Sohex/musefs/issues/823)). Synthesis moved only the chunk offsets. A
+    `saio` box's are moved too, and a file with an `iloc` box that places items by file
+    offset, or with a track whose samples are in another file or an `imda` box, is
+    refused. Refusals for fragments, several `mdat` boxes and a missing `ftyp` say so.
+    These, and a track layout musefs does not serve, count as `unsupported` rather
+    than `unparseable`.
+  - **FLAC keys** ([#825](https://github.com/Sohex/musefs/issues/825)). FLAC allows `~` in a field name where Vorbis does not; a
+    key with one was dropped from FLAC files.
 
 - **A FLAC's leading-ID3 fallback reads every tag in front of the `fLaC` marker**
   ([#773](https://github.com/Sohex/musefs/issues/773)). Text and pictures that

@@ -17,8 +17,21 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   ids) round-trip through `TXXX` frames with their fixed, exact-case
   descriptions (e.g. `MusicBrainz Album Id`).
 - **Unmapped standard text frames** round-trip keyed by their own frame id: a
-  `TSSE` (or a legacy v2.3 `TYER`) comes back as the same frame inside the
-  synthesized tag.
+  `TSSE` comes back as the same frame inside the synthesized tag.
+- **Dates of older versions** ([#814](https://github.com/Sohex/musefs/issues/814)). ID3v2.4 replaced v2.3's date
+  frames, so `TYER`, `TDAT` and `TIME` (v2.2's `TYE`, `TDA`, `TIM`) are read as the
+  one `TDRC` they amount to, `1999-12-25T15:30`, and stored under `date`. `TORY`
+  becomes `TDOR`. A day without a year, or one that is no day, is left out. Where a
+  tag has both forms, v2.4's wins. A store that an earlier version scanned holds
+  `TYER` rows: they are served as `TDRC` too, unless the track has a `date`.
+- **Genres** ([#824](https://github.com/Sohex/musefs/issues/824)). A reference to an ID3v1 genre is read as its name:
+  `(17)`, or a bare `17`, is `Rock`, `(4)Eurodisco` is `Disco` and `Eurodisco`, and
+  `RX` and `CR` are `Remix` and `Cover`. A number no genre has is kept as text.
+- **Credits** ([#817](https://github.com/Sohex/musefs/issues/817)): `TIPL` and `TMCL`, lists of who did what, are kept
+  whole as binary frames. v2.3's `IPLS` becomes the `TIPL` that replaced it.
+- **Chapters**: `CHAP` and `CTOC` frames are kept, with the frames inside them
+  rewritten for v2.4. A chapter's byte positions are marked "not given", since the
+  file they counted is laid out differently; its times stay.
 - **Other user-defined keys** round-trip as `TXXX` frames keyed by their own
   description, original casing preserved. A `TXXX` with no description is keyed
   `id3:TXXX:`.
@@ -96,7 +109,7 @@ extent the footer declares, rather than the MPEG payload. That read is held to
 the same 64 MiB probe ceiling as the front of the file: a file whose appended
 tags reach further back than that fails the scan as unparseable.
 
-Two things at the end of a file are not recognised:
+Three things at the end of a file are not recognised:
 
 - **The `SEEK` frame** (frames §4.29) is not followed. It points at a further
   tag within the stream, and musefs looks for tags only at the two ends of the
@@ -109,6 +122,20 @@ Two things at the end of a file are not recognised:
   footer search starts at the end of the file and stops at the APE footer. An ID3v1
   trailer after an APEv2 tag is still excluded. (One in front of the audio is not
   read either, but is not served.)
+- **Lyrics3 tags**, which stand in front of an ID3v1 trailer, stay inside the audio
+  region in the same way.
+
+## What is taken for an MP3
+
+The audio has to open with an MPEG frame header in which no field holds a value the
+standard reserves: the version, layer, bitrate and sample rate
+([#826](https://github.com/Sohex/musefs/issues/826)). MPEG-1, 2 and 2.5 of layers I to III are all
+served, and so is a free-format stream.
+
+AAC in ADTS frames sometimes goes by the name `.mp3`. Its header is much like an
+MPEG one, and versions before 2.0.0 took it for an MP3. AAC outside an M4A is not a
+format musefs serves, so it is refused as **unsupported**, by name.
+`revalidate --prune` removes a row stored for one.
 
 ## Which tag wins
 
@@ -167,10 +194,10 @@ grain the store keeps:
 - an `APIC` overrides the pictures with the same description;
 - `UFID`, `AENC`, `RVA2` and `EQU2` override by their owner or identification
   string;
+- `CHAP` and `CTOC` override by their element id;
 - the frames allowed once per tag override by frame id: `MCDI`, `ETCO`, `MLLT`,
-  `SYTC`, `RVRB`, `PCNT`, `RBUF`, `POSS`, `OWNE`, `SEEK`, `ASPI`, every URL
-  frame but `WXXX`, `WCOM` and `WOAR`, and the frames only v2.3 defines, `IPLS`,
-  `RVAD` and `EQUA`;
+  `SYTC`, `RVRB`, `PCNT`, `POSS`, `OWNE`, `TIPL` (and `IPLS`), `TMCL`, and every URL
+  frame but `WXXX`, `WCOM` and `WOAR`;
 - `USER` depends on the version. v2.3 says "There may only be one "USER" frame
   in a tag", so a v2.3 update's `USER` overrides every earlier one. v2.4 allows
   one per language, which musefs does not decode, so a v2.4 update's `USER` is
@@ -179,8 +206,8 @@ grain the store keeps:
   collapsed. That includes the frames unique by a descriptor musefs does not
   decode (`GEOB`, `WXXX`, `SYLT`, `ENCR`, `GRID`), which can consequently
   appear twice;
-- a v2.2 tag's binary frames are not extracted (see below), so a v2.2 update
-  overrides text keys and pictures only.
+- a v2.2 tag's binary frames are not extracted but for its people list (see below),
+  so a v2.2 update overrides text keys, pictures and that.
 
 Three more points about the order and the tags merged:
 
@@ -195,11 +222,10 @@ Three more points about the order and the tags merged:
   run in file order is musefs's reading. v2.3's §4.19 speaks of tags picked up
   one after another in a stream, whatever their position. A player that reads
   only the first tag will show that tag's metadata for such a file.
-- **A tag musefs cannot read discards nothing.** A tag the allocation guard
-  refuses (see below) contributes no tags, and it does not wipe out the tags
-  before it either: replacing readable metadata with none would lose
-  information the file does carry. A tag with a frame that will not decode
-  contributes its binary frames, rating and play count, and wipes out nothing.
+- **A tag musefs cannot read whole discards nothing.** A tag of which any part
+  could not be read (see below) contributes the rest, and only updates what came
+  before it: replacing readable metadata with less would lose information the file
+  does carry.
 
 ## Lossy edges
 
@@ -233,18 +259,25 @@ Three more points about the order and the tags merged:
 - The audio locator refuses only a prepended header that fails the spec's
   detection pattern (a `$FF` version byte, or a synchsafe size byte with the
   high bit set), with a controlled `Malformed` error rather than mask-decoding
-  an invalid offset. Tags using unsynchronisation or an extended header still
-  scan, since their declared size already covers the audio boundary.
-- Scan-time tag extraction is skipped for a tag, by a deliberate
-  denial-of-service guard (see below), when it has a major version other than
-  2–4, unsynchronisation, an ID3v2.3 extended header, a malformed ID3v2.4
-  extended header, non-zero frame flags (compression/encryption), malformed
-  synchsafe size fields, `CHAP`/`CTOC` chapter frames, or more than 4,096
-  frames. A well-formed v2.4
-  extended header is read, for its update flag. Such files still mount and
-  serve; the skipped tag just contributes no scanned tags.
-- ID3v2.2 binary frames are not extracted (3-char ids; text and art still
-  parse). `APIC` width/height are not recorded at scan time.
+  an invalid offset.
+- **A frame that cannot be read is left out by itself**
+  ([#815](https://github.com/Sohex/musefs/issues/815)), and the file is stored with the rest. That is a frame which is
+  compressed or encrypted, has a flag ID3 does not define, holds text or a picture
+  that does not decode, or is longer than its tag, which hides every frame after it.
+  Whole tags are left out when their version is not 2–4, their extended header is
+  malformed, or they are v2.2 tags marked as compressed. Of a tag with more than
+  4,096 frames the first 4,096 are read. The scan logs one line for such a file, saying
+  what is missing (see [Scanning](../guide/scanning.md#scan)).
+- **Unsynchronisation, extended headers, and frames with a grouping byte or data
+  length** are read, and undone: the served tag uses none of them. So are v2.4 frame
+  sizes written as plain numbers, as old versions of iTunes wrote them.
+- **Frames that describe the file they were in are dropped**: `ASPI`, `SEEK` and
+  `RBUF` count its bytes, and `TSIZ` is its size. So are the v2.3 frames for which
+  v2.4 has no counterpart laid out alike: `RVAD`, `EQUA` and `TRDA`.
+- The gain that LAME writes into the first audio frame is part of the audio, and is
+  served as it is, whatever ReplayGain tags the store holds.
+- ID3v2.2 binary frames are not extracted, but for the people list, `IPL` (3-char
+  ids; text and art still parse). `APIC` width/height are not recorded at scan time.
 - An `APIC` picture type outside the standard `0`–`20` range (the `id3`
   crate's `Undefined(u8)` variant can exceed 20) is clamped to `0` (`Other`)
   at scan time, matching the store's `track_art.picture_type` `CHECK`.
@@ -286,13 +319,11 @@ tag followed by the untouched audio:
 
 ## Quirks & invariants
 
-- **The OOM guard** (`id3v2_alloc_safe`): the `id3` parser crate eagerly
-  allocates a frame's declared size (v2.3 sizes are plain 32-bit — up to
-  4 GiB), so musefs validates every frame bound itself before handing a
-  buffer to the crate, and refuses tags it cannot validate. Each tag is handed
-  over sliced to its own extent, so nothing past its end is in reach. Found and
-  locked in by the `mp3` fuzz target; the conservative skips listed under
-  "Lossy edges" are this guard.
+- **musefs walks the frames itself** (`mp3/walk.rs`). The `id3` parser crate
+  allocates a frame's declared size up front (v2.3 sizes are plain 32-bit, up to
+  4 GiB), and gives up a whole tag for one bad frame. So every frame is bounded by
+  the tag that holds it, stripped of what its flags added, and handed to the crate
+  by itself. The `mp3` fuzz target found the first and holds it.
 - Byte-identical audio and tag round-trip stability are asserted by
   `musefs-format/tests/proptest_mp3.rs` and the mutagen interop suite
   (`musefs-core/tests/interop_emit.rs`), which includes a backing file with

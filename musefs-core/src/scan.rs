@@ -267,9 +267,9 @@ const SCAN_WARN_BURST: u64 = 10;
 enum SkipReason {
     /// Supported extension, but the bytes did not parse.
     Unparseable,
-    /// Parsed, but in a shape musefs refuses to serve: a chained Ogg (#722). A
-    /// property of the file rather than of the attempt, which is what lets
-    /// `revalidate --prune` act on it (#747).
+    /// Understood, but in a shape musefs refuses to serve, such as a chained Ogg
+    /// (#722): see [`FormatError::is_unsupported`]. A property of the file rather
+    /// than of the attempt, which is what lets `revalidate --prune` act on it (#747).
     Unsupported,
     /// Metadata over a storage cap — art, tag field, or binary frame (#644).
     Oversize,
@@ -290,12 +290,15 @@ enum SkipReason {
     WalkUnreadable,
     /// A symlink the walk could not resolve, or one closing a cycle.
     WalkSymlink,
+    /// Not a file passed over but part of one: it is stored without the tags or
+    /// pictures that could not be read (#815, #816).
+    PartialMetadata,
 }
 
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 10] = [
+    const ALL: [SkipReason; 11] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -306,6 +309,7 @@ impl SkipReason {
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::PartialMetadata,
     ];
 
     /// The reasons that increment `ScanStats::failed`. They partition it
@@ -325,6 +329,9 @@ impl SkipReason {
     /// tally) nor `failed` (a probe or ingest that ran and lost).
     const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
 
+    /// Counted in no `ScanStats` field either: the file itself was stored.
+    const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
+
     fn label(self) -> &'static str {
         match self {
             SkipReason::Unparseable => "unparseable",
@@ -337,6 +344,7 @@ impl SkipReason {
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
 
@@ -436,6 +444,11 @@ impl FailureTally {
     /// was clean.
     fn walk_summary(&self) -> Option<String> {
         self.summary("walk errors", &SkipReason::WALK)
+    }
+
+    /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
+    fn stored_summary(&self) -> Option<String> {
+        self.summary("stored with problems", &SkipReason::STORED)
     }
 
     /// One summary line over `group`: `<label> <total>: reason=n, ...`, buckets
@@ -818,6 +831,8 @@ pub(crate) struct Probed {
     binary_tags: Vec<EmbeddedBinaryTag>,
     /// FLAC STREAMINFO/SEEKTABLE as (kind, body) pairs; empty for other formats.
     structural_blocks: Vec<(String, Vec<u8>)>,
+    /// Why each tag or picture that could not be read is not among these.
+    skipped: Vec<String>,
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
@@ -826,10 +841,9 @@ pub(crate) struct Probed {
 /// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
 /// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
 fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    // Promoted values first, as for MP3, so a `POPM` rating precedes a `TXXX` one.
-    let (mut binary_tags, mut tags) = wav::read_binary_tags(prefix);
-    tags.extend(wav::read_tags(prefix));
-    let mut pictures = wav::read_pictures(prefix);
+    let own = wav::read_metadata(prefix);
+    let (mut tags, mut pictures) = (own.tags, own.pictures);
+    let (mut binary_tags, mut skipped) = (own.binary_tags, own.skipped);
     if id3v2::starts_with_tag(prefix) {
         let id3 = mp3::read_leading(prefix);
         fill_absent_keys(&mut tags, id3.tags);
@@ -837,6 +851,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
             pictures = id3.pictures;
         }
         let present: HashSet<_> = binary_tags.iter().map(|t| t.key.clone()).collect();
+        skipped.extend(id3.skipped);
         let absent = id3.binary_tags.into_iter();
         binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
     }
@@ -848,6 +863,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
         pictures,
         binary_tags,
         structural_blocks: Vec::new(),
+        skipped,
     }
 }
 
@@ -865,6 +881,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         pictures: metadata.pictures,
         binary_tags: metadata.binary_tags,
         structural_blocks: Vec::new(),
+        skipped: metadata.skipped,
     }
 }
 
@@ -884,9 +901,12 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
 /// synthesized file is regenerated metadata in front of untouched audio.
 fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     let (structural_blocks, binary_tags) = flac::split_preserved(&scan.preserved);
-    let mut tags = flac::read_vorbis_comments(prefix).unwrap_or_default();
-    let mut pictures = flac::read_pictures(prefix).unwrap_or_default();
-    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
+    // Neither fails here: the audio was located past every block they walk.
+    let comments = flac::read_vorbis_comments_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = flac::read_pictures_reporting(prefix).unwrap_or_default();
+    skipped.extend(bad);
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: Format::Flac,
         audio_offset: scan.audio_offset,
@@ -895,23 +915,22 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         pictures,
         binary_tags,
         structural_blocks,
+        skipped,
     }
 }
 
 /// Assemble the Ogg `Probed`, reading tags and pictures out of `prefix`, with any
 /// ID3v2 tags in front of the stream (#809) as the fallback they are for a FLAC
 /// (see [`flac_probed`]).
-fn ogg_probed(
-    path: &Path,
-    prefix: &[u8],
-    codec: ogg::Codec,
-    audio_offset: u64,
-    audio_length: u64,
-) -> Probed {
-    let (mut pictures, art_drops) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
-    log_ogg_art_drops(path, &art_drops);
-    let mut tags = ogg::read_tags(prefix).unwrap_or_default();
-    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
+fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length: u64) -> Probed {
+    let comments = ogg::read_tags_reporting(prefix).unwrap_or_default();
+    let (mut tags, mut skipped) = (comments.tags, comments.skipped);
+    let (mut pictures, bad) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
+    skipped.extend(
+        bad.iter()
+            .map(|d| format!("a picture ({} bytes): {}", d.bytes, d.reason)),
+    );
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures, &mut skipped);
     Probed {
         format: match codec {
             ogg::Codec::Opus => Format::Opus,
@@ -924,6 +943,7 @@ fn ogg_probed(
         pictures,
         binary_tags: Vec::new(),
         structural_blocks: Vec::new(),
+        skipped,
     }
 }
 
@@ -933,11 +953,13 @@ fn fill_from_leading_id3(
     prefix: &[u8],
     tags: &mut Vec<(String, String)>,
     pictures: &mut Vec<EmbeddedPicture>,
+    skipped: &mut Vec<String>,
 ) {
     if !id3v2::starts_with_tag(prefix) {
         return;
     }
     let id3 = mp3::read_leading_text(prefix);
+    skipped.extend(id3.skipped);
     let text = id3.tags.into_iter();
     fill_absent_keys(
         tags,
@@ -997,11 +1019,11 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped: Vec::new(),
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
         Some(ogg_probed(
-            path,
             bytes,
             scan.codec,
             scan.audio_offset,
@@ -1249,8 +1271,8 @@ fn checksums_of(
 }
 
 /// Run [`probe_file`] under a panic boundary so a residual parser panic — one
-/// the format-layer alloc guards (`id3v2_alloc_safe` and friends) don't catch —
-/// drops just that file instead of unwinding the scan worker thread. An unwound
+/// the format layer's own bounds don't catch — drops just that file instead of
+/// unwinding the scan worker thread. An unwound
 /// worker would skip its `failed.fetch_add`, and a crafted directory could kill
 /// every worker, closing the channel so the writer reports success while
 /// silently truncating the rest of the library (#425). A caught panic is folded
@@ -1306,7 +1328,7 @@ fn probe_body(
             Err(e) => {
                 // 1.3.0 stored these, and no open of one can succeed.
                 let reason = match e {
-                    mp4::Mp4ScanError::Format(FormatError::Mp4ChunkOffsets) => {
+                    mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
                         SkipReason::Unsupported
                     }
                     _ => SkipReason::Unparseable,
@@ -1338,6 +1360,7 @@ fn probe_body(
             pictures,
             binary_tags,
             structural_blocks: Vec::new(),
+            skipped: Vec::new(),
         }));
     }
 
@@ -1419,10 +1442,10 @@ fn probe_body(
     if has_ext(path, "wav") && file_len > MAX_PROBE_BYTES {
         match wav::locate_audio_at_ceiling(&prefix, file_len) {
             Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
-            Err(musefs_format::FormatError::WavWaveList) => {
+            Err(e) if e.is_unsupported() => {
                 return Ok(ProbeBody::Failed(Failure::new(
                     SkipReason::Unsupported,
-                    format!("skipping {}: {WAVL_REFUSAL}", path.display()),
+                    format!("skipping {}: {e}", path.display()),
                 )));
             }
             Err(_) => {}
@@ -1430,11 +1453,6 @@ fn probe_body(
     }
     Ok(ProbeBody::Failed(unparseable(path, file_len)))
 }
-
-/// Why a WAV whose waveform is a `LIST('wavl')` is refused (#769). No mainstream
-/// decoder plays one, so it is `unsupported` — a property of the file that
-/// `revalidate --prune` may act on — rather than unparseable.
-const WAVL_REFUSAL: &str = "WAVE waveform stored as LIST('wavl')";
 
 /// The "nothing parsed" verdict for one file, naming the probe ceiling when the
 /// file is large enough that the ceiling is the likely reason.
@@ -1459,11 +1477,21 @@ enum Probe {
     Skip(&'static str),
     /// The file parsed, but is in a shape musefs refuses to serve. Reported the
     /// same way as [`Probe::Skip`], under its own reason (#747).
-    Unsupported(&'static str),
+    Unsupported(String),
 }
 
 /// What [`Probe::Skip`] says when nothing about a file parsed at all.
 const UNPARSEABLE: &str = "no parseable audio metadata";
+
+/// The verdict on a file whose format-layer probe failed: one musefs knows and does
+/// not serve is refused by name.
+fn refused(e: &FormatError) -> Probe {
+    if e.is_unsupported() {
+        Probe::Unsupported(e.to_string())
+    } else {
+        Probe::Skip(UNPARSEABLE)
+    }
+}
 
 /// The last page-sized window of a file, for the Ogg final-page check (#722).
 struct OggTail {
@@ -1503,7 +1531,7 @@ fn probe_prefix(
         match flac::locate_audio_bounded(prefix, file_len, tail) {
             Ok(Extent::Complete(scan)) => Probe::Done(flac_probed(prefix, &scan)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "mp3") {
         // No tail: its trailing tags reach past the probe ceiling, or do not walk.
@@ -1515,7 +1543,7 @@ fn probe_prefix(
                 Probe::Done(mp3_probed(prefix, &mp3_tail.bytes, file_len, &b))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ogg_ext(path) {
         match ogg::read_metadata_bounded(prefix, file_len) {
@@ -1536,12 +1564,13 @@ fn probe_prefix(
                 // here, as refused or served, instead of being served by default.
                 match chaining {
                     ogg::Chaining::Chained => {
-                        return Probe::Unsupported("chained Ogg (more than one logical bitstream)");
+                        return Probe::Unsupported(
+                            "chained Ogg (more than one logical bitstream)".to_string(),
+                        );
                     }
                     ogg::Chaining::Single | ogg::Chaining::Unknown => {}
                 }
                 Probe::Done(ogg_probed(
-                    path,
                     prefix,
                     header.codec,
                     header.audio_offset,
@@ -1549,14 +1578,13 @@ fn probe_prefix(
                 ))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else if has_ext(path, "wav") {
         match wav::locate_audio_bounded(prefix, file_len) {
             Ok(Extent::Complete(b)) => Probe::Done(wav_probed(prefix, &b)),
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(musefs_format::FormatError::WavWaveList) => Probe::Unsupported(WAVL_REFUSAL),
-            Err(_) => Probe::Skip(UNPARSEABLE),
+            Err(e) => refused(&e),
         }
     } else {
         Probe::Skip(UNPARSEABLE)
@@ -1916,22 +1944,24 @@ fn storable_binary_tags(
         .collect()
 }
 
-/// Log every embedded picture the Ogg reader skipped as undecodable (#673).
-///
-/// Unlike the MP4 oversize drops these do not fail the file: one bad
-/// `METADATA_BLOCK_PICTURE` costs that picture alone, and the rest of the file
-/// ingests normally. What they must not be is silent — the scan path swallows
-/// the reader's error, so without this line an operator sees a track appear with
-/// no art and no explanation.
-fn log_ogg_art_drops(path: &Path, drops: &[ogg::PictureDrop]) {
-    for d in drops {
-        log::warn!(
-            "{}: skipping undecodable embedded art ({}, {} bytes)",
-            path.display(),
-            d.reason,
-            d.bytes
-        );
+/// The line that says what of a file's metadata could not be read, or `None` when all
+/// of it was. Without it, a track appears with tags or art missing and no explanation
+/// (#673, #815, #816).
+fn partial_metadata(path: &Path, skipped: &[String]) -> Option<String> {
+    /// Enough to tell what is wrong with the file.
+    const SHOWN: usize = 5;
+    if skipped.is_empty() {
+        return None;
     }
+    let mut line = format!(
+        "{}: stored without what could not be read of its metadata: {}",
+        path.display(),
+        skipped[..skipped.len().min(SHOWN)].join("; ")
+    );
+    if let Some(more) = skipped.len().checked_sub(SHOWN).filter(|&n| n > 0) {
+        line += &["; and ", &more.to_string(), " more"].concat();
+    }
+    Some(line)
 }
 
 /// Build the [`CoreError`](crate::error::CoreError) for an mp4 payload the
@@ -2662,6 +2692,9 @@ fn log_failure_summaries(failures: &FailureTally) {
     if let Some(summary) = failures.walk_summary() {
         log::warn!("{summary}");
     }
+    if let Some(summary) = failures.stored_summary() {
+        log::warn!("{summary}");
+    }
 }
 
 /// Dispatched files that finished without being committed: probe failures plus
@@ -2760,6 +2793,11 @@ fn run_pipeline(
                             failures.record(SkipReason::Oversize, format_args!("skipping {e}"));
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
+                        }
+                        if policy == WritePolicy::Full
+                            && let Some(line) = partial_metadata(&abs_path, &probed.skipped)
+                        {
+                            failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
                         }
                         let weight = payload_weight(&probed);
                         budget.acquire(weight); // backpressure on in-flight art bytes
@@ -3533,6 +3571,8 @@ mod bounded_probe_tests;
 mod hardening_tests;
 #[cfg(test)]
 mod ogg_probe_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod scan_unit_tests;
 #[cfg(test)]

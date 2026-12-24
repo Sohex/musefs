@@ -3361,3 +3361,411 @@ fn an_unreadable_chunk_offset_table_is_refused_by_name() {
         Some(FormatError::Mp4ChunkOffsets)
     );
 }
+
+/// An accepted file whose audio track has `minf_extra` in its `minf` and `stbl_extra`
+/// in its `stbl`, both given the offset of the `mdat` payload `audio`.
+fn mp4_with_tables(
+    minf_extra: impl Fn(u32) -> Vec<u8>,
+    stbl_extra: impl Fn(u32) -> Vec<u8>,
+    moov_extra: &[u8],
+    audio: &[u8],
+) -> Vec<u8> {
+    let build = |at: u32| {
+        let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+        let stco = [&[0u8, 0, 0, 0, 0, 0, 0, 1][..], &at.to_be_bytes()].concat();
+        let stbl = [bx(b"stco", &stco), stbl_extra(at)].concat();
+        let minf = [bx(b"stbl", &stbl), minf_extra(at)].concat();
+        let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &minf)].concat();
+        let trak = bx(b"trak", &bx(b"mdia", &mdia));
+        let moov = [bx(b"mvhd", &[0; 8]), trak, moov_extra.to_vec()].concat();
+        [
+            bx(b"ftyp", b"M4A isom"),
+            bx(b"moov", &moov),
+            bx(b"mdat", audio),
+        ]
+        .concat()
+    };
+    let len = build(0).len();
+    build(u32::try_from(len - audio.len()).unwrap())
+}
+
+/// What both probes say of `buf`, which must be the same.
+fn refusal(buf: &[u8]) -> Option<FormatError> {
+    let whole = read_structure(buf).err();
+    let streamed = read_structure_from(&mut std::io::Cursor::new(buf), buf.len() as u64);
+    let streamed = streamed.err().map(|e| match e {
+        Mp4ScanError::Format(e) => e,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(streamed, whole);
+    assert_eq!(locate_audio(buf).err(), whole);
+    whole
+}
+
+fn saio(version: u8, aux_type: bool, offsets: &[u64]) -> Vec<u8> {
+    let mut p = vec![version, 0, 0, aux_type.into()];
+    if aux_type {
+        p.extend_from_slice(b"cenc\0\0\0\0");
+    }
+    p.extend_from_slice(&u32::try_from(offsets.len()).unwrap().to_be_bytes());
+    for &offset in offsets {
+        if version == 0 {
+            p.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+        } else {
+            p.extend_from_slice(&offset.to_be_bytes());
+        }
+    }
+    bx(b"saio", &p)
+}
+
+/// #822: auxiliary information is in the `mdat`, and moves with it.
+#[test]
+fn synthesis_moves_saio_offsets_with_the_audio() {
+    for version in [0, 1] {
+        for aux_type in [false, true] {
+            let table = |at: u32| saio(version, aux_type, &[at.into(), u64::from(at) + 4]);
+            let buf = mp4_with_tables(|_| vec![], table, &[], b"AUDIOAUX");
+            assert_eq!(refusal(&buf), None);
+            let scan = read_structure(&buf).unwrap();
+            let tags = [TagInput::new("title", &"long ".repeat(50))];
+            let layout = synthesize_layout(&scan, &tags, &[], &[]).unwrap();
+            let head = inline_head(&layout);
+            let at = u32::try_from(head.len()).unwrap();
+            let want = saio(version, aux_type, &[at.into(), u64::from(at) + 4]);
+            assert!(head.windows(want.len()).any(|w| w == want), "v{version}");
+            assert_eq!(first_stco(&head), [at]);
+        }
+    }
+}
+
+#[test]
+fn a_saio_that_points_elsewhere_is_refused() {
+    let with = |table: &dyn Fn(u32) -> Vec<u8>| {
+        refusal(&mp4_with_tables(|_| vec![], table, &[], b"AUDIOAUX"))
+    };
+    let why = Some(FormatError::Mp4Unsupported(
+        "a `saio` box points outside the audio data",
+    ));
+    assert_eq!(
+        with(&|at| saio(0, false, &[at.into(), u64::from(at) + 7])),
+        None
+    );
+    assert_eq!(with(&|_| saio(0, false, &[])), None);
+    assert_eq!(with(&|at| saio(0, false, &[u64::from(at) + 8])), why);
+    assert_eq!(
+        with(&|at| saio(1, true, &[at.into(), u64::from(at).saturating_sub(1)])),
+        why
+    );
+    // Cut short: of its table, of its count and of everything.
+    let cut = |n: usize| move |at: u32| bx(b"saio", &saio(1, true, &[at.into()])[8..][..n]);
+    assert_eq!(with(&cut(24)), None);
+    for n in [23, 15, 4, 0] {
+        assert_eq!(with(&cut(n)), why, "{n}");
+    }
+    let huge = |_| bx(b"saio", &[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(with(&huge), why);
+}
+
+/// An `iloc` with offset, length, base-offset and index sizes of 4, 4, 4 and 0 bytes,
+/// and one item placed by `method`, of `extents` extents.
+fn iloc(version: u8, method: u8, extents: u16) -> Vec<u8> {
+    let mut p = vec![version, 0, 0, 0, 0x44, 0x40];
+    let id = |n: u8| {
+        if version < 2 {
+            vec![0, n]
+        } else {
+            vec![0, 0, 0, n]
+        }
+    };
+    p.extend(id(1)); // count
+    p.extend(id(7));
+    if version > 0 {
+        p.extend_from_slice(&[0, method]);
+    }
+    p.extend_from_slice(&[0; 2 + 4]); // this file; base offset
+    p.extend_from_slice(&extents.to_be_bytes());
+    p.extend(vec![0; usize::from(extents) * 8]);
+    bx(b"iloc", &p)
+}
+
+#[test]
+fn items_placed_by_file_offset_are_refused() {
+    let why = || {
+        Some(FormatError::Mp4Unsupported(
+            "an `iloc` box locates items by their place in the file",
+        ))
+    };
+    let meta = |iloc: Vec<u8>| {
+        let hdlr = [&[0u8; 8][..], b"mp7t", &[0; 13]].concat();
+        bx(b"meta", &[vec![0; 4], bx(b"hdlr", &hdlr), iloc].concat())
+    };
+    let short = |n: usize| bx(b"iloc", &iloc(2, 1, 1)[8..][..n]);
+    for (iloc, refused) in [
+        (iloc(0, 0, 1), true),
+        (iloc(0, 0, 0), false),
+        (iloc(1, 0, 1), true),
+        (iloc(1, 0, 0), false),
+        (iloc(1, 1, 2), false),
+        (iloc(2, 0, 1), true),
+        (iloc(2, 1, 2), false),
+        (iloc(2, 2, 1), false),
+        (short(20), true),
+        (short(5), true),
+        (short(0), true),
+    ] {
+        let want = if refused { why() } else { None };
+        // In the movie, in the track and in its media.
+        let meta = meta(iloc);
+        for (moov, trak, mdia) in [
+            (&meta[..], &[][..], &[][..]),
+            (&[], &meta, &[]),
+            (&[], &[], &meta),
+        ] {
+            assert_eq!(refusal(&mp4_with_keyed(moov, trak, mdia, b"AUDIO")), want);
+        }
+    }
+    // Synthesis drops what a `udta` holds.
+    let dropped = bx(b"udta", &meta(iloc(0, 0, 1)));
+    assert_eq!(refusal(&mp4_with_keyed(&dropped, &[], &[], b"AUDIO")), None);
+}
+
+#[test]
+fn audio_that_is_not_in_the_mdat_is_refused() {
+    let why = Some(FormatError::Mp4Unsupported(
+        "a track's audio is not in the file's `mdat` box",
+    ));
+    let url = |flags: u8, location: &[u8]| bx(b"url ", &[&[0, 0, 0, flags][..], location].concat());
+    let sample_entry = |index: u8| bx(b"mp4a", &[0, 0, 0, 0, 0, 0, 0, index, 9, 9]);
+    let with = |sources: &[Vec<u8>], entries: &[u8]| {
+        let count = |n: usize| [0, 0, 0, 0, 0, 0, 0, u8::try_from(n).unwrap()];
+        let dref = [&count(sources.len())[..], &sources.concat()].concat();
+        let dinf = bx(b"dinf", &bx(b"dref", &dref));
+        let samples: Vec<_> = entries.iter().map(|&i| sample_entry(i)).collect();
+        let stsd = bx(
+            b"stsd",
+            &[&count(entries.len())[..], &samples.concat()].concat(),
+        );
+        refusal(&mp4_with_tables(
+            |_| dinf.clone(),
+            |_| stsd.clone(),
+            &[],
+            b"AUDIO",
+        ))
+    };
+    let here = url(1, b"");
+    let there = url(0, b"file:///x.aac\0");
+    assert_eq!(with(std::slice::from_ref(&here), &[1]), None);
+    assert_eq!(with(std::slice::from_ref(&there), &[1]), why);
+    // A location is what counts: some muxers leave the flag out.
+    assert_eq!(with(&[url(0, b"")], &[1]), None);
+    assert_eq!(with(&[url(0, b"\0")], &[1]), None);
+    assert_eq!(with(&[url(1, b"file:///x.aac\0")], &[1]), None);
+    assert_eq!(with(&[bx(b"alis", &[0, 0, 0, 1])], &[1]), None);
+    assert_eq!(with(&[bx(b"alis", b"\0\0\0\0alias")], &[1]), why);
+    for kind in [b"imdt", b"snim"] {
+        assert_eq!(with(&[bx(kind, &[0, 0, 0, 0, 0, 0, 0, 1])], &[1]), why);
+    }
+    // Only an entry that a sample description names.
+    let both = [here, there];
+    assert_eq!(with(&both, &[1]), None);
+    assert_eq!(with(&both, &[2]), why);
+    assert_eq!(with(&both, &[1, 2]), why);
+    // An index of nothing is no reason: players read such files.
+    for index in [0, 3] {
+        assert_eq!(with(&both, &[index]), None);
+    }
+}
+
+/// #823.
+#[test]
+fn a_file_that_is_not_served_says_why() {
+    let ok = mk_mp4(true, b"X", &[0]);
+    let ftyp_len = bx(b"ftyp", b"M4A isom").len();
+    let fragment = [&ok[..], &bx(b"moof", b"")].concat();
+    let two_mdat = [&ok[..], &bx(b"mdat", b"Y")].concat();
+    let why = |s| Some(FormatError::Mp4Unsupported(s));
+    assert_eq!(refusal(&ok), None);
+    assert_eq!(refusal(&fragment), why("the file is fragmented"));
+    assert_eq!(refusal(&two_mdat), why("there is more than one `mdat` box"));
+    assert_eq!(refusal(&ok[ftyp_len..]), why("there is no `ftyp` box"));
+    let mvex = [bx(b"mvhd", &[0; 8]), bx(b"mvex", b""), soun_trak()].concat();
+    let mvex = [bx(b"ftyp", b"M4A "), bx(b"moov", &mvex), bx(b"mdat", b"X")].concat();
+    assert_eq!(refusal(&mvex), why("the file is fragmented"));
+    // Not an MP4 at all, or a broken one.
+    for buf in [
+        bx(b"ftyp", b"M4A "),
+        bx(b"mdat", b"X"),
+        [&ok[..], &bx(b"ftyp", b"M4A ")].concat(),
+        [&bx(b"moov", b"")[..], &ok].concat(),
+    ] {
+        assert_eq!(refusal(&buf), Some(FormatError::NotMp4));
+    }
+}
+
+/// `moov` with each of `udtas` as a `udta` payload.
+fn moov_with_udtas(udtas: &[&[u8]]) -> Vec<u8> {
+    let udtas = udtas
+        .iter()
+        .flat_map(|u| bx(b"udta", u))
+        .collect::<Vec<_>>();
+    bx(b"moov", &udtas)
+}
+
+fn tag_pairs(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+    let owned = |&(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+    tags.iter().map(owned).collect()
+}
+
+/// #821.
+#[test]
+fn the_ilst_is_found_in_whichever_udta_has_it() {
+    let title = |t: &str| itunes_meta(&bx(b"\xa9nam", &data_atom(1, t.as_bytes())));
+    let covr = itunes_meta(&bx(b"covr", &data_atom(13, b"JPEG")));
+    let (one, two) = (title("one"), title("two"));
+    let empty = itunes_meta(b"");
+    let chapters = chpl_box(&["a"]);
+    for udtas in [
+        &[&one[..], &two[..]][..],
+        &[&chapters, &one],
+        &[b"", &one, &two],
+        &[&empty, &one],
+        &[&[&empty[..], &one].concat(), &two],
+    ] {
+        let moov = moov_with_udtas(udtas);
+        assert_eq!(read_tags(&moov), tag_pairs(&[("title", "one")]));
+    }
+    let moov = moov_with_udtas(&[&chapters, &covr]);
+    assert_eq!(read_pictures(&moov, usize::MAX).len(), 1);
+}
+
+#[test]
+fn a_genre_by_number_is_read_as_its_name() {
+    let gnre = |n: &[u8]| bx(b"gnre", &data_atom(0, n));
+    let gen_ = bx(b"\xa9gen", &data_atom(1, b"Shoegaze"));
+    for (atoms, genre) in [
+        (gnre(&[0, 18]), Some("Rock")),
+        (gnre(&[0, 1]), Some("Blues")),
+        (gnre(&[0, 0]), None),
+        (gnre(&[0, 193]), None),
+        (gnre(&[1, 1]), None),
+        (gnre(&[18]), None),
+        ([gnre(&[0, 18]), gnre(&[0, 1])].concat(), Some("Rock")),
+        // In words, it wins from either side.
+        ([gnre(&[0, 18]), gen_.clone()].concat(), Some("Shoegaze")),
+        ([gen_, gnre(&[0, 18])].concat(), Some("Shoegaze")),
+    ] {
+        let want: Vec<_> = genre.map(|g| ("genre", g)).into_iter().collect();
+        assert_eq!(read_tags(&moov_with_ilst(&atoms)), tag_pairs(&want));
+    }
+}
+
+#[test]
+fn copyright_is_an_atom_and_is_read_from_either() {
+    let atom = bx(b"cprt", &data_atom(1, b"(c) A"));
+    let freeform = |v: &[u8]| freeform_atom_typed("com.apple.iTunes", "COPYRIGHT", 1, v);
+    let read = |atoms: &[Vec<u8>]| read_tags(&moov_with_ilst(&atoms.concat()));
+    let one = tag_pairs(&[("copyright", "(c) A")]);
+    assert_eq!(read(std::slice::from_ref(&atom)), one);
+    assert_eq!(read(&[freeform(b"(c) A")]), one);
+    // One value written both ways is one; two are two, the atom's first.
+    assert_eq!(read(&[freeform(b"(c) A"), atom.clone()]), one);
+    let two = tag_pairs(&[("copyright", "(c) A"), ("copyright", "(c) B")]);
+    assert_eq!(read(&[freeform(b"(c) B"), atom]), two);
+    // Written as the atom, the one place players look.
+    let (segments, _) = build_udta(&[TagInput::new("copyright", "(c) A")], &[], &[], None).unwrap();
+    let udta = materialize_udta(&segments);
+    assert!(udta.windows(4).any(|w| w == b"cprt"));
+    assert!(!udta.windows(9).any(|w| w == b"COPYRIGHT"));
+    assert_eq!(read_tags(&bx(b"moov", &udta)), one);
+}
+
+/// A classic `QuickTime` text atom, of `(language, text)` entries.
+fn classic(kind: &[u8; 4], entries: &[(u16, &[u8])]) -> Vec<u8> {
+    let entry = |&(lang, text): &(u16, &[u8])| {
+        let len = u16::try_from(text.len()).unwrap().to_be_bytes();
+        [&len[..], &lang.to_be_bytes(), text].concat()
+    };
+    bx(kind, &entries.iter().flat_map(entry).collect::<Vec<_>>())
+}
+
+/// #821.
+#[test]
+fn text_directly_in_a_udta_is_read() {
+    let read = |udta: &[Vec<u8>]| read_tags(&moov_with_udtas(&[&udta.concat()]));
+    let nam = |text: &[u8]| classic(b"\xa9nam", &[(0, text)]);
+    assert_eq!(read(&[nam(b"T")]), tag_pairs(&[("title", "T")]));
+    // The first language of several.
+    let two = classic(b"\xa9ART", &[(0x15C7, b"A"), (0, b"B")]);
+    assert_eq!(read(&[two]), tag_pairs(&[("artist", "A")]));
+    // UTF-8 as it is, Mac OS Roman in a Macintosh language, and else nothing.
+    assert_eq!(read(&[nam("é".as_bytes())]), tag_pairs(&[("title", "é")]));
+    assert_eq!(
+        read(&[nam(b"\x8E\xFFz\x80")]),
+        tag_pairs(&[("title", "éˇzÄ")])
+    );
+    let packed = |lang| classic(b"\xa9nam", &[(lang, b"\x8E")]);
+    assert_eq!(read(&[packed(0x3FF)]), tag_pairs(&[("title", "é")]));
+    assert_eq!(read(&[packed(0x400)]), []);
+    // Blank, cut short, or of no known meaning.
+    for atom in [
+        nam(b""),
+        nam(b"\0"),
+        bx(b"\xa9nam", b"\0\x02\0\0T"),
+        bx(b"\xa9nam", b"\0\x01\0"),
+        classic(b"\xa9xyz", &[(0, b"+12.3")]),
+        classic(b"name", &[(0, b"T")]),
+    ] {
+        assert_eq!(read(&[atom]), []);
+    }
+    let classic_copyright = classic(b"\xa9cpy", &[(0, b"C")]);
+    assert_eq!(read(&[classic_copyright]), tag_pairs(&[("copyright", "C")]));
+
+    // ISO's own copyright notice.
+    let cprt = |text: &[u8]| bx(b"cprt", &[&[0, 0, 0, 0, 0x55, 0xC4][..], text].concat());
+    let c = tag_pairs(&[("copyright", "© x")]);
+    assert_eq!(read(&[cprt("© x\0".as_bytes())]), c);
+    assert_eq!(read(&[cprt("© x".as_bytes())]), c);
+    let utf16 = b"\xFE\xFF\0\xA9\0 \0x\0\0";
+    assert_eq!(read(&[cprt(utf16)]), c);
+    assert_eq!(read(&[cprt(&utf16[..8])]), c);
+    assert_eq!(read(&[cprt(&utf16[..9])]), c);
+    assert_eq!(read(&[cprt(b"\xFF"), bx(b"cprt", b"\0\0"), cprt(b"")]), []);
+}
+
+#[test]
+fn text_directly_in_a_udta_only_fills_in() {
+    let classics = [
+        classic(b"\xa9nam", &[(0, b"classic")]),
+        classic(b"\xa9ART", &[(0, b"artist")]),
+        classic(b"\xa9ART", &[(0, b"other")]),
+    ]
+    .concat();
+    let itunes = itunes_meta(&bx(b"\xa9nam", &data_atom(1, b"itunes")));
+    let want = tag_pairs(&[("title", "itunes"), ("artist", "artist")]);
+    for udtas in [
+        &[&classics[..], &itunes][..],
+        &[&[&itunes[..], &classics].concat()],
+    ] {
+        assert_eq!(read_tags(&moov_with_udtas(udtas)), want);
+    }
+}
+
+/// Telling repeats of built-in values from the rest takes no time that grows with the
+/// product of the two.
+#[test]
+fn an_ilst_of_many_atoms_is_read_in_linear_time() {
+    let n = 40_000;
+    let atoms: Vec<u8> = (0..n)
+        .flat_map(|i| {
+            let value = format!("{i}");
+            [
+                bx(b"\xa9ART", &data_atom(1, value.as_bytes())),
+                freeform_atom_typed("com.apple.iTunes", "x", 1, value.as_bytes()),
+            ]
+            .concat()
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    assert_eq!(read_tags(&moov_with_ilst(&atoms)).len(), 2 * n);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

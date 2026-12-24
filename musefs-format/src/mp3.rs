@@ -1,8 +1,11 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use id3::TagLike;
+
 use crate::convert::usize_from;
 use crate::error::{FormatError, Result};
+use crate::genre;
 use crate::id3v2;
 use crate::input::{
     ArtInput, BinaryTagInput, EmbeddedBinaryTag, EmbeddedPicture, PictureType, TagInput,
@@ -13,9 +16,12 @@ use crate::size;
 
 mod frame;
 mod front;
+mod legacy;
 mod merge;
 mod trailer;
+mod walk;
 
+pub(crate) use merge::read_one;
 pub use merge::{Mp3Metadata, read_leading, read_leading_text, read_metadata};
 pub use trailer::{Mp3Trailer, locate_trailer};
 
@@ -31,20 +37,6 @@ pub struct Mp3Bounds {
     /// The extent of every ID3v2 tag in the file, prepended and appended, in
     /// file order: what [`read_metadata`] merges.
     pub id3v2_tags: Vec<Range<u64>>,
-}
-
-/// Decode an ID3v2 frame's 4-byte size field. ID3v2.4 sizes are syncsafe (a 28-bit
-/// value with the high bit of each byte cleared); v2.3 and earlier use a plain
-/// big-endian `u32`. `major_version` is the tag header's version byte (ID3v2
-/// offset 3). The write path emits v2.4 syncsafe sizes via [`syncsafe`]; keeping
-/// the version-dependent rule named here keeps read decode and write encode from
-/// silently drifting apart.
-fn decode_frame_size(major_version: u8, raw: &[u8]) -> u32 {
-    if major_version == 3 {
-        u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-    } else {
-        id3v2::synchsafe_decode(raw)
-    }
 }
 
 /// Locate the audio region of a whole file in memory: [`locate_trailer`] and
@@ -66,7 +58,8 @@ pub fn locate_audio(data: &[u8]) -> Result<Mp3Bounds> {
 /// `file_len` long, and the tags [`locate_trailer`] found at its end.
 ///
 /// The audio starts after the whole run of prepended ID3v2 tags (#767), and
-/// must open with an MPEG frame sync; the synthesized file prepends one fresh
+/// must open with an MPEG frame header, one with no value the standard reserves
+/// (#826); the synthesized file prepends one fresh
 /// tag in their place. APE tags and NUL padding are stepped over too (#808), and
 /// then a whole frame has to follow, with another of its kind or the end of the
 /// audio after it, since two bytes prove little about where a search ended up.
@@ -76,7 +69,7 @@ pub fn locate_audio(data: &[u8]) -> Result<Mp3Bounds> {
 /// run, or on the sync, is describing bytes that do not follow the audio.
 ///
 /// `Malformed` when a prepended tag declares more than the file holds, `NotMp3`
-/// when no frame sync follows the run, and `NeedMore` when the run, the three
+/// when no frame header follows the run, `Adts` when AAC does, and `NeedMore` when the run, the three
 /// bytes that show it has ended, or the frames that prove a search lie past
 /// `prefix`.
 pub fn locate_audio_bounded(
@@ -94,8 +87,11 @@ pub fn locate_audio_bounded(
     if audio_offset + 2 > file_len {
         return Err(FormatError::NotMp3);
     }
-    let sync = usize_from(audio_offset);
-    if prefix[sync] != 0xFF || (prefix[sync + 1] & 0xE0) != 0xE0 {
+    let header = &prefix[usize_from(audio_offset)..];
+    if frame::is_adts(header) {
+        return Err(FormatError::Adts);
+    }
+    if !frame::may_open(header) {
         return Err(FormatError::NotMp3);
     }
 
@@ -437,6 +433,14 @@ pub fn build_id3v2_segments(
         reject_embedded_nul("art description", &art.description)?;
     }
 
+    let converted;
+    let tags = if let Some(rows) = legacy::converted_dates(tags) {
+        converted = rows;
+        &converted[..]
+    } else {
+        tags
+    };
+
     let (promoted, rest) = split_promoted(tags);
     let groups = crate::tagmap::group_by_field(rest, frame_key);
 
@@ -516,6 +520,17 @@ pub fn build_id3v2_segments(
         let Ok(id): std::result::Result<[u8; 4], _> = bt.key.as_bytes().try_into() else {
             continue;
         };
+        // A store that an older version scanned holds frames read otherwise now.
+        let id = match &id {
+            b"IPLS" if binary_tags.iter().any(|b| b.key == "TIPL") => continue,
+            b"IPLS" => *b"TIPL",
+            _ if legacy::is_unservable(&id) => continue,
+            _ => id,
+        };
+        // It held `TIPL` and `TMCL` as text, too. One of each may be served.
+        if id[0] == b'T' && groups.iter().any(|(key, _)| key.as_bytes() == id) {
+            continue;
+        }
         push_frame_header(&mut buf, &id, usize_from(bt.len.get()))?;
         segments.push(Segment::Inline(std::mem::take(&mut buf)));
         segments.push(Segment::BinaryTag {
@@ -579,146 +594,82 @@ pub fn synthesize_layout(
     Ok(RegionLayout::validated(segments)?)
 }
 
-/// The most frames a tag may hold and still be parsed. The `id3` crate compares
-/// each frame it reads with all those before it: 40,000 of them, under 1 MiB, take
-/// it 17 seconds. Real tags hold tens.
-const MAX_FRAMES: usize = 4096;
+/// The contents of one ID3v2 tag.
+#[derive(Default)]
+struct Contents {
+    /// The promoted frames, then every other frame the store keeps as text.
+    text: Vec<TextFrame>,
+    pictures: Vec<EmbeddedPicture>,
+    binary_tags: Vec<EmbeddedBinaryTag>,
+    /// Why each frame that could not be read was passed over.
+    skipped: Vec<String>,
+}
 
-/// Returns false when `data` begins with an ID3v2 tag whose declared frame sizes
-/// could drive an unbounded allocation in the `id3` crate (which eagerly
-/// `with_capacity`s a frame's declared size — and ID3v2.3 frame sizes are plain
-/// 32-bit, up to 4 GiB). When false, callers skip ID3 parsing (yielding no tags
-/// for that file) rather than risk an OOM. Conservative: tags using
-/// unsynchronisation, an extended header other than a well-formed ID3v2.4 one
-/// (see [`frames_start`]), a malformed synchsafe body/frame-size field (any
-/// byte with high bit set), or an unrecognised major version are skipped
-/// (those files lose scan-time tag extraction, but cannot OOM the scanner).
-/// So are tags of more than [`MAX_FRAMES`] frames, which would stall it.
-fn id3v2_alloc_safe(data: &[u8]) -> bool {
-    // id3::Tag::read_from2 scans forward to locate a tag, so handing it any
-    // buffer that is not a validated ID3v2 tag at offset 0 risks the unbounded
-    // allocation we are guarding against. Only parse when an ID3v2 header is at
-    // offset 0 (and its frames validate, below). Trade-off: scan-time tag
-    // extraction for ID3v1-only files (no leading ID3v2 header) is skipped;
-    // ID3v1 is legacy/fixed-size and tags can be populated via the DB
-    // (beets/picard) regardless.
-    let Ok(Some(tag_end)) = id3v2::body_end(data) else {
-        // Not an ID3v2 tag at offset 0, or a malformed header: skip parsing.
-        return false;
-    };
-    // `body_end` admits any version the spec's detection pattern allows, since
-    // stepping over a tag needs only its size. Walking its frames does not: an
-    // unrecognised major version has no frame layout we can validate, so the
-    // bounds below would be guesses and the allocation guard meaningless.
-    if !id3v2::frames_are_parseable(data) {
-        return false;
+/// Read the ID3v2 tag at the front of `data`. The `id3` crate decodes text and
+/// pictures, a frame at a time, so that one that will not decode costs no other.
+fn read_tag(data: &[u8]) -> Contents {
+    let mut contents = Contents::default();
+    // Gathered here because the crate settles which of two frames that a tag may
+    // hold one of is kept.
+    let mut decoded = id3::Tag::new();
+    contents.skipped = walk::walk(data, |id, body| {
+        if is_decoded(id) {
+            decoded.add_frame(decode_frame(data[3], id, body)?);
+            return Ok(());
+        }
+        classify_frame(
+            data[3],
+            id,
+            body,
+            &mut contents.binary_tags,
+            &mut contents.text,
+        )
+    });
+    let mut text = text_frames(&decoded);
+    legacy::convert_dates(&mut text);
+    contents.text.extend(text);
+    contents.pictures = pictures_of(&decoded);
+    contents
+}
+
+/// Is a frame of this `id` text, or a picture? `TIPL` and `TMCL` are lists of pairs,
+/// which are kept as they are.
+fn is_decoded(id: &[u8]) -> bool {
+    match id {
+        b"TIPL" | b"TMCL" => false,
+        b"COMM" | b"USLT" | b"APIC" | b"GRP1" | b"COM" | b"ULT" | b"PIC" | b"GP1" => true,
+        _ => id[0] == b'T',
     }
-    // Unsynchronisation (0x80) rewrites the bytes the frame bounds below are read
-    // from; skip rather than risk mis-validating.
-    if data[5] & 0x80 != 0 {
-        return false;
-    }
-    if tag_end > data.len() {
-        return false;
-    }
-    let Some(frames_start) = frames_start(data, tag_end) else {
-        return false;
-    };
-    let major = data[3];
+}
+
+/// Decode one frame, by handing the `id3` crate a tag of that alone.
+fn decode_frame(major: u8, id: &[u8], body: &[u8]) -> std::result::Result<id3::Frame, String> {
+    // Neither can fail: the frame came out of a tag, whose own size is this one's bound.
+    let len = u32::try_from(body.len()).map_err(|e| e.to_string())?;
     let header_len = if major == 2 { 6 } else { 10 };
-    // Walk frames over the entire remaining buffer (not just [10, tag_end)):
-    // the id3 crate does not consistently stop at the declared tag body and
-    // can walk and allocate from bytes beyond tag_end.  Any incomplete frame
-    // header visible in data (i.e. pos + header_len <= data.len()) is also
-    // validated.  We still reject if a frame's declared size exceeds tag_end.
-    let scan_end = data.len();
-    let mut pos = frames_start;
-    let mut frames = 0;
-    while pos + header_len <= scan_end {
-        // A zero first id byte marks the start of the padding region.
-        if data[pos] == 0 {
-            break;
-        }
-        frames += 1;
-        if frames > MAX_FRAMES {
-            return false;
-        }
-        // CHAP and CTOC frames contain embedded sub-frames; the id3 crate
-        // allocates based on those sub-frame sizes, creating a recursive OOM
-        // vector.  Reject tags containing either frame type (v2.3/v2.4 only;
-        // v2.2 uses 3-byte frame ids and never defines chapter frames).
-        if major != 2 && (&data[pos..pos + 4] == b"CHAP" || &data[pos..pos + 4] == b"CTOC") {
-            return false;
-        }
-        let size = if major == 2 {
-            u32::from_be_bytes([0, data[pos + 3], data[pos + 4], data[pos + 5]]) as usize
-        } else if major == 3 {
-            // ID3v2.3: plain 32-bit big-endian frame size.
-            // Frame flags at pos+8..pos+10: reject any non-zero flags.  The id3
-            // crate handles COMPRESSION (0x0080) by subtracting 4 from the size
-            // (panicking if size < 4), and ENCRYPTION/GROUPING_IDENTITY by
-            // returning errors; rejecting all non-zero frame flags avoids those
-            // paths entirely.
-            if data[pos + 8] != 0 || data[pos + 9] != 0 {
-                return false;
-            }
-            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize
-        } else {
-            // ID3v2.4: synchsafe frame size.  Reject if any byte has its high
-            // bit set (malformed synchsafe), for the same reason as the body.
-            // Also reject non-zero frame flags for the same reasons as v2.3.
-            if data[pos + 4] | data[pos + 5] | data[pos + 6] | data[pos + 7] >= 0x80 {
-                return false;
-            }
-            if data[pos + 8] != 0 || data[pos + 9] != 0 {
-                return false;
-            }
-            id3v2::synchsafe_decode(&data[pos + 4..pos + 8]) as usize
-        };
-        let data_start = pos + header_len;
-        // Reject if the frame header itself extends past the declared tag body,
-        // or if the frame payload claims more bytes than the remaining body.
-        // The id3 crate would otherwise attempt to subtract or allocate with
-        // an invalid size, causing a panic or OOM.
-        if data_start > tag_end || size > tag_end - data_start {
-            return false;
-        }
-        pos = data_start + size;
-        // Stop once we have walked past the declared tag body: any subsequent
-        // bytes are audio or trailing tags, not ID3v2 frames.
-        if pos >= tag_end {
-            break;
-        }
+    let mut tag = Vec::with_capacity(id3v2::HEADER_LEN + 10 + body.len());
+    tag.extend_from_slice(b"ID3");
+    tag.extend_from_slice(&[major, 0, 0]);
+    tag.extend_from_slice(&syncsafe(len + header_len));
+    tag.extend_from_slice(id);
+    match major {
+        2 => tag.extend_from_slice(&len.to_be_bytes()[1..]),
+        3 => tag.extend_from_slice(&len.to_be_bytes()),
+        _ => tag.extend_from_slice(&syncsafe(len)),
     }
-    true
-}
-
-/// Where a tag's frames begin: straight after its 10-byte header, or past the
-/// extended header its flags declare (0x40). Only a well-formed ID3v2.4 extended
-/// header is stepped over. v2.3 lays its own out differently, with a size that
-/// leaves itself out, and the `id3` crate reads every version's as if it were
-/// v2.4's, so any other is `None`.
-fn frames_start(data: &[u8], tag_end: usize) -> Option<usize> {
-    if data[5] & 0x40 == 0 {
-        return Some(id3v2::HEADER_LEN);
+    if major != 2 {
+        tag.extend_from_slice(&[0, 0]);
     }
-    id3v2::extended_header_len(data, tag_end).map(|len| id3v2::HEADER_LEN + len)
-}
-
-/// Parse the ID3v2 tag at the front of `data`. `None` when the allocation guard
-/// refuses it or a frame will not decode.
-fn parse_tag(data: &[u8]) -> Option<id3::Tag> {
-    if !id3v2_alloc_safe(data) {
-        return None;
-    }
-    id3::Tag::read_from2(std::io::Cursor::new(data)).ok()
+    tag.extend_from_slice(body);
+    let tag = id3::Tag::read_from2(std::io::Cursor::new(tag)).map_err(|e| e.to_string())?;
+    let frame = tag.frames().next().cloned();
+    frame.ok_or_else(|| "it does not decode".to_string())
 }
 
 /// Extract all APIC pictures from an MP3's ID3v2 tag as embedded pictures, for
 /// scan-time art ingestion. Returns empty if there is no tag or no pictures.
 pub fn read_pictures(data: &[u8]) -> Vec<EmbeddedPicture> {
-    parse_tag(data).map_or_else(Vec::new, |tag| pictures_of(&tag))
+    read_tag(data).pictures
 }
 
 fn pictures_of(tag: &id3::Tag) -> Vec<EmbeddedPicture> {
@@ -764,10 +715,11 @@ fn split_values(text: &str) -> impl Iterator<Item = &str> {
 /// when known), and come after every built-in frame, so that the built-in field's
 /// value is a shared key's first and synthesis returns it there; `COMM`/`USLT` yield
 /// `comment`/`lyrics` (text only). Other/binary frames are skipped.
-/// Multiple `COMM` or `USLT` frames (e.g. one per language) each emit a separate
-/// pair; their language and description fields are not preserved.
+/// The frames promoted by [`read_binary_tags`] are left out.
 pub fn read_tags(data: &[u8]) -> Vec<(String, String)> {
-    parse_tag(data).map_or_else(Vec::new, |tag| rows_of(text_frames(&tag)))
+    let mut text = read_tag(data).text;
+    text.retain(|frame| !frame.is_promoted());
+    rows_of(text)
 }
 
 /// A frame that the store keeps as text, with the rows it gives, if any.
@@ -796,8 +748,16 @@ impl TextFrame {
         frame
     }
 
+    fn id(&self) -> &str {
+        &self.identity.0
+    }
+
     fn is_custom(&self) -> bool {
-        self.identity.0 == "TXXX"
+        self.id() == "TXXX"
+    }
+
+    fn is_promoted(&self) -> bool {
+        matches!(self.id(), "POPM" | "UFID")
     }
 }
 
@@ -832,6 +792,10 @@ fn text_frames(tag: &id3::Tag) -> Vec<TextFrame> {
             let text = content.text()?;
             let id = frame.id();
             let key = crate::tagmap::id3_text_to_key(id).unwrap_or(id);
+            if id == "TCON" {
+                let genres: Vec<_> = split_values(text).flat_map(genre::from_tcon).collect();
+                return Some(TextFrame::new(id, key, genres.iter().map(String::as_str)));
+            }
             Some(TextFrame::new(id, key, split_values(text)))
         }
     };
@@ -847,58 +811,34 @@ pub(crate) const MUSICBRAINZ_UFID_OWNER: &str = "http://musicbrainz.org";
 ///   (counter, omitted when 0); MusicBrainz `UFID` → `musicbrainz_trackid`. Promoted
 ///   frames are NOT in `opaque`.
 ///
-/// Text (`T***`), `COMM`, `USLT`, `APIC` are handled by `read_tags`/`read_pictures`
-/// and skipped. Gated by `id3v2_alloc_safe`, so the tag is well-formed, has no
-/// unsynchronisation or frame flags and at most a well-formed v2.4 extended
-/// header, and bodies are sliced verbatim.
-/// v2.2 (3-char ids) is not processed (rare; text/art still parse via the crate).
+/// - `TIPL`, `TMCL`, `CHAP` and `CTOC` are opaque too. v2.3's `IPLS` is read as the
+///   `TIPL` that replaces it, whose contents are laid out alike (#817).
+///
+/// Other text (`T***`), `COMM`, `USLT`, `APIC` are handled by
+/// `read_tags`/`read_pictures` and skipped. Of a v2.2 tag, whose ids are three
+/// characters, only the people list is read.
 pub fn read_binary_tags(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<(String, String)>) {
-    let (opaque, promoted) = binary_frames(data);
-    (opaque, rows_of(promoted))
+    let contents = read_tag(data);
+    let mut promoted = contents.text;
+    promoted.retain(TextFrame::is_promoted);
+    (contents.binary_tags, rows_of(promoted))
 }
 
-fn binary_frames(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<TextFrame>) {
-    let mut opaque = Vec::new();
-    let mut promoted = Vec::new();
-    if !id3v2_alloc_safe(data) || data[3] < 3 {
-        return (opaque, promoted);
-    }
-    let tag_end = 10 + id3v2::synchsafe_decode(&data[6..10]) as usize;
-    let Some(mut pos) = frames_start(data, tag_end) else {
-        return (opaque, promoted);
-    };
-    while pos + 10 <= tag_end {
-        if data[pos] == 0 {
-            break;
-        }
-        let id = &data[pos..pos + 4];
-        let size = decode_frame_size(data[3], &data[pos + 4..pos + 8]) as usize;
-        let body_start = pos + 10;
-        if body_start + size > tag_end {
-            break;
-        }
-        classify_binary_frame(
-            id,
-            &data[body_start..body_start + size],
-            &mut opaque,
-            &mut promoted,
-        );
-        pos = body_start + size;
-    }
-    (opaque, promoted)
-}
-
-/// Classify one ID3v2 frame body into opaque-passthrough or promoted-text.
-fn classify_binary_frame(
+/// Classify a frame that is neither text nor a picture into opaque-passthrough or
+/// promoted-text.
+fn classify_frame(
+    major: u8,
     id: &[u8],
     body: &[u8],
     opaque: &mut Vec<EmbeddedBinaryTag>,
     promoted: &mut Vec<TextFrame>,
-) {
-    // Handled by read_tags/read_pictures: text frames (T***), COMM, USLT, APIC.
-    if id[0] == b'T' || id == b"COMM" || id == b"USLT" || id == b"APIC" {
-        return;
-    }
+) -> std::result::Result<(), String> {
+    let mut keep = |key: &[u8], payload: Vec<u8>| {
+        opaque.push(EmbeddedBinaryTag {
+            key: String::from_utf8_lossy(key).into_owned(),
+            payload,
+        });
+    };
     match id {
         b"POPM" => {
             // <owner>\0<rating:u8>[<counter: big-endian>]
@@ -931,22 +871,20 @@ fn classify_binary_frame(
                     frame_values(&identifier),
                 ));
             } else {
-                opaque.push(EmbeddedBinaryTag {
-                    key: "UFID".to_string(),
-                    payload: body.to_vec(),
-                });
+                keep(id, body.to_vec());
             }
         }
-        _ => {
-            // Opaque verbatim: PRIV, GEOB, SYLT, MCDI, W***, unknown, … (4-byte ids).
-            if id.iter().all(u8::is_ascii_graphic) {
-                opaque.push(EmbeddedBinaryTag {
-                    key: String::from_utf8_lossy(id).into_owned(),
-                    payload: body.to_vec(),
-                });
-            }
-        }
+        b"IPLS" | b"IPL" => keep(b"TIPL", body.to_vec()),
+        b"CHAP" | b"CTOC" => keep(id, legacy::convert_chapter(major, id, body)?),
+        // They describe the file they were in, or are not in v2.4.
+        _ if legacy::is_unservable(id) => {}
+        // Of v2.2's the store keeps none.
+        _ if major == 2 => {}
+        // Opaque verbatim: PRIV, GEOB, SYLT, MCDI, W***, unknown, … (4-byte ids).
+        _ if id.iter().all(u8::is_ascii_graphic) => keep(id, body.to_vec()),
+        _ => return Err("it is not named as a frame is".to_string()),
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -955,9 +893,9 @@ mod tests {
     use crate::input::{BlobLen, PictureType};
 
     /// Build a minimal ID3v2.3 tag with a single frame whose declared size
-    /// overflows the tag bounds, and assert the guard rejects it.
+    /// overflows the tag bounds, and assert that nothing is read of it.
     #[test]
-    fn id3v2_guard_rejects_oversized_v23_frame() {
+    fn an_oversized_v23_frame_is_not_read() {
         // Tag header: b"ID3" major=3 rev=0 flags=0
         // Synchsafe body size encoding 10 (= one 10-byte frame header, no payload):
         //   syncsafe(10) = [0, 0, 0, 0x0A]
@@ -974,10 +912,6 @@ mod tests {
         bytes.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         bytes.extend_from_slice(&[0x00, 0x00]); // frame flags
 
-        assert!(
-            !id3v2_alloc_safe(&bytes),
-            "guard should reject frame claiming more bytes than the tag holds"
-        );
         // Must return quickly without OOM and produce no tags.
         assert!(
             read_tags(&bytes).is_empty(),
@@ -985,54 +919,10 @@ mod tests {
         );
     }
 
-    /// Minimal ID3v2.4 tag: header + one frame header whose 4-byte synchsafe size
-    /// is `frame_size`. The declared tag-body size is 10 (just the frame header),
-    /// so the frame walk reaches the size validation with the buffer ending right
-    /// after the 4 size bytes. All size bytes are 0x00/0x80, so the decoded size
-    /// (low 7 bits) is 0 — only the high-bit guard at line 514 can reject.
-    fn v24_tag_one_frame(frame_size: [u8; 4]) -> Vec<u8> {
-        let mut t = Vec::new();
-        t.extend_from_slice(b"ID3");
-        t.extend_from_slice(&[4, 0, 0]); // v2.4, no flags
-        t.extend_from_slice(&[0, 0, 0, 10]); // synchsafe tag-body size = 10
-        t.extend_from_slice(b"TIT2"); // frame id (non-zero, not CHAP/CTOC)
-        t.extend_from_slice(&frame_size); // the guarded size bytes
-        t.extend_from_slice(&[0, 0]); // frame flags = 0
-        t
-    }
-
+    /// A buffer that does not start with "ID3" has no tag, whatever comes later in it.
     #[test]
-    fn alloc_safe_rejects_v24_frame_with_nonsynchsafe_size() {
-        // The v2.4 guard, `b4 | b5 | b6 | b7 >= 0x80`, must reject a frame whose
-        // synchsafe size has the high bit set in ANY byte (a non-synchsafe size the
-        // id3 crate could OOM on). Replacing a `|` with `&`/`^` reshapes the chain
-        // (both bind tighter than `|`, so `b4 | b5 & b6 | b7` is `b4 | (b5 & b6) | b7`),
-        // letting an even/dominated high-bit pattern slip through. Each input below
-        // pins one such weakening at a distinct position.
-        for size in [
-            [0x80, 0x00, 0x00, 0x00], // b4 high
-            [0x00, 0x80, 0x00, 0x00], // b5 high
-            [0x00, 0x00, 0x80, 0x00], // b6 high
-            [0x00, 0x80, 0x80, 0x00], // b5,b6 high
-            [0x00, 0x00, 0x80, 0x80], // b6,b7 high
-        ] {
-            assert!(
-                !id3v2_alloc_safe(&v24_tag_one_frame(size)),
-                "v2.4 frame size {size:02x?} has a high bit set and must be rejected"
-            );
-        }
-    }
-
-    /// A buffer that does not start with "ID3" must be rejected by the guard.
-    /// id3::Tag::read_from2 scans forward to locate a tag, so any non-ID3-prefixed
-    /// buffer is unsafe regardless of what bytes appear later.
-    #[test]
-    fn id3v2_guard_rejects_non_id3_prefixed() {
+    fn a_tag_is_only_read_at_the_front() {
         // Plain non-ID3 bytes.
-        assert!(
-            !id3v2_alloc_safe(b"RIFF....just not an id3 tag...."),
-            "guard must reject buffer not starting with ID3"
-        );
         assert!(
             read_tags(b"RIFF....just not an id3 tag....").is_empty(),
             "read_tags must return empty for non-ID3-prefixed buffer"
@@ -1053,19 +943,15 @@ mod tests {
             0x00, // TDA frame size = 0xF600_0000 (~4 GiB)
         ];
         assert!(
-            !id3v2_alloc_safe(RIFF_BODY),
-            "guard must reject RIFF-prefixed buffer (WAV crash vector)"
-        );
-        assert!(
             read_tags(RIFF_BODY).is_empty(),
             "read_tags must return empty for RIFF-prefixed buffer"
         );
     }
 
-    /// Write a real ID3v2.4 tag via the id3 crate and confirm the guard allows it
-    /// and that read_tags extracts the expected values.
+    /// Write a real ID3v2.4 tag via the id3 crate and confirm that read_tags extracts
+    /// the expected values.
     #[test]
-    fn id3v2_guard_allows_valid_tag() {
+    fn a_tag_the_id3_crate_writes_is_read() {
         use id3::{Tag, TagLike, Version};
 
         let mut tag = Tag::new();
@@ -1074,10 +960,6 @@ mod tests {
         let mut buf = Vec::new();
         tag.write_to(&mut buf, Version::Id3v24).unwrap();
 
-        assert!(
-            id3v2_alloc_safe(&buf),
-            "guard should allow a well-formed tag written by the id3 crate"
-        );
         let tags = read_tags(&buf);
         assert!(
             tags.contains(&("title".to_string(), "Hello".to_string())),
@@ -1090,11 +972,11 @@ mod tests {
     }
 
     /// Replay fuzz-discovered crash artifacts: tags that would OOM the id3 crate.
-    /// The guard must reject all of them and return empty without allocating.
+    /// None may yield a tag, or allocate for what a frame declares.
     #[test]
     fn read_tags_handles_oom_crash_input_safely() {
         // Artifact 1 (oom-a9b766b...): 30-byte ID3v2.3 tag with flags=0xf0
-        // (extended header + unsync bits set).  Guard rejects via flags & 0xC0.
+        // (extended header + unsync bits set).
         // xxd fuzz/artifacts/mp3/oom-a9b766b841c2a964e72b01f31c174f25bf11b2d2
         const CRASH1: &[u8] = &[
             0x49, 0x44, 0x33, // "ID3"
@@ -1108,7 +990,7 @@ mod tests {
         // Artifact 2 (oom-54f1f5e1...): 26-byte ID3v2.3 tag with a malformed
         // synchsafe body field (data[9]=0x80, high bit set).  The id3 crate
         // treated the raw value as 128, walked the oversized IPLS frame, and
-        // OOMed.  Guard rejects via the high-bit check on body bytes.
+        // OOMed.
         // xxd fuzz/artifacts/mp3/oom-54f1f5e197c4aa191f4aac77bc263939a4e4ee83
         const CRASH2: &[u8] = &[
             0x49, 0x44, 0x33, // "ID3"
@@ -1124,6 +1006,77 @@ mod tests {
                 "read_tags must be safe on crash artifact {i}"
             );
         }
+    }
+
+    /// #817: read as text, these lose who did what.
+    #[test]
+    fn a_people_list_is_kept_whole_and_served_as_v2_4_names_it() {
+        // Encoding, then role and name in turn.
+        let people = b"\0producer\0Ann\0mix\0Bo\0";
+        for (major, id, key) in [
+            (3, "IPLS", "TIPL"),
+            (4, "TIPL", "TIPL"),
+            (4, "TMCL", "TMCL"),
+        ] {
+            let frame = v23_frame(
+                id.as_bytes().try_into().unwrap(),
+                u32::try_from(people.len()).unwrap(),
+                people,
+            );
+            let tag = id3v2(major, 0, u32::try_from(frame.len()).unwrap(), &frame);
+            let (opaque, _) = read_binary_tags(&tag);
+            assert_eq!(opaque.len(), 1);
+            assert_eq!(
+                (opaque[0].key.as_str(), &opaque[0].payload[..]),
+                (key, &people[..])
+            );
+            assert!(read_tags(&tag).is_empty(), "not as text besides");
+        }
+        // v2.2's too, of which no other frame is kept.
+        let mut frames = b"IPL\0\0\x15".to_vec();
+        frames.extend_from_slice(people);
+        frames.extend_from_slice(b"WAF\0\0\x03url");
+        let tag = id3v2(2, 0, u32::try_from(frames.len()).unwrap(), &frames);
+        let (opaque, _) = read_binary_tags(&tag);
+        let keys: Vec<_> = opaque.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, ["TIPL"]);
+    }
+
+    /// The ids of the binary frames served out of `stored` ones.
+    fn served_binary(tags: &[(&str, &str)], stored: &[&str]) -> Vec<String> {
+        let tags: Vec<_> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        let stored: Vec<_> = (1i64..)
+            .zip(stored)
+            .map(|(payload_id, key)| BinaryTagInput {
+                key: (*key).to_string(),
+                payload_id,
+                len: BlobLen::new(4).unwrap(),
+            })
+            .collect();
+        let (segments, _) = build_id3v2_segments(&tags, &stored, &[]).unwrap();
+        let mut ids = Vec::new();
+        for pair in segments.windows(2) {
+            if let (Segment::Inline(b), Segment::BinaryTag { .. }) = (&pair[0], &pair[1]) {
+                let id = &b[b.len() - 10..b.len() - 6];
+                ids.push(String::from_utf8(id.to_vec()).unwrap());
+            }
+        }
+        ids
+    }
+
+    /// #817: rows an older version stored, which cannot go into a v2.4 tag as they are.
+    #[test]
+    fn frames_v2_4_cannot_hold_are_not_served() {
+        let stored = [
+            "PRIV", "IPLS", "ASPI", "SEEK", "RBUF", "RVAD", "EQUA", "RVA2",
+        ];
+        assert_eq!(served_binary(&[], &stored), ["PRIV", "TIPL", "RVA2"]);
+        assert_eq!(served_binary(&[], &["IPLS", "TIPL"]), ["TIPL"]);
+        // A list also stored as text is served once.
+        assert_eq!(
+            served_binary(&[("TMCL", "guitar"), ("title", "x")], &["TIPL", "TMCL"]),
+            ["TIPL"]
+        );
     }
 
     #[test]
@@ -1577,61 +1530,6 @@ mod tests {
         v
     }
 
-    #[test]
-    fn alloc_safe_accepts_minimal_valid_header() {
-        // 10-byte v2.4 header, body=0, no frames -> safe. This is exactly the
-        // len==10 boundary, so the `< -> <=` mutant (10<=10 -> reject) flips it.
-        let tag = id3v2(0x04, 0x00, 0, &[]);
-        assert_eq!(tag.len(), 10);
-        assert!(id3v2_alloc_safe(&tag));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_short_and_non_id3() {
-        // "ID3" + 2 bytes (len 5, marker correct): original returns false (len<10).
-        // `< -> ==` (5==10 false) and `|| -> &&` (true && false) both fall through
-        // and panic reading data[5]. Asserting `!safe` kills them.
-        assert!(!id3v2_alloc_safe(b"ID3xx"));
-        // Right length, wrong marker -> false.
-        assert!(!id3v2_alloc_safe(b"XXX\x04\x00\x00\x00\x00\x00\x00"));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_bad_version_and_header_flags() {
-        // major outside 2..=4 -> false (kills the `matches!(major, 2..=4)` mutations).
-        assert!(!id3v2_alloc_safe(&id3v2(0x05, 0x00, 0, &[])));
-        assert!(!id3v2_alloc_safe(&id3v2(0x01, 0x00, 0, &[])));
-        // extended-header (0x40) or unsync (0x80) -> false (kills `& 0xC0` mutations).
-        assert!(!id3v2_alloc_safe(&id3v2(0x04, 0x40, 0, &[])));
-        assert!(!id3v2_alloc_safe(&id3v2(0x04, 0x80, 0, &[])));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_high_bit_in_body_size() {
-        // Two body-size bytes with the high bit set: OR = 0x80 (reject). The
-        // `| -> ^` mutant gives 0x80^0x80 = 0 (accept); `| -> &` gives 0x80&0x80&0&0
-        // = 0 (accept). Built by hand because `ss()` would clear the high bits.
-        let tag = vec![b'I', b'D', b'3', 0x04, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00];
-        assert!(!id3v2_alloc_safe(&tag));
-        // Single high-bit byte still rejected (pins the `>= 0x80` comparison).
-        let tag1 = vec![b'I', b'D', b'3', 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
-        assert!(!id3v2_alloc_safe(&tag1));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_high_bit_in_v24_frame_size() {
-        // v2.4 frame size is synchsafe; two size bytes with the high bit set must be
-        // rejected (whole-byte OR check on data[pos+4..pos+8]). The frame is 10 bytes
-        // (4 id + 4 size + 2 flags), so body=10 makes tag_end == len (20): the walk
-        // is entered (NOT short-circuited by `tag_end > data.len()`) and the high-bit
-        // check fires.
-        let mut frame = b"TIT2".to_vec();
-        frame.extend_from_slice(&[0x80, 0x80, 0x00, 0x00]); // size bytes, two high bits
-        frame.extend_from_slice(&[0x00, 0x00]); // frame flags
-        let tag = id3v2(0x04, 0x00, 10, &frame);
-        assert!(!id3v2_alloc_safe(&tag));
-    }
-
     /// A valid ID3v2.3 frame: 4-byte id, 4-byte plain big-endian size, 2 flag bytes,
     /// then `payload`.
     fn v23_frame(id: &[u8; 4], size: u32, payload: &[u8]) -> Vec<u8> {
@@ -1640,138 +1538,6 @@ mod tests {
         v.extend_from_slice(&[0x00, 0x00]);
         v.extend_from_slice(payload);
         v
-    }
-
-    #[test]
-    fn alloc_safe_v22_24bit_size_decode() {
-        // v2.2 frame header is 6 bytes: 3-byte id + 3-byte 24-bit big-endian size.
-        // Declare a size that the *correct* decode puts out of bounds (reject), so a
-        // decode that drops a size byte would wrongly accept.
-        // size bytes [0x00,0x01,0x00] = 256, body = 6 (header only, no room) -> reject.
-        let mut f_mid = b"TT2".to_vec();
-        f_mid.extend_from_slice(&[0x00, 0x01, 0x00]); // 24-bit size = 256
-        assert!(!id3v2_alloc_safe(&id3v2(0x02, 0x00, 6, &f_mid))); // pins the mid byte
-        // size bytes [0x01,0x00,0x00] = 65536 -> reject; pins the high byte.
-        let mut f_hi = b"TT2".to_vec();
-        f_hi.extend_from_slice(&[0x01, 0x00, 0x00]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x02, 0x00, 6, &f_hi)));
-        // size bytes [0x00,0x00,0x10] = 16, body = 6, tag_end = 16,
-        // data_start = 16. 16 > 16 - 16 = 0 -> reject. Pins the low byte:
-        // reading the flags byte (0x00) instead gives size 0 -> wrongly accept.
-        let mut f_lo = b"TT2".to_vec();
-        f_lo.extend_from_slice(&[0x00, 0x00, 0x10]); // 24-bit size = 16
-        assert!(!id3v2_alloc_safe(&id3v2(0x02, 0x00, 6, &f_lo)));
-        // A valid in-bounds v2.2 frame is accepted: size 4, body = 6+4 = 10.
-        let mut f_ok = b"TT2".to_vec();
-        f_ok.extend_from_slice(&[0x00, 0x00, 0x04]);
-        f_ok.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(id3v2_alloc_safe(&id3v2(0x02, 0x00, 10, &f_ok)));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_nonzero_frame_flags() {
-        // v2.3: non-zero frame flags -> reject (the v2.3 flag check).
-        let mut f3 = b"TIT2".to_vec();
-        f3.extend_from_slice(&4u32.to_be_bytes()); // plain size 4
-        f3.extend_from_slice(&[0x00, 0x01]); // non-zero frame flags
-        f3.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &f3)));
-
-        // v2.4: non-zero frame flags -> reject. This is a SEPARATE code path (the
-        // v2.4 `else` branch) from the v2.3 check, so it needs its own fixture.
-        let mut f4 = b"TIT2".to_vec();
-        f4.extend_from_slice(&ss(4)); // valid synchsafe size 4
-        f4.extend_from_slice(&[0x00, 0x01]); // non-zero frame flags
-        f4.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x04, 0x00, 14, &f4)));
-    }
-
-    #[test]
-    fn alloc_safe_bounds_the_frame_count() {
-        let tag = |frames: usize| {
-            let body = v23_frame(b"TIT2", 2, b"\x00a").repeat(frames);
-            id3v2(0x03, 0x00, u32::try_from(body.len()).unwrap(), &body)
-        };
-        assert!(id3v2_alloc_safe(&tag(MAX_FRAMES)));
-        assert!(!id3v2_alloc_safe(&tag(MAX_FRAMES + 1)));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_chap_and_ctoc() {
-        // CHAP/CTOC carry sub-frames -> recursive OOM vector -> reject (v2.3/2.4).
-        let chap = v23_frame(b"CHAP", 4, &[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &chap)));
-        let ctoc = v23_frame(b"CTOC", 4, &[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &ctoc)));
-    }
-
-    #[test]
-    fn alloc_safe_frame_size_bounds() {
-        // Frame exactly filling the body -> accept (size 4, body = 10+4 = 14).
-        // data_start = 10+10 = 20, tag_end = 24, rem = 4, size 4 -> 4 > 4 is false.
-        // Kills A `+ -> *` (data_start=100 -> 100>24 -> reject) and C `> -> >=`
-        // (4 >= 4 -> reject).
-        let ok = v23_frame(b"TIT2", 4, &[1, 2, 3, 4]);
-        assert!(id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &ok)));
-        // size one byte past the remainder -> reject (size 5: 5 > 24-20=4). Kills C
-        // `> -> ==` (5==4 false -> accept), C `- -> +` (rem=44 -> 5>44 false ->
-        // accept), D `|| -> &&` (false && true -> accept), and A `+ -> -`
-        // (data_start=0 -> 5 > 24-0=24 false -> accept).
-        let over = v23_frame(b"TIT2", 5, &[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &over)));
-    }
-
-    #[test]
-    fn alloc_safe_data_start_equal_to_tag_end_is_ok() {
-        // A size-0 frame: data_start (20) == tag_end (20). Original: `20 > 20` is
-        // false -> accept. Kills B `> -> ==` (20==20 -> reject) and `> -> >=`.
-        let zero = v23_frame(b"TIT2", 0, &[]);
-        assert!(id3v2_alloc_safe(&id3v2(0x03, 0x00, 10, &zero)));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_bad_second_frame_in_body() {
-        // Valid frame1 (size 2) then an out-of-bounds frame2 (size 100), both inside
-        // the declared body (body=26, tag_end=36). Original walks to frame2 and
-        // rejects. Kills E `+ -> *` (pos = 20*2 = 40 >= 36 -> break -> accept,
-        // skipping frame2) and E `+ -> -` (pos = 20-2 = 18 -> data[18]==0 padding
-        // break -> accept).
-        let mut frames = v23_frame(b"TIT2", 2, &[0xAA, 0xBB]); // 12 bytes, 10..22
-        frames.extend_from_slice(&v23_frame(b"TPE1", 100, &[1, 2, 3, 4])); // 14, 22..36
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 26, &frames)));
-    }
-
-    #[test]
-    fn alloc_safe_stops_at_tag_body_end() {
-        // A size-0 frame fills the body (tag_end=20), then a bad trailing frame
-        // beyond tag_end but within the buffer. Original breaks at `pos >= tag_end`
-        // (20 >= 20) and accepts without walking the trailing garbage. Kills F
-        // `>= -> <` (20 < 20 false -> no break -> walks the bad frame -> reject).
-        let mut frames = v23_frame(b"TIT2", 0, &[]); // 10 bytes, 10..20
-        frames.extend_from_slice(&v23_frame(b"TPE1", 100, &[1, 2, 3, 4])); // 14, 20..34
-        assert!(id3v2_alloc_safe(&id3v2(0x03, 0x00, 10, &frames)));
-    }
-
-    #[test]
-    fn alloc_safe_walks_two_frames_and_stops_at_padding() {
-        // Two valid frames (24 bytes, 10..34) then 10 padding zero bytes (34..44).
-        // body=25 -> tag_end=35, so after frame2 (pos=34) `34 >= 35` is false (no
-        // tag-end break); the next iteration enters (`34+10=44 <= 44`) and
-        // `data[34] == 0` triggers the PADDING break. Kills I `== -> !=` (no break ->
-        // walks zero bytes -> data_start past tag_end -> reject) and exercises the
-        // multi-frame walk (E) and the while guard (G).
-        let mut frames = v23_frame(b"TIT2", 2, &[0xAA, 0xBB]);
-        frames.extend_from_slice(&v23_frame(b"TPE1", 2, &[0xCC, 0xDD]));
-        frames.extend_from_slice(&[0u8; 10]); // >= header_len of padding so the walk re-enters
-        assert!(id3v2_alloc_safe(&id3v2(0x03, 0x00, 25, &frames)));
-    }
-
-    #[test]
-    fn alloc_safe_rejects_frame_size_exceeding_tag_end() {
-        // Single frame claiming size 100 in a 14-byte body -> reject before any
-        // allocation. Reinforces C.
-        let huge = v23_frame(b"TIT2", 100, &[1, 2, 3, 4]);
-        assert!(!id3v2_alloc_safe(&id3v2(0x03, 0x00, 14, &huge)));
     }
 
     /// ID3v2 header declaring `body` bytes of tag, then a frame-sync byte pair,
@@ -2248,7 +2014,7 @@ mod tests {
 
     /// Build a minimal ID3v2.4 tag containing the given frames, with header
     /// flags=0 (no unsync, no extended header) and per-frame flags=0 so
-    /// `id3v2_alloc_safe` accepts it. Used by `read_binary_tags` tests that
+    /// each frame is read as it stands. Used by `read_binary_tags` tests that
     /// need a tag without going through the `id3` crate's encoder (which would
     /// re-encode `Unknown` bodies and defeat the byte-exact property).
     fn build_v24_tag(frames: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
@@ -2320,21 +2086,6 @@ mod tests {
         assert_eq!(
             priv_frame.payload, body,
             "v2.3 plain-u32 frame body must survive byte-exact"
-        );
-    }
-
-    #[test]
-    fn read_binary_tags_skips_unsafe_tag() {
-        // A well-formed v2.4 PRIV tag with the unsynchronisation flag forced on:
-        // id3v2_alloc_safe rejects it, so read_binary_tags must yield nothing. The
-        // major version stays >= 3, so the `!alloc_safe || major<3` guard hinges on
-        // the `||` (an `&&` mutant would parse the rejected tag).
-        let mut tag = build_v24_tag(&[(b"PRIV", &[1, 2, 3])]);
-        tag[5] = 0x80; // unsynchronisation flag
-        let (opaque, promoted) = super::read_binary_tags(&tag);
-        assert!(
-            opaque.is_empty() && promoted.is_empty(),
-            "an alloc-unsafe tag must yield no binary frames"
         );
     }
 
@@ -2766,7 +2517,7 @@ mod tests {
         let classify = |identifier: &[u8]| {
             let body = [MUSICBRAINZ_UFID_OWNER.as_bytes(), b"\0", identifier].concat();
             let (mut opaque, mut promoted) = (Vec::new(), Vec::new());
-            classify_binary_frame(b"UFID", &body, &mut opaque, &mut promoted);
+            classify_frame(4, b"UFID", &body, &mut opaque, &mut promoted).unwrap();
             assert!(opaque.is_empty());
             let rows = rows_of(promoted);
             assert!(rows.iter().all(|(k, _)| k == "musicbrainz_trackid"));
@@ -2994,7 +2745,7 @@ mod tests {
     fn locate_audio_steps_over_an_unsupported_major_version() {
         // A version we cannot parse still declares its own length, and the spec
         // says to ignore such a tag — so the audio behind it is located rather
-        // than the file rejected. Its frames stay unparsed (`id3v2_alloc_safe`).
+        // than the file rejected. Its frames stay unparsed.
         let mut data = Vec::new();
         data.extend_from_slice(b"ID3");
         data.extend_from_slice(&[0x05, 0x00, 0x00]); // major 5 (unsupported)
@@ -3002,7 +2753,6 @@ mod tests {
         data.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
         let bounds = locate_audio(&data).expect("the tag is skippable");
         assert_eq!(bounds.audio_offset, 10);
-        assert!(!id3v2_alloc_safe(&data), "frames are not walked");
         assert!(read_tags(&data).is_empty());
     }
 
@@ -3046,5 +2796,45 @@ mod tests {
         with_trailer.extend_from_slice(b"TAG");
         with_trailer.resize(with_trailer.len() + 125, 0x00); // pad ID3v1 to 128 bytes
         assert_mp3_bounded_matches_full(&with_trailer);
+    }
+
+    /// #817.
+    #[test]
+    fn a_file_that_is_not_mpeg_audio_is_refused() {
+        for (audio, error) in [
+            (&[0xFF, 0xF1, 0x50, 0x80][..], FormatError::Adts),
+            (&[0xFF, 0xF9, 0x50, 0x80], FormatError::Adts),
+            (&[0xFF, 0xE9, 0x90, 0x00], FormatError::NotMp3),
+            (&[0xFF, 0xFB, 0xF0, 0x00], FormatError::NotMp3),
+            (&[0xFF, 0xFB, 0x9C, 0x00], FormatError::NotMp3),
+        ] {
+            for tag in [vec![], id3v2(4, 0, 0, &[])] {
+                let file = [&tag[..], audio].concat();
+                assert_eq!(locate_audio(&file).as_ref(), Err(&error));
+                let len = file.len() as u64;
+                let bounded = locate_audio_bounded(&file, len, &no_trailer());
+                assert_eq!(bounded.as_ref().unwrap_err(), &error);
+            }
+        }
+    }
+
+    /// The values of `TCON`, by name (#824).
+    #[test]
+    fn genre_references_are_read_as_names() {
+        for (major, value, genres) in [
+            (3, "(17)", &["Rock"][..]),
+            (3, "(4)Eurodisco", &["Disco", "Eurodisco"]),
+            (4, "17\09\0Own", &["Rock", "Metal", "Own"]),
+        ] {
+            let body = [b"\0", value.as_bytes()].concat();
+            let size = u32::try_from(body.len()).unwrap();
+            let frame = v23_frame(b"TCON", size, &body);
+            let tag = id3v2(major, 0, 10 + size, &frame);
+            let want: Vec<_> = genres
+                .iter()
+                .map(|g| ("genre".to_string(), (*g).to_string()))
+                .collect();
+            assert_eq!(read_tags(&tag), want);
+        }
     }
 }

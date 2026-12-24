@@ -85,8 +85,7 @@ fn encoded_picture(marker: u8) -> String {
 
 #[test]
 fn probe_logs_an_undecodable_picture_and_keeps_the_others() {
-    // The scan path calls the reader as `.unwrap_or_default()`, so a dropped
-    // picture reaches the operator only if it is logged here (#673).
+    // A dropped picture reaches the operator only if the scan logs it (#673).
     crate::warn_limit::log_capture::install();
 
     let good = encoded_picture(0xAB);
@@ -114,6 +113,8 @@ fn probe_logs_an_undecodable_picture_and_keeps_the_others() {
     assert_eq!(probed.pictures.len(), 1);
     assert_eq!(probed.pictures[0].data, vec![0xAB]);
 
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    assert_eq!(crate::scan_directory(&db, &path).unwrap().scanned, 1);
     let logged = crate::warn_limit::log_capture::messages_containing("undecodable-art-probe.opus");
     assert_eq!(logged.len(), 1, "one drop, one warn line: {logged:?}");
     assert!(logged[0].contains("undecodable base64"), "{}", logged[0]);

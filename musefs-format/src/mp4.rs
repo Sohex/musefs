@@ -15,6 +15,7 @@ use crate::layout::{RegionLayout, Segment};
 use crate::size;
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 const MAX_MP4_METADATA_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -204,6 +205,14 @@ pub struct Mp4Bounds {
     pub audio_length: u64,
 }
 
+const FRAGMENTED: FormatError = FormatError::Mp4Unsupported("the file is fragmented");
+
+/// `mdat` is moved as one, by one distance.
+const SEVERAL_MDAT: FormatError = FormatError::Mp4Unsupported("there is more than one `mdat` box");
+
+/// ISO/IEC 14496-12 reads such a file as brand `mp41` (§4.3.1).
+const NO_FTYP: FormatError = FormatError::Mp4Unsupported("there is no `ftyp` box");
+
 /// Track handler types musefs serves alongside the audio track: QuickTime-style
 /// chapter tracks, carried as a second `text` (or `sbtl`) track. Chapters are
 /// the reason the `.m4b` extension exists, so rejecting every chaptered file
@@ -217,9 +226,12 @@ const CHAPTER_HANDLERS: [[u8; 4]; 2] = [*b"text", *b"sbtl"];
 ///
 /// On rejection the error names the handler types found, so a skipped file
 /// explains itself instead of landing in an `unparseable` tally.
-fn validate_moov(moov_payload: &[u8]) -> Result<()> {
+///
+/// `mdat` is the file range of the audio payload, which synthesis moves: every other
+/// place `moov` points at must be in it.
+fn validate_moov(moov_payload: &[u8], mdat: Range<u64>) -> Result<()> {
     if find_box(moov_payload, b"mvex")?.is_some() {
-        return Err(FormatError::NotMp4);
+        return Err(FRAGMENTED);
     }
     let traks: Vec<_> = child_boxes(moov_payload)?
         .into_iter()
@@ -255,7 +267,7 @@ fn validate_moov(moov_payload: &[u8]) -> Result<()> {
         )));
     }
     synth::chunk_offset_tables(moov_payload)?;
-    Ok(())
+    offsets::validate(moov_payload, mdat)
 }
 
 /// Validate the supported shape; return the ftyp/moov/mdat boxes (absolute offsets
@@ -264,21 +276,25 @@ fn validate_moov(moov_payload: &[u8]) -> Result<()> {
 fn locate(buf: &[u8]) -> Result<(BoxRef, BoxRef, BoxRef)> {
     let top = top_level_boxes(buf)?;
     if top.iter().any(|b| &b.kind == b"moof") {
-        return Err(FormatError::NotMp4);
+        return Err(FRAGMENTED);
     }
-    let one = |kind: &[u8; 4]| -> Result<BoxRef> {
+    let one = |kind: &[u8; 4], none: FormatError, several: FormatError| -> Result<BoxRef> {
         let mut it = top.iter().filter(|b| &b.kind == kind);
-        let first = it.next().copied().ok_or(FormatError::NotMp4)?;
+        let first = it.next().copied().ok_or(none)?;
         if it.next().is_some() {
-            return Err(FormatError::NotMp4);
+            return Err(several);
         }
         Ok(first)
     };
-    let ftyp = one(b"ftyp")?;
-    let moov = one(b"moov")?;
-    let mdat = one(b"mdat")?;
+    // Without one of these the file is not known to be an MP4 at all.
+    let moov = one(b"moov", FormatError::NotMp4, FormatError::NotMp4)?;
+    let mdat = one(b"mdat", FormatError::NotMp4, SEVERAL_MDAT)?;
+    let ftyp = one(b"ftyp", NO_FTYP, FormatError::NotMp4)?;
 
-    validate_moov(moov.payload(buf))?;
+    validate_moov(
+        moov.payload(buf),
+        mdat.payload_start() as u64..mdat.end() as u64,
+    )?;
     Ok((ftyp, moov, mdat))
 }
 
@@ -336,6 +352,7 @@ pub fn read_structure_from<R: Read + Seek>(
     let mut moov: Option<(u64, BoxHeader)> = None;
     let mut mdat: Option<(u64, BoxHeader)> = None;
     let mut dup = false;
+    let mut several_mdat = false;
 
     let mut pos = 0u64;
     while pos + 8 <= file_len {
@@ -361,21 +378,24 @@ pub fn read_structure_from<R: Read + Seek>(
         };
         let total = bh.total_len;
         match &bh.kind {
-            b"moof" => return Err(FormatError::NotMp4.into()),
+            b"moof" => return Err(FRAGMENTED.into()),
             b"ftyp" => dup |= ftyp.replace((pos, bh)).is_some(),
             b"moov" => dup |= moov.replace((pos, bh)).is_some(),
-            b"mdat" => dup |= mdat.replace((pos, bh)).is_some(),
+            b"mdat" => several_mdat |= mdat.replace((pos, bh)).is_some(),
             _ => {}
         }
         pos += total;
     }
+    // The same verdicts as `locate`, in its order.
+    let (moov_s, moov_h) = moov.ok_or(FormatError::NotMp4)?;
+    let (mdat_s, mdat_h) = mdat.ok_or(FormatError::NotMp4)?;
+    if several_mdat {
+        return Err(SEVERAL_MDAT.into());
+    }
+    let (ftyp_s, ftyp_h) = ftyp.ok_or(NO_FTYP)?;
     if dup {
         return Err(FormatError::NotMp4.into());
     }
-
-    let (ftyp_s, ftyp_h) = ftyp.ok_or(FormatError::NotMp4)?;
-    let (moov_s, moov_h) = moov.ok_or(FormatError::NotMp4)?;
-    let (mdat_s, mdat_h) = mdat.ok_or(FormatError::NotMp4)?;
 
     for (box_kind, total_len) in [("ftyp", ftyp_h.total_len), ("moov", moov_h.total_len)] {
         if total_len > MAX_MP4_METADATA_BYTES {
@@ -395,7 +415,10 @@ pub fn read_structure_from<R: Read + Seek>(
     let moov_bytes = region(r, moov_s, moov_len)?;
     let mdat_header = region(r, mdat_s, usize_from(mdat_h.header_len))?;
 
-    validate_moov(&moov_bytes[usize_from(moov_h.header_len)..])?;
+    validate_moov(
+        &moov_bytes[usize_from(moov_h.header_len)..],
+        mdat_s + mdat_h.header_len..mdat_s + mdat_h.total_len,
+    )?;
 
     Ok(Mp4Scan {
         ftyp: ftyp_bytes,
@@ -451,18 +474,22 @@ fn child_payloads<'a>(buf: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
 /// matching the metadata extractors' "seed what you can" contract (#542).
 /// Strictness is reserved for the audio/structure path.
 ///
-/// The iTunes `meta` is the first one in `udta` that is not keyed metadata:
+/// A `moov` may hold any number of `udta` (ISO/IEC 14496-12 §8.10.1), and the first
+/// `ilst` with anything in it is taken (#821). The iTunes `meta` is one that is not
+/// keyed metadata:
 /// ffmpeg's `-movflags use_metadata_tags` puts an `mdta` `meta` in `udta` too,
 /// and its index-typed `ilst` is read by [`keyed_items`] instead (#771).
 fn itunes_ilst(buf: &[u8]) -> Option<&[u8]> {
     let moov = find_box_lenient(buf, b"moov")?;
-    let mp = moov.payload(buf);
-    let udta = find_box_lenient(mp, b"udta")?;
-    let meta = child_payloads(udta.payload(mp), b"meta")
+    child_payloads(moov.payload(buf), b"udta")
         .into_iter()
-        .find(|meta| !is_keyed_meta(meta))?;
-    let children = meta_children(meta);
-    Some(find_box_lenient(children, b"ilst")?.payload(children))
+        .flat_map(|udta| child_payloads(udta, b"meta"))
+        .filter(|meta| !is_keyed_meta(meta))
+        .filter_map(|meta| {
+            let children = meta_children(meta);
+            Some(find_box_lenient(children, b"ilst")?.payload(children))
+        })
+        .find(|ilst| !child_boxes_lenient(ilst).is_empty())
 }
 
 /// One QuickTime keyed-metadata item: the key its index resolved to, and its
@@ -765,6 +792,8 @@ fn number_total(value: &[u8]) -> String {
 /// metadata, and among keyed items the first (in `keyed_items` order) that
 /// yields a value supplies the key. Each item yields at most one value
 /// (`pick_value`, `keyed_text`); the artwork key is art, not text.
+///
+/// Text directly in a `udta` ([`user_data::read_tags`], #821) fills in what is left.
 pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     let mut out = itunes_ilst(buf).map_or_else(Vec::new, read_ilst_tags);
     let mut present: HashSet<String> = out.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
@@ -784,15 +813,23 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
             out.push((key.to_string(), value));
         }
     }
+    for (key, value) in user_data::read_tags(buf) {
+        if present.insert(key.to_string()) {
+            out.push((key.to_string(), value));
+        }
+    }
     out
 }
 
 /// The text tags of an iTunes `ilst` payload (see [`read_tags`]). Freeform atoms
 /// come after every built-in one, so that a built-in atom's value is a shared
-/// key's first and synthesis returns it there.
+/// key's first and synthesis returns it there. One that only repeats a built-in value
+/// is left out: taggers write `cprt` and a `COPYRIGHT` freeform side by side.
 fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut custom = Vec::new();
+    // iTunes' genre by number: an ID3v1 genre plus one. `©gen` is the same in words.
+    let mut numbered_genre = None;
     for atom in child_boxes_lenient(ilst) {
         let inner = atom.payload(ilst);
         if &atom.kind == b"----" {
@@ -813,6 +850,14 @@ fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
                 if let Ok(s) = std::str::from_utf8(value) {
                     out.push((key.to_string(), s.to_string()));
                 }
+            } else if &atom.kind == b"gnre" {
+                if let Some(name) = value
+                    .first_chunk::<2>()
+                    .and_then(|&n| u8::try_from(u16::from_be_bytes(n).checked_sub(1)?).ok())
+                    .and_then(crate::genre::id3v1_name)
+                {
+                    numbered_genre.get_or_insert(name);
+                }
             } else if &atom.kind == b"trkn" && value.len() >= 4 {
                 out.push(("tracknumber".into(), number_total(value)));
             } else if &atom.kind == b"disk" && value.len() >= 4 {
@@ -824,6 +869,14 @@ fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
             }
         }
     }
+    if let Some(name) = numbered_genre
+        && !out.iter().any(|(key, _)| key == "genre")
+    {
+        out.push(("genre".to_string(), name));
+    }
+    // By lookup: a crafted file can hold millions of either.
+    let built_in: HashSet<_> = out.iter().collect();
+    custom.retain(|pair| !built_in.contains(pair));
     out.extend(custom);
     out
 }
@@ -1024,7 +1077,9 @@ pub fn read_binary_tags(buf: &[u8], max_binary_tag_bytes: usize) -> Vec<Embedded
     read_binary_tags_reporting(buf, max_binary_tag_bytes).0
 }
 
+mod offsets;
 mod synth;
+mod user_data;
 pub use synth::synthesize_layout;
 
 #[cfg(test)]

@@ -65,6 +65,9 @@ it. Raising verbosity during an interactive scan is safe.
   `checksum-failed`, partition the `failed` count the CLI reports and the
   exit-`2` signal keys on; empty buckets are omitted) and `walk errors 12: unreadable=9, symlink=3` for entries the
   walk never queued. Neither fires on a healthy library.
+- Metadata read in part: `<path>: stored without what could not be read of its
+  metadata: …`, and the count of such files at the end. The file is served; see
+  [Scanning](scanning.md#scan).
 - Degraded-but-correct fallbacks: `incremental tree mutation failed …; falling
   back to full rebuild`, `poll_refresh failed`, `inval_inode(…) failed`.
 - Tag keys dropped during Vorbis synthesis (`track N: dropping tag key … (not a

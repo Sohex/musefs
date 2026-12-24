@@ -87,6 +87,13 @@ store upgrade is one-way without the snapshot `migrate` takes.
   A second rating, or an M4A `bpm` of `119.98`, is served as a custom tag of the
   same name.
 
+- **Every format checked against its specification.** Dates in ID3v2.3 tags fill
+  `$date` ([#814]), numbered genres get their names ([#824]), ID3 tags that were passed
+  over whole are read ([#815]), and one bad tag or picture no longer costs a file the
+  rest ([#816]). A scan logs what it could not read, and refuses by name the files it
+  does not serve. [What to do about files already scanned](#upgrading-from-v130) is
+  below.
+
 See the [Changelog](changelog.md#200---2026-09-14) for the full list.
 
 ### Upgrading from v1.3.0
@@ -266,6 +273,28 @@ A few files need more than that:
   never ingested it, and a revalidate never adds tags. Its values reach the
   store only through `musefs scan --force <file>`, which replaces that file's
   curated tags and art.
+- **Files with metadata 1.3.0 did not read.** A revalidate never adds or changes tags,
+  so what follows reaches a file already in the store only through
+  `musefs scan --force <file>`, which replaces that file's curated tags and art:
+  - MP3 and WAV files with ID3v2.3 dates ([#814]). Until then `$date` stays empty for
+    them, and they keep the place it gives them in the tree. The date is stored as
+    `TYER`, and is served as an ID3v2.4 date straight away, unless you have set a
+    `date`. `sqlite3 library.db "SELECT DISTINCT CAST(backing_path AS TEXT) FROM tracks
+    JOIN tags ON track_id = tracks.id WHERE key = 'TYER'"` lists them;
+  - genres stored as references, such as `(17)` ([#824]);
+  - ID3 tags with unsynchronisation, an extended header or chapters, of which nothing
+    was read ([#815]), and FLAC and Ogg files with a comment that is not UTF-8 or a
+    malformed picture ([#816]);
+  - WAV `INFO` text with accented letters shown as `�` ([#820]), and M4A tags in
+    the older QuickTime places ([#821]).
+
+  If a tagger fills your store, sync it again instead.
+- **Files 1.3.0 stored and 2.0.0 refuses**, besides chained Ogg below: AAC (ADTS) named
+  `.mp3` ([#826]), Ogg files whose audio begins on the last header page ([#819]), WAV
+  files with the `fmt ` chunk after `data` ([#818]), and M4A files that locate data
+  outside the `mdat` box ([#822]). They too count as `unsupported` in every
+  `revalidate` until one with `--prune` removes them. Until then the AAC files still
+  play from the mount, and the others fail to open.
 - **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
   so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
   and `revalidate` exits `2` while any remain. Until they are removed, the mount
@@ -553,6 +582,16 @@ directly.
 [#808]: https://github.com/Sohex/musefs/issues/808
 [#809]: https://github.com/Sohex/musefs/issues/809
 [#812]: https://github.com/Sohex/musefs/issues/812
+[#814]: https://github.com/Sohex/musefs/issues/814
+[#815]: https://github.com/Sohex/musefs/issues/815
+[#816]: https://github.com/Sohex/musefs/issues/816
+[#818]: https://github.com/Sohex/musefs/issues/818
+[#819]: https://github.com/Sohex/musefs/issues/819
+[#820]: https://github.com/Sohex/musefs/issues/820
+[#821]: https://github.com/Sohex/musefs/issues/821
+[#822]: https://github.com/Sohex/musefs/issues/822
+[#824]: https://github.com/Sohex/musefs/issues/824
+[#826]: https://github.com/Sohex/musefs/issues/826
 
 ## v1.3.0
 

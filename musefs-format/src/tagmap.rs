@@ -120,7 +120,7 @@ const VOCAB: &[Entry] = &[
     Entry {
         key: "copyright",
         id3: Id3Slot::Text(b"TCOP"),
-        mp4: Mp4Slot::Freeform("com.apple.iTunes", "COPYRIGHT"),
+        mp4: Mp4Slot::Text(b"cprt"),
         vorbis: "COPYRIGHT",
     },
     Entry {
@@ -241,6 +241,13 @@ pub(crate) fn mp4_integer_atom_to_key(atom: &[u8; 4]) -> Option<&'static str> {
 pub(crate) fn mp4_freeform_to_key(mean: &str, name: &str) -> Option<&'static str> {
     VOCAB.iter().find_map(|e| match e.mp4 {
         Mp4Slot::Freeform(m, n) if m.eq_ignore_ascii_case(mean) && n.eq_ignore_ascii_case(name) => {
+            Some(e.key)
+        }
+        // Written so where a file does not have the atom, and by musefs before 2.0.
+        Mp4Slot::Text(b"cprt")
+            if mean.eq_ignore_ascii_case("com.apple.iTunes")
+                && name.eq_ignore_ascii_case("COPYRIGHT") =>
+        {
             Some(e.key)
         }
         _ => None,

@@ -6,7 +6,7 @@
 //! end? The header decode lives here so the callers cannot drift apart.
 //!
 //! Nothing here parses frames; see `mp3::read_tags` / `mp3::read_pictures` for
-//! the contents, which are gated separately by `mp3::id3v2_alloc_safe`.
+//! the contents.
 
 use crate::error::{FormatError, Result};
 use crate::probe::Extent;
@@ -225,11 +225,11 @@ pub(crate) fn extended_header_len(tag: &[u8], body_end: usize) -> Option<usize> 
 
 /// Does this ID3v2.4 tag declare itself an update? That is extended-header flag
 /// b: "the present tag is an update of a tag found earlier in the present file
-/// or stream" (structure §3.2). `tag` has passed `mp3::id3v2_alloc_safe`, so an
-/// extended header its flags declare is known to be there and well-formed.
+/// or stream" (structure §3.2).
 pub(crate) fn is_update(tag: &[u8]) -> bool {
     tag[3] == 4
         && tag[5] & 0x40 != 0
+        && extended_header_len(tag, tag.len()).is_some()
         && matches!(
             tag.get(HEADER_LEN + 4..HEADER_LEN + 6),
             Some(&[1, flags]) if flags & 0x40 != 0

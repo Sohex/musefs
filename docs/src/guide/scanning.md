@@ -63,14 +63,15 @@ file, so the mount never shows a track quietly missing its tags. These are worth
 reporting: unlike `oversize`, which names a documented limit, a `rejected` file
 is a shape musefs did not anticipate.
 
-Two more buckets are new in 2.0.0. `unsupported` counts files that parsed but
-hold a shape musefs refuses to serve: a chained Ogg, several streams
-concatenated end to end ([Ogg](../formats/ogg.md#one-bitstream-per-file)), or an M4A whose chunk-offset
-table is missing or incomplete. A row
-1.3.0 stored for one is removed by `musefs revalidate --prune`.
-`checksum-failed` counts files whose checksum, at the tier `--checksum` asks
+Two more buckets are new in 2.0.0. `unsupported` counts files of a kind musefs knows
+and does not serve ([below](#files-musefs-does-not-serve)). `checksum-failed` counts files whose checksum, at the tier `--checksum` asks
 for, could not be computed; such a file is failed rather than stored one tier
 lower.
+
+A file whose tags or pictures could only be read in part is stored without the parts
+that could not, and is not a failure. The scan logs a line saying what is missing, and
+a last one, `stored with problems N: metadata-read-in-part=N`, counts such files.
+`revalidate` says nothing of them, since it writes no tags.
 
 Per-file skip messages are capped at ten per reason per scan; the rest drop to
 `debug` (`-vv` / `RUST_LOG=debug`) so an unreadable subtree or a share that
@@ -97,6 +98,26 @@ is the only machine-detectable signal; per-file failures otherwise surface only
 on stderr. The full exit-code contract, and how to raise log detail on those
 failures, are in
 [Logging & troubleshooting](troubleshooting.md#exit-codes).
+
+### Files musefs does not serve
+
+A file counted `unsupported` is one musefs understands and cannot serve, or will not.
+Its log line says which of these it is:
+
+- **MP3**: AAC in ADTS frames, named `.mp3`
+  ([MP3](../formats/mp3.md#what-is-taken-for-an-mp3)).
+- **M4A**: a fragmented file, one with several `mdat` boxes or no `ftyp`, one with a
+  video or second audio track, and one whose audio is elsewhere or cannot be moved
+  ([M4A](../formats/m4a.md#what-is-not-served)).
+- **Ogg**: a chained file, several streams end to end
+  ([Ogg](../formats/ogg.md#one-bitstream-per-file)), and one whose audio begins on the
+  last header page.
+- **WAV**: RF64 and BW64, a waveform stored as `LIST('wavl')`, and a `fmt ` chunk after
+  `data` ([WAV](../formats/wav.md#supported-surface)).
+
+If an earlier version stored a row for one, no scan can refresh it, and every
+`revalidate` counts it as failed until `musefs revalidate --prune` removes it, along
+with any tags you had put on it.
 
 ### Content checksums and move re-identification
 

@@ -725,14 +725,19 @@ fn skip_reason_groups_partition_all_reasons_except_raced() {
     for reason in SkipReason::ALL {
         let in_failed = SkipReason::FAILED.contains(&reason);
         let in_walk = SkipReason::WALK.contains(&reason);
+        let in_stored = SkipReason::STORED.contains(&reason);
         if reason == SkipReason::Raced {
             assert!(
-                !in_failed && !in_walk,
+                !in_failed && !in_walk && !in_stored,
                 "a race is reported whole as ScanStats::raced, not in a breakdown"
             );
         } else {
-            assert!(
-                in_failed ^ in_walk,
+            assert_eq!(
+                [in_failed, in_walk, in_stored]
+                    .map(u8::from)
+                    .iter()
+                    .sum::<u8>(),
+                1,
                 "{reason:?} must be in exactly one summary group"
             );
         }
@@ -785,6 +790,21 @@ fn failure_tally_counts_races_without_folding_them_into_failed() {
     assert_eq!(tally.count(SkipReason::Raced), 3);
     assert!(tally.failed_summary().is_none());
     assert!(tally.walk_summary().is_none());
+}
+
+/// A file stored without all its metadata is no failure, and is reported apart.
+#[test]
+fn failure_tally_reports_partly_read_metadata_on_its_own_line() {
+    let tally = super::FailureTally::default();
+    assert!(tally.stored_summary().is_none());
+    for _ in 0..2 {
+        tally.record(SkipReason::PartialMetadata, format_args!("x"));
+    }
+    assert_eq!(
+        tally.stored_summary().unwrap(),
+        "stored with problems 2: metadata-read-in-part=2"
+    );
+    assert!(tally.failed_summary().is_none() && tally.walk_summary().is_none());
 }
 
 /// Walk-time errors get their own line: they are counted in no `ScanStats`
@@ -1218,6 +1238,7 @@ fn scan_ingests_binary_tags_and_promotes() {
 /// whole file (#644), asserted separately below.
 fn probed_with_mixed_binary_tags() -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1390,6 +1411,7 @@ fn picture_of_len(len: usize) -> EmbeddedPicture {
 
 fn probed_with_pictures(pictures: Vec<EmbeddedPicture>) -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1576,6 +1598,7 @@ fn check_storable_rejects_flac_tags_that_cannot_fit_a_comment_block() {
 
 fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1664,6 +1687,7 @@ fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
 /// mutants survive.
 fn probed_with_duplicate_structural_kind() -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1707,6 +1731,7 @@ fn ingest_assigns_sequential_structural_ordinals_per_kind() {
 /// primary key — both observable.
 fn probed_with_duplicate_tag_key() -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1777,6 +1802,7 @@ fn ingest_bulk_assigns_sequential_structural_ordinals_per_kind() {
 /// binary frame (`PRIV`, `GEOB`, `MCDI`) the tag also carries.
 fn probed_with_key_in_both_tag_classes() -> Probed {
     Probed {
+        skipped: Vec::new(),
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1864,6 +1890,7 @@ fn ingest_numbers_binary_tags_per_key() {
                 ino: None,
             },
             Probed {
+                skipped: Vec::new(),
                 format: musefs_db::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,

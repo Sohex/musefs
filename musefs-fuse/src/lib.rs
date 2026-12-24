@@ -529,8 +529,7 @@ impl Workers {
 }
 
 /// Run metadata/handle/read synthesis under a panic boundary so a residual
-/// parser panic — one the format-layer alloc guards (`id3v2_alloc_safe` and
-/// friends) don't catch — becomes an errno reply instead of unwinding the pool
+/// parser panic — one the format layer's own bounds don't catch — becomes an errno reply instead of unwinding the pool
 /// worker. An unwound worker drops its reply unsent, which fuser answers with a
 /// bare `EIO` and a warning naming only the request id, so the caller gets no
 /// real errno and the log no cause (#359). The same metadata synthesis runs behind `read`,

@@ -327,7 +327,8 @@ alone, and a corrected row no longer matches. New files are
 ignored: `revalidate` only touches rows that already exist in the store.
 Deletion is opt-in via `--prune`, which removes tracks under the scanned root
 whose backing file is gone, or is present but refused as unsupported (a chained
-Ogg, or an M4A with a bad chunk-offset table, that an older binary stored, [#747](https://github.com/Sohex/musefs/issues/747)),
+Ogg that an older binary stored, for example, [#747](https://github.com/Sohex/musefs/issues/747);
+[the full list](../guide/scanning.md#files-musefs-does-not-serve)),
 and garbage-collects now-unreferenced art. It refuses, and deletes nothing, when
 every track under the root is gone, unless `--prune-all` is given. Pruning
 is scoped to the scanned root, so revalidating one library root never removes
