@@ -135,6 +135,14 @@ the built binary, `/dev/fuse` and a `fusermount3`/`fusermount` helper. Under
 a while it ran in no job at all, and a guard that skipped hid it
 ([#728](https://github.com/Sohex/musefs/issues/728)).
 
+The Picard plugin has an `e2e` tier of the same kind, in the `picard` job, which runs once
+on Picard 2 and once on Picard 3. It installs the plugin into the real application and
+syncs a file from its context menu
+([details](../integrations/picard.md#tests-against-a-real-picard)). No release of the
+plugin before 2.0.0 loaded in Picard, and the tests of the time could not show it,
+because they imported the plugin themselves
+([#833](https://github.com/Sohex/musefs/issues/833)).
+
 ### Failure-path fault injection
 
 The reader and DB error paths are exercised under simulated runtime faults.

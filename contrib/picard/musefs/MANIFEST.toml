@@ -1,0 +1,13 @@
+# Read by Picard 3. Picard 2 reads the PLUGIN_* constants in __init__.py.
+# The uuid is the plugin's identity, and its settings are stored under it: never change it.
+uuid = "34ba9eec-5a49-48b3-9ba0-2dd414a3a1c3"
+name = "musefs sync"
+version = "2.0.0"
+description = "Sync Picard's tags and cover images into a musefs store, without rewriting the audio file."
+api = ["3.0"]
+interfaces = ["qt-gui"]
+authors = ["musefs contributors"]
+license = "MIT"
+license_url = "https://opensource.org/licenses/MIT"
+homepage = "https://sohex.github.io/musefs/integrations/picard.html"
+report_bugs_to = "https://github.com/Sohex/musefs/issues"

@@ -14,6 +14,10 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Added
 
+- **Picard 3 is supported** (musefs #833), by the same plugin folder as Picard 2. It
+  goes in another place, `plugins3`:
+  [where](https://sohex.github.io/musefs/integrations/picard.html#install).
+
 - **Synced art states its dimensions** (musefs #737). `sync_files` linked a
   plugin's art with `width` and `height` unset, so a FLAC whose picture a plugin
   replaced served a block declaring no dimensions until the file was rescanned.
@@ -43,6 +47,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   discovering the limit as an `IntegrityError` from the `CHECK`. The cap moved
   in the same change (musefs #644), which is exactly why it should not be a
   literal in anyone's source.
+
+### Deprecated
+
+- **Picard 2.** The plugin still supports it, and logs a warning when it loads there.
+  Its last release is from February 2025, and a later release of this plugin will need
+  Picard 3.
 
 ### Changed
 
@@ -156,6 +166,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   `musicbrainz_releasegroupid`. `--all` corrects these too. Album deletes still
   find rows that have not been synced since.
 
+- **The Picard plugin loads** (musefs #833). It imported its own files as
+  `musefs._common`, a name that does not exist inside Picard, so Picard logged
+  `No module named 'musefs'` and showed neither the menu entry nor the options page.
+  Every earlier release has this fault. If you installed one, replace its folder. The
+  plugin is now tested in the real application, on Picard 2 and 3.
+
 - **Picard: the Lidarr plugin's ownership marker is not copied** from a file that
   came out of a mount. The Lidarr plugin deletes rows by it (musefs #829).
 
@@ -163,8 +179,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   mount** (musefs #829). The upgrade is a new download with a row of its own, so
   the mount showed the track twice. After each sync the plugin now deletes the rows
   it wrote for that album whose file Lidarr no longer has and whose recordings are
-  all on files it does have and that are there, and prints each path. Downloads are not touched. Two
-  Lidarrs must not share a store.
+  all on files it does have and that are there, and prints each path. Downloads are not
+  touched. Two Lidarrs must not share a store.
 
 - **A prune no longer races another writer.** `prune_missing` deleted by id after
   looking at the path, so a row a scan had meanwhile pointed at its moved file went
