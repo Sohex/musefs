@@ -37,7 +37,24 @@ fn main() {
         "seed_front_and_back",
         &fixtures::mp3_with_front_and_back_tags(),
     );
+    // Padding and an APE tag in front of the audio, then two whole frames, which a
+    // search has to find (#808).
+    let frame = [&[0xFFu8, 0xFB, 0x90, 0x00][..], &[0xAB; 413]].concat();
+    let ape = fixtures::ape_tag("Title", "Stale");
+    write("mp3", "seed_ape_and_padding", &[&[0; 9][..], &ape, &frame, &frame].concat());
     write("mp4", "seed0", &fixtures::m4a(&[9u8; 32]));
+    // Tags appended to an M4A (#807), and in front of the formats that have no place
+    // for one there (#809).
+    let id3 = fixtures::id3v24_text_tag(&[("title", "Stale")]);
+    let v1 = fixtures::id3v1_trailer();
+    let bare = fixtures::ape_tag_without_header("Title", "Stale");
+    write(
+        "mp4",
+        "seed_appended_tags",
+        &[&fixtures::m4a(&[9u8; 32])[..], &id3, &ape, &bare, &v1].concat(),
+    );
+    write("ogg", "seed_leading_id3", &[&id3[..], &fixtures::ogg_opus(), &v1].concat());
+    write("wav", "seed_leading_id3", &[&id3[..], &fixtures::wav(&[0i16, 1, -1, 100])].concat());
     // m4a seed with a larger mdat payload: the extra bytes lengthen `data` so the
     // fuzz target's `Unstructured` yields non-empty arb_binary_tags/arb_arts, while
     // keeping the file well-formed (trailing bytes after `mdat` would make

@@ -8,13 +8,11 @@
 //! "before tags from other tagging systems", such as ID3v1's 128-byte trailer.
 //! This module is that backwards scan.
 
+use crate::appended::ID3V1_LEN;
 use crate::convert::usize_from;
 use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
-
-/// Bytes in an ID3v1 trailer.
-const ID3V1_LEN: u64 = 128;
 
 /// One tag trailing an MP3's audio: its extent in the file, and whether it is an
 /// ID3v2 tag, whose contents are ingested, or an ID3v1 trailer, which is not.

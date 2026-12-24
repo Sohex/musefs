@@ -68,6 +68,12 @@ segment model these layouts plug into, see
   before the payload is copied out of a potentially large `moov`, so the
   oversized item is never materialized.
 
+- **Tags appended after the last box** (ID3v2, APE, ID3v1) are neither read nor
+  served ([#807](https://github.com/Sohex/musefs/issues/807)). An M4A's tags are
+  in its boxes, and players look nowhere else. The tags have to account for every
+  byte to the end of the file: one with anything else there, or whose last box is
+  cut short, is refused.
+
 ## QuickTime keyed metadata
 
 Besides the iTunes `ilst`, an MP4 can carry QuickTime's own metadata model

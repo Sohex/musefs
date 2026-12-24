@@ -1,0 +1,93 @@
+//! The extent of an `APEv1` or `APEv2` tag, for the callers that step over one.
+//! Its items are not read, wherever it is found.
+//!
+//! A tag is `[header][items][footer]`. Header and footer share a 32-byte layout,
+//! all little-endian: the magic, a version, a size that counts the items and the
+//! footer but not the header, an item count, flags and eight reserved zeros
+//! (<https://wiki.hydrogenaud.io/index.php?title=APE_Tags_Header>). The footer is
+//! required; the header is not, and `APEv1` has none.
+
+/// The magic both ends of a tag open with.
+pub(crate) const MAGIC: &[u8; 8] = b"APETAGEX";
+
+/// Bytes in a tag's header, and in its footer.
+pub(crate) const BLOCK_LEN: usize = 32;
+
+/// Flag bit 31: the tag has a header.
+const HAS_HEADER: u32 = 1 << 31;
+/// Flag bit 29: this block is the header, not the footer.
+const IS_HEADER: u32 = 1 << 29;
+
+/// A header's or footer's size and flags, or `None` where `block` is neither.
+fn parse(block: &[u8]) -> Option<(u64, u32)> {
+    let block: &[u8; BLOCK_LEN] = block.first_chunk()?;
+    let field =
+        |at: usize| u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+    let size = field(12);
+    let well_formed = block.starts_with(MAGIC)
+        && matches!(field(8), 1000 | 2000)
+        && size as usize >= BLOCK_LEN
+        && block[24..] == [0; 8];
+    well_formed.then_some((u64::from(size), field(20)))
+}
+
+/// The length of the tag whose header `block` opens with, footer included.
+pub(crate) fn len_from_header(block: &[u8]) -> Option<u64> {
+    let (size, flags) = parse(block)?;
+    (flags & IS_HEADER != 0).then_some(BLOCK_LEN as u64 + size)
+}
+
+/// The length of the tag whose footer `block` opens with, any header included.
+pub(crate) fn len_from_footer(block: &[u8]) -> Option<u64> {
+    let (size, flags) = parse(block)?;
+    let header = if flags & HAS_HEADER == 0 {
+        0
+    } else {
+        BLOCK_LEN as u64
+    };
+    (flags & IS_HEADER == 0).then_some(header + size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzz_check::fixtures::{ape_tag, ape_tag_without_header};
+
+    #[test]
+    fn both_ends_of_a_tag_give_its_length() {
+        let tag = ape_tag("Title", "Stale");
+        let len = tag.len() as u64;
+        assert_eq!(len_from_header(&tag), Some(len));
+        assert_eq!(len_from_footer(&tag[tag.len() - BLOCK_LEN..]), Some(len));
+        // Neither end passes for the other.
+        assert_eq!(len_from_footer(&tag), None);
+        assert_eq!(len_from_header(&tag[tag.len() - BLOCK_LEN..]), None);
+
+        let bare = ape_tag_without_header("Title", "Stale");
+        assert_eq!(bare[..19], *b"\x05\0\0\0\0\0\0\0Title\0Stale");
+        assert_eq!(bare.len(), 19 + BLOCK_LEN);
+        let footer = &bare[bare.len() - BLOCK_LEN..];
+        assert_eq!(len_from_footer(footer), Some(bare.len() as u64));
+    }
+
+    #[test]
+    fn a_block_that_breaks_the_layout_is_no_tag() {
+        let tag = ape_tag("Title", "Stale");
+        assert_eq!(len_from_header(&tag[..BLOCK_LEN - 1]), None, "cut short");
+        // Magic, version, a size short of the footer, reserved bytes.
+        for (at, bytes) in [
+            (0, &b"X"[..]),
+            (8, &3000u32.to_le_bytes()),
+            (12, &31u32.to_le_bytes()),
+            (24, &[1]),
+            (31, &[1]),
+        ] {
+            let mut bad = tag.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(len_from_header(&bad), None, "at {at}");
+        }
+        let mut smallest = tag;
+        smallest[12..16].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(len_from_header(&smallest), Some(64));
+    }
+}

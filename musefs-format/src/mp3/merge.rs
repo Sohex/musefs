@@ -98,11 +98,23 @@ pub fn read_metadata(front: &[u8], tail: &[u8], file_len: u64, bounds: &Mp3Bound
     merged.into_metadata()
 }
 
+/// Merge the run of ID3v2 tags at the front of `data`, which a WAV carries (#809),
+/// as [`read_metadata`] does an MP3's. A WAV has an `id3 ` chunk to serve all of it
+/// from, binary frames included.
+pub fn read_leading(data: &[u8]) -> Mp3Metadata {
+    let bounds = Mp3Bounds {
+        audio_offset: 0,
+        audio_length: 0,
+        id3v2_tags: super::prepended_extents(data),
+    };
+    read_metadata(data, &[], data.len() as u64, &bounds)
+}
+
 /// Merge the run of ID3v2 tags at the front of `data`, which another container
-/// carries: a FLAC's leading run (#773). The rules are [`read_metadata`]'s.
+/// carries: a FLAC's leading run (#773), or an Ogg file's (#809). The rules are [`read_metadata`]'s.
 ///
 /// Text and pictures only. `binary_tags` is empty and nothing is promoted into
-/// `tags`: a FLAC takes neither from an ID3 tag. A tag that cannot be read is
+/// `tags`: neither format takes either from an ID3 tag. A tag that cannot be read is
 /// therefore skipped whole.
 pub fn read_leading_text(data: &[u8]) -> Mp3Metadata {
     let mut merged = Merge::default();

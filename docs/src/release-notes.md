@@ -250,6 +250,10 @@ A few files need more than that:
   `musefs scan --force <file>`, which replaces that file's curated tags and art.
   MP3s 1.3.0 refused because they begin with more than one ID3v2 tag ([#767])
   have no row yet; a plain `musefs scan` adds them.
+- **Files 1.3.0 refused for a stray tag or padding.** An M4A with tags appended
+  ([#807]), an MP3 with padding or an APE tag before the audio ([#808]), and an Ogg,
+  Opus or WAV file with ID3v2 tags in front ([#809]) have no row yet either; a plain
+  `musefs scan` adds them.
 - **FLAC and Ogg files over 64 MiB.** 1.3.0 could store one whose metadata
   needed many reads to walk, several large cover images say, with its audio
   ending at 64 MiB, and served it truncated. The revalidate re-probes each row
@@ -543,6 +547,9 @@ directly.
 [#774]: https://github.com/Sohex/musefs/issues/774
 [#776]: https://github.com/Sohex/musefs/issues/776
 [#778]: https://github.com/Sohex/musefs/issues/778
+[#807]: https://github.com/Sohex/musefs/issues/807
+[#808]: https://github.com/Sohex/musefs/issues/808
+[#809]: https://github.com/Sohex/musefs/issues/809
 
 ## v1.3.0
 

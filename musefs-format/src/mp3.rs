@@ -11,10 +11,12 @@ use crate::layout::{RegionLayout, Segment};
 use crate::probe::Extent;
 use crate::size;
 
+mod frame;
+mod front;
 mod merge;
 mod trailer;
 
-pub use merge::{Mp3Metadata, read_leading_text, read_metadata};
+pub use merge::{Mp3Metadata, read_leading, read_leading_text, read_metadata};
 pub use trailer::{Mp3Trailer, locate_trailer};
 
 /// Where an MP3's audio frames begin and end, and where its ID3v2 tags are.
@@ -65,42 +67,38 @@ pub fn locate_audio(data: &[u8]) -> Result<Mp3Bounds> {
 ///
 /// The audio starts after the whole run of prepended ID3v2 tags (#767), and
 /// must open with an MPEG frame sync; the synthesized file prepends one fresh
-/// tag in their place. It ends where the trailing tags begin (#768), counting
+/// tag in their place. APE tags and NUL padding are stepped over too (#808), and
+/// then a whole frame has to follow, with another of its kind after it, since two
+/// bytes prove little about where a search ended up. It ends where the trailing tags begin (#768), counting
 /// only tags that start after that frame sync: a footer whose tag would begin
 /// inside the prepended run, or on the sync, is describing bytes that do not
 /// follow the audio.
 ///
 /// `Malformed` when a prepended tag declares more than the file holds, `NotMp3`
 /// when no frame sync follows the run, and `NeedMore` when the run, the three
-/// bytes that show it has ended, or the sync lie past `prefix`.
+/// bytes that show it has ended, or the frames that prove a search lie past
+/// `prefix`.
 pub fn locate_audio_bounded(
     prefix: &[u8],
     file_len: u64,
     trailer: &Mp3Trailer,
 ) -> Result<Extent<Mp3Bounds>> {
-    let audio_offset = match id3v2::leading_tags_len(prefix)? {
-        Extent::Complete(run_len) => run_len as u64,
-        Extent::NeedMore { up_to } if up_to > file_len => return Err(FormatError::Malformed),
+    let front = match front::locate(prefix, file_len)? {
+        Extent::Complete(front) => front,
         Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
     };
+    let audio_offset = front.audio_offset;
     // The frame sync, two bytes, must fit in the file. Without this a tag that
     // ends at EOF would ask for bytes past it on every retry, instead of failing.
     if audio_offset + 2 > file_len {
         return Err(FormatError::NotMp3);
-    }
-    // The run ends at the first three bytes that are not `ID3`. A window that
-    // stops short of them has not seen the run end, however unlike a tag the
-    // bytes it does hold look.
-    let run_decided = (audio_offset + 3).min(file_len);
-    if (prefix.len() as u64) < run_decided {
-        return Ok(Extent::NeedMore { up_to: run_decided });
     }
     let sync = usize_from(audio_offset);
     if prefix[sync] != 0xFF || (prefix[sync + 1] & 0xE0) != 0xE0 {
         return Err(FormatError::NotMp3);
     }
 
-    let mut id3v2_tags = prepended_extents(&prefix[..sync]);
+    let mut id3v2_tags = front.id3v2_tags;
     let prepended = id3v2_tags.len();
     let mut audio_end = file_len;
     for tag in trailer
@@ -115,6 +113,14 @@ pub fn locate_audio_bounded(
     }
     // The trailer lists its tags nearest the end first.
     id3v2_tags[prepended..].reverse();
+
+    if front.searched {
+        match front::opens_a_stream(prefix, audio_offset, audio_end) {
+            Extent::Complete(true) => {}
+            Extent::Complete(false) => return Err(FormatError::NotMp3),
+            Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
+        }
+    }
 
     Ok(Extent::Complete(Mp3Bounds {
         audio_offset,

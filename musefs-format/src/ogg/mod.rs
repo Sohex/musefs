@@ -13,6 +13,7 @@ pub use page::{
 };
 
 use crate::error::{FormatError, Result};
+use crate::id3v2;
 use crate::probe::Extent;
 use crate::size;
 
@@ -163,7 +164,8 @@ fn validate_single_bitstream(data: &[u8], audio_offset: u64, serial: u32) -> Res
 
 /// Parse the header region from the front of a logical bitstream. `data` may be the
 /// whole file or just `[0, audio_offset)`; either way parsing stops once all header
-/// packets are reassembled.
+/// packets are reassembled. A run of ID3v2 tags in front of the stream is stepped over
+/// (#809), and the offsets count from the start of `data` all the same.
 pub fn read_header(data: &[u8]) -> Result<OggHeader> {
     parse_header(data, false)
 }
@@ -171,6 +173,10 @@ pub fn read_header(data: &[u8]) -> Result<OggHeader> {
 /// [`read_header`], with `stored` saying whether `data` ends exactly where the
 /// header region does (see [`read_metadata`]).
 fn parse_header(data: &[u8], stored: bool) -> Result<OggHeader> {
+    let Extent::Complete(base) = id3v2::leading_tags_len(data)? else {
+        return Err(FormatError::Malformed);
+    };
+    let data = &data[base..];
     let first_page = page::parse_page(data, 0)?;
     let serial = first_page.serial;
 
@@ -192,7 +198,7 @@ fn parse_header(data: &[u8], stored: bool) -> Result<OggHeader> {
         serial,
         packets: pkts.iter().map(|p| p.data.clone()).collect(),
         header_pages: last.pages_through_end,
-        audio_offset,
+        audio_offset: base as u64 + audio_offset,
     })
 }
 
@@ -446,18 +452,34 @@ fn classify_whole(data: &[u8], serial: u32) -> Chaining {
     classify_tail(&data[start..], start as u64, serial)
 }
 
+/// `tail`, the end of a file that opens with `front`, less any ID3v1 trailer.
+///
+/// One is looked for only where an ID3v2 tag stands in front of the stream, as for
+/// FLAC: whatever wrote that takes the file for an MP3, and may have left both. The
+/// two would be stale copies of the metadata, and the trailer would hide the final
+/// page from [`classify_tail`].
+pub fn without_id3v1<'a>(front: &[u8], tail: &'a [u8]) -> &'a [u8] {
+    match tail.split_last_chunk::<128>() {
+        Some((rest, trailer)) if id3v2::starts_with_tag(front) && trailer.starts_with(b"TAG") => {
+            rest
+        }
+        _ => tail,
+    }
+}
+
 pub fn locate_audio(data: &[u8]) -> Result<OggScan> {
     let header = read_header(data)?;
-    if header.audio_offset > data.len() as u64 {
+    let end = without_id3v1(data, data).len();
+    if header.audio_offset > end as u64 {
         return Err(FormatError::Malformed);
     }
-    if classify_whole(data, header.serial) == Chaining::Chained {
+    if classify_whole(&data[..end], header.serial) == Chaining::Chained {
         return Err(FormatError::Malformed);
     }
     Ok(OggScan {
         codec: header.codec,
         audio_offset: header.audio_offset,
-        audio_length: data.len() as u64 - header.audio_offset,
+        audio_length: end as u64 - header.audio_offset,
     })
 }
 
@@ -490,6 +512,12 @@ pub fn read_metadata(front: &[u8]) -> Result<OggHeader> {
 /// header regions are tiny, so the first 1 MiB window almost always completes,
 /// and the cap guarantees the worst case equals reading the whole file.
 pub fn read_metadata_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<OggHeader>> {
+    // Tags in front of the stream do say how much they need.
+    match id3v2::leading_tags_len(prefix)? {
+        Extent::Complete(_) => {}
+        Extent::NeedMore { up_to } if up_to > file_len => return Err(FormatError::Malformed),
+        Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
+    }
     match read_header(prefix) {
         Ok(header) => Ok(Extent::Complete(header)),
         // `read_header` cannot distinguish a truncated front from genuine

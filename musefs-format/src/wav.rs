@@ -1,5 +1,6 @@
 use crate::bytes::{read_u32_be, read_u32_le};
 use crate::error::{FormatError, Result};
+use crate::id3v2;
 use crate::input::{BinaryTagInput, EmbeddedBinaryTag, EmbeddedPicture};
 use crate::probe::Extent;
 use crate::size;
@@ -61,22 +62,27 @@ impl ByteOrder {
 
 /// Validate the RIFF/WAVE container header and return `(first_chunk_offset,
 /// form_end, byte_order)`, where `form_end = 8 + riff_size` is the byte just past
-/// the declared form. Accepts `RIFF` and its big-endian twin `RIFX`; rejects
+/// the declared form. Both count from the start of `buf`: the container may stand
+/// behind a run of ID3v2 tags, which is stepped over (#809). Accepts `RIFF` and its big-endian twin `RIFX`; rejects
 /// RF64/BW64 (64-bit sizes in a `ds64` chunk, out of scope) and any non-`WAVE`
 /// form.
 fn riff_wave_start(buf: &[u8]) -> Result<(usize, u64, ByteOrder)> {
-    if buf.len() < 12 || &buf[8..12] != b"WAVE" {
+    let Extent::Complete(base) = id3v2::leading_tags_len(buf)? else {
+        return Err(FormatError::NotWav);
+    };
+    let form = &buf[base..];
+    if form.len() < 12 || &form[8..12] != b"WAVE" {
         return Err(FormatError::NotWav);
     }
-    let order = match &buf[0..4] {
+    let order = match &form[0..4] {
         b"RIFF" => ByteOrder::Little,
         b"RIFX" => ByteOrder::Big,
         _ => return Err(FormatError::NotWav),
     };
     let riff_size = order
-        .read_u32(buf, 4)
+        .read_u32(form, 4)
         .expect("form size field within the validated 12-byte header");
-    Ok((12, 8 + u64::from(riff_size), order))
+    Ok((base + 12, base as u64 + 8 + u64::from(riff_size), order))
 }
 
 /// Walk the top-level WAVE chunks, returning `(fourcc, payload_offset, payload_len)`

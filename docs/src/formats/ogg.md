@@ -80,6 +80,13 @@ Verified by `musefs-format/tests/proptest_ogg.rs` (crate feature `fuzzing`),
   up to two trailing spaces; this applies to Opus/Vorbis and OggFLAC alike,
   since both build the block body the same way.
 
+- **ID3v2 tags in front of the stream are not served**
+  ([#809](https://github.com/Sohex/musefs/issues/809)). Their text and pictures are
+  ingested as a fallback, by [the rules for a FLAC](flac.md#leading-id3-tags): the
+  stream's own comments win per key, and its pictures as a whole. An ID3v1 tag at
+  the end of such a file is dropped without being read. Without an ID3v2 tag in
+  front, one is served as part of the audio, like any other bytes in no page.
+
 ## How synthesis works
 
 `ogg::synthesize_layout` (`musefs-format/src/ogg/mod.rs`) produces:

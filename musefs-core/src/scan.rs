@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use musefs_db::convert::usize_from;
 use musefs_db::{ChecksumWrite, Db, EmbeddedArt, Format, NewArt, NewTrack, Tag, TrackArt};
 use musefs_format::{
-    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, flac, mp3, mp4, ogg, wav,
+    EmbeddedBinaryTag, EmbeddedPicture, Extent, FormatError, flac, id3v2, mp3, mp4, ogg, wav,
 };
 
 use crate::byte_budget::ByteBudget;
@@ -822,16 +822,30 @@ pub(crate) struct Probed {
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
 /// from `prefix`. Shared by the bounded, full-buffer, and ceiling probe paths.
+///
+/// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
+/// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
 fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
     // Promoted values first, as for MP3, so a `POPM` rating precedes a `TXXX` one.
-    let (binary_tags, mut tags) = wav::read_binary_tags(prefix);
+    let (mut binary_tags, mut tags) = wav::read_binary_tags(prefix);
     tags.extend(wav::read_tags(prefix));
+    let mut pictures = wav::read_pictures(prefix);
+    if id3v2::starts_with_tag(prefix) {
+        let id3 = mp3::read_leading(prefix);
+        fill_absent_keys(&mut tags, id3.tags);
+        if pictures.is_empty() {
+            pictures = id3.pictures;
+        }
+        let present: HashSet<_> = binary_tags.iter().map(|t| t.key.clone()).collect();
+        let absent = id3.binary_tags.into_iter();
+        binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
+    }
     Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
         tags,
-        pictures: wav::read_pictures(prefix),
+        pictures,
         binary_tags,
         structural_blocks: Vec::new(),
     }
@@ -872,17 +886,7 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
     let (structural_blocks, binary_tags) = flac::split_preserved(&scan.preserved);
     let mut tags = flac::read_vorbis_comments(prefix).unwrap_or_default();
     let mut pictures = flac::read_pictures(prefix).unwrap_or_default();
-    if flac::has_leading_id3(prefix) {
-        let id3 = mp3::read_leading_text(prefix);
-        let text = id3.tags.into_iter();
-        fill_absent_keys(
-            &mut tags,
-            text.map(|(k, v)| (mp3::key_outside_id3(k), v)).collect(),
-        );
-        if pictures.is_empty() {
-            pictures = id3.pictures;
-        }
-    }
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
     Probed {
         format: Format::Flac,
         audio_offset: scan.audio_offset,
@@ -891,6 +895,56 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         pictures,
         binary_tags,
         structural_blocks,
+    }
+}
+
+/// Assemble the Ogg `Probed`, reading tags and pictures out of `prefix`, with any
+/// ID3v2 tags in front of the stream (#809) as the fallback they are for a FLAC
+/// (see [`flac_probed`]).
+fn ogg_probed(
+    path: &Path,
+    prefix: &[u8],
+    codec: ogg::Codec,
+    audio_offset: u64,
+    audio_length: u64,
+) -> Probed {
+    let (mut pictures, art_drops) = ogg::read_pictures_reporting(prefix).unwrap_or_default();
+    log_ogg_art_drops(path, &art_drops);
+    let mut tags = ogg::read_tags(prefix).unwrap_or_default();
+    fill_from_leading_id3(prefix, &mut tags, &mut pictures);
+    Probed {
+        format: match codec {
+            ogg::Codec::Opus => Format::Opus,
+            ogg::Codec::Vorbis => Format::Vorbis,
+            ogg::Codec::OggFlac => Format::OggFlac,
+        },
+        audio_offset,
+        audio_length,
+        tags,
+        pictures,
+        binary_tags: Vec::new(),
+        structural_blocks: Vec::new(),
+    }
+}
+
+/// Add what the ID3v2 tags in front of a FLAC or Ogg stream hold and the stream's
+/// own metadata does not.
+fn fill_from_leading_id3(
+    prefix: &[u8],
+    tags: &mut Vec<(String, String)>,
+    pictures: &mut Vec<EmbeddedPicture>,
+) {
+    if !id3v2::starts_with_tag(prefix) {
+        return;
+    }
+    let id3 = mp3::read_leading_text(prefix);
+    let text = id3.tags.into_iter();
+    fill_absent_keys(
+        tags,
+        text.map(|(k, v)| (mp3::key_outside_id3(k), v)).collect(),
+    );
+    if pictures.is_empty() {
+        *pictures = id3.pictures;
     }
 }
 
@@ -946,22 +1000,13 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
-        let format = match scan.codec {
-            ogg::Codec::Opus => Format::Opus,
-            ogg::Codec::Vorbis => Format::Vorbis,
-            ogg::Codec::OggFlac => Format::OggFlac,
-        };
-        let (pictures, art_drops) = ogg::read_pictures_reporting(bytes).unwrap_or_default();
-        log_ogg_art_drops(path, &art_drops);
-        Some(Probed {
-            format,
-            audio_offset: scan.audio_offset,
-            audio_length: scan.audio_length,
-            tags: ogg::read_tags(bytes).unwrap_or_default(),
-            pictures,
-            binary_tags: Vec::new(),
-            structural_blocks: Vec::new(),
-        })
+        Some(ogg_probed(
+            path,
+            bytes,
+            scan.codec,
+            scan.audio_offset,
+            scan.audio_length,
+        ))
     } else if has_ext(path, "wav") {
         let bounds = wav::locate_audio(bytes).ok()?;
         Some(wav_probed(bytes, &bounds))
@@ -1286,7 +1331,8 @@ fn probe_body(
     // (possibly corrupt) header asks for via `NeedMore`.
     let probe_cap = file_len.min(MAX_PROBE_BYTES);
     let mut prefix = Vec::new();
-    extend_window(file, &mut prefix, (window as u64).min(probe_cap))?;
+    // At least the `ID3` magic, which decides below what to read of the file's end.
+    extend_window(file, &mut prefix, (window as u64).max(3).min(probe_cap))?;
     // Only the FLAC arm of probe_prefix consumes the 128-byte ID3v1 tail, for the
     // rare file that puts an ID3v2 tag in front of the `fLaC` marker (#602) — a
     // stock .flac still pays no tail read (#67), and .ogg/.wav never do. The
@@ -1306,7 +1352,7 @@ fn probe_body(
     // Ogg's chain check reads the file's final page; nothing else needs a tail
     // that wide, and no other format reads one at all.
     let ogg_tail = if has_ogg_ext(path) {
-        Some(read_ogg_tail(file, file_len)?)
+        Some(read_ogg_tail(file, file_len, &prefix)?)
     } else {
         None
     };
@@ -1410,10 +1456,17 @@ struct OggTail {
 }
 
 /// Read the last [`ogg::MAX_PAGE_BYTES`] of the file (or all of it, if shorter),
-/// which is wide enough to hold the final page whole whatever its size.
-fn read_ogg_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<OggTail> {
+/// which is wide enough to hold the final page whole whatever its size. `front` is the
+/// start of the file: where [`ogg::without_id3v1`] will look for a trailer, there is
+/// room for one too.
+fn read_ogg_tail(file: &std::fs::File, file_len: u64, front: &[u8]) -> std::io::Result<OggTail> {
     use std::os::unix::fs::FileExt;
-    let want = file_len.min(ogg::MAX_PAGE_BYTES);
+    let trailer = if id3v2::starts_with_tag(front) {
+        ID3V1_TRAILER_BYTES
+    } else {
+        0
+    };
+    let want = file_len.min(ogg::MAX_PAGE_BYTES + trailer);
     let start = file_len - want;
     let mut bytes = vec![0u8; usize_from(want)];
     file.read_exact_at(&mut bytes, start)?;
@@ -1451,6 +1504,11 @@ fn probe_prefix(
     } else if has_ogg_ext(path) {
         match ogg::read_metadata_bounded(prefix, file_len) {
             Ok(Extent::Complete(header)) => {
+                let tail = ogg_tail.map(|t| (ogg::without_id3v1(prefix, &t.bytes), t.start));
+                let audio_end = tail.map_or(file_len, |(tail, start)| start + tail.len() as u64);
+                let Some(audio_length) = audio_end.checked_sub(header.audio_offset) else {
+                    return Probe::Skip(UNPARSEABLE);
+                };
                 // The header region only proves the file is not multiplexed. A
                 // chain's second bitstream begins after the first one's audio, so
                 // it is the *final* page that gives it away (#722).
@@ -1458,29 +1516,19 @@ fn probe_prefix(
                 // Matched exhaustively rather than compared with `==`: `Chaining`
                 // stays exhaustive so that a verdict added to it has to be placed
                 // here, as refused or served, instead of being served by default.
-                match ogg_tail.map(|t| ogg::classify_tail(&t.bytes, t.start, header.serial)) {
+                match tail.map(|(tail, start)| ogg::classify_tail(tail, start, header.serial)) {
                     Some(ogg::Chaining::Chained) => {
                         return Probe::Unsupported("chained Ogg (more than one logical bitstream)");
                     }
                     Some(ogg::Chaining::Single | ogg::Chaining::Unknown) | None => {}
                 }
-                let format = match header.codec {
-                    ogg::Codec::Opus => Format::Opus,
-                    ogg::Codec::Vorbis => Format::Vorbis,
-                    ogg::Codec::OggFlac => Format::OggFlac,
-                };
-                let (pictures, art_drops) =
-                    ogg::read_pictures_reporting(prefix).unwrap_or_default();
-                log_ogg_art_drops(path, &art_drops);
-                Probe::Done(Probed {
-                    format,
-                    audio_offset: header.audio_offset,
-                    audio_length: file_len - header.audio_offset,
-                    tags: ogg::read_tags(prefix).unwrap_or_default(),
-                    pictures,
-                    binary_tags: Vec::new(),
-                    structural_blocks: Vec::new(),
-                })
+                Probe::Done(ogg_probed(
+                    path,
+                    prefix,
+                    header.codec,
+                    header.audio_offset,
+                    audio_length,
+                ))
             }
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
             Err(_) => Probe::Skip(UNPARSEABLE),
@@ -3237,7 +3285,7 @@ fn revalidate_in(
 }
 
 /// The most a correct FLAC probe leaves between the end of the audio and the end
-/// of the file: an ID3v1 trailer. A correct Ogg probe leaves nothing.
+/// of the file: an ID3v1 trailer. A correct Ogg probe leaves no more.
 const ID3V1_TRAILER_BYTES: u64 = 128;
 
 /// Does this stored row look like one an earlier scan cut short at the probe

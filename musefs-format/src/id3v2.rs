@@ -1,9 +1,9 @@
 //! Shared ID3v2 tag-boundary arithmetic.
 //!
-//! MP3 carries a leading ID3v2 tag by design. FLAC does not — but files that
-//! prepend one (or several) before the `fLaC` marker exist in the wild (#602),
-//! so both formats need the same question answered: where does the tag end?
-//! The header decode lives here so the two callers cannot drift apart.
+//! MP3 carries a leading ID3v2 tag by design. FLAC, Ogg and WAV do not, but files
+//! that prepend one (or several) exist in the wild (#602, #809), and an M4A may have
+//! one appended (#807), so all need the same question answered: where does the tag
+//! end? The header decode lives here so the callers cannot drift apart.
 //!
 //! Nothing here parses frames; see `mp3::read_tags` / `mp3::read_pictures` for
 //! the contents, which are gated separately by `mp3::id3v2_alloc_safe`.

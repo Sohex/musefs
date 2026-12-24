@@ -3,6 +3,8 @@
 //! — freshly generated metadata segments followed by the untouched audio bytes,
 //! which are referenced by position and never copied.
 
+mod ape;
+mod appended;
 mod bytes;
 mod convert;
 mod error;

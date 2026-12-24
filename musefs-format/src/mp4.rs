@@ -4,6 +4,7 @@
 //! Strict: anything outside the supported shape (one audio track plus optional
 //! chapter tracks, one `mdat`, non-fragmented) is rejected.
 
+use crate::appended;
 use crate::bytes::{read_u32_be, read_u64_be};
 use crate::convert::usize_from;
 use crate::error::{FormatError, Result};
@@ -137,6 +138,17 @@ fn child_boxes(buf: &[u8]) -> Result<Vec<BoxRef>> {
     Ok(out)
 }
 
+/// The top-level boxes of a whole file. Tags appended after the last one are not
+/// boxes, and end the walk (#807); anything else unreadable fails it.
+fn top_level_boxes(buf: &[u8]) -> Result<Vec<BoxRef>> {
+    let boxes = child_boxes_lenient(buf);
+    let end = boxes.last().map_or(0, BoxRef::end);
+    let whole = end + 8 > buf.len()
+        || appended::only_tags(&mut io::Cursor::new(buf), end as u64, buf.len() as u64)
+            .is_ok_and(|only_tags| only_tags);
+    whole.then_some(boxes).ok_or(FormatError::NotMp4)
+}
+
 /// Like [`child_boxes`] but lenient: stops at the first unreadable box and
 /// returns the well-formed ones parsed so far, rather than discarding the whole
 /// list. Box sizes chain, so a malformed box leaves no reliable way to find the
@@ -250,7 +262,7 @@ fn validate_moov(moov_payload: &[u8]) -> Result<()> {
 /// in `buf`). Rejects fragmented, video, and multi-`mdat` files; accepts one audio
 /// track plus any number of chapter tracks (see [`validate_moov`]).
 fn locate(buf: &[u8]) -> Result<(BoxRef, BoxRef, BoxRef)> {
-    let top = child_boxes(buf).map_err(|_| FormatError::NotMp4)?;
+    let top = top_level_boxes(buf)?;
     if top.iter().any(|b| &b.kind == b"moof") {
         return Err(FormatError::NotMp4);
     }
@@ -340,7 +352,13 @@ pub fn read_structure_from<R: Read + Seek>(
         } else {
             first8
         };
-        let bh = box_header(&hdr, file_len - pos)?;
+        let bh = match box_header(&hdr, file_len - pos) {
+            Ok(bh) => bh,
+            // Tags appended after the last box are not boxes (#807). They are left
+            // out of the served file, which is made of the boxes alone.
+            Err(_) if appended::only_tags(r, pos, file_len)? => break,
+            Err(e) => return Err(e.into()),
+        };
         let total = bh.total_len;
         match &bh.kind {
             b"moof" => return Err(FormatError::NotMp4.into()),
