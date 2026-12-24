@@ -24,7 +24,7 @@ base16ct = "1.0"
 log = "0.4"
 # limits: `Connection::set_limit`, which bounds every value a connection loads
 # (`limits::MAX_ROW_BYTES`).
-rusqlite = { version = "0.43", features = ["bundled", "blob", "fallible_uint", "limits"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob", "fallible_uint", "limits"] }
 sha2 = "0.11"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2"
@@ -53,7 +53,7 @@ test-support = []
 [dev-dependencies]
 # Used to plant a future `user_version` on a file-backed store, exercising the
 # "store is newer than this binary" guard the public API cannot otherwise reach.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 # Self-dependency: turns `test-support` on for this crate's own test builds.
 musefs-db = { path = ".", features = ["test-support"] }

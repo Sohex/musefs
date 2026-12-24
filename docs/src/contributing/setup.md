@@ -163,7 +163,7 @@ What it does, end to end:
 5. Runs `provision.sh` + `run-e2e.sh` over the console and propagates the exit
    code, then powers the VM off.
 
-Tunable via env: `FREEBSD_REL` (default `14.3-RELEASE`), `VM_MEM`, `VM_SMP`,
+Tunable via env: `FREEBSD_REL` (default `14.5-RELEASE`), `VM_MEM`, `VM_SMP`,
 `VM_DISK`, `HTTP_PORT`, `RUN_TIMEOUT`.
 
 To drive your own VM instead, boot any FreeBSD image and, from the repo root

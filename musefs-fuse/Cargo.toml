@@ -25,7 +25,7 @@ test-support = []
 
 [dependencies]
 # Pure-rust fusermount3 mount path; never enable `libfuse` (static musl can't link it).
-fuser = { version = "0.18", default-features = false }
+fuser = { version = "0.19", default-features = false }
 libc = "0.2"
 log = "0.4"
 rustix = { version = "1", features = ["process"] }
@@ -33,7 +33,7 @@ musefs-core = { path = "../musefs-core", version = "2.0.0" }
 threadpool = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-fuser = { version = "0.18", features = ["macos-no-mount"] }
+fuser = { version = "0.19", features = ["macos-no-mount"] }
 
 [dev-dependencies]
 # Self-dependency: turns `test-support` on for this crate's own test builds.

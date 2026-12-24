@@ -614,9 +614,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timed out waiting for runs that had already happened. It now uses the run's
   `created_at`, which stays at the tag push.
 
-- **The bundled SQLite is now 3.54.1.** `rusqlite` 0.43 brings in the fix for
+- **`fuser` 0.19, jemalloc 5.4** and a refresh of every other dependency, which
+  also drops the unmaintained `paste` (RUSTSEC-2024-0436). An unmount no longer
+  risks detaching an unrelated filesystem mounted at the same path afterwards.
+
+- **The bundled SQLite is now 3.55.0.** `rusqlite` 0.44 brings in the fix for
   RUSTSEC-2026-0459 (CVE-2026-119375), where opening a crafted store beside a
-  crafted `-wal` file could return stale process memory. `rustix` 1.1.6 clears
+  crafted `-wal` file could return stale process memory. `rustix` 1.1.7 clears
   RUSTSEC-2026-0486, in functions musefs does not call.
 
 - **The `bitmaps` advisories are cleared.** `imbl` 7.0.2 no longer depends on

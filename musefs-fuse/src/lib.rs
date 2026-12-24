@@ -1954,7 +1954,14 @@ impl Filesystem for MusefsFs {
         });
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         // Read-only filesystem: refuse write-intent opens at the daemon. The mount
         // also carries MountOption::RO so the kernel VFS blocks writes, but the
         // daemon should not itself hand back a handle for O_WRONLY/O_RDWR (#527).

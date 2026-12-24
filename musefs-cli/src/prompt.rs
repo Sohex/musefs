@@ -40,9 +40,20 @@ pub(crate) fn confirm(question: &str, default: bool) -> Result<bool> {
 /// this is an *offer* of extra work, so declining is both the safe answer and
 /// the one that leaves the user something they can still run by hand.
 pub(crate) fn decide(flag: Option<bool>, question: &str, default: bool) -> Result<bool> {
+    decide_on(interactive(), flag, question, default)
+}
+
+/// [`decide`], told whether there is a terminal, so a test gives the same answer
+/// run from one as from a pipeline instead of waiting on the prompt.
+pub(crate) fn decide_on(
+    interactive: bool,
+    flag: Option<bool>,
+    question: &str,
+    default: bool,
+) -> Result<bool> {
     match flag {
         Some(answer) => Ok(answer),
-        None if interactive() => confirm(question, default),
+        None if interactive => confirm(question, default),
         None => Ok(false),
     }
 }
