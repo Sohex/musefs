@@ -3797,6 +3797,11 @@ fn text_directly_in_a_udta_is_read() {
     assert_eq!(read(&[stray]), tag_pairs(&[("title", "T")]));
     let stray = bx(b"\xa9nam", b"\0\x05\0\0Title\0");
     assert_eq!(read(&[stray]), tag_pairs(&[("title", "Title")]));
+    // A length too short for a header is of the text, whatever follows from it.
+    let short = bx(b"\xa9nam", b"\0\x03\0\0\x04TT\0\x04\0\0");
+    assert_eq!(read(&[short]), tag_pairs(&[("title", "\u{4}TT")]));
+    let empty = bx(b"\xa9nam", b"\0\0\0\0\0");
+    assert_eq!(read(&[empty]), []);
     for bad in [&b"\0\x03\0\0"[..], b"\0\x06\0\0T"] {
         assert_eq!(read(&[bx(b"\xa9nam", bad)]), []);
     }
