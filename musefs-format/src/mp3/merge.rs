@@ -123,9 +123,9 @@ impl Mp3Metadata {
         if !id3v2_alloc_safe(tag) {
             return None;
         }
-        let (binary_tags, promoted) = read_binary_tags(tag);
-        let mut tags = read_tags(tag);
-        tags.extend(promoted);
+        // Promoted values first: see `read_tags` on the order of a shared key.
+        let (binary_tags, mut tags) = read_binary_tags(tag);
+        tags.extend(read_tags(tag));
         Some(Self {
             tags,
             pictures: read_pictures(tag),

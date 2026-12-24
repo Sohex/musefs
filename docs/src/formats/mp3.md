@@ -20,8 +20,19 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `TSSE` (or a legacy v2.3 `TYER`) comes back as the same frame inside the
   synthesized tag.
 - **Other user-defined keys** round-trip as `TXXX` frames keyed by their own
-  description, original casing preserved.
-- **Comments and lyrics** (`COMM`/`USLT`): one tag row per frame. A frame with a
+  description, original casing preserved. A `TXXX` with no description is keyed
+  `id3:TXXX:`.
+- **Several values under one key** share one frame, NUL-separated, whatever the
+  frame: ID3 allows one `TXXX` per description and one `COMM`/`USLT` per language
+  and descriptor. They are read the same way, as Picard writes a track's several
+  `MusicBrainz Artist Id`s.
+- **Values a built-in frame cannot hold** go to a `TXXX` under the same key
+  rather than being dropped. `POPM` holds one rating (0–255) with one play count,
+  and `UFID` one MusicBrainz id: each takes the first value that fits, so a
+  second rating, a `rating` of `5 stars`, or a `playcount` with no rating is
+  served as a `TXXX`. The scan stores a built-in frame's value ahead of a `TXXX`
+  sharing its key, so both return where they came from.
+- **Comments and lyrics** (`COMM`/`USLT`): one tag row per value. A frame with a
   placeholder language (`XXX`/`und`/empty) and no descriptor folds to the shared
   `comment`/`lyrics` key; one carrying a real language or descriptor is keyed
   `id3:COMM:<lang>:<desc>` / `id3:USLT:<lang>:<desc>` so per-language or
@@ -188,9 +199,17 @@ Three more points about the order and the tags merged:
   language, no descriptor) is re-emitted with language `XXX` and an empty
   descriptor, so a source `und` placeholder comes back as `XXX`. Frames carrying
   a real language or descriptor are preserved (see above).
-- `POPM`: the owner ("email to user") field is dropped by design. Multiple
-  `POPM` frames collapse to one (first rating wins, last parseable play
-  count wins); counters above `u32::MAX` clamp to 4 bytes.
+- `POPM`: the owner ("email to user") field is dropped by design. One `POPM` is
+  written; a second one's rating and play count become `TXXX` frames.
+- A lone `TXXX` named exactly `rating`, `playcount` or `musicbrainz_trackid`, in
+  lowercase, whose value the built-in frame can hold comes back as that frame: the
+  store does not record which frame a value came from. A `rating` meant on a scale
+  of 100 is then read on `POPM`'s scale of 255. Other spellings, such as the
+  `RATING` ffmpeg writes, stay `TXXX`.
+- Of several `TXXX` frames with one description, or `COMM`/`USLT` frames with one
+  language and descriptor, only the last is scanned. ID3 forbids the repeat; a
+  file should carry one frame with several values.
+- Many readers show only the first of several values in a comment or lyrics frame.
 - **ID3v1 is not read.** A file whose only tag is ID3v1 scans with no tags
   (populate the DB via beets/Picard instead). Its trailer is excluded from the
   audio region all the same, so the synthesized file does not carry it.

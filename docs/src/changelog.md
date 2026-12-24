@@ -1183,6 +1183,26 @@ see the [Release notes](release-notes.md).
   INFO lists was read. They are now merged, a later list replacing the keys it
   carries.
 
+- **A tag value its built-in field cannot hold is no longer dropped**
+  ([#774](https://github.com/Sohex/musefs/issues/774),
+  [#776](https://github.com/Sohex/musefs/issues/776)). It is served as a custom tag
+  of the same name (`TXXX` in MP3 and WAV, `----` in M4A): a second `rating` or one
+  that is not 0–255, a `playcount` with no rating, a second MusicBrainz track id,
+  a `bpm` of `119.98`, a `tracknumber` of `A3`. A `bpm` over 65535 was cut down to
+  its low bytes. Keys in the store are unchanged. Keys differing only in case,
+  such as `TITLE` beside `title`, now share one field instead of making two.
+
+- **An MP3 or WAV with several values in one custom tag or comment can be read**.
+  Picard writes a track with two artists so (`MusicBrainz Artist Id`). The scan
+  stored them as one value with a NUL inside, and every read of the file then
+  failed with an I/O error. Each is now its own row, and a store that already
+  holds such a value serves it correctly without a rescan. Several values of one
+  custom key are written as one frame: they were one frame each, of which readers
+  keep only one.
+
+- **A custom tag with no name in an MP3 or WAV is kept**, under the key
+  `id3:TXXX:`. It was silently dropped.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, whose notice has to travel with the code; each
   crate now ships it, through a `LICENSE` symlink to the workspace root's, which

@@ -768,13 +768,16 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-/// The text tags of an iTunes `ilst` payload (see [`read_tags`]).
+/// The text tags of an iTunes `ilst` payload (see [`read_tags`]). Freeform atoms
+/// come after every built-in one, so that a built-in atom's value is a shared
+/// key's first and synthesis returns it there.
 fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let mut custom = Vec::new();
     for atom in child_boxes_lenient(ilst) {
         let inner = atom.payload(ilst);
         if &atom.kind == b"----" {
-            out.extend(read_freeform(inner));
+            custom.extend(read_freeform(inner));
             continue;
         }
         let text_key = crate::tagmap::mp4_atom_to_key(&atom.kind);
@@ -802,6 +805,7 @@ fn read_ilst_tags(ilst: &[u8]) -> Vec<(String, String)> {
             }
         }
     }
+    out.extend(custom);
     out
 }
 

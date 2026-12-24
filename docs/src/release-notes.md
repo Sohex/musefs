@@ -78,6 +78,12 @@ store upgrade is one-way without the snapshot `migrate` takes.
   `LIST('wavl')` WAV is refused as unsupported rather than unparseable ([#769]).
 - **QuickTime keyed metadata** ([#771]) in M4A files is ingested, and no longer
   served beside the store's tags.
+- **MP3s with several values in one custom tag can be read**: Picard writes a
+  track with two artists so, and every read of one failed with an I/O error. No
+  rescan is needed.
+- **No tag value is dropped for not fitting its built-in field** ([#774], [#776]).
+  A second rating, or an M4A `bpm` of `119.98`, is served as a custom tag of the
+  same name.
 
 See the [Changelog](changelog.md#200---2026-09-14) for the full list.
 
@@ -534,6 +540,8 @@ directly.
 [#769]: https://github.com/Sohex/musefs/issues/769
 [#770]: https://github.com/Sohex/musefs/issues/770
 [#771]: https://github.com/Sohex/musefs/issues/771
+[#774]: https://github.com/Sohex/musefs/issues/774
+[#776]: https://github.com/Sohex/musefs/issues/776
 [#778]: https://github.com/Sohex/musefs/issues/778
 
 ## v1.3.0

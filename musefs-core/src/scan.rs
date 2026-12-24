@@ -820,9 +820,9 @@ pub(crate) struct Probed {
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
 /// from `prefix`. Shared by the bounded, full-buffer, and ceiling probe paths.
 fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    let (binary_tags, promoted) = wav::read_binary_tags(prefix);
-    let mut tags = wav::read_tags(prefix);
-    tags.extend(promoted);
+    // Promoted values first, as for MP3, so a `POPM` rating precedes a `TXXX` one.
+    let (binary_tags, mut tags) = wav::read_binary_tags(prefix);
+    tags.extend(wav::read_tags(prefix));
     Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,

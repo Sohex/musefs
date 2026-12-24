@@ -24,6 +24,12 @@ segment model these layouts plug into, see
 - **Integer atoms**: `tmpo`/`cpil`/`pgap` map to the canonical `bpm`/
   `compilation`/`gapless` keys (shared with ID3 `TBPM`/`TCMP` and Vorbis) and
   are rebuilt as type-21 integer atoms.
+- **Values a number atom cannot hold** go to a `----` freeform under the same key
+  rather than being dropped. `trkn`, `disk`, `tmpo`, `cpil` and `pgap` hold one
+  number each: the atom takes the first value that fits, so a second value, a
+  `bpm` of `119.98` or a `tracknumber` of `A3` is served as a freeform. The scan
+  stores an atom's value ahead of a freeform sharing its key, so both return
+  where they came from. A lone freeform whose number fits comes back as the atom.
 - **Multi-value atoms**: every `data` sub-box of an atom is read (the iTunes
   multiple-`data` convention), so a multi-valued atom round-trips all its
   values, not just the first.

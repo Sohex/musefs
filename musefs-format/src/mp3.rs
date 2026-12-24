@@ -166,9 +166,9 @@ fn push_frame_header(out: &mut Vec<u8>, id: &[u8; 4], data_len: usize) -> Result
     Ok(())
 }
 
-fn text_frame_data(values: &[String]) -> Vec<u8> {
+fn text_frame_data(value: &str) -> Vec<u8> {
     let mut d = vec![ENC_UTF8];
-    d.extend_from_slice(values.join("\0").as_bytes());
+    d.extend_from_slice(value.as_bytes());
     d
 }
 
@@ -232,6 +232,10 @@ pub fn key_outside_id3(key: String) -> String {
     }
 }
 
+/// Key for a `TXXX` with an empty description, which the store cannot take as a
+/// key. Spelled as the qualified `COMM`/`USLT` keys are.
+const UNNAMED_TXXX: &str = "id3:TXXX:";
+
 /// Inverse of [`comm_like_key`]: parse `id3:COMM:<lang>:<desc>` /
 /// `id3:USLT:<lang>:<desc>` into `(frame_id, lang, descriptor)`; the descriptor
 /// may itself contain `:`. None for any other key.
@@ -288,17 +292,13 @@ fn apic_framing(art: &ArtInput) -> Vec<u8> {
 }
 
 /// POPM body: `<owner>\0<rating:u8>[<counter: 4-byte big-endian>]`. Owner is empty
-/// by design (spec §5 — the original tagger identity is dropped). The counter is
-/// emitted as 4 bytes when `playcount > 0` and omitted when 0; values above
-/// `u32::MAX` are clamped (the typed read path caps at u64, the common case fits
-/// u32).
-fn popm_frame_data(rating: u8, playcount: u64) -> Vec<u8> {
+/// by design (spec §5 — the original tagger identity is dropped).
+fn popm_frame_data(rating: u8, playcount: Option<u32>) -> Vec<u8> {
     let mut d = Vec::new();
     d.push(0x00); // empty owner, NUL-terminated
     d.push(rating);
-    if playcount > 0 {
-        let c = u32::try_from(playcount).unwrap_or(u32::MAX);
-        d.extend_from_slice(&c.to_be_bytes());
+    if let Some(count) = playcount {
+        d.extend_from_slice(&count.to_be_bytes());
     }
     d
 }
@@ -312,10 +312,46 @@ fn ufid_frame_data(owner: &str, identifier: &[u8]) -> Vec<u8> {
     d
 }
 
-/// True for the canonical text keys that are rebuilt as POPM/UFID frames and must
-/// therefore be excluded from the generic text/TXXX emission (no double-store).
-fn is_promoted_key(key: &str) -> bool {
-    matches!(key, "rating" | "playcount" | "musicbrainz_trackid")
+/// The values that go into the frames holding only one: a `POPM` with a one-byte
+/// rating and a counter, and a MusicBrainz `UFID`.
+#[derive(Default)]
+struct Promoted<'a> {
+    rating: Option<u8>,
+    /// Counts that do not fit the four-byte counter, or are zero (which `POPM`
+    /// spells by leaving the counter out), are not promoted.
+    playcount: Option<u32>,
+    track_id: Option<&'a str>,
+}
+
+/// Split `tags` into the values the promoted frames hold and the rest. Each frame
+/// takes the first value that fits it. Every other value stays in the rest, which
+/// serves it as a `TXXX` under its own key, so none is dropped (#774). A play
+/// count has no frame to ride in without a rating.
+fn split_promoted(tags: &[TagInput]) -> (Promoted<'_>, Vec<&TagInput>) {
+    let mut promoted = Promoted::default();
+    let rated = tags
+        .iter()
+        .any(|t| t.key == "rating" && t.value.parse::<u8>().is_ok());
+    let rest = tags.iter().filter(|t| {
+        let taken = match t.key.as_str() {
+            "rating" if promoted.rating.is_none() => {
+                promoted.rating = t.value.parse().ok();
+                promoted.rating.is_some()
+            }
+            "playcount" if rated && promoted.playcount.is_none() => {
+                promoted.playcount = t.value.parse().ok().filter(|&n| n > 0);
+                promoted.playcount.is_some()
+            }
+            "musicbrainz_trackid" if promoted.track_id.is_none() => {
+                promoted.track_id = Some(&t.value);
+                true
+            }
+            _ => false,
+        };
+        !taken
+    });
+    let rest = rest.collect();
+    (promoted, rest)
 }
 
 /// Build the ID3v2.4 tag region for `tags`/`arts`: an inline 10-byte header
@@ -335,115 +371,91 @@ pub fn build_id3v2_segments(
     // rejects control chars 1..=31 but not NUL.
     for t in tags {
         reject_embedded_nul("tag key", &t.key)?;
-        reject_embedded_nul("tag value", &t.value)?;
     }
+    // A NUL inside a value separates values, as it does in the frames. Stores
+    // scanned before the reader split `TXXX` and `COMM` text hold such rows.
+    let split: Vec<TagInput>;
+    let tags = if tags.iter().any(|t| t.value.contains('\0')) {
+        split = tags
+            .iter()
+            .flat_map(|t| split_values(&t.value).map(|v| TagInput::new(&t.key, v)))
+            .collect();
+        &split[..]
+    } else {
+        tags
+    };
     for art in arts {
         reject_embedded_nul("art mime", &art.mime)?;
         reject_embedded_nul("art description", &art.description)?;
     }
 
-    // Pull the promoted scalar values out of `tags`: first `rating` /
-    // `musicbrainz_trackid` wins, `playcount` takes the last parseable value. A
-    // single POPM/UFID is the norm, so this only diverges from "first wins" for
-    // the rare multi-frame tag.
-    let mut popm_rating: Option<u8> = None;
-    let mut popm_playcount: u64 = 0;
-    let mut mbid: Option<String> = None;
-    for t in tags {
-        match t.key.as_str() {
-            "rating" if popm_rating.is_none() => popm_rating = t.value.parse().ok(),
-            "playcount" => popm_playcount = t.value.parse().unwrap_or(popm_playcount),
-            "musicbrainz_trackid" if mbid.is_none() => mbid = Some(t.value.clone()),
-            _ => {}
-        }
-    }
-
-    // Group consecutive same-key values (the DB returns tags ordered by key),
-    // skipping promoted keys so they never enter the generic text/TXXX path
-    // (no double-store).
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for t in tags {
-        if is_promoted_key(&t.key) {
-            continue;
-        }
-        match groups.last_mut() {
-            Some(g) if g.0 == t.key => g.1.push(t.value.clone()),
-            _ => groups.push((t.key.clone(), vec![t.value.clone()])),
-        }
-    }
+    let (promoted, rest) = split_promoted(tags);
+    let groups = crate::tagmap::group_by_field(rest);
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut frames_len: u64 = 0;
 
-    for (key, values) in &groups {
+    for (key, tags) in &groups {
+        // One frame per key with its values NUL-separated. ID3 allows no second
+        // `TXXX` of a description, nor a second `COMM`/`USLT` of a language and
+        // descriptor, and readers keep one of them.
+        let values: Vec<&str> = tags.iter().map(|t| t.value.as_str()).collect();
+        let joined = values.join("\0");
         match crate::tagmap::key_to_id3(key) {
             Some(crate::tagmap::Id3Slot::Text(id)) => {
-                let data = text_frame_data(values);
+                let data = text_frame_data(&joined);
                 push_frame_header(&mut buf, id, data.len())?;
                 buf.extend_from_slice(&data);
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             Some(crate::tagmap::Id3Slot::Txxx(desc)) => {
-                for value in values {
-                    let data = txxx_frame_data(desc, value);
-                    push_frame_header(&mut buf, b"TXXX", data.len())?;
-                    buf.extend_from_slice(&data);
-                    frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                }
+                let data = txxx_frame_data(desc, &joined);
+                push_frame_header(&mut buf, b"TXXX", data.len())?;
+                buf.extend_from_slice(&data);
+                frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             Some(crate::tagmap::Id3Slot::Comment) => {
-                for value in values {
-                    let data = comm_like_frame_data("XXX", "", value);
-                    push_frame_header(&mut buf, b"COMM", data.len())?;
-                    buf.extend_from_slice(&data);
-                    frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                }
+                let data = comm_like_frame_data("XXX", "", &joined);
+                push_frame_header(&mut buf, b"COMM", data.len())?;
+                buf.extend_from_slice(&data);
+                frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             Some(crate::tagmap::Id3Slot::Lyrics) => {
-                for value in values {
-                    let data = comm_like_frame_data("XXX", "", value);
-                    push_frame_header(&mut buf, b"USLT", data.len())?;
-                    buf.extend_from_slice(&data);
-                    frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                }
+                let data = comm_like_frame_data("XXX", "", &joined);
+                push_frame_header(&mut buf, b"USLT", data.len())?;
+                buf.extend_from_slice(&data);
+                frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             None if is_id3_text_frame_id(key) => {
                 // safe: is_id3_text_frame_id guarantees key is exactly 4 bytes
                 let id: [u8; 4] = key.as_bytes().try_into().unwrap();
-                let data = text_frame_data(values);
+                let data = text_frame_data(&joined);
                 push_frame_header(&mut buf, &id, data.len())?;
                 buf.extend_from_slice(&data);
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             None => {
-                if let Some((frame_id, lang, desc)) = parse_comm_like_key(key) {
-                    for value in values {
-                        let data = comm_like_frame_data(lang, desc, value);
-                        push_frame_header(&mut buf, frame_id, data.len())?;
-                        buf.extend_from_slice(&data);
-                        frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                    }
-                } else {
-                    for value in values {
-                        let data = txxx_frame_data(key, value);
-                        push_frame_header(&mut buf, b"TXXX", data.len())?;
-                        buf.extend_from_slice(&data);
-                        frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                    }
-                }
+                let (frame_id, data) = match parse_comm_like_key(key) {
+                    Some((id, lang, desc)) => (id, comm_like_frame_data(lang, desc, &joined)),
+                    None if *key == UNNAMED_TXXX => (b"TXXX", txxx_frame_data("", &joined)),
+                    None => (b"TXXX", txxx_frame_data(key, &joined)),
+                };
+                push_frame_header(&mut buf, frame_id, data.len())?;
+                buf.extend_from_slice(&data);
+                frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
         }
     }
 
     // Rebuilt promoted frames (POPM from rating/playcount, UFID from MBID).
-    if let Some(rating) = popm_rating {
-        let data = popm_frame_data(rating, popm_playcount);
+    if let Some(rating) = promoted.rating {
+        let data = popm_frame_data(rating, promoted.playcount);
         push_frame_header(&mut buf, b"POPM", data.len())?;
         buf.extend_from_slice(&data);
         frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
     }
-    if let Some(id) = &mbid {
+    if let Some(id) = promoted.track_id {
         let data = ufid_frame_data(MUSICBRAINZ_UFID_OWNER, id.as_bytes());
         push_frame_header(&mut buf, b"UFID", data.len())?;
         buf.extend_from_slice(&data);
@@ -665,10 +677,29 @@ pub fn read_pictures(data: &[u8]) -> Vec<EmbeddedPicture> {
         .collect()
 }
 
+/// Push the values of a `TXXX`, `COMM` or `USLT` frame under `key`. A NUL separates
+/// values there as it does in a text frame: Picard writes a track's several
+/// `MusicBrainz Artist Id`s so.
+fn push_values(out: &mut Vec<(String, String)>, key: &str, text: &str) {
+    if text.contains('\0') {
+        out.extend(split_values(text).map(|v| (key.to_string(), v.to_string())));
+    } else {
+        out.push((key.to_string(), text.to_string()));
+    }
+}
+
+/// The values of a NUL-separated list, without the empty ones a leading, doubled
+/// or trailing NUL leaves.
+fn split_values(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\0').filter(|v| !v.is_empty())
+}
+
 /// Read an existing ID3v2 tag and fold it into canonical `(key, value)` pairs.
 /// Text frames map via the vocabulary (NUL-separated multi-value yields one pair
-/// per value); unmapped text frames pass through keyed by their frame id; `TXXX`
-/// frames key on their description (folded to canonical when known); `COMM`/`USLT`
+/// per value, in `TXXX`/`COMM`/`USLT` too); unmapped text frames pass through keyed by their frame id; `TXXX`
+/// frames key on their description (folded to canonical when known), and come after
+/// every built-in frame, so that the built-in field's value is a shared key's
+/// first and synthesis returns it there; `COMM`/`USLT`
 /// yield `comment`/`lyrics` (text only). Other/binary frames are skipped.
 /// Multiple `COMM` or `USLT` frames (e.g. one per language) each emit a separate
 /// pair; their language and description fields are not preserved.
@@ -680,31 +711,33 @@ pub fn read_tags(data: &[u8]) -> Vec<(String, String)> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut custom = Vec::new();
     for frame in tag.frames() {
         let content = frame.content();
         if let Some(et) = content.extended_text() {
-            let key = crate::tagmap::id3_txxx_to_key(&et.description)
-                .map_or_else(|| et.description.clone(), str::to_string);
-            out.push((key, et.value.clone()));
+            let key = match et.description.as_str() {
+                "" => UNNAMED_TXXX.to_string(),
+                description => crate::tagmap::id3_txxx_to_key(description)
+                    .unwrap_or(description)
+                    .to_string(),
+            };
+            push_values(&mut custom, &key, &et.value);
         } else if let Some(c) = content.comment() {
-            out.push((
-                comm_like_key("COMM", &c.lang, &c.description, "comment"),
-                c.text.clone(),
-            ));
+            let key = comm_like_key("COMM", &c.lang, &c.description, "comment");
+            push_values(&mut out, &key, &c.text);
         } else if let Some(l) = content.lyrics() {
-            out.push((
-                comm_like_key("USLT", &l.lang, &l.description, "lyrics"),
-                l.text.clone(),
-            ));
+            let key = comm_like_key("USLT", &l.lang, &l.description, "lyrics");
+            push_values(&mut out, &key, &l.text);
         } else if let Some(text) = content.text() {
             let id = frame.id();
             let key =
                 crate::tagmap::id3_text_to_key(id).map_or_else(|| id.to_string(), str::to_string);
-            for value in text.split('\0').filter(|v| !v.is_empty()) {
+            for value in split_values(text) {
                 out.push((key.clone(), value.to_string()));
             }
         }
     }
+    out.extend(custom);
     out
 }
 
@@ -753,6 +786,15 @@ pub fn read_binary_tags(data: &[u8]) -> (Vec<EmbeddedBinaryTag>, Vec<(String, St
     (opaque, promoted)
 }
 
+/// A `UFID` identifier without the NULs some writers end it with.
+fn trimmed_identifier(identifier: &[u8]) -> &[u8] {
+    let len = identifier
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |i| i + 1);
+    &identifier[..len]
+}
+
 /// Classify one ID3v2 frame body into opaque-passthrough or promoted-text.
 fn classify_binary_frame(
     id: &[u8],
@@ -783,10 +825,15 @@ fn classify_binary_frame(
         b"UFID" => {
             // <owner>\0<identifier>. MusicBrainz owner promotes; others opaque.
             match body.iter().position(|&b| b == 0) {
-                Some(nul) if &body[..nul] == MUSICBRAINZ_UFID_OWNER.as_bytes() => {
+                // An identifier with a NUL in it is no MusicBrainz id, and text
+                // values cannot carry one; a padded one is trimmed.
+                Some(nul)
+                    if &body[..nul] == MUSICBRAINZ_UFID_OWNER.as_bytes()
+                        && !trimmed_identifier(&body[nul + 1..]).contains(&0) =>
+                {
                     promoted.push((
                         "musicbrainz_trackid".to_string(),
-                        String::from_utf8_lossy(&body[nul + 1..]).into_owned(),
+                        String::from_utf8_lossy(trimmed_identifier(&body[nul + 1..])).into_owned(),
                     ));
                 }
                 _ => opaque.push(EmbeddedBinaryTag {
@@ -1340,17 +1387,12 @@ mod tests {
     #[test]
     fn build_id3v2_segments_rejects_embedded_nul() {
         // Regression for #506: a NUL in any DB-sourced text field would desync an
-        // ID3 frame's terminators/separators, so synthesis must reject it.
+        // ID3 frame's terminators/separators, so synthesis must reject it. In a
+        // value it is a separator: see `a_nul_in_a_value_separates_values`.
         let nul_key = build_id3v2_segments(&[TagInput::new("bad\0key", "ok")], &[], &[]);
         assert_eq!(
             nul_key.err(),
             Some(FormatError::EmbeddedNul { field: "tag key" })
-        );
-
-        let nul_value = build_id3v2_segments(&[TagInput::new("TIT2", "a\0b")], &[], &[]);
-        assert_eq!(
-            nul_value.err(),
-            Some(FormatError::EmbeddedNul { field: "tag value" })
         );
 
         let art = |mime: &str, desc: &str| ArtInput {
@@ -2243,13 +2285,13 @@ mod tests {
     fn popm_frame_data_emits_counter_only_when_positive() {
         // playcount == 0: owner-nul + rating, no counter.
         assert_eq!(
-            super::popm_frame_data(200, 0),
+            super::popm_frame_data(200, None),
             vec![0x00, 200],
             "playcount 0 must omit the counter"
         );
         // playcount > 0: 4-byte big-endian counter appended.
         assert_eq!(
-            super::popm_frame_data(200, 5),
+            super::popm_frame_data(200, Some(5)),
             vec![0x00, 200, 0x00, 0x00, 0x00, 0x05],
             "playcount > 0 must append a 4-byte counter"
         );
@@ -2411,43 +2453,189 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_id3v2_segments_first_promoted_scalar_wins() {
-        // Duplicate `rating`/`musicbrainz_trackid` rows (e.g. an over-tagged DB):
-        // the first value is rebuilt into the POPM/UFID frame, later ones dropped.
-        // Pins the `popm_rating.is_none()` / `mbid.is_none()` guards.
-        let tags = vec![
-            TagInput::new("rating", "10"),
-            TagInput::new("rating", "20"),
-            TagInput::new("musicbrainz_trackid", "mbid-first"),
-            TagInput::new("musicbrainz_trackid", "mbid-second"),
-        ];
-        let (segments, _len) = build_id3v2_segments(&tags, &[], &[]).unwrap();
-        let inline: Vec<u8> = segments
+    fn inline_bytes(tags: &[TagInput]) -> Vec<u8> {
+        let (segments, _len) = build_id3v2_segments(tags, &[], &[]).unwrap();
+        segments
             .iter()
             .flat_map(|s| match s {
                 Segment::Inline(b) => b.clone(),
                 _ => Vec::new(),
             })
-            .collect();
+            .collect()
+    }
 
-        // First MusicBrainz id wins, later one dropped.
-        assert!(find_sub(&inline, b"mbid-first"), "first mbid must win");
-        assert!(
-            !find_sub(&inline, b"mbid-second"),
-            "later mbid must be dropped"
+    /// Each `(key, value)` in, then what the promoted frames and the text frames
+    /// of the synthesized tag hold.
+    fn assert_served(tags: &[(&str, &str)], promoted: &[(&str, &str)], text: &[(&str, &str)]) {
+        let own = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        let inputs: Vec<TagInput> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        let tag = inline_bytes(&inputs);
+        assert_eq!(
+            read_binary_tags(&tag).1,
+            own(promoted),
+            "promoted: {tags:?}"
         );
+        assert_eq!(read_tags(&tag), own(text), "text: {tags:?}");
+    }
 
-        // First rating wins: re-parse the synthesized tag and read the promoted value.
-        let (_opaque, promoted) = super::read_binary_tags(&inline);
-        assert!(
-            promoted.contains(&("rating".to_string(), "10".to_string())),
-            "first rating must win: {promoted:?}"
+    /// #774: a frame that holds one value takes the first that fits it, and every
+    /// other value is served as a `TXXX` under its own key.
+    #[test]
+    fn values_a_promoted_frame_cannot_hold_are_served_as_txxx() {
+        assert_served(
+            &[
+                ("musicbrainz_trackid", "first"),
+                ("musicbrainz_trackid", "second"),
+                ("playcount", "often"),
+                ("playcount", "7"),
+                ("playcount", "8"),
+                ("rating", "5 stars"),
+                ("rating", "200"),
+                ("rating", "100"),
+            ],
+            &[
+                ("rating", "200"),
+                ("playcount", "7"),
+                ("musicbrainz_trackid", "first"),
+            ],
+            &[
+                ("musicbrainz_trackid", "second"),
+                ("playcount", "often"),
+                ("playcount", "8"),
+                ("rating", "5 stars"),
+                ("rating", "100"),
+            ],
         );
-        assert!(
-            !promoted.iter().any(|(k, v)| k == "rating" && v == "20"),
-            "later rating must be dropped: {promoted:?}"
+        // One past the rating byte, and one past the four-byte counter.
+        assert_served(
+            &[("playcount", "4294967296"), ("rating", "256")],
+            &[],
+            &[("playcount", "4294967296"), ("rating", "256")],
         );
+        assert_served(
+            &[("playcount", "4294967296"), ("rating", "255")],
+            &[("rating", "255")],
+            &[("playcount", "4294967296")],
+        );
+        assert_served(
+            &[("playcount", "4294967295"), ("rating", "255")],
+            &[("rating", "255"), ("playcount", "4294967295")],
+            &[],
+        );
+        // A counter with no rating to ride beside, and one `POPM` leaves out.
+        assert_served(&[("playcount", "7")], &[], &[("playcount", "7")]);
+        assert_served(
+            &[("playcount", "0"), ("rating", "9")],
+            &[("rating", "9")],
+            &[("playcount", "0")],
+        );
+        // Another spelling is another key, as the store keeps it.
+        assert_served(&[("RATING", "80")], &[], &[("RATING", "80")]);
+    }
+
+    /// ID3 allows one `TXXX` per description and one `COMM` per language and
+    /// descriptor, so several values share one frame.
+    #[test]
+    fn several_values_share_one_frame() {
+        for (key, id) in [
+            ("LABEL", b"TXXX"),
+            ("musicbrainz_artistid", b"TXXX"),
+            ("id3:TXXX:", b"TXXX"),
+            ("comment", b"COMM"),
+            ("id3:COMM:eng:note", b"COMM"),
+            ("lyrics", b"USLT"),
+            ("id3:USLT:deu:", b"USLT"),
+            ("artist", b"TPE1"),
+            ("TSSE", b"TSSE"),
+        ] {
+            let pairs = [(key, "one"), (key, "two")];
+            assert_served(&pairs, &[], &pairs);
+            let tag = inline_bytes(&pairs.map(|(k, v)| TagInput::new(k, v)));
+            let frames = tag.windows(4).filter(|w| w == id).count();
+            assert_eq!(frames, 1, "{key}");
+        }
+    }
+
+    /// Stores scanned before the reader split `TXXX` and `COMM` text hold rows
+    /// with the separator still inside; such a track could not be served.
+    #[test]
+    fn a_nul_in_a_value_separates_values() {
+        assert_served(
+            &[
+                ("musicbrainz_artistid", "one\0two"),
+                ("musicbrainz_trackid", "mbid\0"),
+                ("title", "\0a\0\0b\0"),
+            ],
+            &[("musicbrainz_trackid", "mbid")],
+            &[
+                ("title", "a"),
+                ("title", "b"),
+                ("musicbrainz_artistid", "one"),
+                ("musicbrainz_artistid", "two"),
+            ],
+        );
+    }
+
+    /// A MusicBrainz `UFID` padded with NULs is trimmed; one with a NUL inside is
+    /// no MusicBrainz id and stays opaque.
+    #[test]
+    fn a_ufid_identifier_never_promotes_a_nul() {
+        let classify = |identifier: &[u8]| {
+            let body = [MUSICBRAINZ_UFID_OWNER.as_bytes(), b"\0", identifier].concat();
+            let (mut opaque, mut promoted) = (Vec::new(), Vec::new());
+            classify_binary_frame(b"UFID", &body, &mut opaque, &mut promoted);
+            (opaque.len(), promoted.into_iter().map(|(_, v)| v).collect())
+        };
+        assert_eq!(classify(b"mbid"), (0, vec!["mbid".to_string()]));
+        assert_eq!(classify(b"mbid\0\0"), (0, vec!["mbid".to_string()]));
+        assert_eq!(classify(b"mb\0id"), (1, vec![]));
+    }
+
+    /// A vocabulary key in two spellings is one field, so one frame, with the
+    /// canonical spelling's value first.
+    #[test]
+    fn spellings_of_a_vocabulary_key_share_one_frame() {
+        assert_served(
+            &[("TITLE", "Other"), ("title", "Real")],
+            &[],
+            &[("title", "Real"), ("title", "Other")],
+        );
+    }
+
+    /// A `TXXX` without a description has a key to be stored under, and comes back
+    /// without one.
+    #[test]
+    fn an_undescribed_txxx_round_trips() {
+        assert_served(&[("id3:TXXX:", "v")], &[], &[("id3:TXXX:", "v")]);
+        let tag = inline_bytes(&[TagInput::new("id3:TXXX:", "v")]);
+        assert!(find_sub(&tag, b"\x03\0v"), "empty description: {tag:?}");
+    }
+
+    /// A built-in frame's value comes before a `TXXX`'s under the same key,
+    /// whichever stands first in the tag.
+    #[test]
+    fn built_in_frames_are_read_before_txxx() {
+        let frame = |id: &[u8; 4], body: &[u8]| {
+            let mut f = Vec::new();
+            push_frame_header(&mut f, id, body.len()).unwrap();
+            f.extend_from_slice(body);
+            f
+        };
+        let frames = [
+            frame(b"TXXX", b"\x03title\0Custom"),
+            frame(b"TIT2", b"\x03Real"),
+        ]
+        .concat();
+        let mut tag = b"ID3\x04\0\0".to_vec();
+        tag.extend_from_slice(&syncsafe(u32::try_from(frames.len()).unwrap()));
+        tag.extend(frames);
+        let values: Vec<String> = read_tags(&tag).into_iter().map(|(_, v)| v).collect();
+        assert_eq!(values, ["Real", "Custom"]);
     }
 
     #[test]

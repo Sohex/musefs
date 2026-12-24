@@ -47,14 +47,15 @@ struct Contents {
     structural: Vec<(String, Vec<u8>)>,
 }
 
-/// Rows with keys lowercased, as the store compares them, and grouped by key. The
-/// sort is stable, so a key's values keep their order.
+/// Rows with keys lowercased, as a format may respell them, and grouped by key. The
+/// sort is stable, so a key's values keep their order; where two spellings share a
+/// key, the lowercase one, which a built-in field is stored under, comes first.
 fn normalized(rows: impl IntoIterator<Item = (String, String)>) -> Rows {
-    let mut rows: Rows = rows
-        .into_iter()
-        .map(|(k, v)| (k.to_lowercase(), v))
-        .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows: Rows = rows.into_iter().collect();
+    rows.sort_by_key(|(k, _)| (k.to_lowercase(), *k != k.to_lowercase()));
+    for (key, _) in &mut rows {
+        *key = key.to_lowercase();
+    }
     rows
 }
 
@@ -416,6 +417,9 @@ fn torture_frames() -> Vec<Frame> {
         txxx("CATALOGNUMBER", "CAT-001"),
         txxx("PRIV", "Text Named PRIV"),
         txxx("MusicBrainz Album Id", "album-mbid"),
+        // As Picard writes a track with two artists.
+        txxx("MusicBrainz Artist Id", "artist-mbid-one\0artist-mbid-two"),
+        comm("eng", "multi", "Comment One\0Comment Two"),
         comm("eng", "", "English Comment"),
         comm("XXX", "", "Plain Comment"),
         comm("eng", "note", "Described Comment"),
@@ -439,6 +443,10 @@ fn torture_rows() -> Rows {
         ("CATALOGNUMBER", "CAT-001"),
         ("PRIV", "Text Named PRIV"),
         ("musicbrainz_albumid", "album-mbid"),
+        ("musicbrainz_artistid", "artist-mbid-one"),
+        ("musicbrainz_artistid", "artist-mbid-two"),
+        ("id3:COMM:eng:multi", "Comment One"),
+        ("id3:COMM:eng:multi", "Comment Two"),
         ("id3:COMM:eng:", "English Comment"),
         ("comment", "Plain Comment"),
         ("id3:COMM:eng:note", "Described Comment"),
@@ -515,6 +523,61 @@ fn mp3_fixtures() -> Vec<Fixture> {
         });
     }
     all
+}
+
+/// `TXXX` frames named after keys a built-in frame owns, each ahead of that frame
+/// (#774), and one with no name at all.
+fn colliding_frames() -> Vec<Frame> {
+    vec![
+        txxx("rating", "Five Stars\x00100"),
+        txxx("RATING", "Rated Elsewhere"),
+        txxx("playcount", "Played Often"),
+        txxx("musicbrainz_trackid", "custom-mbid"),
+        txxx("title", "Custom Title"),
+        txxx("", "Undescribed Value"),
+        text(b"TIT2", "Frame Title"),
+        (b"POPM", b"tagger@example\0\xC8\0\0\0\x07".to_vec()),
+        (b"UFID", b"http://musicbrainz.org\0recording-mbid".to_vec()),
+    ]
+}
+
+fn colliding_rows() -> Rows {
+    rows(&[
+        ("rating", "200"),
+        ("rating", "Five Stars"),
+        ("rating", "100"),
+        ("RATING", "Rated Elsewhere"),
+        ("playcount", "7"),
+        ("playcount", "Played Often"),
+        ("musicbrainz_trackid", "recording-mbid"),
+        ("musicbrainz_trackid", "custom-mbid"),
+        ("title", "Frame Title"),
+        ("title", "Custom Title"),
+        ("id3:TXXX:", "Undescribed Value"),
+    ])
+}
+
+fn mp3_collisions() -> Fixture {
+    Fixture {
+        name: "mp3 (TXXX named after built-in frames)".to_string(),
+        ext: "mp3",
+        file: [
+            id3(Id3::V24, &colliding_frames()),
+            MP3_FIXTURE_AUDIO.to_vec(),
+        ]
+        .concat(),
+        audio: MP3_FIXTURE_AUDIO.to_vec(),
+        rows: colliding_rows(),
+        binary: vec![],
+        pictures: vec![],
+        losers: vec![],
+    }
+}
+
+#[test]
+fn txxx_named_after_built_in_frames() {
+    check(&mp3_collisions());
+    check(&wav_collisions());
 }
 
 #[test]
@@ -680,10 +743,8 @@ fn info_list(items: &[(&[u8; 4], &str)]) -> Vec<u8> {
     riff_chunk(b"LIST", &body)
 }
 
-/// An `adtl` list ahead of two INFO lists, and the ID3 torture tag. INFO and ID3
-/// disagree on `title`, the two INFO lists on `genre`.
-fn wav_fixture() -> Fixture {
-    let audio: Vec<u8> = (0..=255).collect();
+/// The `fmt ` chunk of 16-bit mono PCM.
+fn wav_format() -> Vec<u8> {
     let mut format = Vec::new();
     for field in [1u16, 1] {
         format.extend_from_slice(&field.to_le_bytes());
@@ -694,10 +755,40 @@ fn wav_fixture() -> Fixture {
     for field in [2u16, 16] {
         format.extend_from_slice(&field.to_le_bytes());
     }
+    riff_chunk(b"fmt ", &format)
+}
+
+/// The colliding frames in a WAV's `id3 ` chunk, beside an INFO title they beat.
+fn wav_collisions() -> Fixture {
+    let audio = vec![7; 64];
+    let body = [
+        b"WAVE".to_vec(),
+        wav_format(),
+        info_list(&[(b"INAM", "Info Title")]),
+        riff_chunk(b"id3 ", &id3(Id3::V24, &colliding_frames())),
+        riff_chunk(b"data", &audio),
+    ]
+    .concat();
+    Fixture {
+        name: "wav (TXXX named after built-in frames)".to_string(),
+        ext: "wav",
+        file: riff_chunk(b"RIFF", &body),
+        audio,
+        rows: colliding_rows(),
+        binary: vec![],
+        pictures: vec![],
+        losers: vec!["Info Title"],
+    }
+}
+
+/// An `adtl` list ahead of two INFO lists, and the ID3 torture tag. INFO and ID3
+/// disagree on `title`, the two INFO lists on `genre`.
+fn wav_fixture() -> Fixture {
+    let audio: Vec<u8> = (0..=255).collect();
     let labels = [&b"adtl"[..], &riff_chunk(b"labl", b"\x01\0\0\0cue label\0")].concat();
     let body = [
         b"WAVE".to_vec(),
-        riff_chunk(b"fmt ", &format),
+        wav_format(),
         riff_chunk(b"LIST", &labels),
         info_list(&[
             (b"INAM", "Info Title"),
@@ -817,10 +908,14 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
     let list = [
         atom(b"\xa9nam", &data(1, b"Atom Title")),
         atom(b"\xa9ART", &data(1, b"Atom Artist")),
-        atom(b"trkn", &data(0, &[0, 0, 0, 3, 0, 12, 0, 0])),
-        atom(b"tmpo", &data(21, &[0, 120])),
         atom(b"cpil", &data(21, &[1])),
         freeform("LABEL", 1, b"Freeform Label"),
+        // Named after the number atoms below, holding what those cannot (#776).
+        freeform("bpm", 1, b"about 119.98"),
+        freeform("BPM", 1, b"fast"),
+        freeform("tracknumber", 1, b"Side A3"),
+        atom(b"trkn", &data(0, &[0, 0, 0, 3, 0, 12, 0, 0])),
+        atom(b"tmpo", &data(21, &[0, 120])),
         freeform("OPAQUE", 0, b"\x01\x02opaque payload"),
         atom(
             b"covr",
@@ -864,7 +959,10 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
             ("title", "Atom Title"),
             ("artist", "Atom Artist"),
             ("tracknumber", "3/12"),
+            ("tracknumber", "Side A3"),
             ("bpm", "120"),
+            ("bpm", "about 119.98"),
+            ("BPM", "fast"),
             ("compilation", "1"),
             ("LABEL", "Freeform Label"),
             ("comment", "Keyed Comment"),
@@ -893,6 +991,8 @@ fn emit_composition_fixtures() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut manifest = Vec::new();
     let fixtures = mp3_fixtures().into_iter().chain([
+        mp3_collisions(),
+        wav_collisions(),
         flac_fixture(true),
         flac_fixture(false),
         wav_fixture(),

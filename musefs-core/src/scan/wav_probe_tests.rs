@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Write;
+use std::io::{Seek, Write};
 
 fn build_wav() -> Vec<u8> {
     let mut fmt = Vec::new();
@@ -171,6 +171,52 @@ fn an_oversize_wavl_waveform_is_refused_by_name_too() {
         }
         other => panic!("expected an unsupported refusal, got {other:?}"),
     }
+}
+
+/// Tags in front of the audio are read however large the file; tags behind audio
+/// that runs past the probe ceiling are not. That loss is documented and accepted
+/// (`docs/src/formats/wav.md`), not a regression to chase (#777).
+#[test]
+fn tags_behind_audio_past_the_probe_ceiling_are_not_read() {
+    let info = |id: &[u8; 4], value: &[u8; 4]| {
+        let mut list = b"LIST\x10\0\0\0INFO".to_vec();
+        list.extend_from_slice(id);
+        list.extend_from_slice(&4u32.to_le_bytes());
+        list.extend_from_slice(value);
+        list
+    };
+    let scan = |data_len: u32| {
+        let front = build_wav();
+        let (header, data) = (&front[..36], &front[36..40]);
+        assert_eq!(data, b"data");
+        let head = [header, &info(b"INAM", b"Head"), data].concat();
+        let tail = info(b"IART", b"Tail");
+        let total = head.len() + 4 + data_len as usize + tail.len();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&head).unwrap();
+        f.write_all(&data_len.to_le_bytes()).unwrap();
+        let end = f.stream_position().unwrap() + u64::from(data_len);
+        f.seek(std::io::SeekFrom::Start(end)).unwrap();
+        f.write_all(&tail).unwrap();
+        f.seek(std::io::SeekFrom::Start(4)).unwrap();
+        f.write_all(&u32::try_from(total - 8).unwrap().to_le_bytes())
+            .unwrap();
+        drop(f);
+
+        let db = musefs_db::Db::open_in_memory().unwrap();
+        let stats = crate::scan_directory(&db, &path).unwrap();
+        assert_eq!((stats.scanned, stats.failed), (1, 0));
+        let track = db.list_tracks().unwrap().remove(0);
+        assert_eq!(track.bounds.audio_length(), u64::from(data_len));
+        let tags = db.get_tags(track.id).unwrap();
+        tags.into_iter().map(|t| t.value).collect::<Vec<_>>()
+    };
+    assert_eq!(scan(1 << 20), ["Tail", "Head"], "within the ceiling");
+    let past = u32::try_from(MAX_PROBE_BYTES + (1 << 20)).unwrap();
+    assert_eq!(scan(past), ["Head"], "past it");
 }
 
 /// The past-the-ceiling WAV fallback is for `.wav` files alone. An oversize file
