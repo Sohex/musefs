@@ -181,6 +181,23 @@ mod guard_tests {
     }
 
     #[test]
+    fn has_structural_blocks_answers_for_one_track() {
+        let (db, id) = db_with_track();
+        assert!(!db.has_structural_blocks(id).unwrap());
+        db.set_structural_blocks(
+            id,
+            &[crate::StructuralBlock {
+                kind: "STREAMINFO".into(),
+                ordinal: 0,
+                body: vec![1],
+            }],
+        )
+        .unwrap();
+        assert!(db.has_structural_blocks(id).unwrap());
+        assert!(!db.has_structural_blocks(id + 1).unwrap(), "another track");
+    }
+
+    #[test]
     fn rejects_oversize_body() {
         let (db, id) = db_with_track();
         db.conn
