@@ -4,6 +4,10 @@
 //! synthesis (canonical -> native). Tags absent from the vocabulary are
 //! user-defined and round-trip verbatim through each format's extension slot.
 
+use std::collections::HashMap;
+
+use crate::input::TagInput;
+
 /// How a canonical key is represented inside an ID3v2 tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Id3Slot {
@@ -246,6 +250,31 @@ pub(crate) fn mp4_freeform_to_key(mean: &str, name: &str) -> Option<&'static str
 pub(crate) fn key_to_mp4(key: &str) -> Option<Mp4Slot> {
     let k = key.to_ascii_lowercase();
     VOCAB.iter().find(|e| e.key == k).map(|e| e.mp4)
+}
+
+/// `tags` grouped by the field each belongs to, in first-seen order. A vocabulary
+/// key names its field in any case, so `TITLE` joins `title`: written apart, they
+/// would be two frames where a format allows one. The values under the canonical
+/// spelling come first, since those are the ones read from the built-in field.
+/// Any other key is its own field, exactly as spelled.
+pub(crate) fn group_by_field<'a>(
+    tags: impl IntoIterator<Item = &'a TagInput>,
+) -> Vec<(&'a str, Vec<&'a TagInput>)> {
+    let mut groups: Vec<(&str, Vec<&TagInput>)> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for tag in tags {
+        let canonical = VOCAB.iter().find(|e| e.key.eq_ignore_ascii_case(&tag.key));
+        let field = canonical.map_or(tag.key.as_str(), |e| e.key);
+        let at = *index.entry(field).or_insert_with(|| {
+            groups.push((field, Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push(tag);
+    }
+    for (field, tags) in &mut groups {
+        tags.sort_by_key(|t| t.key != *field);
+    }
+    groups
 }
 
 /// QuickTime keyed-metadata (`mdta` handler) key names that fold onto a

@@ -20,8 +20,19 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `TSSE` (or a legacy v2.3 `TYER`) comes back as the same frame inside the
   synthesized tag.
 - **Other user-defined keys** round-trip as `TXXX` frames keyed by their own
-  description, original casing preserved.
-- **Comments and lyrics** (`COMM`/`USLT`): one tag row per frame. A frame with a
+  description, original casing preserved. A `TXXX` with no description is keyed
+  `id3:TXXX:`.
+- **Several values under one key** share one frame, NUL-separated, whatever the
+  frame: ID3 allows one `TXXX` per description and one `COMM`/`USLT` per language
+  and descriptor. They are read the same way, as Picard writes a track's several
+  `MusicBrainz Artist Id`s.
+- **Values a built-in frame cannot hold** go to a `TXXX` under the same key
+  rather than being dropped. `POPM` holds one rating (0–255) with one play count,
+  and `UFID` one MusicBrainz id: each takes the first value that fits, so a
+  second rating, a `rating` of `5 stars`, or a `playcount` with no rating is
+  served as a `TXXX`. The scan stores a built-in frame's value ahead of a `TXXX`
+  sharing its key, so both return where they came from.
+- **Comments and lyrics** (`COMM`/`USLT`): one tag row per value. A frame with a
   placeholder language (`XXX`/`und`/empty) and no descriptor folds to the shared
   `comment`/`lyrics` key; one carrying a real language or descriptor is keyed
   `id3:COMM:<lang>:<desc>` / `id3:USLT:<lang>:<desc>` so per-language or
@@ -136,12 +147,15 @@ frame: §4 of the v2.3 document, and the
 document. The two agree except where noted below. musefs applies them at the
 grain the store keeps:
 
-- text, `TXXX`, `COMM` and `USLT` frames override by store key, compared
-  case-insensitively as the store compares keys. A `TXXX` is therefore unique
-  by its description, and a `COMM`/`USLT` by its language and descriptor;
-- a `POPM` overrides `rating` and `playcount` together, since both come from
-  one frame. Both versions allow one `POPM` per email address, but the store
-  does not keep the address;
+- a text frame overrides by its id, a `TXXX` by its description, and a
+  `COMM`/`USLT` by its language and descriptor, compared case-insensitively. A
+  blank frame overrides too, leaving no value;
+- only a frame of the same kind overrides. A `TXXX` named `rating` leaves an
+  earlier `POPM`, and one named `title` an earlier `TIT2`: both values are kept,
+  as they are when one tag holds both frames;
+- a `POPM` overrides an earlier one's rating and play count together. Both
+  versions allow one `POPM` per email address, but the store does not keep the
+  address;
 - an `APIC` overrides the pictures with the same description;
 - `UFID`, `AENC`, `RVA2` and `EQU2` override by their owner or identification
   string;
@@ -176,7 +190,8 @@ Three more points about the order and the tags merged:
 - **A tag musefs cannot read discards nothing.** A tag the allocation guard
   refuses (see below) contributes no tags, and it does not wipe out the tags
   before it either: replacing readable metadata with none would lose
-  information the file does carry.
+  information the file does carry. A tag with a frame that will not decode
+  contributes its binary frames, rating and play count, and wipes out nothing.
 
 ## Lossy edges
 
@@ -188,9 +203,17 @@ Three more points about the order and the tags merged:
   language, no descriptor) is re-emitted with language `XXX` and an empty
   descriptor, so a source `und` placeholder comes back as `XXX`. Frames carrying
   a real language or descriptor are preserved (see above).
-- `POPM`: the owner ("email to user") field is dropped by design. Multiple
-  `POPM` frames collapse to one (first rating wins, last parseable play
-  count wins); counters above `u32::MAX` clamp to 4 bytes.
+- `POPM`: the owner ("email to user") field is dropped by design. One `POPM` is
+  written; a second one's rating and play count become `TXXX` frames.
+- A lone `TXXX` named exactly `rating`, `playcount` or `musicbrainz_trackid`, in
+  lowercase, whose value the built-in frame can hold comes back as that frame: the
+  store does not record which frame a value came from. A `rating` meant on a scale
+  of 100 is then read on `POPM`'s scale of 255. Other spellings, such as the
+  `RATING` ffmpeg writes, stay `TXXX`.
+- Of several `TXXX` frames with one description, or `COMM`/`USLT` frames with one
+  language and descriptor, only the last is scanned. ID3 forbids the repeat; a
+  file should carry one frame with several values.
+- Many readers show only the first of several values in a comment or lyrics frame.
 - **ID3v1 is not read.** A file whose only tag is ID3v1 scans with no tags
   (populate the DB via beets/Picard instead). Its trailer is excluded from the
   audio region all the same, so the synthesized file does not carry it.
@@ -203,7 +226,8 @@ Three more points about the order and the tags merged:
   denial-of-service guard (see below), when it has a major version other than
   2–4, unsynchronisation, an ID3v2.3 extended header, a malformed ID3v2.4
   extended header, non-zero frame flags (compression/encryption), malformed
-  synchsafe size fields, or `CHAP`/`CTOC` chapter frames. A well-formed v2.4
+  synchsafe size fields, `CHAP`/`CTOC` chapter frames, or more than 4,096
+  frames. A well-formed v2.4
   extended header is read, for its update flag. Such files still mount and
   serve; the skipped tag just contributes no scanned tags.
 - ID3v2.2 binary frames are not extracted (3-char ids; text and art still

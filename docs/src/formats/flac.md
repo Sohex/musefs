@@ -53,6 +53,10 @@ a converter. musefs scans them rather than skipping them:
   supplies keys the FLAC does not define. The rule is all-or-nothing per key, so
   a multi-value field never mixes values from both sources. A file whose tags
   live *only* in the ID3 header is therefore still ingested with its tags.
+  Several leading tags are merged first, by
+  [the rule MP3 uses](mp3.md#which-tag-wins). An ID3 comment or lyrics
+  frame with no descriptor is the FLAC's `comment`/`lyrics` whatever its
+  language; one with a descriptor (`iTunNORM`) keeps its `id3:COMM:…` key.
 - A 128-byte trailing ID3v1 tag is trimmed from the audio length, so it is not
   served as audio. This check runs only for files that carry a leading ID3v2
   tag: a stock FLAC pays no extra read, and audio that happens to spell `TAG`

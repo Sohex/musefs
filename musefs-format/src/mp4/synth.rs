@@ -58,12 +58,57 @@ fn integer_atom(kind: &[u8; 4], n: u64, width: usize) -> Result<Vec<u8>> {
     boxed(kind, &boxed(b"data", &data)?)
 }
 
-/// Parse a canonical `tracknumber`/`discnumber` value into `(number, total)`.
-/// Accepts `"N"` or `"N/M"` (the ID3 `TRCK`/`TPOS` shape). A missing/unparseable
-/// number yields `None` (caller drops the atom); a missing/unparseable total is 0.
-fn parse_number_total(raw: &str) -> (Option<u16>, u16) {
-    let (num_str, total_str) = raw.split_once('/').unwrap_or((raw, ""));
-    (num_str.parse().ok(), total_str.parse().unwrap_or(0))
+/// Parse a canonical `tracknumber`/`discnumber` value into `(number, total)`:
+/// `"N"` or `"N/M"` (the ID3 `TRCK`/`TPOS` shape), a missing total being 0. `None`
+/// when either part is not a number the atom can hold.
+fn parse_number_total(raw: &str) -> Option<(u16, u16)> {
+    let (number, total) = raw.split_once('/').unwrap_or((raw, ""));
+    let total = if total.is_empty() {
+        0
+    } else {
+        total.parse().ok()?
+    };
+    Some((number.parse().ok()?, total))
+}
+
+/// Parse a value for an integer atom `width` bytes wide, `None` when it is not a
+/// number or needs more bytes than that.
+fn parse_integer(raw: &str, width: usize) -> Option<u64> {
+    let n: u64 = raw.parse().ok()?;
+    n.to_be_bytes()[..8 - width]
+        .iter()
+        .all(|&b| b == 0)
+        .then_some(n)
+}
+
+/// Emit an atom that holds a single number: `atom` over the first of `tags` whose
+/// value it accepts. Every other value follows as a `----` freeform under its own
+/// key, so none is dropped (#776).
+fn single_value_atom(
+    tags: &[&TagInput],
+    atom: impl Fn(&str) -> Option<Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut taken = false;
+    let mut rest: Vec<&TagInput> = Vec::new();
+    for tag in tags {
+        match atom(&tag.value) {
+            Some(bytes) if !taken => {
+                out.extend(bytes?);
+                taken = true;
+            }
+            _ => rest.push(tag),
+        }
+    }
+    for same_key in rest.chunk_by(|a, b| a.key == b.key) {
+        let values: Vec<&str> = same_key.iter().map(|t| t.value.as_str()).collect();
+        out.extend(freeform_atom(
+            "com.apple.iTunes",
+            &same_key[0].key,
+            &values,
+        )?);
+    }
+    Ok(out)
 }
 
 /// Emit a `----` freeform atom: a `mean` and `name` sub-box (each with a 4-byte
@@ -146,39 +191,33 @@ pub(super) fn build_udta(
     arts: &[ArtInput],
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
-    // Group consecutive same-key text values (the DB returns tags ordered by key).
-    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
-    for t in tags {
-        match groups.last_mut() {
-            Some(g) if g.0 == t.key => g.1.push(&t.value),
-            _ => groups.push((&t.key, vec![&t.value])),
-        }
-    }
+    let groups = crate::tagmap::group_by_field(tags);
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
     // then cover art (streamed). `ilst_inline` accumulates framing until a streamed
     // segment forces a flush.
     let mut ilst_inline: Vec<u8> = Vec::new();
-    for (key, values) in &groups {
+    for (key, tags) in &groups {
+        let values: Vec<&str> = tags.iter().map(|t| t.value.as_str()).collect();
         match crate::tagmap::key_to_mp4(key) {
             Some(crate::tagmap::Mp4Slot::Text(atom)) => {
-                ilst_inline.extend(text_atom(atom, values)?);
+                ilst_inline.extend(text_atom(atom, &values)?);
             }
             Some(crate::tagmap::Mp4Slot::Number(atom, width)) => {
-                let (number, total) = parse_number_total(values.first().copied().unwrap_or(""));
-                if let Some(n) = number {
-                    ilst_inline.extend(number_atom(atom, n, total, width)?);
-                }
+                ilst_inline.extend(single_value_atom(tags, |value| {
+                    let (n, total) = parse_number_total(value)?;
+                    Some(number_atom(atom, n, total, width))
+                })?);
             }
             Some(crate::tagmap::Mp4Slot::Integer(atom, width)) => {
-                if let Ok(n) = values.first().copied().unwrap_or("").parse::<u64>() {
-                    ilst_inline.extend(integer_atom(atom, n, width)?);
-                }
+                ilst_inline.extend(single_value_atom(tags, |value| {
+                    Some(integer_atom(atom, parse_integer(value, width)?, width))
+                })?);
             }
             Some(crate::tagmap::Mp4Slot::Freeform(mean, name)) => {
-                ilst_inline.extend(freeform_atom(mean, name, values)?);
+                ilst_inline.extend(freeform_atom(mean, name, &values)?);
             }
-            None => ilst_inline.extend(freeform_atom("com.apple.iTunes", key, values)?),
+            None => ilst_inline.extend(freeform_atom("com.apple.iTunes", key, &values)?),
         }
     }
 
@@ -503,4 +542,67 @@ pub fn synthesize_layout(
         len: scan.mdat_payload_len,
     });
     Ok(RegionLayout::validated(segments)?)
+}
+
+#[cfg(test)]
+mod single_value_tests {
+    use super::*;
+
+    /// The text tags a synthesized `udta` holding `tags` scans back to.
+    fn served(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+        let inputs: Vec<TagInput> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        let (segments, _) = build_udta(&inputs, &[], &[], None).unwrap();
+        let udta: Vec<u8> = segments
+            .iter()
+            .flat_map(|s| match s {
+                Segment::Inline(b) => b.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        crate::mp4::read_tags(&boxed(b"moov", &udta).unwrap())
+    }
+
+    #[track_caller]
+    fn assert_served(tags: &[(&str, &str)], expected: &[(&str, &str)]) {
+        let got = served(tags);
+        let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
+        assert_eq!(got, expected);
+    }
+
+    /// #776: a number atom takes the first value it can hold, and every other
+    /// value is served as a freeform under its own key.
+    #[test]
+    fn values_a_number_atom_cannot_hold_are_served_as_freeforms() {
+        assert_served(
+            &[("bpm", "119.98"), ("bpm", "120"), ("bpm", "121")],
+            &[("bpm", "120"), ("bpm", "119.98"), ("bpm", "121")],
+        );
+        assert_served(
+            &[("BPM", "119.98"), ("bpm", "120")],
+            &[("bpm", "120"), ("BPM", "119.98")],
+        );
+        assert_served(
+            &[("BPM", "fast"), ("bpm", "slow"), ("bpm", "slower")],
+            &[("bpm", "slow"), ("bpm", "slower"), ("BPM", "fast")],
+        );
+        assert_served(
+            &[("tracknumber", "A3"), ("discnumber", "1/B")],
+            &[("tracknumber", "A3"), ("discnumber", "1/B")],
+        );
+        assert_served(&[("tracknumber", "03/12")], &[("tracknumber", "3/12")]);
+        assert_served(&[("tracknumber", "3/")], &[("tracknumber", "3")]);
+    }
+
+    /// A number wider than its atom is not cut down to it.
+    #[test]
+    fn a_number_wider_than_its_atom_is_not_truncated() {
+        for value in ["65535", "65536", "70000"] {
+            assert_served(&[("bpm", value)], &[("bpm", value)]);
+        }
+        assert_eq!(parse_integer("65535", 2), Some(65535));
+        assert_eq!(parse_integer("65536", 2), None);
+        assert_eq!(parse_integer("255", 1), Some(255));
+        assert_eq!(parse_integer("256", 1), None);
+        assert_eq!(parse_integer("yes", 1), None);
+    }
 }

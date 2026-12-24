@@ -97,7 +97,9 @@ A file fails to parse, and is counted `unparseable`, when:
   preserved from the original front.
 
 At scan time, tags are merged per field from both surfaces with **id3 taking
-precedence** and INFO filling gaps. Because tag chunks may trail the `data`
+precedence** and INFO filling gaps. Every `LIST` of type `INFO` is read,
+wherever lists of other types stand: a later one replaces the keys it carries, a
+blank value clearing one, and leaves the rest, as ffmpeg reads them. Because tag chunks may trail the `data`
 payload, the probe reads the whole file up to the 64 MiB probe ceiling; only a
 larger file falls back to bounds taken from the `data` chunk header (see the
 lossy edge below).

@@ -408,9 +408,7 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
         if let Some(key) = info_to_key(&id) {
             let raw = String::from_utf8_lossy(&body[val_start..val_end]);
             let value = raw.trim_end_matches('\0').to_string();
-            if !value.is_empty() {
-                out.push((key.to_string(), value));
-            }
+            out.push((key.to_string(), value));
         }
         pos = val_start + size + (size & 1);
     }
@@ -420,6 +418,10 @@ fn read_info_tags(body: &[u8], order: ByteOrder) -> Vec<(String, String)> {
 /// Read WAV tags for scan-time seeding: an embedded `id3 ` chunk (full ID3v2) and a
 /// `LIST`/`INFO` chunk, merged per field with id3 taking precedence and INFO filling
 /// gaps. Walks chunk headers without reading the `data` payload.
+///
+/// Every `LIST` of type `INFO` is read, wherever other `LIST` types (`adtl` cue
+/// labels) stand, in file order: a later one replaces the values of each key it
+/// carries and leaves the rest, as ffmpeg reads them (#775).
 pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
     let Ok((_, _, order)) = riff_wave_start(buf) else {
         return Vec::new();
@@ -430,21 +432,25 @@ pub fn read_tags(buf: &[u8]) -> Vec<(String, String)> {
         .map(crate::mp3::read_tags)
         .unwrap_or_default();
 
-    let from_info = chunks
+    // Last list first: a value stays unless a source already taken has its key.
+    let mut taken: HashSet<String> = from_id3.iter().map(|(k, _)| k.clone()).collect();
+    let mut lists: Vec<Vec<(String, String)>> = Vec::new();
+    for body in chunks
         .iter()
-        .find(|(id, _, _)| id == b"LIST")
-        .and_then(|&(_, off, len)| chunk_slice(buf, off, len))
-        .filter(|slice| slice.len() >= 4 && &slice[0..4] == b"INFO")
-        .map(|slice| read_info_tags(&slice[4..], order))
-        .unwrap_or_default();
-
-    let id3_keys: HashSet<&str> = from_id3.iter().map(|(k, _)| k.as_str()).collect();
-    let mut out = from_id3.clone();
-    for (k, v) in from_info {
-        if !id3_keys.contains(k.as_str()) {
-            out.push((k, v));
-        }
+        .rev()
+        .filter(|(id, _, _)| id == b"LIST")
+        .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
+    {
+        let mut list = read_info_tags(body, order);
+        list.retain(|(k, _)| !taken.contains(k));
+        taken.extend(list.iter().map(|(k, _)| k.clone()));
+        lists.push(list);
     }
+
+    let mut out = from_id3;
+    // A blank value has replaced those before it, and is none itself.
+    let from_info = lists.into_iter().rev().flatten();
+    out.extend(from_info.filter(|(_, v)| !v.is_empty()));
     out
 }
 

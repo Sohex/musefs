@@ -176,7 +176,10 @@ jobs:
       - name: Install mutagen + pytest
         run: pip install -r tests/interop/requirements.txt pytest
       - name: Emit synthesized fixtures
-        run: MUSEFS_INTEROP_DIR="$RUNNER_TEMP/interop" cargo test -p musefs-core --test interop_emit -- --ignored emit_interop_fixtures
+        run: |
+          export MUSEFS_INTEROP_DIR="$RUNNER_TEMP/interop"
+          cargo test -p musefs-core --test interop_emit -- --ignored emit_interop_fixtures
+          cargo test -p musefs-core --test composition -- --ignored emit_composition_fixtures
       - name: mutagen interop assertions
         run: MUSEFS_INTEROP_DIR="$RUNNER_TEMP/interop" python -m pytest tests/interop -v
 

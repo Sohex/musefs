@@ -603,6 +603,51 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unique frames override. The scan reads each appended tag's declared extent from
   the end of the file, within the probe ceiling, never the audio.
 
+- **A FLAC's leading-ID3 fallback reads every tag in front of the `fLaC` marker**
+  ([#773](https://github.com/Sohex/musefs/issues/773)). Text and pictures that
+  only the second or a later tag carried were missed. The run is now merged as an
+  MP3's is, and an ID3 comment or lyrics frame with a language but no descriptor
+  becomes the FLAC's `comment` or `lyrics`: it was stored as `id3:COMM:eng:`,
+  beside any `COMMENT` the FLAC had of its own.
+
+- **A WAV's INFO tags are read wherever they stand**
+  ([#775](https://github.com/Sohex/musefs/issues/775)). A `LIST` of another type
+  before the INFO one, such as cue labels, hid it, and only the first of several
+  INFO lists was read. They are now merged, a later list replacing the keys it
+  carries.
+
+- **A tag value its built-in field cannot hold is no longer dropped**
+  ([#774](https://github.com/Sohex/musefs/issues/774),
+  [#776](https://github.com/Sohex/musefs/issues/776)). It is served as a custom tag
+  of the same name (`TXXX` in MP3 and WAV, `----` in M4A): a second `rating` or one
+  that is not 0–255, a `playcount` with no rating, a second MusicBrainz track id,
+  a `bpm` of `119.98`, a `tracknumber` of `A3`. A `bpm` over 65535 was cut down to
+  its low bytes. Keys in the store are unchanged. Keys differing only in case,
+  such as `TITLE` beside `title`, now share one field instead of making two.
+
+- **An MP3 or WAV with several values in one custom tag or comment can be read**.
+  Picard writes a track with two artists so (`MusicBrainz Artist Id`). The scan
+  stored them as one value with a NUL inside, and every read of the file then
+  failed with an I/O error. Each is now its own row, and a store that already
+  holds such a value serves it correctly without a rescan. Several values of one
+  custom key are written as one frame: they were one frame each, of which readers
+  keep only one.
+
+- **A custom tag with no name in an MP3 or WAV is kept**, under the key
+  `id3:TXXX:`. It was silently dropped.
+
+- **A crafted MP3, FLAC or WAV can no longer stall a scan** with a very large
+  number of tag entries: under 1 MiB of ID3 frames took 17 seconds, and the time
+  grew with the square of the size. An ID3 tag of more than 4,096 frames is
+  skipped.
+
+- **A file with several ID3 tags loses no values it should keep.** A later tag that
+  does not decode no longer erases the one before it, and a later custom tag
+  (`TXXX`) no longer removes the rating, play count, title or MusicBrainz track id
+  held by a built-in frame of the same name. A blank frame in a later tag now
+  clears the earlier value, as ID3 says it should; so does a blank in a later WAV
+  INFO list, as in ffmpeg.
+
 - **The published crates carry their license.** None of the six `.crate` files
   included the MIT `LICENSE`, which has to travel with the code; each crate now
   ships it, and the crates that lacked them gained a README, keywords,

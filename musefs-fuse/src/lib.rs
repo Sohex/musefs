@@ -18,7 +18,7 @@ use fuser::{
     AccessFlags, Config, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, ReplyAttr,
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyXattr, Request, Session,
+    ReplyStatx, ReplyXattr, Request, Session, StatxMask,
 };
 use musefs_core::CoreError;
 use musefs_core::Fh;
@@ -1952,6 +1952,21 @@ impl Filesystem for MusefsFs {
                 Err(e) => reply.error(e),
             }
         });
+    }
+
+    fn statx(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        // Nothing here that `getattr` does not already carry. ENOSYS tells the
+        // kernel to stop asking and answer `statx(2)` from `getattr`; fuser's
+        // default says the same, but logs a `[Not Implemented]` warn per mount.
+        reply.error(fuser::Errno::ENOSYS);
     }
 
     fn open(

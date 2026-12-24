@@ -186,3 +186,58 @@ fn sigterm_exits_bounded_when_mount_is_busy() {
         .args(["-u", "-z", mp.path().to_str().unwrap()])
         .status();
 }
+
+/// Listing, stat-ing and copying are what every client does, so none may reach a
+/// handler fuser answers with a `[Not Implemented]` warning: it lands in the same
+/// default log as the serve failures an operator has to see (#364, #624).
+#[test]
+#[ignore = "requires /dev/fuse + fusermount3; run with: cargo test -p musefs -- --ignored"]
+fn ordinary_reads_log_no_unimplemented_requests() {
+    let bin = env!("CARGO_BIN_EXE_musefs");
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for sub in ["backing", "mnt"] {
+        std::fs::create_dir(at(sub)).unwrap();
+    }
+    std::fs::write(
+        at("backing").join("a.flac"),
+        make_flac(&["ARTIST=Alice", "TITLE=Song"], &[0xAB; 64]),
+    )
+    .unwrap();
+    let scan = Command::new(bin)
+        .arg("scan")
+        .arg(at("backing"))
+        .arg("--db")
+        .arg(at("m.db"))
+        .status()
+        .unwrap();
+    assert!(scan.success(), "scan failed");
+
+    let mut child = Command::new(bin)
+        .arg("mount")
+        .arg(at("mnt"))
+        .arg("--db")
+        .arg(at("m.db"))
+        .args(["--template", "$artist/$title"])
+        .env_remove("RUST_LOG")
+        .stderr(std::fs::File::create(at("log")).unwrap())
+        .spawn()
+        .unwrap();
+    let song = at("mnt").join("Alice").join("Song.flac");
+    let up = wait_until(|| song.exists(), Duration::from_secs(15));
+    let client = |program: &str, args: &[&std::path::Path]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        out.status.success()
+    };
+    let read = up
+        && client("ls", &["-lR".as_ref(), &at("mnt")])
+        && client("stat", &[&song])
+        && client("cp", &["-p".as_ref(), &song, &at("copy.flac")]);
+
+    let pid = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    wait_exit(&mut child, Duration::from_secs(15)).expect("daemon exits on SIGTERM");
+    let log = std::fs::read_to_string(at("log")).unwrap();
+    assert!(read, "mounted: {up}, but a client failed; log:\n{log}");
+    assert!(!log.contains("Not Implemented"), "{log}");
+}
