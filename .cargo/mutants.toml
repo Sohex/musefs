@@ -294,6 +294,12 @@ exclude_re = [
     # forever instead of returning false.
     'replace == with != in VirtualTree::ancestor_in',
 
+    # Same hang class: `read == 0` -> `!=` in pread_append_unwound makes an empty
+    # read at a truncated end retry forever, so the tests that read past one never
+    # return and the run times out. The facade tests do fail under it, on every
+    # read that gets bytes. The sole `==` in its function.
+    'replace == with != in pread_append_unwound',
+
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
     # poly_step `(p << 8) ^ TABLE[p >> 24]`, `^`->`|`: poly_step is only ever applied
