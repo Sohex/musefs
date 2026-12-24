@@ -206,10 +206,15 @@ served, and the scan refuses it instead: the file counts as `failed`, not
 A file whose final page does not end at its last byte — a truncated download, or a
 file with an ID3v1 or APE tag appended — proves nothing either way, and still
 scans. Bytes that are in no page, there or in a damaged stretch between two pages,
-are served as they are: players skip them in the original too. Only a read that
-meets more than 64 false page starts fails (`EIO`). Neither
-does a tail that exhausts the check's budget of whole-page CRC validations
-(`MAX_TAIL_CRC_CHECKS`, 64): a crafted file can plant a length-to-EOF page
+are served as they are: players skip them in the original too. Two reads there fail
+(`EIO`) rather than guess where a page starts: one that meets more than 64 false page
+starts, and one that seeks to where damaged pages are in reach (65,307 bytes back) but
+no valid one is. Playing on through the same damage does not seek, and works. One
+limit is accepted: after a page that lost exactly as many bytes as the pages after it
+are long, those are served with their original sequence numbers.
+
+A tail that exhausts the check's budget of whole-page CRC validations
+(`MAX_TAIL_CRC_CHECKS`, 64) proves nothing either: a crafted file can plant a length-to-EOF page
 candidate at every offset, and past the budget the scanner stops looking and
 accepts the file rather than paying for every one.
 
@@ -222,8 +227,8 @@ written and the row stays, failing every revalidate after it.
 `musefs revalidate --prune` removes it
 ([#747](https://github.com/Sohex/musefs/issues/747)). Of the stored files a
 revalidate cannot re-probe, `--prune` removes only one refused as `unsupported`
-(today, only a chained Ogg; a multiplexed file fails as `unparseable` and keeps
-its row), and only while the file still carries the stamp the refusing probe
+(a chained Ogg, or an M4A whose chunk-offset table cannot be used; a multiplexed
+Ogg fails as `unparseable` and keeps its row), and only while the file still carries the stamp the refusing probe
 saw. A file
 that merely fails to parse or to read keeps its row, since a download still in
 progress looks the same.

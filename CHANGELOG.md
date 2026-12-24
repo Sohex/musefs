@@ -668,7 +668,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Ogg and Opus files with bytes in no page can be read.** A truncated file, one
   with an ID3v1 or APE tag appended, or one damaged between two pages scanned, then
-  failed with `EIO`. Those bytes are now served as they are. An M4A whose
+  failed with `EIO`. Those bytes are now served as they are. A seek to where only
+  damaged pages are in reach still fails, as nothing shows where one starts; playing
+  on through them does not. An M4A whose
   chunk-offset table is missing or overruns its box is refused at scan instead of
   at each open, and `revalidate --prune` removes one already stored.
 
