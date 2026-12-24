@@ -1008,6 +1008,12 @@ fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
 fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (_, needs) =
+        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    assert!(needs.confirmed && !needs.unlistable, "{needs:?}");
+
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
     std::fs::write(locked.join("other.flac"), b"x").unwrap();
