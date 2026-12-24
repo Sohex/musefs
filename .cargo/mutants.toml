@@ -308,7 +308,7 @@ exclude_re = [
     'replace \+= with \*= in next_page_start',
     # Pinned by line:col — the other `<` in this fn are not hangs.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:308:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:310:15: replace < with <= in serve_ogg_window',
 
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
@@ -350,9 +350,9 @@ exclude_re = [
     # were reported TIMEOUT under the parallel gate's load, not as a real hang. Pinned
     # by line:col — several `<` in this fn (the loop/length guards) ARE caught.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:378:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:379:15: replace < with <= in serve_ogg_window',
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:387:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:388:15: replace < with <= in serve_ogg_window',
 
     # The search loop's `start < until`, `<`->`<=`: one more window is read, whose
     # every candidate is at or past `until` and so refused inside it.

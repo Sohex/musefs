@@ -288,8 +288,10 @@ pub fn serve_ogg_window(
     // With no page to start from, `abs_rstart` is outside any, unless one starts in
     // the three bytes before it that the search has no room to see a capture in.
     let entry = find_page_start(backing.file(), audio_offset, abs_rstart, memo)?;
-    let mut outside_pages = entry.is_none();
     let mut pos = entry.unwrap_or_else(|| audio_offset.max(abs_rstart.saturating_sub(3)));
+    // Set while `pos` is in no page: where to look for the next one. Past `pos` when
+    // what is there was refused, so that the walk always advances.
+    let mut search_from = entry.is_none().then_some(pos);
     let mut crc_checks = 0usize;
 
     // Reused across pages — refilled per page, never exceeds MAX_OGG_HEADER_BYTES.
@@ -306,12 +308,11 @@ pub fn serve_ogg_window(
     });
     let mut last_entry: Option<(u64, u64, Vec<u8>)> = None;
     while pos < abs_rend {
-        if outside_pages {
-            let next = next_page_start(backing.file(), pos, abs_rend, &mut crc_checks)?;
+        if let Some(search) = search_from.take() {
+            let next = next_page_start(backing.file(), search, abs_rend, &mut crc_checks)?;
             let from = pos.max(abs_rstart);
             backing.read_append(out, usize_from(next.saturating_sub(from)), from)?;
             pos = next;
-            outside_pages = false;
             continue;
         }
         let page_rel = pos - audio_offset;
@@ -338,7 +339,7 @@ pub fn serve_ogg_window(
             if opens_page(&hdr_buf) && page_crc_ok_within(backing.file(), pos, &mut crc_checks)? {
                 return Err(musefs_format::FormatError::Malformed.into());
             }
-            outside_pages = true;
+            search_from = Some(pos + 1);
             continue;
         };
 
@@ -409,7 +410,7 @@ pub fn serve_ogg_window(
             && !page_crc_ok(backing.file(), pos)?
         {
             out.truncate(out_before);
-            outside_pages = true;
+            search_from = Some(pos + 1);
             continue;
         }
 
@@ -1388,8 +1389,29 @@ mod tests {
             let mut out = Vec::new();
             serve_ogg_window(&br, start, len, 2, 0xABCD, 0, len, &mut out, None)
         };
-        // The first is checked twice: as the next page, then in the search.
-        serve(MAX_CRC_CHECKS - 1).unwrap();
-        assert!(serve(MAX_CRC_CHECKS).is_err());
+        serve(MAX_CRC_CHECKS).unwrap();
+        assert!(serve(MAX_CRC_CHECKS + 1).is_err());
+    }
+
+    /// A page cut short was judged already, and takes nothing from the budget for
+    /// finding the one after it.
+    #[test]
+    fn serve_ogg_window_does_not_judge_a_cut_page_twice() {
+        let (stored, _) = stored_and_served(1, 300);
+        let serve = |fakes| {
+            let cut = &stored[0][..stored[0].len() - 10];
+            let file = [cut, &FAKE_PAGE_HEADER.repeat(fakes)].concat();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.ogg");
+            std::fs::write(&path, &file).unwrap();
+            let backing = std::fs::File::open(&path).unwrap();
+            let test_br = TestBr::new();
+            let br = test_br.reader(&backing, u64::MAX);
+            let len = file.len() as u64;
+            let mut out = Vec::new();
+            serve_ogg_window(&br, 0, len, 2, 0xABCD, 0, len, &mut out, None).map(|()| out == file)
+        };
+        assert!(serve(MAX_CRC_CHECKS).unwrap());
+        assert!(serve(MAX_CRC_CHECKS + 1).is_err());
     }
 }
