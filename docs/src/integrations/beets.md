@@ -136,8 +136,9 @@ A few plugins ignore that gate or are redundant in this mode:
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in
   beets, let the file's original embedded value reappear instead of disappearing.
   It relies on `autoscan: yes` (the default), which reads the file's embedded
-  tags back in before the sync. With `autoscan: no`, run `musefs scan --force`
-  over the files first.
+  tags back in before the sync. With `autoscan: no`, or together with
+  `--revalidate`, which leaves the tags in the store as they are, run
+  `musefs scan --force` over the files first.
 - **Cover art:** taken from the album's `artpath` (beets' external cover file).
   beets art wins when present; otherwise any art `musefs scan` ingested from
   embedded pictures is preserved.
