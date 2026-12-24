@@ -295,6 +295,10 @@ mod tests {
         assert_eq!(frames(&tag(3, 0, &exact)), one("TPE1", b"cd"));
         let (_, skipped) = read(&tag(2, 0, b"TT2\xFF\xFF\xFFab"));
         assert_eq!(skipped.len(), 1);
+        // A v2.3 size is a plain number, whatever its contents look like.
+        let letters = [b'A'; 257];
+        let v23_tag = tag(3, 0, &v23(b"PRIV", 0, &letters));
+        assert_eq!(frames(&v23_tag), one("PRIV", &letters));
     }
 
     #[test]
@@ -353,6 +357,8 @@ mod tests {
             v23_ext(u32::MAX, 6),
             tag(3, 0x40, &[0, 0, 0]),
             tag(4, 0x40, &[&[0, 0, 0, 5, 1, 0][..], &frame].concat()),
+            // By one byte longer than the tag.
+            tag(4, 0x40, &[&[0, 0, 0, 19, 1, 0][..], &frame].concat()),
         ] {
             let why = "the ID3 tag: its extended header is malformed";
             assert_eq!(read(&bad), (vec![], vec![why.to_string()]));

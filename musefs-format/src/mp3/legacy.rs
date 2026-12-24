@@ -316,7 +316,7 @@ mod tests {
         let bare = &want[..want.len() - v24_frame.len()];
         assert_eq!(convert_chapter(3, b"CHAP", bare).unwrap(), bare);
 
-        let head = b"toc\0\x03\x02ch\0ci\0";
+        let head = b"contents\0\x03\x02ch\0ci\0";
         let v23 = [&head[..], &latin1(b"TIT2", &text)].concat();
         let want = [&head[..], &v24_frame].concat();
         assert_eq!(convert_chapter(3, b"CTOC", &v23), Ok(want));
