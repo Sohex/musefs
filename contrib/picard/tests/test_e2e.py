@@ -35,7 +35,8 @@ def _musefs():
     named = os.environ.get("MUSEFS_BIN")
     candidates = [Path(named)] if named else []
     candidates += [REPO_ROOT / "target" / kind / "musefs" for kind in ("debug", "release")]
-    return next((str(c) for c in candidates if c.exists()), None)
+    # Absolute, because Picard is started in another folder.
+    return next((str(c.resolve()) for c in candidates if c.exists()), None)
 
 
 def _fusermount():

@@ -41,7 +41,7 @@ one than Picard 2 did:
 | - | -------- | -------- |
 | Linux | `~/.local/share/MusicBrainz/Picard/plugins3/` | `~/.config/MusicBrainz/Picard/plugins/` |
 | macOS | `~/Library/Application Support/MusicBrainz/Picard/plugins3/` | `~/Library/Preferences/MusicBrainz/Picard/plugins/` |
-| Windows | `%APPDATA%\MusicBrainz\Picard\plugins3\` | `%APPDATA%\MusicBrainz\Picard\plugins\` |
+| Windows | `%APPDATA%\MusicBrainz\Picard\plugins3\` | `%LOCALAPPDATA%\MusicBrainz\Picard\plugins\` |
 
 Copy (or symlink) the `musefs/` folder there and restart Picard. For Picard 3 on Linux:
 
@@ -139,7 +139,8 @@ again before a release. There are two tiers:
   and the audio from a real mount. It also needs the `musefs` binary, `ffmpeg` and
   `/dev/fuse`.
 
-Run both in an environment whose Python can import Picard:
+Run both from the root of the repository, in an environment whose Python can import
+Picard:
 
 ```bash
 pip install -r contrib/picard/requirements-picard3.txt -r contrib/picard/requirements.txt

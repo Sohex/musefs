@@ -11,7 +11,7 @@ def test_plugin_imports_with_picard_present():
 
     import musefs
 
-    assert musefs._PICARD == PICARD_VERSION.major
+    assert musefs._PICARD == PICARD_VERSION[0]
 
 
 def test_adapter_symbols_defined():

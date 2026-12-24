@@ -7,7 +7,7 @@ picard = pytest.importorskip("picard")
 KINDS = ("file", "track", "album", "cluster")
 
 
-@pytest.mark.skipif(picard.PICARD_VERSION.major != 3, reason="Picard 3")
+@pytest.mark.skipif(picard.PICARD_VERSION[0] != 3, reason="Picard 3")
 def test_enable_registers_actions_and_options_page():
     from unittest.mock import MagicMock
 
@@ -23,7 +23,7 @@ def test_enable_registers_actions_and_options_page():
     )
 
 
-@pytest.mark.skipif(picard.PICARD_VERSION.major != 2, reason="Picard 2")
+@pytest.mark.skipif(picard.PICARD_VERSION[0] != 2, reason="Picard 2")
 def test_plugin_registers_actions_and_options_page(monkeypatch):
     import picard.ui.itemviews as itemviews
     import picard.ui.options as options

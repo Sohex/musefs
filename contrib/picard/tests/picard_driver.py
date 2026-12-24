@@ -24,7 +24,7 @@ sys.argv = ["picard", "--debug", "--stand-alone-instance", "--no-restore", "--no
 from picard import PICARD_VERSION  # noqa: E402
 from picard import tagger as picard_tagger  # noqa: E402
 
-V3 = PICARD_VERSION.major == 3
+V3 = PICARD_VERSION[0] == 3
 if V3:
     from PyQt6 import QtCore, QtGui, QtWidgets
 else:
