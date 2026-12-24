@@ -237,7 +237,7 @@ impl HeaderCache {
                                     .collect();
                                 (structural, &binary_tag_inputs)
                             };
-                        for key in invalid_vorbis_keys(&inputs, musefs_format::is_valid_flac_key) {
+                        for key in invalid_vorbis_keys(&inputs, key_rule(track.format)) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -323,12 +323,7 @@ impl HeaderCache {
                             .map(|meta| musefs_format::ogg::OggArt { meta })
                             .collect();
                         let src = crate::mapping::DbArtSource(db);
-                        let is_valid = if track.format == Format::OggFlac {
-                            musefs_format::is_valid_flac_key
-                        } else {
-                            musefs_format::is_valid_vorbis_key
-                        };
-                        for key in invalid_vorbis_keys(&inputs, is_valid) {
+                        for key in invalid_vorbis_keys(&inputs, key_rule(track.format)) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -525,6 +520,14 @@ fn read_with_optional_backing<M>(
             read_segments_into(resolved, Some(db), Some(&br), offset, size, out)
         }
         None => read_segments_into(resolved, Some(db), None, offset, size, out),
+    }
+}
+
+/// What `format`, one with Vorbis comments, takes for a field name.
+fn key_rule(format: Format) -> fn(&str) -> bool {
+    match format {
+        Format::Flac | Format::OggFlac => musefs_format::is_valid_flac_key,
+        _ => musefs_format::is_valid_vorbis_key,
     }
 }
 
@@ -886,9 +889,15 @@ mod resolve_ogg_tests {
         );
         // `~` is in FLAC's grammar and not in Vorbis's (#825).
         let tilde = [TagInput::new("a~b", "c")];
-        let bad = |is_valid| invalid_vorbis_keys(&tilde, is_valid).len();
-        assert_eq!(bad(musefs_format::is_valid_flac_key), 0);
-        assert_eq!(bad(musefs_format::is_valid_vorbis_key), 1);
+        for (format, dropped) in [
+            (Format::Flac, 0),
+            (Format::OggFlac, 0),
+            (Format::Opus, 1),
+            (Format::Vorbis, 1),
+        ] {
+            let bad = invalid_vorbis_keys(&tilde, key_rule(format));
+            assert_eq!(bad.len(), dropped, "{format:?}");
+        }
     }
 
     #[test]
