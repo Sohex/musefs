@@ -92,6 +92,9 @@ store upgrade is one-way without the snapshot `migrate` takes.
   rest ([#816]). A scan logs what it could not read, and refuses by name the files it
   does not serve. [What to do about files already scanned](#upgrading-from-v130) is
   below.
+- **The Picard plugin works, on Picard 3 as well** ([#833]). No earlier release of it
+  loaded in Picard at all. Picard 2 is deprecated.
+  [Installing it](integrations/picard.md#install).
 
 See the [Changelog](changelog.md#200---2026-09-14) for the full list.
 
@@ -415,6 +418,10 @@ upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
 
+If you installed the Picard plugin, delete its old folder and
+[install it again](integrations/picard.md#install). The old one never loaded. On
+Picard 3 the folder goes in a different place.
+
 For anything writing to the store without the packages, this is what changed
 underneath:
 
@@ -614,6 +621,7 @@ directly.
 [#822]: https://github.com/Sohex/musefs/issues/822
 [#824]: https://github.com/Sohex/musefs/issues/824
 [#826]: https://github.com/Sohex/musefs/issues/826
+[#833]: https://github.com/Sohex/musefs/issues/833
 
 ## v1.3.0
 

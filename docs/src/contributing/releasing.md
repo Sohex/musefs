@@ -23,7 +23,7 @@ Also create a GitHub environment named `pypi` in the repo settings (it gates the
 
 1. Choose the new version `X.Y.Z` and run `python scripts/bump_python_version.py X.Y.Z`.
    This rewrites every `contrib/*/pyproject.toml` version, the `__version__`
-   strings, Picard's `PLUGIN_VERSION`, the pinned `__version__ == "..."`
+   strings, Picard's `PLUGIN_VERSION` and `MANIFEST.toml`, the pinned `__version__ == "..."`
    assertions in `contrib/lidarr/tests/test_smoke.py` and
    `contrib/python-musefs/tests/test_public_api.py`, the `python-musefs>=`
    dependency floors, and re-vendors python-musefs into the Picard plugin.
@@ -274,8 +274,8 @@ triggers:
   ([coverage-guided fuzzing](testing.md#coverage-guided-fuzzing)).
 - **`musefs-db` schema changes** → regenerate and re-vendor the Python schema
   mirror ([Python plugins](plugins.md#python-plugins-contrib)).
-- **Picard plugin changes** → make sure the real-Picard tests actually ran
-  rather than silently skipped ([gotchas](plugins.md#python-plugins-contrib)).
+- **Picard plugin changes** → run both tiers against a real Picard, and make sure
+  they did not skip ([gotchas](plugins.md#python-plugins-contrib)).
 - **FUSE/mount-surface changes** → run the `--ignored` e2e suite locally
   ([Build & test](setup.md#build--test)); the FreeBSD CI leg only runs on PRs that
   touch that surface.

@@ -6,8 +6,13 @@ refresh their track rows, then writes Picard's tags + cover images into the
 store keyed by realpath. The
 audio file is never saved by Picard, preserving musefs's no-rewrite invariant.
 
-All logic lives in musefs._core (unit-tested); this module is a thin Picard
-adapter, verified by the README's manual smoke test (spec §10.2).
+One package serves Picard 2 and Picard 3. Picard 2 imports this module and lets it
+register itself; Picard 3 reads ``MANIFEST.toml`` and calls ``enable(api)``. Both load
+it as ``picard.plugins.musefs``, so the plugin's own files are imported relatively:
+there is no top-level ``musefs`` inside Picard.
+
+All logic lives in ``_core``; this module is a thin Picard adapter. ``tests/test_e2e.py``
+runs it in the real application.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ from __future__ import annotations
 import os
 from functools import partial
 
-from musefs._common import (
+from ._common import (
     SCAN_TIMEOUT_SECONDS,
     Record,
     ScanError,
@@ -26,7 +31,7 @@ from musefs._common import (
     run_scan,
     sync_files,
 )
-from musefs._core import (
+from ._core import (
     MusefsError,
     images,
     map_fields,
@@ -45,12 +50,21 @@ PLUGIN_VERSION = "2.0.0"
 # iterfiles, metadata.images, is_front_image) are present since Picard 2.0.0.
 # The loader intersects this list with picard.api_versions, which every 2.x
 # release keeps back-filled to "2.0", so declaring the floor alone loads on
-# all Picard 2.x without per-release edits.
+# all Picard 2.x without per-release edits. Picard 3 reads MANIFEST.toml instead.
 PLUGIN_API_VERSIONS = ["2.0"]
 PLUGIN_LICENSE = "MIT"
 PLUGIN_LICENSE_URL = "https://opensource.org/licenses/MIT"
 
 try:
+    from picard import PICARD_VERSION
+except ImportError:  # Running the unit tests without Picard installed.
+    _PICARD = None
+else:
+    # Only the import above may fail quietly: one that fails below means a Picard
+    # this plugin does not know, and Picard has to report that.
+    _PICARD = PICARD_VERSION[0]
+
+if _PICARD == 2:
     from picard import config, log
     from picard.ui.itemviews import (
         BaseAction,
@@ -61,10 +75,14 @@ try:
     )
     from picard.ui.options import OptionsPage, register_options_page
     from picard.util import thread
-
-    _PICARD = True
-except ImportError:  # Running the unit tests without Picard installed.
-    _PICARD = False
+    from PyQt5 import QtWidgets
+elif _PICARD == 3:
+    from picard import log
+    from picard.plugin3.api import BaseAction, OptionsPage
+    from picard.util import thread
+    from PyQt6 import QtWidgets
+elif _PICARD is not None:
+    raise ImportError(f"musefs sync supports Picard 2 and 3, not {_PICARD}")
 
 
 if _PICARD:
@@ -73,6 +91,12 @@ if _PICARD:
     OPT_BIN = "musefs_bin"
     OPT_AUTOSCAN = "musefs_autoscan"
     OPT_FIELDS = "musefs_fields"
+    DEFAULTS = {OPT_DB: "", OPT_BIN: "musefs", OPT_AUTOSCAN: True, OPT_FIELDS: ""}
+
+    def _settings(extension):
+        """Where the options live. Picard 3 gives each plugin a section of its own,
+        through the ``api`` it sets on the classes the plugin registers."""
+        return config.setting if _PICARD == 2 else extension.api.plugin_config
 
     def _resolved_files(objs):
         """Resolve a selection (File/Track/Album/Cluster) to a dict of
@@ -162,22 +186,16 @@ if _PICARD:
             conn.close()
 
     class MusefsSync(BaseAction):
-        NAME = "Sync to musefs"
+        NAME = TITLE = "Sync to musefs"  # Picard 2 reads NAME, Picard 3 TITLE
 
         def callback(self, objs):
             files = _resolved_files(objs)
             if not files:
                 self._status("musefs: nothing to sync (no on-disk files selected)")
                 return
-            # Build a plain dict from Picard's config (subscriptable per
-            # registered option) so resolve_config keeps its tested dict
-            # contract rather than depending on config.setting's API.
-            settings = {
-                OPT_DB: config.setting[OPT_DB],
-                OPT_BIN: config.setting[OPT_BIN],
-                OPT_AUTOSCAN: config.setting[OPT_AUTOSCAN],
-                OPT_FIELDS: config.setting[OPT_FIELDS],
-            }
+            # A plain dict, so resolve_config does not depend on Picard's config API.
+            stored = _settings(self)
+            settings = {key: stored[key] for key in DEFAULTS}
             opts = resolve_config(settings, os.environ)
             thread.run_task(
                 partial(_do_sync, opts, files),
@@ -205,17 +223,8 @@ if _PICARD:
         TITLE = "musefs sync"
         PARENT = "plugins"
 
-        options = [
-            config.TextOption("setting", OPT_DB, ""),
-            config.TextOption("setting", OPT_BIN, "musefs"),
-            config.BoolOption("setting", OPT_AUTOSCAN, True),
-            config.TextOption("setting", OPT_FIELDS, ""),
-        ]
-
         def __init__(self, parent=None):
             super().__init__(parent)
-            from PyQt5 import QtWidgets
-
             layout = QtWidgets.QFormLayout(self)
             self._db = QtWidgets.QLineEdit(self)
             self._bin = QtWidgets.QLineEdit(self)
@@ -230,20 +239,44 @@ if _PICARD:
             layout.addRow("Extra field map", self._fields)
 
         def load(self):
-            self._db.setText(config.setting[OPT_DB])
-            self._bin.setText(config.setting[OPT_BIN])
-            self._autoscan.setChecked(config.setting[OPT_AUTOSCAN])
-            self._fields.setText(config.setting[OPT_FIELDS])
+            stored = _settings(self)
+            self._db.setText(stored[OPT_DB])
+            self._bin.setText(stored[OPT_BIN])
+            self._autoscan.setChecked(stored[OPT_AUTOSCAN])
+            self._fields.setText(stored[OPT_FIELDS])
 
         def save(self):
-            config.setting[OPT_DB] = self._db.text().strip()
-            config.setting[OPT_BIN] = self._bin.text().strip() or "musefs"
-            config.setting[OPT_AUTOSCAN] = self._autoscan.isChecked()
-            config.setting[OPT_FIELDS] = self._fields.text().strip()
+            stored = _settings(self)
+            stored[OPT_DB] = self._db.text().strip()
+            stored[OPT_BIN] = self._bin.text().strip() or "musefs"
+            stored[OPT_AUTOSCAN] = self._autoscan.isChecked()
+            stored[OPT_FIELDS] = self._fields.text().strip()
 
+
+if _PICARD == 2:
+    MusefsOptionsPage.options = [
+        config.TextOption("setting", OPT_DB, DEFAULTS[OPT_DB]),
+        config.TextOption("setting", OPT_BIN, DEFAULTS[OPT_BIN]),
+        config.BoolOption("setting", OPT_AUTOSCAN, DEFAULTS[OPT_AUTOSCAN]),
+        config.TextOption("setting", OPT_FIELDS, DEFAULTS[OPT_FIELDS]),
+    ]
     _action = MusefsSync()
     register_file_action(_action)
     register_track_action(_action)
     register_album_action(_action)
     register_cluster_action(_action)
     register_options_page(MusefsOptionsPage)
+    log.warning(
+        "musefs: support for Picard 2 is deprecated and will be removed; please move to Picard 3"
+    )
+
+
+def enable(api):
+    """Register with Picard 3, which calls this when the plugin is enabled."""
+    for key, default in DEFAULTS.items():
+        api.plugin_config.register_option(key, default)
+    api.register_file_action(MusefsSync)
+    api.register_track_action(MusefsSync)
+    api.register_album_action(MusefsSync)
+    api.register_cluster_action(MusefsSync)
+    api.register_options_page(MusefsOptionsPage)

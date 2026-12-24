@@ -3,9 +3,27 @@ import sys
 
 import pytest
 
-pytest.importorskip("picard")
+picard = pytest.importorskip("picard")
+KINDS = ("file", "track", "album", "cluster")
 
 
+@pytest.mark.skipif(picard.PICARD_VERSION.major != 3, reason="Picard 3")
+def test_enable_registers_actions_and_options_page():
+    from unittest.mock import MagicMock
+
+    import musefs
+
+    api = MagicMock()
+    musefs.enable(api)
+    for kind in KINDS:
+        getattr(api, f"register_{kind}_action").assert_called_once_with(musefs.MusefsSync)
+    api.register_options_page.assert_called_once_with(musefs.MusefsOptionsPage)
+    assert {c.args for c in api.plugin_config.register_option.call_args_list} == set(
+        musefs.DEFAULTS.items()
+    )
+
+
+@pytest.mark.skipif(picard.PICARD_VERSION.major != 2, reason="Picard 2")
 def test_plugin_registers_actions_and_options_page(monkeypatch):
     import picard.ui.itemviews as itemviews
     import picard.ui.options as options
@@ -29,7 +47,7 @@ def test_plugin_registers_actions_and_options_page(monkeypatch):
     musefs = importlib.import_module("musefs")
 
     # The four item actions register exactly once, all the SAME instance.
-    for kind in ("file", "track", "album", "cluster"):
+    for kind in KINDS:
         assert len(calls[kind]) == 1, kind
     action = calls["file"][0]
     assert isinstance(action, musefs.MusefsSync)

@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import time
 
@@ -98,18 +99,46 @@ def fake_image():
     return FakeImage  # the class; call it directly in tests
 
 
-@pytest.fixture
-def picard_config(qapp, tmp_path):
-    """Initialize Picard's global config headless against a temp ini.
+def pytest_configure(config):
+    """The tests against Picard skip where it is missing. ``MUSEFS_REQUIRE_PICARD``
+    names the major version that has to be there, so a CI job cannot skip them all."""
+    wanted = os.environ.get("MUSEFS_REQUIRE_PICARD")
+    if not wanted:
+        return
+    import pytestqt  # noqa: F401
+    from picard import PICARD_VERSION
 
-    config.setting is None until setup_config runs; it needs a QApplication
-    (pytest-qt's qapp). Importing the plugin after this declares its options,
-    so config.setting[OPT_*] is then readable/writable.
-    """
+    if str(PICARD_VERSION[0]) != wanted:
+        raise pytest.UsageError(f"these tests need Picard {wanted}, not {PICARD_VERSION}")
+
+
+@pytest.fixture
+def plugin(qapp, tmp_path, monkeypatch):
+    """The plugin module, registered with whichever Picard is installed over a
+    temporary config, and ``settings``: where that Picard keeps the plugin's options."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
     from picard import config
 
+    import musefs
+
     config.setup_config(qapp, str(tmp_path / "picard.ini"))
-    return config
+    if musefs._PICARD == 2:
+        return SimpleNamespace(module=musefs, settings=config.setting)
+
+    from picard.plugin3.api import PluginApi
+    from picard.plugin3.manifest import PluginManifest
+    from picard.tagger import Tagger
+
+    monkeypatch.setattr(Tagger, "_Tagger__instance", qapp, raising=False)
+    folder = Path(musefs.__file__).parent
+    with open(folder / "MANIFEST.toml", "rb") as f:
+        manifest = PluginManifest("musefs", f)
+    assert manifest.validate() == []
+    api = PluginApi(manifest, qapp, musefs, folder)
+    musefs.enable(api)
+    return SimpleNamespace(module=musefs, settings=api.plugin_config)
 
 
 class FakeFile:

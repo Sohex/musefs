@@ -26,9 +26,13 @@ Gotchas that have bitten before:
 
 - On PEP 668 "externally managed" systems, bare `pip install` fails — use a
   venv for the beets suite.
-- The real-Picard tests `importorskip` Picard and Qt: without an importable
-  Picard (e.g. the system package on `PYTHONPATH`), they **silently skip**.
-  When touching the Picard plugin, make sure they actually ran.
+- The tests against Picard **skip** without an importable Picard and Qt. When
+  touching the Picard plugin, set `MUSEFS_REQUIRE_PICARD=2` or `=3`, which makes that an
+  error, and run the `e2e` tier too: it is the only one that loads the plugin as Picard
+  does ([how](../integrations/picard.md#tests-against-a-real-picard)). CI runs both
+  tiers on both versions through `scripts/test-picard.sh`.
+- Inside Picard the plugin is `picard.plugins.musefs`, so it must import its own
+  files relatively. `from musefs...` works in the unit tests and nowhere else.
 - The Lidarr integration is gated by two automated tiers, both deterministic
   and network-free (Lidarr's metadata server is mocked too):
   - **PR check — `.github/workflows/lidarr-smoke.yml`** (`scripts/lidarr-smoke.sh`):

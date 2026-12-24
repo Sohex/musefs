@@ -20,18 +20,38 @@ selection → **"Sync to musefs"** *instead of* pressing Save. The plugin:
 musefs's auto-refresh surfaces the change at the mount with no remount. The
 audio file is never saved by Picard.
 
-## Install (local / development)
+## Which Picard
 
-Picard loads "folder plugins" from its plugins directory. Copy (or symlink) the
-`musefs/` folder there:
+| Picard | Status |
+| ------ | ------ |
+| 3.x | Supported. |
+| 2.x | Supported, but **deprecated**: a later musefs release will drop it. Its last release, 2.13.3, is from February 2025. |
 
-- Linux: `~/.config/MusicBrainz/Picard/plugins/`
-- macOS: `~/Library/Preferences/MusicBrainz/Picard/plugins/`
-- Windows: `%APPDATA%\MusicBrainz\Picard\plugins\`
+The same folder works in both, but each keeps its own settings, so set the options again
+after moving to Picard 3. Earlier releases of this plugin do not load in any
+Picard: if you installed one and never saw its menu entry, that is why. Replace the
+folder with this one.
+
+## Install
+
+Picard loads plugins from a folder in its own data directory. Picard 3 uses another
+one than Picard 2 did:
+
+| | Picard 3 | Picard 2 |
+| - | -------- | -------- |
+| Linux | `~/.local/share/MusicBrainz/Picard/plugins3/` | `~/.config/MusicBrainz/Picard/plugins/` |
+| macOS | `~/Library/Application Support/MusicBrainz/Picard/plugins3/` | `~/Library/Preferences/MusicBrainz/Picard/plugins/` |
+| Windows | `%APPDATA%\MusicBrainz\Picard\plugins3\` | `%APPDATA%\MusicBrainz\Picard\plugins\` |
+
+Copy (or symlink) the `musefs/` folder there and restart Picard. For Picard 3 on Linux:
 
 ```bash
-cp -r contrib/picard/musefs ~/.config/MusicBrainz/Picard/plugins/
+mkdir -p ~/.local/share/MusicBrainz/Picard/plugins3
+cp -r contrib/picard/musefs ~/.local/share/MusicBrainz/Picard/plugins3/
 ```
+
+Picard 3 can also install a plugin from a git URL. That does not work with the musefs
+repository, because Picard looks for the plugin at the top of it.
 
 The `musefs/_common/` subfolder is the vendored `python-musefs` library, copied
 in so the plugin folder is self-contained (Picard does not install plugin
@@ -104,22 +124,34 @@ schema rather than a fixture's, so a store-shape change breaks it and nothing
 else. Where the binary is absent it skips cleanly, so a Rust toolchain is not
 required to work on the plugin.
 
-### Real-Picard (pytest-qt) tests
+### Tests against a real Picard
 
-The adapter (`musefs/__init__.py`) is exercised against a real Picard + PyQt5
-install, headless. Picard isn't a clean pip wheel, so use the distro package and
-bind a uv venv to the system Python it targets:
+The adapter (`musefs/__init__.py`) is tested against a real Picard, headless. CI runs
+all of it on Picard 2 and on Picard 3 for every pull request, and again before a
+release. There are two tiers:
+
+- **Unit tests**, which import the plugin from the path. Without Picard they skip.
+- **`e2e`**, which runs the plugin the way you do. It copies the folder where this
+  page says, starts the Picard application, enables the plugin, sets its options, edits
+  a file, picks **Sync to musefs** from the context menu, and reads the tags, the cover
+  and the audio from a real mount. It also needs the `musefs` binary, `ffmpeg` and
+  `/dev/fuse`.
+
+Run both in an environment whose Python can import Picard:
 
 ```bash
-sudo apt-get install -y picard                              # Picard at /usr/lib/picard + system PyQt5
-uv venv --system-site-packages --python "$(which python3)"  # match apt Picard's C-ext interpreter
-uv pip install -e 'contrib/picard[test]'                    # test extra includes pytest-qt
-PYTHONPATH=/usr/lib/picard QT_QPA_PLATFORM=offscreen \
-  .venv/bin/python -m pytest contrib/picard/tests -v
+pip install -r contrib/picard/requirements-picard3.txt -r contrib/picard/requirements.txt
+cargo build
+QT_QPA_PLATFORM=offscreen python -m pytest contrib/picard/tests
+QT_QPA_PLATFORM=offscreen python -m pytest contrib/picard/tests -m e2e
 ```
 
-These tests `importorskip("picard")`, so on a machine without Picard they skip
-cleanly and only the Qt-free `_core` tests run.
+On Linux that builds Picard from source, which needs a C compiler and gettext. Your
+distribution's Picard works as well, from a virtual environment made with
+`--system-site-packages`; Debian and Ubuntu also need `PYTHONPATH=/usr/lib/picard`.
+
+A test that cannot find Picard skips. `MUSEFS_REQUIRE_PICARD=3` (or `2`) makes a
+missing or different Picard an error, which is how CI makes sure they ran.
 
 ### Manual smoke test (full GUI round-trip)
 

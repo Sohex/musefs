@@ -3,7 +3,8 @@
 
 Single source of truth for the unified Python package version (decoupled from
 the Rust workspace version). Rewrites every pyproject.toml version, the
-__version__ in the packages that carry one, the Picard PLUGIN_VERSION constant,
+__version__ in the packages that carry one, the Picard PLUGIN_VERSION constant and
+the version in its Picard 3 manifest,
 the pinned versions in the version-tripwire tests, the python-musefs dependency
 floor in the dependents, and re-vendors python-musefs into the Picard plugin so
 the vendored copy's __version__ stays in lockstep. Does not commit or tag.
@@ -39,6 +40,10 @@ VENDOR_SCRIPT = "contrib/python-musefs/vendor_to_picard.py"
 # plugin manager), separate from its pyproject version.
 PLUGIN_VERSION_FILES = [
     "contrib/picard/musefs/__init__.py",
+]
+# Picard 3 reads the version from here instead.
+MANIFEST_FILES = [
+    "contrib/picard/musefs/MANIFEST.toml",
 ]
 # Tests that pin the released __version__ as a drift tripwire; bumped in lockstep
 # so a release does not leave them asserting the old version.
@@ -115,6 +120,17 @@ def set_plugin_version(text: str, version: str) -> str:
     return new
 
 
+def set_manifest_version(text: str, version: str) -> str:
+    """Replace the top-level ``version`` key of a Picard ``MANIFEST.toml``.
+
+    Raises ``ValueError`` if no version line is present.
+    """
+    new, n = _VERSION_RE.subn(f'version = "{version}"', text, count=1)
+    if n != 1:
+        raise ValueError("no version line found")
+    return new
+
+
 def set_test_version(text: str, version: str) -> str:
     """Bump every pinned ``__version__ == "<v>"`` assertion to ``version``.
 
@@ -141,6 +157,9 @@ def bump(version: str, root: Path = REPO_ROOT, run_vendor: bool = True) -> None:
     for rel in PLUGIN_VERSION_FILES:
         p = root / rel
         p.write_text(set_plugin_version(p.read_text(), version))
+    for rel in MANIFEST_FILES:
+        p = root / rel
+        p.write_text(set_manifest_version(p.read_text(), version))
     for rel in TEST_VERSION_FILES:
         p = root / rel
         p.write_text(set_test_version(p.read_text(), version))
