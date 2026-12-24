@@ -52,7 +52,7 @@ metaflac = "0.2"
 id3 = "1"
 criterion = "0.8"
 proptest = "1"
-rusqlite = { version = "0.40", features = ["bundled", "blob"] }
+rusqlite = { version = "0.43", features = ["bundled", "blob"] }
 musefs-format = { path = "../musefs-format", features = ["fuzzing"] }
 musefs-db = { path = "../musefs-db", features = ["test-support"] }
 # Self-dependency: turns `test-support` on for this crate's own test builds.
