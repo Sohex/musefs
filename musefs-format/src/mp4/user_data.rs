@@ -43,9 +43,14 @@ fn iso_copyright(payload: &[u8]) -> Option<String> {
 fn classic_text(payload: &[u8]) -> Option<String> {
     let &[l0, l1, c0, c1] = payload.first_chunk()?;
     // The length is of the text, though Apple's document counts these four bytes too,
-    // and some writers go by it.
+    // and some writers go by it: then only so do the entries fill the atom.
     let len = usize::from(u16::from_be_bytes([l0, l1]));
-    let text = payload[4..].get(..len).or_else(|| payload.get(4..len))?;
+    let (text_only, with_header) = (payload[4..].get(..len), payload.get(4..len));
+    let text = if !entries_fill(payload, 4) && entries_fill(payload, 0) {
+        with_header
+    } else {
+        text_only.or(with_header)
+    }?;
     if let Some(text) = unicode(text) {
         return Some(text);
     }
@@ -57,6 +62,19 @@ fn classic_text(payload: &[u8]) -> Option<String> {
         let table: Vec<char> = ascii.chain(MAC_ROMAN.chars()).collect();
         text.iter().map(|&b| table[usize::from(b)]).collect()
     })
+}
+
+/// Do the entries of a classic atom end where it does, if each is `extra` bytes longer
+/// than its length says?
+fn entries_fill(mut payload: &[u8], extra: usize) -> bool {
+    while let Some(&[l0, l1, _, _]) = payload.first_chunk() {
+        let len = usize::from(u16::from_be_bytes([l0, l1])) + extra;
+        match payload.get(len..) {
+            Some(rest) if len >= 4 => payload = rest,
+            _ => return false,
+        }
+    }
+    payload.is_empty()
 }
 
 /// `text` up to its first NUL, if it is UTF-16 that opens with a byte-order mark, or

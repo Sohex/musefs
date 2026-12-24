@@ -1498,6 +1498,22 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
     .unwrap();
     assert_eq!((stats.scanned, stats.failed), (0, 1), "{stats:?}");
     assert!(db.list_tracks().unwrap().is_empty(), "nothing is stored");
+
+    // A preview of a prune fails where the prune does, on a row that lacks its hash.
+    set_checksum_fault(None);
+    assert_eq!(scan_directory(&db, dir.path()).unwrap().scanned, 1);
+    set_checksum_fault(Some(path.clone()));
+    let opts = ScanOptions {
+        checksum: ChecksumTier::Full,
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let none = std::collections::BTreeSet::new();
+    let (preview, tracks) = crate::preview_prune(&db, dir.path(), &opts, &none).unwrap();
+    assert!(tracks.is_empty());
+    assert_eq!((preview.updated, preview.failed), (0, 1), "{preview:?}");
+    let pruned = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+    assert_eq!(preview, pruned);
     let logged = crate::warn_limit::log_capture::messages_containing("checksum-fault.m4a");
     assert!(
         logged.iter().any(|m| m.contains("checksum failed")),

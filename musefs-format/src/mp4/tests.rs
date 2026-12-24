@@ -3789,6 +3789,14 @@ fn text_directly_in_a_udta_is_read() {
     // A length that counts its own four bytes, as Apple's document has it.
     let whole = bx(b"\xa9nam", b"\0\x05\0\0T");
     assert_eq!(read(&[whole]), tag_pairs(&[("title", "T")]));
+    // Or of several entries, where the text would else run into the next.
+    let two = b"\0\x08\x15\xC7\xFE\xFF\0A\0\x05\0\0B";
+    assert_eq!(read(&[bx(b"\xa9nam", two)]), tag_pairs(&[("title", "A")]));
+    // With stray bytes behind it neither fits, and the one that can be read is.
+    let stray = bx(b"\xa9nam", b"\0\x05\0\0T\0");
+    assert_eq!(read(&[stray]), tag_pairs(&[("title", "T")]));
+    let stray = bx(b"\xa9nam", b"\0\x05\0\0Title\0");
+    assert_eq!(read(&[stray]), tag_pairs(&[("title", "Title")]));
     for bad in [&b"\0\x03\0\0"[..], b"\0\x06\0\0T"] {
         assert_eq!(read(&[bx(b"\xa9nam", bad)]), []);
     }

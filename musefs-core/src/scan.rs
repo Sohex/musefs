@@ -2776,7 +2776,7 @@ fn run_pipeline(
     let total = files.len() as u64;
     let progress = opts.progress.as_ref();
     let window = opts.window;
-    let tier = writer.map_or(ChecksumTier::None, |_| opts.checksum);
+    let tier = opts.checksum;
     let strictness = opts.strictness;
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));

@@ -334,6 +334,14 @@ mod tests {
                 Err("it is cut short".to_string())
             );
         }
+        // A frame in it may ask to be dropped too.
+        for (major, status) in [(3, 0x80), (4, 0x40)] {
+            for id in [b"XABC", b"WABC"] {
+                let frame = [&id[..], &[0, 0, 0, 1, status, 0, b'x']].concat();
+                let body = [bare, &frame].concat();
+                assert_eq!(convert_chapter(major, b"CHAP", &body).unwrap(), bare);
+            }
+        }
         // Nothing of it is served if a part would be missing.
         let bad = [bare, b"TIT2\0\0\0\x09\0\0x"].concat();
         let why = convert_chapter(3, b"CHAP", &bad).unwrap_err();

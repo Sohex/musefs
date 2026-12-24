@@ -157,14 +157,15 @@ fn len_v24(raw: &[u8], after: &[u8]) -> usize {
 
 /// Does ID3v2.3, v2.4 or its chapter addendum define a frame of this id?
 fn is_defined(id: &[u8]) -> bool {
-    const OTHERS: [&[u8; 4]; 33] = [
+    const OTHERS: [&[u8; 4]; 42] = [
         b"AENC", b"APIC", b"ASPI", b"CHAP", b"COMM", b"COMR", b"CTOC", b"ENCR", b"EQU2", b"EQUA",
         b"ETCO", b"GEOB", b"GRID", b"IPLS", b"LINK", b"MCDI", b"MLLT", b"OWNE", b"PCNT", b"POPM",
         b"POSS", b"PRIV", b"RBUF", b"RVA2", b"RVAD", b"RVRB", b"SEEK", b"SIGN", b"SYLT", b"SYTC",
-        b"UFID", b"USER", b"USLT",
+        b"UFID", b"USER", b"USLT", b"WCOM", b"WCOP", b"WOAF", b"WOAR", b"WOAS", b"WORS", b"WPAY",
+        b"WPUB", b"WXXX",
     ];
-    // All of the text and URL frames count: what they hold is known by the first letter.
-    matches!(id[0], b'T' | b'W') || OTHERS.iter().any(|&other| id == other)
+    // Every text frame counts: it is read as text, whatever it is called.
+    id[0] == b'T' || OTHERS.iter().any(|&other| id == other)
 }
 
 fn is_id_byte(b: u8) -> bool {
@@ -345,11 +346,13 @@ mod tests {
             frame
         };
         for (major, discard, others) in [(3, 0x80, 0x60), (4, 0x40, 0x30)] {
-            for id in [b"XABC", b"PRIV", b"USER", b"TIT2", b"WXXX", b"CHAP"] {
+            for id in [
+                b"XABC", b"WABC", b"PRIV", b"USER", b"TIT2", b"WXXX", b"CHAP",
+            ] {
                 let name = std::str::from_utf8(id).unwrap();
                 let read = |status| frames(&tag(major, 0, &with(v23(id, 0, b"ab"), status)));
                 assert_eq!(read(others), one(name, b"ab"), "{name}");
-                let left = if id == b"XABC" {
+                let left = if id.ends_with(b"ABC") {
                     vec![]
                 } else {
                     one(name, b"ab")
