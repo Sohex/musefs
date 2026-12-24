@@ -63,6 +63,10 @@ no stored track has its file, whatever is left there: without `--confirm` that i
 error, which exits `1` and prunes nothing under that target. The other targets are
 still done.
 
+This is clunky, and partly on purpose. Music collections overwhelmingly grow rather
+than shrink, so removing something from the store is rare, and the rough edges help to
+make sure that it is always deliberate.
+
 Tracks kept for want of a flag are counted by folder on stderr, with the flags that
 would delete them, and the run exits `2`:
 
