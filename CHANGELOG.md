@@ -719,7 +719,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#822](https://github.com/Sohex/musefs/issues/822)). M4A files refused before, for being fragmented and the like, now say why
   ([#823](https://github.com/Sohex/musefs/issues/823)), as do RF64 and BW64 WAVs.
 - **An M4A whose last `moov` box leaves its size open is served whole.** Such a box
-  runs to the end of `moov`, and took in the tags musefs writes after it. One whose
+  runs to the end of `moov`, and took in the tags musefs writes after it. So did an
+  `ftyp` box at the end of the file that leaves its size open. One whose
   boxes run past the box they are in is no longer accepted: moving its audio could
   damage it.
 - **Served files follow their specifications where they did not.** ID3 frames that

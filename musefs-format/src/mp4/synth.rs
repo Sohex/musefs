@@ -551,6 +551,7 @@ pub fn synthesize_layout(
 
     let mut head = Vec::new();
     head.extend_from_slice(&scan.ftyp);
+    state_size(&mut head)?;
     head.extend_from_slice(&new_moov_size_u32.to_be_bytes());
     head.extend_from_slice(b"moov");
     head.extend_from_slice(&kept);

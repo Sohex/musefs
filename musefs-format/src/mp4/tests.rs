@@ -536,6 +536,21 @@ fn first_stco(head: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// It comes first in the served file, where a size of 0, "to the end", would take in all
+/// the rest.
+#[test]
+fn an_ftyp_at_the_end_that_leaves_its_size_open_gets_it() {
+    let buf = mk_mp4(true, b"AUDIODATA", &[42]);
+    let ftyp = usize_from(u64::from(read_u32_be(&buf, 0).unwrap()));
+    let (first, rest) = buf.split_at(ftyp);
+    let mut last = [rest, first].concat();
+    last[rest.len()..rest.len() + 4].fill(0);
+    let scan = read_structure(&last).unwrap();
+    let layout = synthesize_layout(&scan, &[TagInput::new("title", "New")], &[], &[]).unwrap();
+    assert_eq!(&inline_head(&layout)[..ftyp], first);
+    crate::fuzz_check::assert_mp4_single_metadata_system(&last, &scan, &layout);
+}
+
 #[test]
 fn synthesize_no_art_patches_stco() {
     let buf = mk_mp4(true, b"AUDIODATA", &[42, 100]);
