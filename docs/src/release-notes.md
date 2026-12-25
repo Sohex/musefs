@@ -52,6 +52,8 @@ store upgrade is one-way without the snapshot `migrate` takes.
     row is restamped to match;
   - an over-cap directory listing stays stable across a refresh ([#695]);
   - metadata work on the worker pool is admission-controlled ([#694]);
+  - a slow disk no longer holds up files on other disks, or programs that write to the store
+    during a scan ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount));
   - content-addressed art is verified ([#724]);
   - under `--follow-symlinks`, a link is scanned by its target's format, not
     its own name, whether the walk reaches it or it is the scan root ([#766]);

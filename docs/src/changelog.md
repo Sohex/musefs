@@ -16,6 +16,9 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
+  hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
+
 - **A scan that is not on a terminal shows that it is getting on**
   ([#868](https://github.com/Sohex/musefs/issues/868)): a line every ten seconds, or once the file it is at is done,
   also while it lists folders and looks at files that have not changed. The plugins stop a
@@ -991,6 +994,29 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
+  on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now
+  go before other work. Closing a file on one held up everything
+  ([#863](https://github.com/Sohex/musefs/issues/863)).
+
+- **A scan reads a moved file before it locks the store, not after**
+  ([#876](https://github.com/Sohex/musefs/issues/876)). Other programs that write to the store had to wait for as
+  long as that took.
+
+- **The header of a long M4A is kept in memory on machines with many CPUs**
+  ([#865](https://github.com/Sohex/musefs/issues/865)). With 32 of them it was built again for every open. And if
+  several programs open a file at once, it is built once.
+
+- **A folder that stays open no longer keeps a copy of the whole library's tree** for each
+  refresh ([#864](https://github.com/Sohex/musefs/issues/864)).
+
+- **What a deleted track leaves in the caches goes too**
+  ([#867](https://github.com/Sohex/musefs/issues/867)). A `getattr` or an `open` that was under way during the
+  refresh put an entry back that nothing removed. A prefetch that ended after its file was
+  closed could stay counted in the read-ahead budget. The record of attributes sent to the
+  kernel gives its room back, and `mount_with` waits up to five seconds for a refresh that is
+  still running at the unmount.
 
 - **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
   ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether audio

@@ -1929,8 +1929,17 @@ struct Unit {
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
+    arrival: Arrival,
     /// The line to log of it once stored: see [`partial_metadata`].
     partial: Option<String>,
+}
+
+/// What [`hash_arrival`] found of a file at a path that has no track.
+enum Arrival {
+    /// Nothing asked for its hash.
+    NotLookedAt,
+    /// Its full hash, or that there is none to be had.
+    Hashed(Option<String>),
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -2723,6 +2732,78 @@ fn contradicts(stored: Option<&str>, computed: Option<&str>) -> bool {
     matches!((stored, computed), (Some(stored), Some(computed)) if stored != computed)
 }
 
+/// Whose files are gone, for one that has moved to be found among.
+fn missing(tracks: Vec<musefs_db::Track>) -> Vec<musefs_db::Track> {
+    tracks
+        .into_iter()
+        .filter(|t| match std::fs::metadata(&t.backing_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(_) => false,
+            Err(e) => {
+                log::warn!(
+                    "skipping retarget candidate {}: cannot stat backing path ({e})",
+                    t.backing_path.display()
+                );
+                false
+            }
+        })
+        .collect()
+}
+
+/// Whether it takes the full hash of a file to tell that it is the one `gone` had.
+fn needs_hash(strictness: MatchStrictness, gone: &musefs_db::Track) -> bool {
+    match strictness {
+        MatchStrictness::Fast => false,
+        MatchStrictness::Auto | MatchStrictness::Strict => gone.content_hash.is_some(),
+    }
+}
+
+/// The full hash of the file of `unit`: from the probe if it has it, or else read now.
+fn arrival_hash(unit: &Unit) -> Option<String> {
+    if let Some(hash) = &unit.content_hash {
+        return Some(hash.clone());
+    }
+    match hash_confirm(&unit.abs_path, unit.stamp) {
+        Ok(Some(hash)) => Some(hash),
+        // Hashed a file that is no longer the one the probe
+        // stamped, so a comparison would decide an identity
+        // question on torn bytes (#690). Refuse to answer.
+        Ok(None) => {
+            log::warn!(
+                "hash confirm for {} saw the file change under it; inserting fresh",
+                unit.abs_path.display()
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!(
+                "hash confirm failed for {}: {e}; inserting fresh",
+                unit.abs_path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
+/// is one that has moved. It takes as long as reading the file, so it is done before the
+/// batch keeps every other writer from the store (#876).
+fn hash_arrival(db: &Db, unit: &mut Unit, strictness: MatchStrictness) -> Result<()> {
+    let Some(fingerprint) = unit.fingerprint.as_deref() else {
+        return Ok(());
+    };
+    let mut store = db;
+    if store.existing_track(&unit.abs_path)?.is_some() {
+        return Ok(());
+    }
+    if let [gone] = &missing(store.tracks_by_fingerprint(fingerprint)?)[..]
+        && needs_hash(strictness, gone)
+    {
+        unit.arrival = Arrival::Hashed(arrival_hash(unit));
+    }
+    Ok(())
+}
+
 /// Decide how to ingest one probed unit: retarget a relocated row when a unique
 /// fingerprint match exists whose backing file is gone, otherwise ingest fresh.
 /// The strict/auto confirm hash, if computed here, is persisted on the retarget
@@ -2777,55 +2858,16 @@ fn ingest_unit(
     if existing.is_none()
         && let Some(fp) = unit.fingerprint.as_deref()
     {
-        let candidates: Vec<musefs_db::Track> = w
-            .tracks_by_fingerprint(fp)?
-            .into_iter()
-            .filter(|t| match std::fs::metadata(&t.backing_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Ok(_) => false,
-                Err(e) => {
-                    log::warn!(
-                        "skipping retarget candidate {}: cannot stat backing path ({e})",
-                        t.backing_path.display()
-                    );
-                    false
-                }
-            })
-            .collect();
+        let candidates = missing(w.tracks_by_fingerprint(fp)?);
         if candidates.len() == 1 {
             let cand = &candidates[0];
-            // Does this strictness need a full-hash confirm against this candidate?
-            let needs_full = match strictness {
-                MatchStrictness::Fast => false,
-                MatchStrictness::Auto | MatchStrictness::Strict => cand.content_hash.is_some(),
-            };
-            // The new file's full hash: worker-computed if present, else read now
-            // (the file is present — it's the move destination). A read error here
-            // must not abort the whole scan — log it and fall through with `None`,
-            // which fails the confirm and inserts this unit fresh.
-            let new_hash: Option<String> = match (&unit.content_hash, needs_full) {
-                (Some(h), _) => Some(h.clone()),
-                (None, true) => match hash_confirm(Path::new(&unit.abs_path), unit.stamp) {
-                    Ok(Some(h)) => Some(h),
-                    // Hashed a file that is no longer the one the probe
-                    // stamped, so the comparison below would decide an identity
-                    // question on torn bytes (#690). Refuse to answer.
-                    Ok(None) => {
-                        log::warn!(
-                            "hash confirm for {} saw the file change under it; inserting fresh",
-                            unit.abs_path.display()
-                        );
-                        None
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "hash confirm failed for {}: {e}; inserting fresh",
-                            unit.abs_path.display()
-                        );
-                        None
-                    }
-                },
-                (None, false) => None,
+            // Worked out before the batch took the store ([`hash_arrival`]), unless
+            // something in it, or just before it, has made this a candidate since. A file
+            // that cannot be hashed fails the confirm, and is inserted fresh.
+            let new_hash = match (&unit.arrival, needs_hash(strictness, cand)) {
+                (Arrival::Hashed(hash), _) => hash.clone(),
+                (Arrival::NotLookedAt, true) => arrival_hash(&unit),
+                (Arrival::NotLookedAt, false) => unit.content_hash.clone(),
             };
             let confirmed = match strictness {
                 MatchStrictness::Fast => true,
@@ -3171,6 +3213,7 @@ fn run_pipeline(
                             weight,
                             fingerprint: checksums.fingerprint,
                             content_hash: checksums.content_hash,
+                            arrival: Arrival::NotLookedAt,
                             partial,
                         };
                         if tx.send(unit).is_err() {
@@ -3238,6 +3281,11 @@ fn run_pipeline(
      -> Result<()> {
         if batch.is_empty() {
             return Ok(());
+        }
+        if let Some(db) = writer {
+            for unit in &mut *batch {
+                hash_arrival(db, unit, strictness)?;
+            }
         }
         let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes

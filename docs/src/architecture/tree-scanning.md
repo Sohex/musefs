@@ -98,6 +98,11 @@ either axis rebuilds. The `getattr` size cache compares `content_version` and
 the stamp for the same reason; it needs no path comparison of its own, because
 it re-stats the live path and holds no locator anything opens
 ([#679](https://github.com/Sohex/musefs/issues/679)).
+The cache is in four parts, each with a quarter of the budget, on any number of CPUs. A
+layout larger than that is built for each `open`. The largest are those of long M4As: the
+index of ten hours takes about 6 MiB, of the 16 that a part has by default. If several programs open a file at
+once, its layout is built once, and the others wait for it
+([#865](https://github.com/Sohex/musefs/issues/865)). If that fails, each tries for itself.
 Independently of the cache, **every**
 resolve re-stats the backing file and errors with `BackingChanged` if its
 size, mtime, ctime, or inode drifted from the scanned values, so a silently replaced

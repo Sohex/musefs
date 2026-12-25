@@ -110,11 +110,14 @@ and the virtual-tree generation it was built from, and every handle that agrees
 on both shares it: a thousand opens of one directory cost one listing and a
 thousand refcounts, not a thousand copies of a listing whose size scales with
 the directory's width. All but the first also skip the tree walk outright,
-which is what an over-cap `readdir` consults before rebuilding. `opendir` pins
-the generation it read, so the address that identifies it cannot be reused
-while any handle still names it, and a refresh simply means the next `opendir`
+which is what an over-cap `readdir` consults before rebuilding. Generations are
+numbered, and no number comes twice. A refresh simply means the next `opendir`
 builds against the new generation while open handles keep serving the view they
-were opened on. `musefs_dir_listings` is the distinct-listing count behind
+were opened on. A handle holds that view alone, and not the tree it came from: a
+program that keeps folders open would otherwise keep a tree of the whole library for each
+refresh in between ([#864](https://github.com/Sohex/musefs/issues/864)).
+`musefs_trees` counts the trees in memory. It is 1, but for the moments when a
+refresh has just replaced one. `musefs_dir_listings` is the distinct-listing count behind
 `musefs_dir_handles`: the gap between them is the sharing, and equality means
 every open handle is on a different directory.
 
@@ -162,7 +165,9 @@ on tasks it queued to its own bounded pool could deadlock behind them, so a
 round is a countdown rather than a join. Rounds exist because the reply buffer's
 size is not visible to the handler: resolving a whole wide directory to fill one
 page would front-load enormous latency onto the first call, and anything
-over-resolved lands in the size cache for the page that does ask for it.
+over-resolved lands in the size cache for the page that does ask for it. Of a round, only
+as many are queued at once as there are workers for them, and each that is done queues the
+next, so that other work has its turn in between.
 
 An entry is never sent with attributes that are not the file's own. A zero TTL
 does not make them harmless: the kernel applies a `readdirplus` entry's
@@ -227,6 +232,19 @@ the rest, and the next page's first entry runs in place. Running every entry in
 place would let a wide directory chain round after round on one thread.
 `musefs_pool_over_cap_total` counts the jobs that met the cap; on a healthy
 mount it stays at zero.
+
+What waits in the queue is not taken in order
+([#862](https://github.com/Sohex/musefs/issues/862)). A listing on a slow disk can queue
+dozens of jobs that each wait for the disk, and a player waits for a read:
+
+- Reads go first. After four of them in a row, one other job has its turn, so that a busy
+  reader does not stop every `lookup`.
+- Jobs other than reads may have all workers but one. With `--workers 1` there is none to
+  spare, and a read waits for the job that is running.
+
+Closing a file can wait for its disk too: on NFS, for one. Closes have a thread of their
+own ([#863](https://github.com/Sohex/musefs/issues/863)), for the dispatch thread would
+hold up the whole mount. With more than 256 of them waiting, further ones go to the pool.
 
 Store refreshes run on a lane of their own, a single thread, so a metadata
 backlog never delays freshness and a refresh never runs in place on the

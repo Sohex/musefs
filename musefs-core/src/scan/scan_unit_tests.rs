@@ -1093,6 +1093,7 @@ fn unit_with(abs_path: &str, fingerprint: Option<String>) -> Unit {
         weight: 0,
         fingerprint,
         content_hash: None,
+        arrival: Arrival::NotLookedAt,
         partial: None,
     }
 }

@@ -1073,6 +1073,7 @@ dependencies = [
  "musefs-db",
  "musefs-format",
  "musefs-fuse",
+ "musefs-latencyfs",
  "ogg",
  "rustix",
  "sha2",

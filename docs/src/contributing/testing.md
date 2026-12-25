@@ -77,6 +77,17 @@ invalid formats, orphaned/oversized art, stale binary-tag handles, content-versi
 mismatch) via the `musefs-db` `fuzzing`-gated `with_raw_conn`, plus binary-tag
 streaming and distinct Opus/Vorbis/OggFLAC fixtures.
 
+### Slow disks and long runs
+
+`musefs-fuse/tests/slow_disks.rs` mounts a library whose files are on a filesystem that
+waits before it answers (`musefs-latencyfs`), and times what else the mount and the store
+have to do meanwhile. It also keeps folders and files open over many refreshes and compares
+the mount's own gauges with what they should be. Every case prints the longest wait it saw.
+
+```bash
+cargo test -p musefs-fuse --test slow_disks -- --ignored --nocapture --test-threads=1
+```
+
 ### Cache coherence on a real mount
 
 `musefs-fuse/tests/coherence.rs` mounts a small library and takes it through random edits:

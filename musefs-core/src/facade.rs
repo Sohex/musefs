@@ -173,8 +173,8 @@ pub struct Attr {
 /// read taken through it describes the same tree even if a refresh publishes a
 /// newer one meanwhile.
 ///
-/// [`id`](TreeSnapshot::id) additionally makes the pinned generation a usable
-/// cache key: the FUSE layer keys shared `readdir` listings on it, so handles
+/// Its [`generation`](TreeSnapshot::generation) is a cache key that needs no snapshot to
+/// stay valid: the FUSE layer keys shared `readdir` listings on it, so handles
 /// opened on one directory at one generation collapse onto a single listing
 /// instead of one copy each (#675).
 #[derive(Clone)]
@@ -188,6 +188,23 @@ pub struct TreeSnapshot(Arc<PublishedTree>);
 struct PublishedTree {
     generation: u64,
     tree: VirtualTree,
+    _counted: Counted,
+}
+
+/// Adds one to a count for as long as it lives.
+struct Counted(Arc<AtomicU64>);
+
+impl Counted {
+    fn new(count: &Arc<AtomicU64>) -> Counted {
+        count.fetch_add(1, Ordering::Relaxed);
+        Counted(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl std::ops::Deref for PublishedTree {
@@ -227,26 +244,12 @@ impl TreeSnapshot {
     /// tree a refresh publishes has a higher one than every tree before it, and
     /// clones of one snapshot agree.
     ///
-    /// [`id`](TreeSnapshot::id) can say whether two snapshots are the same tree
-    /// but not which is newer. The FUSE layer needs the order: a worker that
+    /// No number is used twice, so it says which tree something was made from without
+    /// keeping that tree (#864). And the FUSE layer needs the order: a worker that
     /// loaded its snapshot just before a refresh must not be able to pass that
     /// older generation off as the current one.
     pub fn generation(&self) -> u64 {
         self.0.generation
-    }
-
-    /// An identity for the pinned generation, unique among *live* snapshots:
-    /// it is the tree's heap address, so it is unique only for as long as this
-    /// snapshot (or a clone of it) is alive, and a later generation may well
-    /// reuse the address of one that has been dropped.
-    ///
-    /// A cache keyed on this must therefore keep a clone of the snapshot
-    /// alongside every entry it would hand out, which is exactly what makes the
-    /// key sound: while an entry is reachable its generation is pinned, and no
-    /// other tree can hold that address; once nothing holds it the entry has to
-    /// be gone too.
-    pub fn id(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
     }
 
     /// The parent inode of `inode` (root's parent is itself), from this
@@ -352,10 +355,17 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         // Runs when the last Arc<Handle> drops — after any in-flight read that
-        // re-registered the buffer post-release — so the budget never leaks.
+        // re-registered the buffer post-release — so the budget never leaks. That read
+        // may have started a prefetch after the release moved the epoch, and what it
+        // brings must not be counted once the pool has forgotten the buffer (#867).
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.pool.deregister(self.pool_key());
     }
 }
+
+/// What [`Musefs::detach_handle`] took out of the table, to be dropped.
+#[must_use = "dropping it here closes the file here"]
+pub struct DetachedHandle(#[expect(dead_code, reason = "held to be dropped")] Arc<Handle>);
 
 /// An owned view of an open handle's backing fd, for FUSE passthrough
 /// registration. Holds its own `Arc<Handle>`, so the fd outlives a concurrent
@@ -433,6 +443,8 @@ pub struct Musefs {
     /// Compiled once from `config.template`; rendering never re-parses.
     template: Template,
     tree: ArcSwap<PublishedTree>,
+    /// How many trees are in memory: this one, and older ones that something still uses.
+    trees: Arc<AtomicU64>,
     cache: HeaderCache,
     last_data_version: AtomicI64,
     /// Moved by every refresh that found a change, before it has the kernel drop
@@ -548,6 +560,7 @@ impl Musefs {
         let poll_interval = config.poll_interval;
         let read_ahead_budget = config.read_ahead_budget;
         let read_ahead_prefetch = config.read_ahead_prefetch;
+        let trees = Arc::default();
         Ok(Musefs {
             cache: HeaderCache::new(config.mode),
             last_data_version: AtomicI64::new(last_data_version),
@@ -556,7 +569,9 @@ impl Musefs {
             tree: ArcSwap::from_pointee(PublishedTree {
                 generation: 0,
                 tree,
+                _counted: Counted::new(&trees),
             }),
+            trees,
             pool: DbPool::new(db)?,
             config,
             template,
@@ -619,8 +634,29 @@ impl Musefs {
     /// another publish, and generations strictly increase.
     fn publish_tree(&self, tree: VirtualTree) {
         let generation = self.tree.load().generation + 1;
-        self.tree
-            .store(Arc::new(PublishedTree { generation, tree }));
+        self.tree.store(Arc::new(PublishedTree {
+            generation,
+            tree,
+            _counted: Counted::new(&self.trees),
+        }));
+    }
+
+    /// The layout of a track, from the header cache or for it.
+    fn resolve(&self, db: &Db<impl Sized>, track_id: i64) -> Result<Arc<ResolvedFile>> {
+        let resolved = self.cache.resolve(db, track_id)?;
+        self.uncache_if_gone(track_id);
+        Ok(resolved)
+    }
+
+    /// To be called after putting something of a track in a cache. A refresh takes what is
+    /// gone out of the caches, once, after it has published the tree. If the track was
+    /// deleted while this was being worked out, that has happened already, and nothing
+    /// would look for the entry again (#867).
+    fn uncache_if_gone(&self, track_id: i64) {
+        if self.tree.load().inode_of_track(track_id).is_none() {
+            self.cache.remove(track_id);
+            self.size_cache.remove(&track_id);
+        }
     }
 
     /// Does this mount fold case ([`MountConfig::case_insensitive`])?
@@ -714,7 +750,7 @@ impl Musefs {
                 }
             }
             // Miss: full resolve (validates via stat, builds + caches the layout).
-            let resolved = self.cache.resolve(db, track_id)?;
+            let resolved = self.resolve(db, track_id)?;
             self.size_cache.insert(
                 track_id,
                 SizeEntry {
@@ -725,6 +761,7 @@ impl Musefs {
                     row_stamp: resolved.row_stamp,
                 },
             );
+            self.uncache_if_gone(track_id);
             Ok((resolved.total_len, resolved.mtime))
         })?;
         Ok(Attr {
@@ -911,7 +948,7 @@ impl Musefs {
                     if layout.generation != cur {
                         // A refresh changed something; re-resolve (cheap content_version
                         // cache hit when this track is unchanged) and re-stamp.
-                        let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
+                        let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
                         // If a refresh raced the resolve, `fresh` may already be stale;
                         // don't publish it under `cur` — retry against the newer gen.
                         if self.layout_gen.load(Ordering::Acquire) != cur {
@@ -982,7 +1019,7 @@ impl Musefs {
                         if !matches!(drift, CoreError::BackingChanged(_)) {
                             return Err(drift);
                         }
-                        let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
+                        let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
                         h.publish(cur, fresh);
                         continue;
                     }
@@ -990,7 +1027,7 @@ impl Musefs {
                         return Ok(());
                     }
                     // Stale layout: force a re-resolve next iteration against the live version.
-                    let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
+                    let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
                     h.publish(cur, fresh);
                 }
                 // Pathological constant re-tagging raced every attempt; surface a
@@ -1023,7 +1060,7 @@ impl Musefs {
             #[cfg(not(test))]
             let forced = false;
             let r = self.pool.with(|db| -> Result<()> {
-                let resolved = self.cache.resolve(db, track_id)?;
+                let resolved = self.resolve(db, track_id)?;
                 if forced {
                     return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
                 }
@@ -1107,7 +1144,7 @@ impl Musefs {
         // the pre-resolve gen, a racing refresh leaves gen behind layout_gen, so
         // the next read re-resolves.
         let generation = self.layout_gen.load(Ordering::Acquire);
-        let resolved = self.pool.with(|db| self.cache.resolve(db, track_id))?;
+        let resolved = self.pool.with(|db| self.resolve(db, track_id))?;
         crate::metrics::on_open();
         // Opens the semi-trusted DB path verbatim — see the trust-boundary note
         // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
@@ -1137,12 +1174,18 @@ impl Musefs {
         fh_from_key(key)
     }
 
-    /// Drop an open handle (closes its backing fd when the last reference goes).
+    /// Drop an open handle, and close its backing file with the last use of it.
     pub fn release_handle(&self, fh: Fh) {
+        drop(self.detach_handle(fh));
+    }
+
+    /// Take an open handle out of the table. `fh` means nothing after this. Dropping what
+    /// this returns closes the backing file, unless a read still has it, and on some
+    /// filesystems that takes a while (#863).
+    pub fn detach_handle(&self, fh: Fh) -> Option<DetachedHandle> {
         let key = fh.slab_key();
-        if let Some(h) = self.handles.get(key) {
-            h.epoch.fetch_add(1, Ordering::AcqRel);
-        }
+        let handle = Arc::clone(&*self.handles.get(key)?);
+        handle.epoch.fetch_add(1, Ordering::AcqRel);
         // Pool deregistration is the handle's Drop responsibility, not done here:
         // a read racing this release still holds an Arc<Handle>, so eagerly
         // deregistering would drop the entry before that read's charge lands,
@@ -1150,6 +1193,7 @@ impl Musefs {
         if self.handles.remove(key) {
             self.handles_open.fetch_sub(1, Ordering::Relaxed);
         }
+        Some(DetachedHandle(handle))
     }
 
     /// Test accessor: are the Phase-2 prefetch worker threads running?
@@ -1206,6 +1250,8 @@ impl Musefs {
             cache_size_entries: self.size_cache.len() as u64,
             readahead_budget_bytes: self.readahead_pool.budget(),
             readahead_charged_bytes: self.readahead_pool.charged(),
+            header_bytes_held: self.cache.held_bytes(),
+            trees: self.trees.load(Ordering::Relaxed),
             tree_nodes,
             inode_paths,
             refresh_generation: self.refresh_gen.load(Ordering::Acquire),

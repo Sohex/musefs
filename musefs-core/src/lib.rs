@@ -24,11 +24,12 @@ pub mod warn_limit;
 pub use db_pool::DbPool;
 pub use error::{CoreError, Result};
 pub use facade::{
-    Attr, Fh, Invalidation, Mode, MountConfig, Musefs, PassthroughFd, TreeSnapshot, VirtualMtime,
+    Attr, DetachedHandle, Fh, Invalidation, Mode, MountConfig, Musefs, PassthroughFd, TreeSnapshot,
+    VirtualMtime,
 };
 pub use musefs_db::convert;
 pub use readahead::{BackingReader, ReadAhead, ReadAheadPool};
-pub use reader::{HeaderCache, ResolvedFile, read_at, read_at_with_file};
+pub use reader::{HeaderCache, HeldBytes, ResolvedFile, read_at, read_at_with_file};
 pub use scan::{
     ChecksumTier, MatchStrictness, ProgressSink, PruneReason, PrunedTrack, RevalidateStats,
     ScanOptions, ScanProgress, ScanStats, preview_prune, revalidate_with, scan_directory_with,

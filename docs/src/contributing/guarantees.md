@@ -102,6 +102,53 @@ every change that the store records, and are not sent back to files that did not
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind`: compares the mtime
   of every file after each refresh as well.
 
+### A slow disk does not hold up the rest of the mount
+
+While musefs lists, reads or closes files on a disk that takes its time, a file on another
+disk plays on, and everything else is answered. A command that writes to the store does not
+wait for the files that a scan is reading.
+
+**Limits**
+
+- One worker is always left for reads, but only of two or more. With `--workers 1`, a file
+  that takes long to open holds up whatever comes after it.
+- A read waits if as many reads as there are workers are waiting for the slow disk. The
+  default is two workers for each CPU.
+- What is not a read shares the other workers. If all of them wait for the disk, so does
+  the next `open` or `stat`, until one is done.
+- The kernel stops sending requests that a program has not asked for, such as read-ahead,
+  while too many are under way (`--max-background`).
+
+**Tests**
+
+- `musefs-fuse/tests/slow_disks.rs::a_listing_on_a_slow_disk_does_not_hold_up_playback`:
+  a disk that takes 20 ms for everything, on 1, 4 and 64 workers.
+- `musefs-fuse/tests/slow_disks.rs::reads_from_a_slow_disk_do_not_stop_everything_else`
+- `musefs-fuse/tests/slow_disks.rs::closing_a_file_on_a_slow_disk_does_not_hold_up_the_mount`
+- `musefs-fuse/tests/slow_disks.rs::confirming_moved_files_on_a_slow_disk_does_not_lock_the_store`
+
+### Memory does not grow with how long the mount runs
+
+What musefs keeps depends on how large the library is, and on what is open right now. What
+is closed, deleted or replaced goes.
+
+**Limits**
+
+- An open file holds its own header and a read-ahead buffer. An open folder holds its
+  listing.
+- The paths of folders that are gone stay until they outnumber those that are there, so that
+  a folder which comes back has its old inode.
+- The allocator and SQLite keep some of what is freed for the next use.
+  [Memory footprint](../guide/tuning.md#memory-footprint) has the numbers.
+
+**Tests**
+
+- `musefs-fuse/tests/slow_disks.rs::what_is_in_memory_does_not_grow_over_a_long_run`:
+  folders and files that stay open over 30 refreshes, with tracks renamed and deleted.
+- `musefs-fuse/tests/slow_disks.rs::a_track_deleted_while_it_is_looked_up_is_not_kept`
+- `musefs-core/src/facade/tests.rs::a_large_header_is_kept_and_built_once`
+- `musefs-core/src/facade/tests.rs::headers_that_only_open_files_hold_are_counted`
+
 ## The store
 
 ### Curated tags and tracks go only when someone asked for that
@@ -350,8 +397,6 @@ not have, the scan refuses it, and says why.
 These are promised too, and move up as their tests are written
 ([#874](https://github.com/Sohex/musefs/issues/874)):
 
-- One slow file or disk does not hold up the rest of the mount.
-- Memory stays within a stated limit, however long the mount runs.
 - A command that we tell people to run finishes on a large library, in a time that we
   state.
 - What musefs cannot do right, it refuses, with a reason, and a failure is never reported
