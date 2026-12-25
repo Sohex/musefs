@@ -117,8 +117,10 @@ struct Findings {
 #[derive(Debug)]
 struct Misfiled {
     id: i64,
+    /// A digest that no row has, for while the digests change places.
+    stand_in: String,
     /// The digest it goes through the upgrade with: that of its bytes, or if another row
-    /// has that, one that only stands in for it.
+    /// has that, the one that only stands in for it.
     digest: String,
     /// The row that holds the same bytes, if there is one.
     twin: Option<i64>,
@@ -166,7 +168,7 @@ impl Findings {
         // One of them can have the digest that another is to get, so all give theirs up
         // first.
         for row in &self.misfiled {
-            refile.execute(rusqlite::params![row.id, stand_in(row.id)])?;
+            refile.execute(rusqlite::params![row.id, row.stand_in])?;
         }
         for row in &self.misfiled {
             refile.execute(rusqlite::params![row.id, row.digest])?;
@@ -187,11 +189,6 @@ impl Findings {
         }
         Ok(())
     }
-}
-
-/// A digest no picture has, for the row `id` to go through the upgrade with.
-fn stand_in(id: i64) -> String {
-    format!("{id:064x}")
 }
 
 /// A store opened for a gated schema upgrade, before the upgrade runs.
@@ -647,20 +644,21 @@ impl PendingMigration {
         )?;
         // By the digest first, which the table has an index on. A row that is filed under
         // the digest of bytes it does not hold is in the way, and then it is by the bytes.
-        // A row under a stand-in is one that goes, so it is no twin for the next.
         let mut holder = self.conn.prepare(
             "SELECT held.id, held.data = mine.data FROM probe.art held, probe.art mine \
              WHERE held.sha256 = ?1 AND mine.id = ?2",
         )?;
         let mut any = self.conn.prepare(
-            "SELECT min(held.id) FROM probe.art held JOIN probe.art mine \
+            "SELECT held.id FROM probe.art held JOIN probe.art mine \
              ON held.byte_len = mine.byte_len AND held.data = mine.data \
-             WHERE mine.id = ?1 AND held.id <> mine.id \
-               AND held.sha256 <> printf('%064x', held.id)",
+             WHERE mine.id = ?1 AND held.id <> mine.id ORDER BY held.id",
         )?;
+        // The rows that go, whose links have moved. None is a twin for the next.
+        let mut leaving = HashSet::new();
         let mut found: Vec<Misfiled> = Vec::new();
         for &id in refused {
-            if keep.execute(rusqlite::params![id, stand_in(id)])? == 0 {
+            let stand_in = self.free_digest(id)?;
+            if keep.execute(rusqlite::params![id, stand_in])? == 0 {
                 continue;
             }
             let digest =
@@ -681,17 +679,22 @@ impl PendingMigration {
                     )?;
                     Misfiled {
                         id,
+                        stand_in,
                         digest,
                         twin: None,
                     }
                 }
                 Some((twin, true)) => Misfiled {
                     id,
-                    digest: stand_in(id),
+                    digest: stand_in.clone(),
+                    stand_in,
                     twin: Some(twin),
                 },
                 Some((_, false)) => {
-                    let twin: Option<i64> = any.query_row([id], |r| r.get(0))?;
+                    let twin = any
+                        .query_map([id], |r| r.get(0))?
+                        .find(|held| !matches!(held, Ok(held) if leaving.contains(held)))
+                        .transpose()?;
                     if twin.is_none() {
                         self.conn
                             .execute("DELETE FROM probe.art WHERE id = ?1", [id])?;
@@ -699,14 +702,31 @@ impl PendingMigration {
                     }
                     Misfiled {
                         id,
-                        digest: stand_in(id),
+                        digest: stand_in.clone(),
+                        stand_in,
                         twin,
                     }
                 }
             };
+            if row.twin.is_some() {
+                leaving.insert(id);
+            }
             found.push(row);
         }
         Ok(found)
+    }
+
+    /// A digest that no picture in the store is filed under, and that no other row is given.
+    fn free_digest(&self, id: i64) -> Result<String> {
+        let mut held = (self.conn).prepare("SELECT 1 FROM main.art WHERE sha256 = ?1")?;
+        let mut n = 0u64;
+        loop {
+            let digest = format!("{n:048x}{id:016x}");
+            if !held.exists([&digest])? {
+                return Ok(digest);
+            }
+            n += 1;
+        }
     }
 
     /// How many links survive that point at the `art` row `id`.
@@ -2148,6 +2168,37 @@ mod rejection_tests {
                 kept.iter()
                     .all(|p| p.1 == "c".repeat(64) && p.2 == b"picture")
             );
+        }
+    }
+
+    /// While the digests change places, a row has one that stands in for its own. Whatever
+    /// is in the store, that is not a digest that another row has.
+    #[test]
+    fn a_digest_that_stands_in_is_one_that_no_row_has() {
+        for has_twin in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let conn = store_at_v3(&path);
+            let own = crate::art::sha256_hex(b"picture");
+            if has_twin {
+                add_picture(&conn, (&own, "image/png", None), b"picture");
+            }
+            let art = add_picture(&conn, (&"A".repeat(64), "image/png", None), b"picture");
+            link_picture(&conn, art, "back");
+            for n in 0..2 {
+                let digest = format!("{n:048x}{art:016x}");
+                add_picture(&conn, (&digest, "image/png", None), &[n]);
+            }
+            drop(conn);
+
+            let pending = PendingMigration::open(&path).unwrap();
+            let plan = pending.repair().unwrap();
+            let expected = if has_twin { (0, 1, 1) } else { (1, 0, 0) };
+            assert_eq!((plan.refiled(), plan.relinked(), plan.deleted()), expected);
+            pending.rehearse().unwrap();
+            let kept = pictures(&pending.apply().unwrap());
+            assert_eq!(kept.len(), 1);
+            assert_eq!((&kept[0].1, &kept[0].2), (&own, &b"picture".to_vec()));
         }
     }
 

@@ -341,8 +341,9 @@ The copy is written under a temporary name beside the snapshot's —
 and only then given the snapshot's name, so a file under the snapshot's own name
 is always complete. A run that is killed or crashes while copying leaves the
 temporary file instead. The next `migrate` names it and leaves it where it is, since it
-has only the name to go by. It is not a usable snapshot: if no other `migrate` is
-running, delete it.
+has only the name to go by. Such a file is not a usable snapshot, and can be deleted
+once you have made sure that it is one, and not a file of yours with a name like it, and
+that no other `migrate` is running.
 
 `migrate` refuses a name for the snapshot that SQLite uses for the store's own files
 (`library.db-wal`, `-shm` and `-journal`), and one that has files with those endings

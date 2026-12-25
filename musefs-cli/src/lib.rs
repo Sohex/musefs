@@ -1440,8 +1440,9 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             .with_context(|| format!("looking beside {}", dest.display()))?;
         for leftover in leftovers {
             println!(
-                "{} looks like part of a snapshot that an interrupted run left. It is not \
-                 used. If no other migrate is running, it can be deleted.",
+                "{} has the name of a snapshot that an interrupted run did not finish. It is \
+                 not used. Look at what it is before you delete it: migrate has only the name \
+                 to go by, and another migrate may be running.",
                 leftover.display()
             );
         }
