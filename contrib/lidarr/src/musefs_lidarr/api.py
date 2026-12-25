@@ -206,12 +206,21 @@ class LidarrClient:
 
     def files_now(self, *, album_mbid: str | None = None, artist_mbid: str | None = None):
         """The track files of the album or the artist with this MusicBrainz id. There are
-        none if Lidarr does not have it."""
+        none if Lidarr does not have it, or no longer has it once it is asked for them."""
         if album_mbid is not None:
-            albums = self.get_json("/api/v1/album", {"foreignAlbumId": album_mbid})
-            return [file for album in albums for file in self.track_files(album_id=album["id"])]
-        artists = self.get_json("/api/v1/artist", {"mbId": artist_mbid})
-        return [file for artist in artists for file in self.track_files(artist_id=artist["id"])]
+            found = self.get_json("/api/v1/album", {"foreignAlbumId": album_mbid})
+            of = "album_id"
+        else:
+            found = self.get_json("/api/v1/artist", {"mbId": artist_mbid})
+            of = "artist_id"
+        files = []
+        for one in found:
+            try:
+                files += self.track_files(**{of: one["id"]})
+            except LidarrApiError as exc:
+                if not exc.gone:
+                    raise
+        return files
 
     def artists(self):
         """Return all artists in the Lidarr library."""

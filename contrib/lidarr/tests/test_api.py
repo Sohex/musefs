@@ -312,3 +312,22 @@ def test_files_now_goes_by_the_musicbrainz_id(mbid, found, expected):
     client = LidarrClient(LidarrConfig(url="http://lidarr.local", api_key="secret"), opener=opener)
     assert [file["path"] for file in client.files_now(**mbid)] == ["/m/a.flac"] * len(found)
     assert asked == expected
+
+
+@pytest.mark.parametrize("of", ["album_mbid", "artist_mbid"])
+def test_what_goes_while_it_is_asked_for_has_no_files(monkeypatch, of):
+    """A delete whose sync failed on it would leave its tracks for good."""
+    client = LidarrClient(LidarrConfig(url="http://lidarr.local", api_key="secret"))
+    status = 404
+
+    def track_files(*, album_id=None, artist_id=None):
+        if 1 in (album_id, artist_id):
+            raise LidarrApiError("Lidarr API request failed", status=status)
+        return [{"id": 7}]
+
+    monkeypatch.setattr(client, "get_json", lambda path, params: [{"id": 1}, {"id": 2}])
+    monkeypatch.setattr(client, "track_files", track_files)
+    assert client.files_now(**{of: "mbid"}) == [{"id": 7}]
+    status = 500
+    with pytest.raises(LidarrApiError):
+        client.files_now(**{of: "mbid"})
