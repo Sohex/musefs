@@ -186,6 +186,14 @@ fn reads_from_a_slow_disk_do_not_stop_everything_else() {
     for workers in WORKERS {
         let library = Library::new(workers, 1 << 20);
         let playing = library.playing();
+        // Opened while the disk is fast: an open is no read, and a stat waits behind those
+        // that came before it.
+        let files: Vec<File> = (0..32)
+            .map(|n| {
+                let folder = library.folder(n % FOLDERS);
+                File::open(folder.join(format!("{n}.flac"))).unwrap()
+            })
+            .collect();
         library.slow_down(Latency {
             read: DELAY / 4,
             ..Latency::default()
@@ -193,15 +201,11 @@ fn reads_from_a_slow_disk_do_not_stop_everything_else() {
         let until = Instant::now() + Duration::from_secs(3);
         let readers = || {
             std::thread::scope(|threads| {
-                for reader in 0..32 {
-                    let path = library
-                        .folder(reader % FOLDERS)
-                        .join(format!("{reader}.flac"));
+                for file in &files {
                     threads.spawn(move || {
-                        let file = File::open(path).unwrap();
                         while Instant::now() < until {
                             for part in 0..7 {
-                                play_part(&file, part * 128 * 1024);
+                                play_part(file, part * 128 * 1024);
                             }
                         }
                     });
