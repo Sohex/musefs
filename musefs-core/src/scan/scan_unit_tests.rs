@@ -1114,6 +1114,63 @@ fn ingest_unit_db_path_sets_checksums_on_fresh_insert() {
     assert_eq!(tracks[0].fingerprint.as_deref(), Some(fp.as_str()));
 }
 
+/// #876: a file is hashed before its batch locks the store, if it takes a hash to tell
+/// whether it is one that is gone.
+#[test]
+fn a_file_that_may_have_moved_is_hashed_before_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.flac");
+    std::fs::write(&new, b"0123456789").unwrap();
+    let stamp = BackingStamp::from_metadata(&std::fs::metadata(&new).unwrap());
+    let (fp, other) = ("c".repeat(64), "d".repeat(64));
+    let db = Db::open_in_memory().unwrap();
+    let add = |path: std::path::PathBuf, hash: ChecksumWrite<'_>| {
+        let track = NewTrack {
+            backing_path: path,
+            format: Format::Flac,
+            audio_offset: 0,
+            audio_length: 10,
+            backing_size: 10,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        };
+        let id = db.upsert_track(&track).unwrap();
+        db.set_track_checksums(id, ChecksumWrite::Set(&fp), hash)
+            .unwrap();
+        id
+    };
+    let arrival = |strictness| {
+        let mut unit = unit_with(new.to_str().unwrap(), Some(fp.clone()));
+        unit.stamp = stamp;
+        hash_arrival(&db, &mut unit, strictness).unwrap();
+        match unit.arrival {
+            Arrival::NotLookedAt => None,
+            Arrival::Hashed(hash) => Some(hash.expect("the file can be read")),
+        }
+    };
+    // SHA-256 of the ten digits.
+    let hash = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
+    assert_eq!(arrival(MatchStrictness::Strict), None, "none is gone");
+    // Out of reach is not gone, so these two leave one that is.
+    add(new.join("under a file"), ChecksumWrite::Set(&other));
+    add(dir.path().to_path_buf(), ChecksumWrite::Set(&other));
+    assert_eq!(arrival(MatchStrictness::Auto), None);
+    let gone = add(dir.path().join("gone.flac"), ChecksumWrite::Keep);
+    assert_eq!(arrival(MatchStrictness::Auto), None, "it has no hash");
+    db.set_track_checksums(gone, ChecksumWrite::Keep, ChecksumWrite::Set(&other))
+        .unwrap();
+    assert_eq!(arrival(MatchStrictness::Auto).as_deref(), Some(hash));
+    assert_eq!(arrival(MatchStrictness::Strict).as_deref(), Some(hash));
+    assert_eq!(arrival(MatchStrictness::Fast), None);
+    let second = add(dir.path().join("gone too.flac"), ChecksumWrite::Set(&other));
+    assert_eq!(arrival(MatchStrictness::Auto), None, "there are two");
+    db.delete_track(second).unwrap();
+    add(new.clone(), ChecksumWrite::Keep);
+    assert_eq!(arrival(MatchStrictness::Auto), None, "its path is known");
+}
+
 // Exercises the `&Db` retarget path: an orphan (backing file gone) with a unique
 // fingerprint match must be retargeted in place, not duplicated. Auto with a
 // candidate that has no content_hash needs no full-file read, so neither path

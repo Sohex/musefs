@@ -89,6 +89,10 @@ exclude_re = [
     # — the only observable is a hang. Every behavioral mutant in the walk is
     # killed by the apply_changes rebuild-count pins.
     'replace != with == in VirtualTree::dirty_min_flip_ancestors',
+    # Same hang class: a `Builder` that does not say it is done leaves every other open of
+    # the file waiting for it. That it does say so, with the result or without one, is
+    # pinned by a_build_is_shared_and_a_failure_is_not.
+    'replace <impl Drop for Builder<',
     # suffix_candidate const-return mutants break the progress invariant of the
     # ` (k)`-ranked candidate sequence: disambiguate's search loop assumes each
     # rank is a distinct key and spins forever on a constant. The FORMAT of the
