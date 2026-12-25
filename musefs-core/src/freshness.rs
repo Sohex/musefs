@@ -51,7 +51,7 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// unrecorded inode cannot discriminate — which is why `PartialEq` is *not* the
 /// freshness question. Equality here is ordinary structural equality, and stays
 /// transitive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackingStamp {
     pub size: u64,
     pub mtime_ns: i64,

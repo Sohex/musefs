@@ -2865,7 +2865,11 @@ fn ingest_unit(
             // something in it, or just before it, has made this a candidate since. A file
             // that cannot be hashed fails the confirm, and is inserted fresh.
             let new_hash = match (&unit.arrival, needs_hash(strictness, cand)) {
-                (Arrival::Hashed(hash), _) => hash.clone(),
+                // Other files were hashed since then, which takes time. One that is no
+                // longer what the probe saw is not to get this track's tags.
+                (Arrival::Hashed(hash), _) => hash
+                    .clone()
+                    .filter(|_| still_as_probed(&unit.abs_path, unit.stamp)),
                 (Arrival::NotLookedAt, true) => arrival_hash(&unit),
                 (Arrival::NotLookedAt, false) => unit.content_hash.clone(),
             };
@@ -4187,19 +4191,28 @@ pub(crate) fn full_file_hash(file: &std::fs::File) -> std::io::Result<String> {
 fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<String>> {
     let file = std::fs::File::open(path)?;
     crate::metrics::on_scan_open();
-    // `expect` is a stamp the probe recorded, so this side records the same way
-    // (#757): where the filesystem's inode numbers are not recorded it holds
-    // none, and a live one would never equal it. Whether it holds one says how
-    // the probe recorded it, so the filesystem need not be asked again.
-    let keeps_inodes = expect.ino.is_some();
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     let hash = full_file_hash(&file)?;
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     Ok(Some(hash))
+}
+
+/// Whether `meta` is of the file that the probe stamped with `expect`.
+///
+/// `expect` is a stamp the probe recorded, so this side records the same way
+/// (#757): where the filesystem's inode numbers are not recorded it holds
+/// none, and a live one would never equal it. Whether it holds one says how
+/// the probe recorded it, so the filesystem need not be asked again.
+fn describes(meta: &std::fs::Metadata, expect: BackingStamp) -> bool {
+    BackingStamp::from_metadata(meta).recordable(expect.ino.is_some()) == expect
+}
+
+fn still_as_probed(path: &Path, expect: BackingStamp) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| describes(&meta, expect))
 }
 
 /// Test-only hooks for two windows the barrier tests reach into: a full-file

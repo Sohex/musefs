@@ -34,6 +34,8 @@ struct Queue {
     others_running: usize,
     /// Reads taken since the last of the others, while one was waiting.
     reads_in_a_row: usize,
+    /// Workers that have been asked to look at the queues, and have not begun to.
+    called: usize,
 }
 
 enum Job {
@@ -85,17 +87,26 @@ impl JobPool {
 
     /// Have one worker look at the queues, for the job that was just put there.
     ///
-    /// It may find another job, or none: when that one was done already, or when as many of
-    /// the others run as may. Then each of those looks again when it is done, so no job is
-    /// left behind.
+    /// It goes on until it finds nothing that it may do. So a job that is put there while as
+    /// many are called as there are workers needs no call of its own, and the calls do not
+    /// pile up behind a worker that always finds more to do. A job that has to wait, as
+    /// many of the others run as may, is found by the first of those that is done.
     fn wake(&self) {
+        {
+            let mut queue = lock(&self.queue);
+            if queue.called >= self.pool.max_count() {
+                return;
+            }
+            queue.called += 1;
+        }
         let queue = Arc::clone(&self.queue);
         self.pool.execute(move || {
+            lock(&queue).called -= 1;
             loop {
                 let job = lock(&queue).take();
                 match job {
                     None => return,
-                    Some(Job::Read(work)) => return run_guarded("read", work),
+                    Some(Job::Read(work)) => run_guarded("read", work),
                     Some(Job::Other(op, work)) => {
                         run_guarded(op, work);
                         lock(&queue).others_running -= 1;
@@ -239,6 +250,36 @@ mod tests {
             drop(stuck);
             pool.join();
             assert_eq!(pool.queued_count(), 0);
+        }
+    }
+
+    /// However many jobs come while a worker is busy, few calls wait in the pool, and every
+    /// job is done.
+    #[test]
+    fn calls_do_not_pile_up() {
+        for workers in [1, 2, 4] {
+            let pool = JobPool::new(ThreadPool::new(workers));
+            let (tx, rx) = channel();
+            let stuck: Vec<_> = (0..workers)
+                .map(|_| {
+                    let (go, work) = held(&tx, "stuck");
+                    pool.read(work);
+                    go
+                })
+                .collect();
+            assert_eq!(drain(&rx, workers), vec!["stuck"; workers]);
+            for _ in 0..50 {
+                let (read, other) = (tx.clone(), tx.clone());
+                pool.read(move || read.send("read").unwrap());
+                pool.other("test", move || other.send("other").unwrap());
+            }
+            assert_eq!(pool.pool.queued_count(), workers);
+            drop(stuck);
+            let mut done = drain(&rx, 100);
+            done.sort_unstable();
+            assert_eq!(done, [["other"; 50], ["read"; 50]].concat());
+            pool.join();
+            assert_eq!(lock(&pool.queue).called, 0);
         }
     }
 

@@ -99,8 +99,8 @@ impl Weighter<i64, Arc<ResolvedFile>> for CacheBytesWeighter {
 pub struct HeaderCache {
     cache: Cache<i64, Arc<ResolvedFile>, CacheBytesWeighter>,
     mode: Mode,
-    /// Tracks whose layout is being built right now (#865).
-    builds: Mutex<HashMap<i64, Arc<Build>>>,
+    /// The layouts that are being built right now (#865).
+    builds: Mutex<HashMap<BuildKey, Arc<Build>>>,
     /// The `cache_bytes` of every layout there is, in the cache or held by an open file.
     held: Arc<AtomicU64>,
 }
@@ -110,6 +110,16 @@ pub struct HeaderCache {
 /// parts the more CPUs there are: with 32 of them, no M4A longer than an hour was kept
 /// (#865). The lock is only held to look an entry up or put one in, so a few will do.
 const CACHE_PARTS: usize = 4;
+
+/// What a layout is built from. A row that has changed since, to another file for one, is
+/// another build: nobody waits for the disk of a file that it does not need.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BuildKey {
+    track_id: i64,
+    content_version: i64,
+    row_stamp: BackingStamp,
+    backing_path: PathBuf,
+}
 
 /// A layout one request builds and others wait for.
 #[derive(Default)]
@@ -140,18 +150,18 @@ impl Build {
     }
 }
 
-/// The request that builds the layout of `track_id`. When it is done, or gives up, or
+/// The request that builds the layout of `key`. When it is done, or gives up, or
 /// panics, the others stop waiting.
 struct Builder<'a> {
     cache: &'a HeaderCache,
-    track_id: i64,
+    key: BuildKey,
     build: Arc<Build>,
     built: Option<Arc<ResolvedFile>>,
 }
 
 impl Drop for Builder<'_> {
     fn drop(&mut self) {
-        self.cache.builds().remove(&self.track_id);
+        self.cache.builds().remove(&self.key);
         *self
             .build
             .state
@@ -216,7 +226,7 @@ impl HeaderCache {
             held: Arc::default(),
         }
     }
-    fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Arc<Build>>> {
+    fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<BuildKey, Arc<Build>>> {
         self.builds.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Drop cached resolutions for tracks no longer present (`live` = current ids).
@@ -270,7 +280,12 @@ impl HeaderCache {
         // Several requests for one track at once build its layout once (#865). If that
         // fails, or its row changed in between, each goes on by itself, so that it gets the
         // error of its own attempt, and none waits for the attempts of all the others.
-        let mut builder = match self.join_build(track_id) {
+        let mut builder = match self.join_build(BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp,
+            backing_path: track.backing_path.clone(),
+        }) {
             Ok(builder) => Some(builder),
             Err(other) => match other.wait().filter(fits) {
                 Some(built) => return Ok(built),
@@ -300,17 +315,18 @@ impl HeaderCache {
         }
         Ok(resolved)
     }
-    /// Be the one who builds the layout of `track_id`, or get the build to wait for.
-    fn join_build(&self, track_id: i64) -> std::result::Result<Builder<'_>, Arc<Build>> {
+    /// Be the one who builds the layout of `key`, or get the build to wait for.
+    fn join_build(&self, key: BuildKey) -> std::result::Result<Builder<'_>, Arc<Build>> {
         use std::collections::hash_map::Entry;
-        match self.builds().entry(track_id) {
+        match self.builds().entry(key) {
             Entry::Occupied(other) => Err(Arc::clone(other.get())),
             Entry::Vacant(place) => {
                 let build = Arc::default();
+                let key = place.key().clone();
                 place.insert(Arc::clone(&build));
                 Ok(Builder {
                     cache: self,
-                    track_id,
+                    key,
                     build,
                     built: None,
                 })
@@ -560,7 +576,7 @@ impl HeaderCache {
             // invariant (served bytes are byte-identical to the named file)
             // still holds — the served bytes are simply *some* file's, not a
             // guaranteed-intended one. Documented, not enforced (#551).
-            backing_path: PathBuf::from(&track.backing_path),
+            backing_path: track.backing_path.clone(),
             stamp,
             row_stamp: BackingStamp::from_track(track),
             checksums: [track.fingerprint.clone(), track.content_hash.clone()],
@@ -1398,6 +1414,56 @@ mod cache_bound_tests {
     use super::*;
     use musefs_db::{Db, Format, NewTrack};
     use std::os::unix::fs::MetadataExt;
+
+    /// Whoever wants what a slow build makes waits for it. Whoever wants the track as it is
+    /// now does not.
+    #[test]
+    fn a_build_from_an_old_row_holds_up_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let stamp = BackingStamp::from_metadata(&meta);
+        let db_path = dir.path().join("m.db");
+        let db = Db::open(&db_path).unwrap();
+        let track_id = db
+            .upsert_track(&NewTrack {
+                backing_path: path.clone(),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 10,
+                backing_size: stamp.size,
+                backing_mtime_ns: stamp.mtime_ns,
+                backing_ctime_ns: stamp.ctime_ns,
+                backing_ino: stamp.ino,
+            })
+            .unwrap();
+        let cache = HeaderCache::new(Mode::StructureOnly);
+        let track = db.get_track(track_id).unwrap().unwrap();
+        let key = BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp: BackingStamp::from_track(&track),
+            backing_path: path,
+        };
+        let slow = cache.join_build(key.clone()).ok().unwrap();
+        assert!(cache.join_build(key).is_err(), "the same is built once");
+        db.replace_tags(track_id, &[musefs_db::Tag::new("title", "new", 0)])
+            .unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let resolved = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let db = Db::open(&db_path).unwrap();
+                done.send(cache.resolve(&db, track_id).unwrap()).unwrap();
+            });
+            let resolved = wait.recv_timeout(std::time::Duration::from_secs(5));
+            drop(slow);
+            resolved
+        });
+        let resolved = resolved.expect("it waited for the old build");
+        assert_ne!(resolved.content_version, track.content_version);
+        assert!(cache.builds().is_empty());
+    }
 
     #[test]
     fn header_cache_exposes_budget_and_starts_empty() {
@@ -2363,14 +2429,31 @@ mod warn_target_tests {
 mod build_tests {
     use super::*;
 
+    fn key(track_id: i64) -> BuildKey {
+        BuildKey {
+            track_id,
+            content_version: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            backing_path: PathBuf::new(),
+        }
+    }
+
     /// The others get what the one has built, or go on by themselves if it has failed.
     #[test]
     fn a_build_is_shared_and_a_failure_is_not() {
         let cache = HeaderCache::new(Mode::Synthesis);
         for fails in [false, true] {
-            let mut builder = cache.join_build(7).ok().expect("the first builds");
-            assert!(cache.join_build(8).is_ok(), "another track has its own");
-            let other = cache.join_build(7).err().expect("the second waits");
+            let mut builder = cache.join_build(key(7)).ok().expect("the first builds");
+            assert!(
+                cache.join_build(key(8)).is_ok(),
+                "another track has its own"
+            );
+            let other = cache.join_build(key(7)).err().expect("the second waits");
             std::thread::scope(|threads| {
                 let waiting = threads.spawn(|| other.wait().map(|file| file.track_id));
                 if !fails {
@@ -2379,7 +2462,7 @@ mod build_tests {
                 drop(builder);
                 assert_eq!(waiting.join().unwrap(), (!fails).then_some(7));
             });
-            assert!(cache.join_build(7).is_ok(), "it is over");
+            assert!(cache.join_build(key(7)).is_ok(), "it is over");
         }
     }
 

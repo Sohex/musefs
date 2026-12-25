@@ -1171,6 +1171,45 @@ fn a_file_that_may_have_moved_is_hashed_before_the_batch() {
     assert_eq!(arrival(MatchStrictness::Auto), None, "its path is known");
 }
 
+/// A file can change after it was hashed, while the batch hashes others. Then it is not
+/// known to be the one that is gone, whose track keeps its tags for the one that is.
+#[test]
+fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
+    for changes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new.flac");
+        std::fs::write(&new, b"0123456789").unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let (fp, gone) = ("c".repeat(64), dir.path().join("gone.flac"));
+        let id = db
+            .upsert_track(&NewTrack {
+                backing_path: gone.clone(),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 10,
+                backing_size: 10,
+                backing_mtime_ns: 0,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        // SHA-256 of the ten digits.
+        let hash = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+        let (print, hash) = (ChecksumWrite::Set(&fp), ChecksumWrite::Set(hash));
+        db.set_track_checksums(id, print, hash).unwrap();
+        let mut unit = unit_with(new.to_str().unwrap(), Some(fp.clone()));
+        unit.stamp = BackingStamp::from_metadata(&std::fs::metadata(&new).unwrap());
+        hash_arrival(&db, &mut unit, MatchStrictness::Auto).unwrap();
+        if changes {
+            std::fs::write(&new, b"another song").unwrap();
+        }
+        ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Add).unwrap();
+        let track = db.get_track(id).unwrap().unwrap();
+        assert_eq!(track.backing_path == gone, changes);
+        assert_eq!(db.list_tracks().unwrap().len(), 1 + usize::from(changes));
+    }
+}
+
 // Exercises the `&Db` retarget path: an orphan (backing file gone) with a unique
 // fingerprint match must be retargeted in place, not duplicated. Auto with a
 // candidate that has no content_hash needs no full-file read, so neither path

@@ -108,11 +108,19 @@ impl Library {
 
 /// How long the longest of `probe` took, one after the other for as long as `load` runs.
 fn longest_during(load: impl FnOnce() + Send, mut probe: impl FnMut(usize)) -> (Duration, usize) {
+    /// Set when it goes, also if `load` panics: the test is to fail then, not to hang.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let done = AtomicBool::new(false);
     std::thread::scope(|threads| {
         threads.spawn(|| {
+            let _done = Done(&done);
             load();
-            done.store(true, Ordering::Relaxed);
         });
         let mut longest = Duration::ZERO;
         let mut n = 0;
