@@ -381,19 +381,15 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
             _ => {
                 scan_directory(&db, &at[n]).unwrap();
                 let title = format!("title {edit}");
-                if let Some(track) = db.get_track_by_path(&at[n]).unwrap() {
-                    db.replace_tags(track.id, &[Tag::new("title", &title, 0)])
-                        .unwrap();
-                    // The row can have gone between the two, for an older absence.
-                    if title_of(&db, &at[n]).as_deref() == Some(&title) {
-                        titles[n] = Some(title);
-                    }
-                }
+                // The file is there, so nothing may take its track away between the two.
+                retitle(&db, &at[n], &title);
+                titles[n] = Some(title);
             }
         }
     }
     done.store(true, Ordering::Relaxed);
     assert!(worker.join().unwrap() > 0);
+    assert!(titles.iter().flatten().count() > FILES / 4);
     for (path, title) in at.iter().zip(&titles) {
         if title.is_some() {
             assert_eq!(title_of(&db, path), *title, "{}", path.display());
