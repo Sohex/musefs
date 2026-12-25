@@ -1379,6 +1379,44 @@ def test_the_pictures_of_another_tool_move_too(upgrade):
         conn.close()
 
 
+def test_pictures_that_another_tool_removed_stay_removed(upgrade):
+    def pictures(path, new=None):
+        conn = connect(upgrade.config.db_path)
+        try:
+            track_id = track_id_for_path(conn, str(path))
+            if new is not None:
+                replace_track_art(conn, track_id, new(conn))
+                count = written_value(read_track(conn, track_id).count)
+                merge_tags(conn, track_id, [MANAGED, (MANAGED_KEY, count)], ())
+                note_written(conn, track_id)
+                conn.commit()
+            return conn.execute(
+                "SELECT count(*) FROM track_art WHERE track_id = ?", (track_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    new = upgrade.sync("new.flac")
+    assert pictures(new, lambda conn: [(upsert_art(conn, b"c"), 3, "", "image/png", 1, 1)])
+    old = upgrade.add_row("old.flac")
+    upgrade.tag(old.name, [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-mbid"), MANAGED])
+    upgrade.edit(old.name, [("title", "Mine")])
+    assert upgrade.prune() == 1
+    assert (upgrade.names(), upgrade.tags(new.name)["title"]) == ([new.name], "Mine")
+    assert pictures(new) == 0
+
+
+def test_changed_tags_do_not_go_to_a_file_with_another_track_besides(upgrade, capsys):
+    """One that Lidarr has no id for, which the ids cannot show."""
+    upgrade.sync("old.flac")
+    upgrade.edit("old.flac", [("title", "Mine")])
+    upgrade.tracks.append({"id": 41, "trackFileId": 30, "albumId": 20, "title": "Hidden"})
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    assert upgrade.tags("old.flac")["title"] == "Mine"
+    assert "no one track of Lidarr's to give them to" in capsys.readouterr().err
+
+
 def test_with_replace_lidarrs_tags_are_written_again(upgrade):
     upgrade.sync("old.flac")
     lidarrs = upgrade.tags("old.flac")

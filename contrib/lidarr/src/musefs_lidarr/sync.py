@@ -28,7 +28,13 @@ from musefs_common import (
 from .errors import ConfigError, LidarrApiError
 from .events import EventType, LidarrEvent
 from .import_link import LinkMode, parse_link_mode
-from .mapping import MANAGED_KEY, MANAGED_VALUE, _album_cover_url, records_for_paths
+from .mapping import (
+    MANAGED_KEY,
+    MANAGED_VALUE,
+    _album_cover_url,
+    records_for_paths,
+    written_value,
+)
 from .ownership import (
     TagMode,
     as_scanned,
@@ -574,13 +580,15 @@ def _usable(conn, records, stats: LidarrStats) -> dict:
 def _heir(old, usable) -> int | None:
     """The one row whose file has the very tracks that ``old`` stands for. A row from before
     2.0.0 has none: nothing shows that its tags were changed, only that they may have been,
-    and what it has as ids would come with them under the wrong names."""
+    and what it has as ids would come with them under the wrong names. Nor has one whose
+    file has tracks besides, for which Lidarr may have no id."""
     if old.written is None:
         return None
     heirs = [
         track_id
         for track_id, record in usable.items()
-        if any(ids in ids_in(record.pairs) for ids in old.id_lists())
+        if (MANAGED_KEY, written_value(old.count)) in record.pairs
+        and any(ids in ids_in(record.pairs) for ids in old.id_lists())
     ]
     return heirs[0] if len(heirs) == 1 else None
 

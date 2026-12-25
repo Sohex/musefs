@@ -221,10 +221,10 @@ def carry_over(conn, old: Track, new_id: int) -> None:
     the store does not take them."""
     text = [tag for tag in tags_for_track(conn, old.id) if tag.value_blob is None]
     replace_tags(conn, new_id, [(tag.key, tag.value) for tag in text])
-    if old.pictures:
-        pictures = conn.execute(
-            "SELECT art_id, picture_type, description, mime, width, height FROM track_art "
-            "WHERE track_id = ? ORDER BY ordinal",
-            (old.id,),
-        )
-        replace_track_art(conn, new_id, list(pictures))
+    pictures = conn.execute(
+        "SELECT art_id, picture_type, description, mime, width, height FROM track_art "
+        "WHERE track_id = ? ORDER BY ordinal",
+        (old.id,),
+    ).fetchall()
+    # None as well, which can be what the other tool wanted.
+    replace_track_art(conn, new_id, pictures)

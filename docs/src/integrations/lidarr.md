@@ -165,7 +165,8 @@ as it is, and say how many they left. To tell, the plugin notes on each track wh
 last wrote.
 
 - **An upgrade or a rename** takes the changed tags and pictures along to the new file,
-  as long as that has the same tracks as the old one. If it does not, as when one file
+  as long as that has the same tracks as the old one. A track that had no pictures has none
+  afterwards, whatever Lidarr has as the cover. If it does not, as when one file
   for a whole album becomes a file for each track, the old track stays in the store
   beside the new ones, and the sync names it. ReplayGain values come along too, though
   they were measured on the old file: have your tool measure again.
@@ -326,8 +327,9 @@ binary are importable/on `PATH`.
   Album/Artist delete [with its files](#when-you-delete-in-lidarr), the sync removes the
   matching store rows (`musicbrainz_releasegroupid` / `musicbrainz_artistid`) so the mount
   stops presenting them. The backing audio is never touched. If the album or artist has been
-  added again by then, the files that Lidarr has now keep theirs. If Lidarr cannot be asked,
-  nothing is removed, and the exit code is 1. A delete event for a
+  added again by then, the files that Lidarr has now keep theirs. For that the sync asks
+  Lidarr. If it gets no answer, it removes nothing, and the exit code is 1. Without
+  `MUSEFS_LIDARR_URL` and `MUSEFS_LIDARR_API_KEY` it cannot ask, and removes them all. A delete event for a
   release with no MusicBrainz id cannot be mapped and is logged and skipped.
 - **Renames prune the old path, in hardlink mode only.** The destination entry is
   then the path the store holds. The scan usually recognises the file and moves its row

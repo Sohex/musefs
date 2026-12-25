@@ -249,8 +249,8 @@ in one that beets tagged itself.
 
 Each file that Lidarr has is in the store with the tags of its own release, or those that
 [another tool](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote) has given it since, and no track
-that the plugin wrote is left of a file that Lidarr has replaced or whose album it has
-deleted. That holds however the syncs overlap, `--all` among them, and `--all` goes through
+that the plugin wrote is left of a file that Lidarr has replaced, or has deleted along with
+its album. That holds however the syncs overlap, `--all` among them, and `--all` goes through
 a library in a time proportional to its size.
 
 **Limits**
