@@ -1133,10 +1133,12 @@ END;
 
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
--- statement ends. A writer that lets SQLite pick the id never matches.
+-- statement ends. A writer that lets SQLite pick the id never matches. The bytes are
+-- compared too, since a writer can give a digest that is not theirs (#872).
 CREATE TRIGGER art_reject_replace
 BEFORE INSERT ON art
-WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id
+             AND (sha256 <> NEW.sha256 OR data <> NEW.data))
 BEGIN
     SELECT RAISE(ABORT,
         'art rows are immutable; insert a new content-addressed row and relink via track_art');
@@ -1473,7 +1475,7 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
 /// Bring the store up to the latest version it may transparently reach, and
 /// refuse if a gated step stands between that and [`LATEST_VERSION`].
 pub fn migrate(conn: &mut Connection) -> Result<()> {
-    run(conn, GatePolicy::Enforce, None)
+    run(conn, GatePolicy::Enforce, &Around::default())
 }
 
 /// Bring the store all the way to [`LATEST_VERSION`], gated steps included.
@@ -1482,22 +1484,41 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 /// gated because it does something the user has to be told about first, and
 /// this function is the point at which they already have been.
 pub fn migrate_all(conn: &mut Connection) -> Result<()> {
-    run(conn, GatePolicy::Bypass, None)
+    run(conn, GatePolicy::Bypass, &Around::default())
 }
 
-/// [`migrate_all`], running `first` inside the migration's own transaction
-/// before any step, so that an upgrade failing anywhere rolls `first` back with
-/// it. It runs on a store already at [`LATEST_VERSION`] too, where there is no
-/// step for it to precede. `musefs migrate --repair`'s deletes are what this is
-/// for.
-pub(crate) fn migrate_all_after(conn: &mut Connection, first: Prelude<'_>) -> Result<()> {
-    run(conn, GatePolicy::Bypass, Some(first))
+/// [`migrate_all`] with other work inside the migration's own transaction, so that an
+/// upgrade failing anywhere rolls that back with it.
+pub(crate) fn migrate_all_around(conn: &mut Connection, around: &Around<'_>) -> Result<()> {
+    run(conn, GatePolicy::Bypass, around)
 }
 
-/// Work a run does inside its transaction before the first step.
-pub(crate) type Prelude<'a> = &'a dyn Fn(&Connection) -> Result<()>;
+/// What a run does inside its transaction besides the steps.
+#[derive(Default)]
+pub(crate) struct Around<'a> {
+    /// Before the first step. It is run on a store already at [`LATEST_VERSION`] too.
+    pub before: Option<Work<'a>>,
+    /// After the last step.
+    pub after: Option<Work<'a>>,
+    /// The run is on a throwaway copy, so nothing is announced.
+    pub rehearsal: bool,
+    /// The run makes the schema the others are compared with.
+    pub is_reference: bool,
+}
 
-fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) -> Result<()> {
+pub(crate) type Work<'a> = &'a dyn Fn(&Connection) -> Result<()>;
+
+/// The error without the text of the whole step, which rusqlite quotes in it.
+fn without_sql(err: rusqlite::Error) -> rusqlite::Error {
+    match err {
+        rusqlite::Error::SqlInputError { error, msg, .. } => {
+            rusqlite::Error::SqliteFailure(error, Some(msg))
+        }
+        other => other,
+    }
+}
+
+fn run(conn: &mut Connection, policy: GatePolicy, around: &Around<'_>) -> Result<()> {
     let latest = LATEST_VERSION;
     let current = conn.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?;
     // A store at a user_version past anything this binary knows about was written
@@ -1515,7 +1536,7 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
     }
     // Fast path: already at the latest version with nothing to run first, so no
     // transaction is needed.
-    if current >= latest && first.is_none() {
+    if current >= latest && around.before.is_none() {
         return Ok(());
     }
     // Test seam: the window between the read above and the write lock below is
@@ -1558,7 +1579,9 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
             Some(path) => format!(" at {path}"),
             None => String::new(),
         };
-        if current == 0 {
+        if around.rehearsal {
+            log::debug!("rehearsing the upgrade from version {current} to version {stop}");
+        } else if current == 0 {
             // A store this binary is creating from scratch — nothing is being
             // taken anywhere it cannot come back from, so this stays quiet at
             // the default filter.
@@ -1573,16 +1596,24 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
                  builds older than this one"
             );
         }
-        work = Some((at, std::time::Instant::now()));
+        work = (!around.rehearsal).then(|| (at, std::time::Instant::now()));
     }
-    if let Some(first) = first {
-        first(&tx)?;
+    if let Some(before) = around.before {
+        before(&tx)?;
     }
     for (target, migration) in (1i64..).zip(MIGRATIONS) {
         if current < target && target <= stop {
-            tx.execute_batch(migration.sql)?;
+            tx.execute_batch(migration.sql).map_err(without_sql)?;
             tx.pragma_update(None, "user_version", target)?;
         }
+    }
+    if let Some(after) = around.after {
+        after(&tx)?;
+    }
+    // Before the commit: past it a store with something in it that is not musefs's is at
+    // a version that neither this build nor the one before it opens (#851).
+    if current < stop && stop == latest && !around.is_reference {
+        validate_identity(&tx)?;
     }
     tx.commit()?;
     if let Some((at, started)) = work {
@@ -2192,7 +2223,12 @@ fn reference_objects() -> &'static std::collections::BTreeMap<(String, String), 
     REF.get_or_init(|| {
         let mut conn =
             Connection::open_in_memory().expect("in-memory connection for schema reference");
-        migrate(&mut conn).expect("reference migration must succeed on a fresh DB");
+        let around = Around {
+            is_reference: true,
+            ..Around::default()
+        };
+        run(&mut conn, GatePolicy::Bypass, &around)
+            .expect("reference migration must succeed on a fresh DB");
         read_schema_objects(&conn).expect("reading reference schema must succeed")
     })
 }
@@ -5226,17 +5262,20 @@ mod art_immutability_tests {
             [track, art],
         )
         .unwrap();
-        let replace = |sha: &str| {
+        let replace = |sha: &str, data: [u8; 3]| {
             conn.execute(
                 "INSERT OR REPLACE INTO art (id, sha256, byte_len, data) \
-                 VALUES (?1, ?2, 3, X'040506')",
-                params![art, sha],
+                 VALUES (?1, ?2, 3, ?3)",
+                params![art, sha.repeat(64), data],
             )
         };
-        let err = replace(&"b".repeat(64)).unwrap_err().to_string();
-        assert!(err.contains("art rows are immutable"), "{err}");
+        // Other bytes under the same digest are as much of a change (#872).
+        for (sha, data) in [("b", [4, 5, 6]), ("b", [1, 2, 3]), ("a", [4, 5, 6])] {
+            let err = replace(sha, data).unwrap_err().to_string();
+            assert!(err.contains("art rows are immutable"), "{err}");
+        }
         // The same content under its own id is no change.
-        replace(&"a".repeat(64)).unwrap();
+        replace("a", [1, 2, 3]).unwrap();
     }
 
     #[test]

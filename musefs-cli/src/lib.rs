@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanDuration};
 use musefs_core::{MountConfig, Musefs};
-use musefs_db::{Db, PendingMigration};
+use musefs_db::{Db, PendingMigration, Rejections};
 
 use crate::progress::ScanReporter;
 
@@ -359,7 +359,8 @@ pub struct MigrateArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "no_snapshot")]
     pub snapshot: Option<PathBuf>,
     /// Delete rows the upgraded schema refuses, instead of stopping to report
-    /// them. Nothing is deleted without this.
+    /// them. Nothing is deleted without this. Pictures filed under a wrong digest
+    /// or length are corrected.
     ///
     /// Refuses alongside `--no-snapshot`: the rows are deleted for good, and the
     /// snapshot is the only copy they survive in.
@@ -942,7 +943,8 @@ pub fn run_vacuum(db: &Path) -> Result<()> {
 /// at its peak, measured on a library-shaped store (#705):
 ///
 /// 1. the row check copies every row into a temporary database in SQLite's
-///    temporary directory — the store once — and deletes it again;
+///    temporary directory — the store once — and deletes it again, and so does the
+///    rehearsal, whose own size `run_migrate_on` checks before either;
 /// 2. the snapshot writes a compacted copy, at most the store once, which stays;
 /// 3. the upgrade rebuilds every table in one transaction under a rollback
 ///    journal: the file grows by a copy of its tables while the journal holds the
@@ -1067,15 +1069,19 @@ struct Disks<'a> {
     temp_dir: &'a dyn Fn() -> PathBuf,
 }
 
-/// The clause a repair report adds for picture links moved rather than deleted.
-fn moved_links(relinked: u64) -> String {
-    if relinked == 0 {
-        String::new()
-    } else {
-        format!(
-            ", and {relinked} picture link(s) moved onto a correctly filed copy of the same image"
-        )
-    }
+/// What a repair report adds for pictures that are kept rather than deleted.
+fn also_repaired(plan: &Rejections) -> String {
+    let clause = |count: u64, what: &str| match count {
+        0 => String::new(),
+        _ => format!(", and {count} {what}"),
+    };
+    clause(
+        plan.relinked(),
+        "picture link(s) moved onto a correctly filed copy of the same image",
+    ) + &clause(
+        plan.refiled(),
+        "picture(s) given their right digest and length",
+    )
 }
 
 /// The error an upgrade that failed is reported with: where the store stands
@@ -1106,7 +1112,11 @@ fn upgrade_failed(
         Err(_) => "the store could not be reopened to check its state".to_owned(),
     };
     let copy = match snapshot {
-        Some(dest) => format!("the snapshot taken before it is at {}", dest.display()),
+        Some(dest) => format!(
+            "the snapshot taken before it is at {}. Move it, or delete it if the store is \
+             fine, before you run migrate again",
+            dest.display()
+        ),
         None => "no snapshot was taken (--no-snapshot)".to_owned(),
     };
     anyhow::Error::new(err).context(format!(
@@ -1236,16 +1246,25 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             db.display()
         );
     }
+    // SQLite puts its files beside the store itself, so its size and the free space are
+    // looked up there if `db` is a link to it.
+    let real_db = std::fs::canonicalize(db)
+        .with_context(|| format!("resolving the store's path {}", db.display()))?;
+    let real_db = real_db.as_path();
     let pending =
         PendingMigration::open(db).with_context(|| format!("opening store {}", db.display()))?;
     let from = pending.current_version();
     let to = pending.target_version();
     if pending.is_current() {
+        drop(pending);
+        // Its version says nothing about what is in it. Opening it as every other command
+        // does checks that, and puts it back in the journal mode it is used in, which a
+        // run killed right after its commit has not done.
+        let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
         println!(
             "{} is already at schema version {to}; nothing to migrate.",
             db.display()
         );
-        drop(pending);
         if args.vacuum == Some(true) {
             println!(
                 "  --vacuum was not run; to compact it: musefs vacuum --db {}",
@@ -1255,7 +1274,6 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if args.revalidate != Some(true) {
             return Ok(0);
         }
-        let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
         if store.count_tracks_awaiting_revalidate()? == 0 {
             return Ok(0);
         }
@@ -1291,16 +1309,17 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // Checking the rows copies every one of them into a temporary database, so
     // the room for that is checked before the check runs rather than with the
     // rest below.
-    let footprint = store_footprint(db);
+    let footprint = store_footprint(real_db);
     let temp_dir = (disks.temp_dir)();
     let temp_free = (disks.available)(&temp_dir)?;
-    if temp_free < footprint {
+    let checking = footprint.max(pending.rehearsal_size()?);
+    if temp_free < checking {
         anyhow::bail!(
             "not enough free space for SQLite's temporary files in {}: checking the \
              store's rows needs about {}, have {}. Free some space there, or point \
              SQLITE_TMPDIR at a directory with room. Nothing has been changed",
             temp_dir.display(),
-            HumanBytes(footprint),
+            HumanBytes(checking),
             HumanBytes(temp_free)
         );
     }
@@ -1346,6 +1365,13 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
                 refused.relinked()
             );
         }
+        if refused.refiled() > 0 {
+            println!(
+                "  {} art row(s) hold a picture under a digest or length that is not its \
+                 own: --repair corrects them and deletes nothing",
+                refused.refiled()
+            );
+        }
         println!(
             "They were written before the constraint that now refuses them, or by a \
              writer with the constraints turned off."
@@ -1353,10 +1379,14 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if !args.repair {
             anyhow::bail!(
                 "refusing to upgrade {}: {} row(s) would be rejected. Pass --repair to \
-                 delete them, or fix them yourself first. The upgrade changes nothing \
+                 delete {}, or fix them yourself first. The upgrade changes nothing \
                  until this is resolved",
                 db.display(),
-                refused.total()
+                refused.total(),
+                match refused.refiled() {
+                    0 => "them".to_owned(),
+                    refiled => format!("{} and correct {refiled}", refused.deleted()),
+                }
             );
         }
         // Refused here, before the snapshot, rather than by the repair after it:
@@ -1376,6 +1406,23 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         }
     }
 
+    // Nothing else can write to the store, so what the repair will do is settled here.
+    // It does it in the upgrade's own transaction.
+    let repair = if refused.is_empty() {
+        None
+    } else {
+        Some(pending.repair()?)
+    };
+    // What the check of the rows cannot see, such as a table that is not musefs's. After
+    // the snapshot it would leave that behind, to be in the way of the next run.
+    pending.rehearse().with_context(|| {
+        format!(
+            "refusing to upgrade {}: it would fail, and was tried on a copy first. \
+             Nothing has been changed",
+            db.display()
+        )
+    })?;
+
     let snapshot = if args.no_snapshot {
         None
     } else {
@@ -1386,34 +1433,39 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         )
     };
     if let Some(dest) = &snapshot {
-        // A run killed while writing its snapshot leaves the copy under a
-        // temporary name beside it, never under `dest`. That copy can never be
-        // finished, so it goes before anything is decided about the destination.
-        let cleared = PendingMigration::clear_partial_snapshots(dest).with_context(|| {
-            format!("removing an interrupted snapshot beside {}", dest.display())
-        })?;
-        for leftover in cleared {
+        // A run killed while writing its snapshot leaves the copy under a temporary name
+        // beside it. Only its name says so, and a name can mislead, so it is left.
+        let leftovers = pending
+            .partial_snapshots(dest)
+            .with_context(|| format!("looking beside {}", dest.display()))?;
+        for leftover in leftovers {
             println!(
-                "removed {}: an incomplete snapshot an interrupted run left behind.",
+                "{} looks like part of a snapshot that an interrupted run left. It is not \
+                 used. If no other migrate is running, it can be deleted.",
                 leftover.display()
             );
         }
-    }
-    if let Some(dest) = &snapshot
-        && dest.exists()
-    {
-        anyhow::bail!(
-            "snapshot destination already exists: {} (move it, or pass --snapshot PATH, \
-             or --no-snapshot to skip the snapshot)",
-            dest.display()
-        );
+        if dest.exists() {
+            anyhow::bail!(
+                "snapshot destination already exists: {} (move it, or pass --snapshot PATH, \
+                 or --no-snapshot to skip the snapshot)",
+                dest.display()
+            );
+        }
+        pending.check_snapshot_destination(dest).with_context(|| {
+            format!(
+                "refusing to write a snapshot to {} (pass --snapshot PATH). Nothing has been \
+                 changed",
+                dest.display()
+            )
+        })?;
     }
 
     // Every filesystem the run writes to has to hold its largest phase. An
     // unanswered vacuum offer counts when there is a terminal to put it to,
     // since it may be accepted; off one it declines itself.
     let vacuum = args.vacuum.unwrap_or_else(prompt::interactive);
-    let store_dir = parent_dir(db);
+    let store_dir = parent_dir(real_db);
     let snapshot_dir = snapshot.as_deref().map(parent_dir);
     let store_fs = filesystem_of(store_dir);
     let snapshot_fs = snapshot_dir.map(filesystem_of);
@@ -1500,21 +1552,16 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         println!("snapshot written to {}", dest.display());
     }
 
-    // After the snapshot, so the deleted rows are in the copy the user can go
-    // back to, and after the confirmation, so --repair alone never deletes.
-    // Nothing is deleted yet: the repair runs inside the upgrade's transaction.
-    let repair = if refused.is_empty() {
-        None
-    } else {
-        let plan = pending.repair()?;
+    // The repair comes after the snapshot, so the deleted rows are in the copy the user
+    // can go back to, and after the confirmation, so --repair alone never deletes.
+    if let Some(plan) = &repair {
         println!(
             "--repair: {} row(s) the new schema refuses will be deleted as part of the \
              upgrade{}; if the upgrade fails, they are kept.",
-            plan.total(),
-            moved_links(plan.relinked())
+            plan.deleted(),
+            also_repaired(plan)
         );
-        Some(plan)
-    };
+    }
 
     let started = Instant::now();
     let store = match pending.apply() {
@@ -1537,19 +1584,21 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     if let Some(plan) = &repair {
         println!(
             "repaired: deleted {} row(s) the new schema refused{}",
-            plan.total(),
-            moved_links(plan.relinked())
+            plan.deleted(),
+            also_repaired(plan)
         );
-        println!(
-            "  they are in the snapshot at {}, if you want them back.",
-            snapshot
-                .as_ref()
-                .expect("--repair refuses --no-snapshot, so there is always one")
-                .display()
-        );
+        if plan.deleted() > 0 {
+            println!(
+                "  they are in the snapshot at {}, if you want them back.",
+                snapshot
+                    .as_ref()
+                    .expect("--repair refuses --no-snapshot, so there is always one")
+                    .display()
+            );
+        }
     }
 
-    let grown = store_footprint(db);
+    let grown = store_footprint(real_db);
     if grown > footprint {
         println!(
             "the store grew from {} to {}; a vacuum reclaims the difference.",
@@ -1559,7 +1608,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
     if prompt::decide(args.vacuum, "Compact the store now?", grown > footprint)? {
         store.vacuum()?;
-        println!("{}", vacuum_summary(db, grown, store_footprint(db)));
+        println!("{}", vacuum_summary(db, grown, store_footprint(real_db)));
     } else if grown > footprint {
         println!("  run later: musefs vacuum --db {}", db.display());
     }

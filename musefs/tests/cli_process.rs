@@ -16,56 +16,10 @@
 //! (exit 1), never reaching a mount.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn musefs() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_musefs"));
-    // No MUSEFS_* should leak in from the developer's shell.
-    cmd.env_clear();
-    cmd
-}
-
-fn flac_block(block_type: u8, body: &[u8], is_last: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push((if is_last { 0x80 } else { 0 }) | (block_type & 0x7F));
-    let len = body.len();
-    out.push(u8::try_from((len >> 16) & 0xFF).unwrap());
-    out.push(u8::try_from((len >> 8) & 0xFF).unwrap());
-    out.push(u8::try_from(len & 0xFF).unwrap());
-    out.extend_from_slice(body);
-    out
-}
-
-fn streaminfo_body() -> Vec<u8> {
-    let mut b = vec![
-        0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0xC4, 0x42, 0xF0, 0x00,
-        0x00, 0x00, 0x00,
-    ];
-    b.extend_from_slice(&[0u8; 16]);
-    b
-}
-
-fn vorbis_comment_body(comments: &[&str]) -> Vec<u8> {
-    let vendor = "orig";
-    let mut out = Vec::new();
-    out.extend_from_slice(&u32::try_from(vendor.len()).unwrap().to_le_bytes());
-    out.extend_from_slice(vendor.as_bytes());
-    out.extend_from_slice(&u32::try_from(comments.len()).unwrap().to_le_bytes());
-    for c in comments {
-        out.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
-        out.extend_from_slice(c.as_bytes());
-    }
-    out
-}
-
-fn make_flac(comments: &[&str], audio: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&flac_block(0, &streaminfo_body(), false));
-    out.extend_from_slice(&flac_block(4, &vorbis_comment_body(comments), true));
-    out.extend_from_slice(audio);
-    out
-}
+mod common;
+use common::{make_flac, musefs};
 
 /// A directory holding one ingestible FLAC, plus the DB path to scan it into.
 fn library_with_one_flac() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
@@ -1027,7 +981,8 @@ fn store_before_the_upgrade(dir: &Path) -> (PathBuf, rusqlite::Connection) {
          VALUES ('{}', 'image/png', 1, 1, 1, X'00'); \
          INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
          VALUES (1, 1, 3, 'cover', 0);",
-        "a".repeat(64)
+        // The digest of that one byte.
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
     ))
     .unwrap();
     (path, conn)
@@ -1248,12 +1203,11 @@ fn migrate_refuses_to_choose_between_two_curated_rows_for_one_path() {
     );
 }
 
-/// An upgrade that fails after `--repair` rolls the repair back with it, and
-/// the error says so and names the snapshot. The failure is a table of the name
-/// the upgrade builds its first holding table under, which nothing in the
-/// pre-flight looks at.
+/// A table of the name the upgrade builds its first holding table under is not a row that
+/// the check could name. The upgrade is tried on a copy, so it is refused before there is
+/// a snapshot to be in the way of the next run (#853).
 #[test]
-fn a_failed_upgrade_after_a_repair_says_it_rolled_back_and_names_the_snapshot() {
+fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let (db, conn) = store_before_the_upgrade(dir.path());
     conn.pragma_update(None, "ignore_check_constraints", true)
@@ -1267,31 +1221,48 @@ fn a_failed_upgrade_after_a_repair_says_it_rolled_back_and_names_the_snapshot() 
         .unwrap();
     drop(conn);
     let before = user_version(&db);
-    let snapshot = dir.path().join(format!("library.db.v{before}.bak"));
 
     let out = migrate(&db, &["--repair"]);
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stdout: {stdout} stderr: {stderr}"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains(&format!(
-            "failed: the upgrade was rolled back, and the store is unchanged at schema \
-             version {before}, the rows --repair was to delete included; the snapshot taken \
-             before it is at {}",
-            snapshot.display()
-        )),
+        stderr.contains("was tried on a copy first. Nothing has been changed"),
         "{stderr}"
     );
-    assert!(!stdout.contains("repaired: deleted"), "{stdout}");
+    assert!(stderr.contains("tracks_hold_v4 already exists"), "{stderr}");
+    assert!(stderr.len() < 600, "it does not quote the SQL: {stderr}");
     assert_eq!(user_version(&db), before);
-    assert_eq!(count(&db, "tags"), 2, "the refused tag is back");
-    assert_eq!(user_version(&snapshot), before, "and the snapshot is there");
+    assert_eq!(count(&db, "tags"), 2, "the refused tag is there");
+    assert!(
+        !dir.path()
+            .join(format!("library.db.v{before}.bak"))
+            .exists()
+    );
+}
+
+/// A store that is at this version already, and still is not one of musefs's, is an error
+/// and not "nothing to migrate" (#851).
+#[test]
+fn a_current_store_that_cannot_be_opened_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    drop(musefs_db::Db::open(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // As a run killed right after its commit leaves it.
+    conn.pragma_update(None, "journal_mode", "delete").unwrap();
+    let out = migrate(&db, &[]);
+    assert!(out.status.success());
+    drop(conn);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    conn.execute_batch("CREATE TABLE extra (a)").unwrap();
+    drop(conn);
+    let out = migrate(&db, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("nothing to migrate"));
 }
 
 #[test]

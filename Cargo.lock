@@ -987,6 +987,7 @@ dependencies = [
  "musefs-fuse",
  "rusqlite",
  "rustix",
+ "sha2",
  "signal-hook",
  "tempfile",
  "uzers",

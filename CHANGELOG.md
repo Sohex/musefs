@@ -278,11 +278,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `content_hash` follow the same rule. Deduplication matches the digest as
     text, so the same image filed under an uppercase digest was stored twice.
     musefs and the plugins have always written lowercase, so only a store
-    another tool wrote is affected — and there **`musefs migrate` refuses such
-    a row, and `--repair` deletes it along with every picture link to it**, so
-    each track using it loses that picture; it survives only in the snapshot.
-    The digest is not lowercased for you, because a correctly filed row for the
-    same image may already exist.
+    another tool wrote is affected — and there `musefs migrate` refuses such
+    a row, and `--repair` gives it the digest its image has.
 
 - **The public enums a downstream crate matches on are `#[non_exhaustive]`**
   ([#708](https://github.com/Sohex/musefs/issues/708)): the error enums,
@@ -642,15 +639,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`musefs migrate --repair` is less destructive and all-or-nothing**
   ([#705](https://github.com/Sohex/musefs/issues/705),
-  [#761](https://github.com/Sohex/musefs/issues/761)). A picture link to an art row
-  with a non-canonical digest moves onto a correctly filed row holding the same
-  bytes instead of being deleted; a path stored twice (as text and as bytes)
+  [#761](https://github.com/Sohex/musefs/issues/761),
+  [#852](https://github.com/Sohex/musefs/issues/852)). A picture under a wrong digest or
+  length is corrected instead of deleted, or its links move to the row that already holds
+  the same image, each with its own type and dimensions; a path stored twice (as text and as bytes)
   keeps the row carrying tags or picture links, and is refused for you to
   resolve when both do; and the deletes run inside the upgrade's transaction, so
   an upgrade that fails leaves the store unchanged. `migrate` reports the rows as
   deleted only once the upgrade has succeeded, and refuses a path with data on
   both rows before taking the snapshot, whose file would otherwise have blocked
   the rerun.
+
+- **`musefs migrate` deletes no file it did not just write, and tries the upgrade first**
+  ([#849](https://github.com/Sohex/musefs/issues/849),
+  [#850](https://github.com/Sohex/musefs/issues/850),
+  [#851](https://github.com/Sohex/musefs/issues/851),
+  [#853](https://github.com/Sohex/musefs/issues/853)). It removed files beside the
+  snapshot by the look of their names, which could be the store itself; now it names them
+  and leaves them. A snapshot name that SQLite uses for the store's own files is refused.
+  The whole upgrade is tried on a throwaway copy before the snapshot is written, and a
+  store with a table that is not musefs's is refused and left as it was, where it used to
+  be upgraded to one that nothing opened.
 
 - **An MP3 that begins with more than one ID3v2 tag scans**
   ([#767](https://github.com/Sohex/musefs/issues/767)). Both audio locators

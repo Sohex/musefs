@@ -171,8 +171,7 @@ see the [Release notes](release-notes.md).
   leaves nothing under its name, and names `--snapshot PATH` and `--no-snapshot`.
   So a `migrate` killed mid-copy never leaves a torn file under the snapshot's
   name for someone to restore from, a file created under that name meanwhile is
-  never replaced, and a rerun removes the leftover temporary copy, and only a
-  file of exactly that name's shape, and says so.
+  never replaced, and a rerun names the leftover temporary copy.
   Afterwards it reports that the store grew and offers a vacuum, and reports
   how many tracks lost the fingerprint this upgrade retires and offers a
   `revalidate` over the directory the library shares, which recomputes them.
@@ -695,9 +694,8 @@ see the [Release notes](release-notes.md).
   case-sensitive, so one clause refuses uppercase and non-hex alike — beside the
   NUL test it keeps, since `GLOB` stops at an embedded NUL. The two track columns
   cost nothing, as the refill nulls both. An `art` row that fails is not
-  lowercased, because a lowercase row for the same bytes may already exist: it
-  goes through the pre-flight like any other refused row, reported with the links
-  that point at it, and `--repair` deletes both after the snapshot.
+  let through as it is: it goes through the pre-flight like any other refused row, and
+  `--repair` gives it the digest its bytes have.
 
 - **`art` is rebuilt by the same migration** — the third of the four, and the
   one with an ordering constraint the others did not have. `track_art.art_id`
@@ -1265,6 +1263,33 @@ see the [Release notes](release-notes.md).
   file then blocked the rerun; `DuplicatePath` and
   `DbError::AmbiguousDuplicatePath` carry the path for that. A failed upgrade
   says where the snapshot is, and whether the store was rolled back.
+
+- **`musefs migrate` leaves a store or a snapshot that opens, whatever it finds**
+  ([#849](https://github.com/Sohex/musefs/issues/849),
+  [#850](https://github.com/Sohex/musefs/issues/850),
+  [#851](https://github.com/Sohex/musefs/issues/851),
+  [#852](https://github.com/Sohex/musefs/issues/852),
+  [#853](https://github.com/Sohex/musefs/issues/853),
+  [#872](https://github.com/Sohex/musefs/issues/872)).
+  - Nothing is deleted by name. `PendingMigration::partial_snapshots` lists what looks
+    like an interrupted snapshot, and replaces `clear_partial_snapshots`, which deleted
+    it: with the right `--snapshot`, the store itself or a snapshot still being written.
+  - `PendingMigration::check_snapshot_destination` refuses the names of the store's own
+    side files, which SQLite deletes, and a name that has side files of another store
+    beside it, which SQLite would replay into the snapshot.
+  - `PendingMigration::rehearse` runs the real steps, and the repair, on a temporary copy
+    without the image bytes, before the snapshot. What the row check could not name used
+    to fail after it, and the snapshot then blocked the rerun.
+  - The identity check is part of the upgrade's transaction. It ran after the commit, so
+    a store with a foreign table ended up at a version that neither this build nor 1.3.0
+    opens. A second `migrate` said "nothing to migrate" about it; now it opens the store.
+  - A repair corrects a picture's digest and length (`Rejections::refiled`) and deletes
+    it only where another row has that digest for other bytes. A link that moves to
+    another row keeps its own type and dimensions, as it moves after V4 has put those on
+    the link. `Rejections::deleted` counts what goes.
+  - `PendingMigration::repair` claims the store, since its plan names rows by number.
+  - The space beside the store is looked up beside the file itself when `--db` is a link.
+  - `art_reject_replace` compares the bytes as well as the digest.
 
 - **An MP3 that begins with more than one ID3v2 tag scans**
   ([#767](https://github.com/Sohex/musefs/issues/767)). `mp3::locate_audio` and

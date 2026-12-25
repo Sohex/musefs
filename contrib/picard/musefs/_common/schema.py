@@ -1138,10 +1138,12 @@ END;
 
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
--- statement ends. A writer that lets SQLite pick the id never matches.
+-- statement ends. A writer that lets SQLite pick the id never matches. The bytes are
+-- compared too, since a writer can give a digest that is not theirs (#872).
 CREATE TRIGGER art_reject_replace
 BEFORE INSERT ON art
-WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id
+             AND (sha256 <> NEW.sha256 OR data <> NEW.data))
 BEGIN
     SELECT RAISE(ABORT,
         'art rows are immutable; insert a new content-addressed row and relink via track_art');

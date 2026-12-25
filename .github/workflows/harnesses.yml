@@ -43,3 +43,19 @@ jobs:
               cargo test -p musefs-fuse --test coherence -- --ignored || failed=1
           done
           exit "$failed"
+
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: 10,000 random stores
+        run: |
+          seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+          echo "== from seed $seed"
+          MUSEFS_MIGRATE_SEED="$seed" MUSEFS_MIGRATE_STORES=10000 \
+            cargo test --release -p musefs-cli --test migrate_safety

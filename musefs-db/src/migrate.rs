@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Db, Result, maintenance, schema};
 
@@ -57,6 +57,7 @@ pub struct Rejections {
     tables: Vec<TableRejections>,
     duplicates: Vec<DuplicatePath>,
     relinked: u64,
+    refiled: u64,
 }
 
 impl Rejections {
@@ -72,15 +73,26 @@ impl Rejections {
     }
 
     /// Picture links a repair moves onto a correctly filed `art` row holding the
-    /// same bytes as the refused row they point at, instead of deleting them.
-    /// They are not counted as refused.
+    /// same bytes as the refused row they point at, instead of deleting them. Each
+    /// keeps its own type and size. They are not counted as refused.
     pub fn relinked(&self) -> u64 {
         self.relinked
+    }
+
+    /// Those of the refused `art` rows that a repair gives the digest and the length
+    /// their bytes have, instead of deleting them. No other row holds the same bytes.
+    pub fn refiled(&self) -> u64 {
+        self.refiled
     }
 
     /// Refused rows across every table.
     pub fn total(&self) -> u64 {
         self.tables.iter().map(|t| t.rejected).sum()
+    }
+
+    /// The refused rows a repair deletes: all but [`Rejections::refiled`].
+    pub fn deleted(&self) -> u64 {
+        self.total() - self.refiled
     }
 
     /// Whether the store migrates as it stands.
@@ -94,44 +106,92 @@ impl Rejections {
 struct Findings {
     /// Rowids each rebuilt table refuses, in the order a repair deletes them.
     refused: Vec<(&'static str, Vec<i64>)>,
-    /// `track_art` rowids, each with the correctly filed `art` id it moves onto.
-    relinks: Vec<(i64, i64)>,
+    /// `art` rows refused only for how their bytes are filed. Not in `refused`.
+    misfiled: Vec<Misfiled>,
+    /// How many links move from one of those to the row that has the bytes already.
+    relinked: u64,
     duplicates: Vec<DuplicatePath>,
+}
+
+/// An `art` row whose bytes are sound and whose digest or length is not theirs.
+#[derive(Debug)]
+struct Misfiled {
+    id: i64,
+    /// The digest it goes through the upgrade with: that of its bytes, or if another row
+    /// has that, one that only stands in for it.
+    digest: String,
+    /// The row that holds the same bytes, if there is one.
+    twin: Option<i64>,
 }
 
 impl Findings {
     fn report(&self) -> Rejections {
+        let misfiled = |table| match table {
+            "art" => self.misfiled.len(),
+            _ => 0,
+        };
         Rejections {
             tables: self
                 .refused
                 .iter()
                 .map(|(table, rowids)| TableRejections {
                     table,
-                    rejected: rowids.len() as u64,
+                    rejected: (rowids.len() + misfiled(*table)) as u64,
                 })
                 .filter(|t| t.rejected > 0)
                 .collect(),
             duplicates: self.duplicates.clone(),
-            relinked: self.relinks.len() as u64,
+            relinked: self.relinked,
+            refiled: self.misfiled.iter().filter(|m| m.twin.is_none()).count() as u64,
         }
+    }
+
+    /// The part of a repair that comes before the first step: the deletes, table by
+    /// table in the order the probe named them, and then the digests.
+    fn before(&self, conn: &Connection) -> Result<()> {
+        for (table, rowids) in &self.refused {
+            let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE rowid = ?1"))?;
+            for rowid in rowids {
+                delete.execute([rowid])?;
+            }
+        }
+        if self.misfiled.is_empty() {
+            return Ok(());
+        }
+        // No writer may do this, but the bytes stay as they are, and the last step
+        // makes the table and its triggers anew.
+        conn.execute_batch("DROP TRIGGER IF EXISTS art_reject_content_update")?;
+        let mut refile =
+            conn.prepare("UPDATE art SET sha256 = ?2, byte_len = length(data) WHERE id = ?1")?;
+        // One of them can have the digest that another is to get, so all give theirs up
+        // first.
+        for row in &self.misfiled {
+            refile.execute(rusqlite::params![row.id, stand_in(row.id)])?;
+        }
+        for row in &self.misfiled {
+            refile.execute(rusqlite::params![row.id, row.digest])?;
+        }
+        Ok(())
+    }
+
+    /// The part that comes after the last step. A link has the type and the size of its
+    /// picture with it by then, so moving it to another row does not change them (#852).
+    fn after(&self, conn: &Connection) -> Result<()> {
+        let mut relink = conn.prepare("UPDATE track_art SET art_id = ?2 WHERE art_id = ?1")?;
+        let mut delete = conn.prepare("DELETE FROM art WHERE id = ?1")?;
+        for row in &self.misfiled {
+            if let Some(twin) = row.twin {
+                relink.execute([row.id, twin])?;
+                delete.execute([row.id])?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Carry out a repair on `conn`: the relinks first, so that no link still
-/// points at an `art` row when it goes, then the deletes, table by table in the
-/// order the probe named them.
-fn carry_out(conn: &Connection, plan: &Findings) -> Result<()> {
-    let mut relink = conn.prepare("UPDATE track_art SET art_id = ?2 WHERE rowid = ?1")?;
-    for (rowid, art_id) in &plan.relinks {
-        relink.execute([rowid, art_id])?;
-    }
-    for (table, rowids) in &plan.refused {
-        let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE rowid = ?1"))?;
-        for rowid in rowids {
-            delete.execute([rowid])?;
-        }
-    }
-    Ok(())
+/// A digest no picture has, for the row `id` to go through the upgrade with.
+fn stand_in(id: i64) -> String {
+    format!("{id:064x}")
 }
 
 /// A store opened for a gated schema upgrade, before the upgrade runs.
@@ -245,9 +305,8 @@ impl PendingMigration {
     /// The copy is written under a temporary name beside `dest`, synced, and
     /// only then given `dest`'s name, with the directory synced after it. So
     /// `dest` only ever names a complete snapshot. A run killed part-way through
-    /// leaves the temporary file instead, which
-    /// [`PendingMigration::clear_partial_snapshots`] recognises and removes,
-    /// rather than a torn file that looks like a snapshot to anyone restoring
+    /// leaves the temporary file instead, which [`PendingMigration::partial_snapshots`]
+    /// lists, rather than a torn file that looks like a snapshot to anyone restoring
     /// from it and blocks the rerun from writing a real one.
     ///
     /// The name is given by an operation that refuses an existing `dest`: a hard
@@ -286,35 +345,90 @@ impl PendingMigration {
         }
         // Checked before the copy rather than left to the rename, so a
         // destination that is taken costs nothing to refuse.
-        if std::fs::symlink_metadata(dest).is_ok() {
-            return Err(refuse(snapshot_exists()));
-        }
+        self.check_snapshot_destination(dest)?;
         let partial = partial_snapshot_path(dest);
-        let written = maintenance::snapshot_into(&self.conn, &partial, OP)
-            .and_then(|()| publish_snapshot(&partial, dest, ops, before_publish).map_err(refuse));
+        let written = maintenance::snapshot_into(&self.conn, &partial, OP).and_then(|()| {
+            // Again after the copy, which can take a while.
+            self.check_snapshot_destination(dest)?;
+            publish_snapshot(&partial, dest, ops, before_publish).map_err(refuse)
+        });
         if written.is_err() {
-            // Whatever there is of it can never become a snapshot. Best effort:
-            // a copy this could not remove is cleared by the next run.
+            // Whatever there is of it can never become a snapshot, and the name is one
+            // that only this call has used. Best effort.
             let _ = std::fs::remove_file(&partial);
+            let _ = std::fs::remove_file(side_file(&partial, "-journal"));
         }
         written
     }
 
-    /// Remove every file an interrupted snapshot to `dest` left under its
-    /// temporary name, and return their paths.
+    /// Refuse a name that a snapshot cannot have, or would not be safe under (#850).
     ///
-    /// Such a file is never a snapshot: a copy only takes `dest`'s name once it
-    /// is complete, so one still under the temporary name was cut off before
-    /// that, or was never synced. Nothing else is touched, including `dest`.
-    pub fn clear_partial_snapshots(dest: &Path) -> std::io::Result<Vec<PathBuf>> {
-        let mut removed = Vec::new();
+    /// That is one that exists, and the names SQLite uses beside the store: it deletes
+    /// its journal by name. A name with such files beside it is refused as well. They are
+    /// from some other store, and SQLite would take them for the snapshot's and replay
+    /// them into it.
+    pub fn check_snapshot_destination(&self, dest: &Path) -> Result<()> {
+        let refuse = |source| crate::DbError::Snapshot {
+            path: dest.to_path_buf(),
+            source,
+        };
+        if std::fs::symlink_metadata(dest).is_ok() {
+            return Err(refuse(snapshot_exists()));
+        }
+        let invalid = |why| refuse(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+        if self.is_own_file(dest) {
+            return Err(invalid(
+                "that is a name SQLite uses for files of the store itself; choose another"
+                    .to_owned(),
+            ));
+        }
+        for suffix in SIDE_FILES {
+            let beside = side_file(dest, suffix);
+            if std::fs::symlink_metadata(&beside).is_ok() {
+                return Err(invalid(format!(
+                    "{} is there, left by some other store, and SQLite would take it for part \
+                     of the snapshot. Choose another name, or move that file away if you know \
+                     that nothing needs it",
+                    beside.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is the store or a file SQLite keeps beside it. Upper and lower case
+    /// are taken for the same, which on some filesystems they are.
+    fn is_own_file(&self, path: &Path) -> bool {
+        let resolved = |path: &Path| {
+            let dir = std::fs::canonicalize(parent_dir(path)).ok()?;
+            Some(dir.join(path.file_name()?).to_string_lossy().to_lowercase())
+        };
+        // SQLite keeps them beside the file itself, not beside a link to it.
+        let store = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let Some(path) = resolved(path) else {
+            return false;
+        };
+        [&store, &self.path].into_iter().any(|store| {
+            std::iter::once("")
+                .chain(SIDE_FILES)
+                .any(|suffix| resolved(&side_file(store, suffix)).as_ref() == Some(&path))
+        })
+    }
+
+    /// The files beside `dest` that look like what an interrupted snapshot to it left.
+    ///
+    /// They are only listed. The name is all there is to go by, and other files can have
+    /// such a name, among them a snapshot that is still being written (#849). The store
+    /// itself and its side files are left out.
+    pub fn partial_snapshots(&self, dest: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
         let Some(name) = dest.file_name().and_then(|n| n.to_str()) else {
-            return Ok(removed);
+            return Ok(found);
         };
         let prefix = format!("{name}{PARTIAL_SNAPSHOT}");
         let entries = match std::fs::read_dir(parent_dir(dest)) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
             Err(e) => return Err(e),
         };
         for entry in entries {
@@ -323,13 +437,13 @@ impl PendingMigration {
                 .file_name()
                 .to_str()
                 .and_then(|n| n.strip_prefix(&prefix))
-                .is_some_and(is_partial_tag);
-            if is_partial {
-                std::fs::remove_file(entry.path())?;
-                removed.push(entry.path());
+                .is_some_and(|tag| is_partial_tag(tag.strip_suffix("-journal").unwrap_or(tag)));
+            if is_partial && !self.is_own_file(&entry.path()) {
+                found.push(entry.path());
             }
         }
-        Ok(removed)
+        found.sort();
+        Ok(found)
     }
 
     /// The tables V4 refills, **in the order a repair must delete from them**,
@@ -524,30 +638,86 @@ impl PendingMigration {
         Ok(found)
     }
 
-    /// Links to a refused `art` row that a correctly filed row holding the same
-    /// bytes can take instead, each with that row's id. Only a link that
-    /// survives on its own terms qualifies: one refused for itself, or whose
-    /// track is refused, goes whatever it points at. The bytes are compared in
-    /// SQL, lengths first, so no blob is read into Rust to decide.
-    fn relinks(&self) -> Result<Vec<(i64, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT h.rowid, \
-                    (SELECT min(twin.id) FROM main.art twin \
-                      WHERE twin.id IN (SELECT id FROM probe.art) \
-                        AND twin.byte_len = bad.byte_len \
-                        AND twin.data = bad.data) \
-             FROM main.track_art h JOIN main.art bad ON bad.id = h.art_id \
-             WHERE h.art_id NOT IN (SELECT id FROM probe.art) \
+    /// Those of the refused `art` rows that only their digest or their length is wrong
+    /// with. They are put in the probe's table, so that their links are no orphans.
+    fn misfiled(&self, refused: &[i64]) -> Result<Vec<Misfiled>> {
+        let mut keep = self.conn.prepare(
+            "INSERT OR IGNORE INTO probe.art (rowid, id, sha256, byte_len, data) \
+             SELECT rowid, id, ?2, length(data), data FROM main.art WHERE rowid = ?1",
+        )?;
+        // By the digest first, which the table has an index on. A row that is filed under
+        // the digest of bytes it does not hold is in the way, and then it is by the bytes.
+        // A row under a stand-in is one that goes, so it is no twin for the next.
+        let mut holder = self.conn.prepare(
+            "SELECT held.id, held.data = mine.data FROM probe.art held, probe.art mine \
+             WHERE held.sha256 = ?1 AND mine.id = ?2",
+        )?;
+        let mut any = self.conn.prepare(
+            "SELECT min(held.id) FROM probe.art held JOIN probe.art mine \
+             ON held.byte_len = mine.byte_len AND held.data = mine.data \
+             WHERE mine.id = ?1 AND held.id <> mine.id \
+               AND held.sha256 <> printf('%064x', held.id)",
+        )?;
+        let mut found: Vec<Misfiled> = Vec::new();
+        for &id in refused {
+            if keep.execute(rusqlite::params![id, stand_in(id)])? == 0 {
+                continue;
+            }
+            let digest =
+                self.conn
+                    .query_row("SELECT data FROM probe.art WHERE id = ?1", [id], |r| {
+                        Ok(crate::art::sha256_hex(r.get_ref(0)?.as_blob()?))
+                    })?;
+            let held: Option<(i64, bool)> = holder
+                .query_row(rusqlite::params![digest, id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let row = match held {
+                None => {
+                    self.conn.execute(
+                        "UPDATE probe.art SET sha256 = ?2 WHERE id = ?1",
+                        rusqlite::params![id, digest],
+                    )?;
+                    Misfiled {
+                        id,
+                        digest,
+                        twin: None,
+                    }
+                }
+                Some((twin, true)) => Misfiled {
+                    id,
+                    digest: stand_in(id),
+                    twin: Some(twin),
+                },
+                Some((_, false)) => {
+                    let twin: Option<i64> = any.query_row([id], |r| r.get(0))?;
+                    if twin.is_none() {
+                        self.conn
+                            .execute("DELETE FROM probe.art WHERE id = ?1", [id])?;
+                        continue;
+                    }
+                    Misfiled {
+                        id,
+                        digest: stand_in(id),
+                        twin,
+                    }
+                }
+            };
+            found.push(row);
+        }
+        Ok(found)
+    }
+
+    /// How many links survive that point at the `art` row `id`.
+    fn links_to(&self, id: i64) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM main.track_art h WHERE h.art_id = ?1 \
                AND h.rowid IN (SELECT rowid FROM probe.track_art) \
                AND h.track_id IN (SELECT id FROM probe.tracks)",
-        )?;
-        let rows: Vec<(i64, Option<i64>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(rowid, twin)| twin.map(|id| (rowid, id)))
-            .collect())
+            [id],
+            |r| r.get(0),
+        )?)
     }
 
     fn probe_inner(&self, reference: &[(String, String)]) -> Result<Findings> {
@@ -582,11 +752,19 @@ impl PendingMigration {
             // Second pass, once every probe table is populated: a child whose
             // parent did not survive. Merged into the same per-table answer,
             // because to the user it is one question -- what will not be there
-            // afterwards -- and a row can fail both ways at once. A link that
-            // moves onto a correctly filed row is not lost with the row it
-            // pointed at, so it is left out.
-            let relinks = self.relinks()?;
-            let moving: HashSet<i64> = relinks.iter().map(|&(rowid, _)| rowid).collect();
+            // afterwards -- and a row can fail both ways at once. The pictures that
+            // a repair keeps come first: a link to one of those is not lost.
+            let (_, art) = out
+                .iter_mut()
+                .find(|(table, _)| *table == "art")
+                .expect("art is probed");
+            let misfiled = self.misfiled(art)?;
+            let kept: HashSet<i64> = misfiled.iter().map(|row| row.id).collect();
+            art.retain(|id| !kept.contains(id));
+            let mut relinked = 0;
+            for row in misfiled.iter().filter(|row| row.twin.is_some()) {
+                relinked += self.links_to(row.id)?;
+            }
             for (table, orphaned) in self.orphans()? {
                 let slot = out
                     .iter_mut()
@@ -596,15 +774,15 @@ impl PendingMigration {
                 // and the list keeps the order the report and the repair use.
                 let mut named: HashSet<i64> = slot.1.iter().copied().collect();
                 for rowid in orphaned {
-                    let moves = table == "track_art" && moving.contains(&rowid);
-                    if !moves && named.insert(rowid) {
+                    if named.insert(rowid) {
                         slot.1.push(rowid);
                     }
                 }
             }
             Ok(Findings {
                 refused: out,
-                relinks,
+                misfiled,
+                relinked,
                 duplicates: self.duplicates()?,
             })
         })();
@@ -626,6 +804,71 @@ impl PendingMigration {
         Ok(self.probe()?.report())
     }
 
+    /// Go through the whole upgrade, with the repair [`PendingMigration::repair`] holds,
+    /// on a throwaway copy of the store, and fail as the upgrade would.
+    ///
+    /// The check of the rows asks what the last schema refuses. This finds the rest: a row
+    /// that a step on the way there refuses, a repair that breaks another row, a table or
+    /// an index that is not musefs's (#851, #853).
+    ///
+    /// The copy is a temporary database without the bytes of the pictures. No step looks
+    /// at them other than the check of the rows does.
+    pub fn rehearse(&self) -> Result<()> {
+        let mut copy = Connection::open("")?;
+        copy.execute_batch(
+            "PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF; \
+             PRAGMA ignore_check_constraints = ON; BEGIN",
+        )?;
+        let objects = |tables: bool| -> Result<Vec<String>> {
+            let sql = "SELECT sql FROM main.sqlite_master \
+                       WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                         AND (type = 'table') = ?1";
+            let mut stmt = self.conn.prepare(sql)?;
+            let found = stmt.query_map([tables], |r| r.get(0))?;
+            Ok(found.collect::<rusqlite::Result<_>>()?)
+        };
+        for sql in objects(true)? {
+            copy.execute_batch(&sql)?;
+        }
+        for table in [
+            "tracks",
+            "art",
+            "tags",
+            "track_art",
+            "structural_blocks",
+            "track_changes",
+        ] {
+            copy_rows(&self.conn, &copy, table)?;
+        }
+        copy.execute("DELETE FROM sqlite_sequence", [])?;
+        copy_rows(&self.conn, &copy, "sqlite_sequence")?;
+        for sql in objects(false)? {
+            copy.execute_batch(&sql)?;
+        }
+        copy.pragma_update(None, "user_version", self.current)?;
+        copy.execute_batch(
+            "COMMIT; PRAGMA foreign_keys = ON; PRAGMA ignore_check_constraints = OFF",
+        )?;
+        migrate_with(&mut copy, self.repair.borrow().as_ref(), true)
+    }
+
+    /// The most a [`PendingMigration::rehearse`] writes to the temporary directory: its
+    /// copy, which the upgrade then makes three times as large.
+    pub fn rehearsal_size(&self) -> Result<u64> {
+        let pictures: i64 = self.conn.query_row(
+            "SELECT coalesce(sum(length(data)), 0) FROM main.art",
+            [],
+            |r| r.get(0),
+        )?;
+        let (pages, size): (i64, i64) = self.conn.query_row(
+            "SELECT page_count, page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let rest = pages.saturating_mul(size).saturating_sub(pictures);
+        Ok(u64::try_from(rest).unwrap_or(0).saturating_mul(3))
+    }
+
     /// Work out how to repair every row the migrated schema would refuse, hold
     /// it for [`PendingMigration::apply`], and report what the upgrade will do.
     ///
@@ -644,13 +887,17 @@ impl PendingMigration {
     /// deleted for a reason they do not have. The counts reported are the rows
     /// named by the probe; the cascade may take more.
     ///
-    /// Two cases are decided rather than deleted wholesale. A picture link whose
-    /// `art` row is refused moves onto a correctly filed row holding the same
-    /// bytes, where one exists, since the picture it serves is the same one.
+    /// Two cases are decided rather than deleted wholesale. A picture whose bytes are
+    /// sound and whose digest or length is wrong gets the right ones. If another row holds
+    /// the same bytes already, its links move there, and keep their own type and size.
     /// And where two `tracks` rows share a path ([`DuplicatePath`]), the one
     /// carrying tags or art links keeps it; if both carry some, this refuses
     /// with [`crate::DbError::AmbiguousDuplicatePath`] and holds nothing.
+    ///
+    /// The store is claimed first ([`PendingMigration::claim_exclusive`]). What is held
+    /// names rows by their rowids, and must still mean the same ones in `apply`.
     pub fn repair(&self) -> Result<Rejections> {
+        self.claim_exclusive()?;
         let found = self.probe()?;
         if let Some(both) = found.duplicates.iter().find(|d| d.ambiguous) {
             return Err(crate::DbError::AmbiguousDuplicatePath {
@@ -665,9 +912,9 @@ impl PendingMigration {
     }
 
     /// Run every pending step, gated ones included, and hand back the migrated
-    /// store. The identity check runs here, against the shape the migration was
-    /// supposed to produce. A repair [`PendingMigration::repair`] held runs in
-    /// the same transaction, first.
+    /// store. The identity check is part of the transaction, so a store that has
+    /// something in it that is not musefs's is left as it was. A repair
+    /// [`PendingMigration::repair`] held is part of it too.
     ///
     /// The rebuild runs under a rollback journal, not the write-ahead log the
     /// store otherwise uses, because of what each has to hold until the one
@@ -693,10 +940,8 @@ impl PendingMigration {
         let _: String = self
             .conn
             .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
-        let migrated = match self.repair.take() {
-            Some(plan) => schema::migrate_all_after(&mut self.conn, &|tx| carry_out(tx, &plan)),
-            None => schema::migrate_all(&mut self.conn),
-        };
+        let plan = self.repair.take();
+        let migrated = migrate_with(&mut self.conn, plan.as_ref(), false);
         let restored = self
             .conn
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
@@ -708,11 +953,73 @@ impl PendingMigration {
     }
 }
 
+/// Copy the rows of `table` as they are, rowids included, but for the bytes of pictures.
+fn copy_rows(from: &Connection, to: &Connection, table: &str) -> Result<()> {
+    let mut select = from.prepare(&format!("SELECT * FROM main.{table} LIMIT 0"))?;
+    let columns: Vec<String> = (select.column_names())
+        .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
+        .collect();
+    drop(select.query([])?);
+    let read: Vec<&str> = (columns.iter())
+        .map(|column| match (table, column.as_str()) {
+            ("art", "\"data\"") => "x''",
+            ("art", "\"byte_len\"") => "0",
+            (_, column) => column,
+        })
+        .collect();
+    let mut select = from.prepare(&format!(
+        "SELECT rowid, {} FROM main.{table}",
+        read.join(", ")
+    ))?;
+    let mut insert = to.prepare(&format!(
+        "INSERT INTO {table} (rowid, {}) VALUES (?{})",
+        columns.join(", "),
+        ", ?".repeat(columns.len())
+    ))?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        for at in 0..=columns.len() {
+            // By reference: text is not always UTF-8 here, and a `Value` has to be.
+            insert.raw_bind_parameter(at + 1, row.get_ref(at)?)?;
+        }
+        insert.raw_execute()?;
+    }
+    Ok(())
+}
+
+/// Every pending step, with a repair around them.
+fn migrate_with(conn: &mut Connection, plan: Option<&Findings>, rehearsal: bool) -> Result<()> {
+    let plan = plan.map(|plan| {
+        (
+            move |tx: &Connection| plan.before(tx),
+            move |tx: &Connection| plan.after(tx),
+        )
+    });
+    schema::migrate_all_around(
+        conn,
+        &schema::Around {
+            before: plan.as_ref().map(|(before, _)| before as schema::Work<'_>),
+            after: plan.as_ref().map(|(_, after)| after as schema::Work<'_>),
+            rehearsal,
+            ..schema::Around::default()
+        },
+    )
+}
+
 /// What a snapshot being written carries after its destination's file name, then
 /// a unique tag, `<pid>-<seq>-<nanos>`. Unique because `VACUUM INTO` refuses a
-/// destination that exists; recognisable so the next run can clear one a kill
+/// destination that exists; recognisable so the next run can name one a kill
 /// left behind.
 const PARTIAL_SNAPSHOT: &str = ".partial-";
+
+/// What SQLite adds to a database's name for the files it keeps beside it.
+const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn side_file(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
 
 /// Whether `tag` is one `partial_snapshot_path` writes: exactly three non-empty
 /// runs of decimal digits joined by `-`, and nothing else.
@@ -830,7 +1137,7 @@ fn publish_snapshot(
         Ok(()) => {
             // The snapshot is in place under both names. A temporary name this
             // could not remove is only a second link to a complete copy, and the
-            // next run clears it.
+            // next run names it.
             let _ = std::fs::remove_file(partial);
         }
         // Taken: refused there and then, with nothing else tried.
@@ -940,43 +1247,43 @@ mod snapshot_tests {
         assert!(partials(dir.path()).is_empty());
     }
 
-    /// A kill during `VACUUM INTO` itself leaves a torn file under the temporary
-    /// name. The next run recognises it and removes it — and nothing that merely
-    /// shares the snapshot's name — and then completes.
+    /// A kill during `VACUUM INTO` itself leaves a torn file under the temporary name, and
+    /// SQLite's journal of it. They are named, left where they are, and in nobody's way.
     #[test]
-    fn a_torn_partial_is_cleared_and_the_rerun_completes() {
+    fn a_torn_partial_is_listed_and_the_rerun_completes() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_at_v3(dir.path());
         let dest = dir.path().join("s.db.v3.bak");
         let torn = dir
             .path()
             .join(format!("s.db.v3.bak{PARTIAL_SNAPSHOT}4242-0-17"));
-        std::fs::write(&torn, b"half a database").unwrap();
-        let notes = dir.path().join("s.db.v3.bak.partial-notes");
-        std::fs::write(&notes, b"mine").unwrap();
+        let journal = super::side_file(&torn, "-journal");
+        for file in [&torn, &journal] {
+            std::fs::write(file, b"half a database").unwrap();
+        }
 
-        let removed = PendingMigration::clear_partial_snapshots(&dest).unwrap();
-        assert_eq!(removed, vec![torn.clone()]);
-        assert!(!torn.exists());
-        assert!(notes.exists(), "a file musefs did not name is not touched");
-
-        PendingMigration::open(&store)
-            .unwrap()
-            .snapshot_to(&dest)
-            .unwrap();
+        let pending = PendingMigration::open(&store).unwrap();
+        assert_eq!(
+            pending.partial_snapshots(&dest).unwrap(),
+            [torn.clone(), journal.clone()]
+        );
+        pending.snapshot_to(&dest).unwrap();
         assert_eq!(user_version(&dest), 3);
+        for file in [&torn, &journal] {
+            assert_eq!(std::fs::read(file).unwrap(), b"half a database");
+        }
     }
 
-    /// Only a name `partial_snapshot_path` could have made is cleared: the
-    /// destination's name, the marker, then exactly three non-empty decimal
-    /// fields. A file that merely resembles one is someone else's.
+    /// Only a name `partial_snapshot_path` could have made is listed: the destination's
+    /// name, the marker, then exactly three non-empty decimal fields.
     #[test]
-    fn only_a_name_the_snapshot_itself_makes_is_cleared() {
+    fn only_a_name_the_snapshot_itself_makes_is_listed() {
         let dir = tempfile::tempdir().unwrap();
+        let store = store_at_v3(dir.path());
         let dest = dir.path().join("library.db.v2.bak");
         let generated = super::partial_snapshot_path(&dest);
         std::fs::write(&generated, b"torn").unwrap();
-        let lookalikes = [
+        for tag in [
             "partial-2026",
             "partial-1-2",
             "partial-1-2-3-4",
@@ -985,22 +1292,67 @@ mod snapshot_tests {
             "partial-1-2-",
             "partial-1-2-x",
             "partial-+1-2-3",
-        ]
-        .map(|tag| dir.path().join(format!("library.db.v2.bak.{tag}")));
-        for lookalike in &lookalikes {
-            std::fs::write(lookalike, b"not musefs's").unwrap();
+            "partial-1-2-3-wal",
+        ] {
+            let name = format!("library.db.v2.bak.{tag}");
+            std::fs::write(dir.path().join(name), b"not musefs's").unwrap();
         }
+        let pending = PendingMigration::open(&store).unwrap();
+        assert_eq!(pending.partial_snapshots(&dest).unwrap(), [generated]);
+    }
 
-        let removed = PendingMigration::clear_partial_snapshots(&dest).unwrap();
-        assert_eq!(removed, vec![generated.clone()]);
-        assert!(!generated.exists());
-        for lookalike in &lookalikes {
-            assert!(
-                lookalike.exists(),
-                "{} must be left alone",
-                lookalike.display()
-            );
+    /// The store itself can have such a name (#849).
+    #[test]
+    fn the_store_is_never_taken_for_a_partial_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("fail.partial-2026-12-24");
+        crate::schema::seed_store_at_version(&store, 3).unwrap();
+        let pending = PendingMigration::open(&store).unwrap();
+        std::fs::write(super::side_file(&store, "-journal"), b"").unwrap();
+        let dest = dir.path().join("fail");
+        assert!(pending.partial_snapshots(&dest).unwrap().is_empty());
+    }
+
+    /// No name of the store's own is one a snapshot may have, however it is spelled, and
+    /// none that would share its files with another store (#850).
+    #[test]
+    fn a_snapshot_does_not_get_a_name_that_is_not_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at_v3(dir.path());
+        let (away, link) = (dir.path().join("away"), dir.path().join("link.db"));
+        std::fs::create_dir(&away).unwrap();
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+        std::os::unix::fs::symlink(dir.path(), away.join("back")).unwrap();
+        // Through a link, and so without the files that are only there while it is open.
+        let pending = PendingMigration::open(&link).unwrap();
+        let refused = |dest: &Path| match pending.snapshot_to(dest) {
+            Err(crate::DbError::Snapshot { source, .. }) => source.kind(),
+            other => panic!("{}: {other:?}", dest.display()),
+        };
+        use std::io::ErrorKind::{AlreadyExists, InvalidInput};
+        for name in [
+            "s.db-journal",
+            "S.DB-Journal",
+            "link.db-wal",
+            "away/back/s.db-journal",
+        ] {
+            assert_eq!(refused(&dir.path().join(name)), InvalidInput, "{name}");
         }
+        std::os::unix::fs::symlink("nowhere", dir.path().join("dangling")).unwrap();
+        for name in ["s.db", "link.db", "dangling"] {
+            assert_eq!(refused(&dir.path().join(name)), AlreadyExists, "{name}");
+        }
+        for suffix in super::SIDE_FILES {
+            let dest = away.join(format!("snap{}", suffix.len()));
+            let beside = super::side_file(&dest, suffix);
+            std::fs::write(&beside, b"another store's").unwrap();
+            assert_eq!(refused(&dest), InvalidInput, "{suffix}");
+            assert_eq!(std::fs::read(&beside).unwrap(), b"another store's");
+        }
+        // A side file that turns up while the copy is made is seen as well.
+        let dest = away.join("late");
+        pending.snapshot_to(&dest).unwrap();
+        assert_eq!(user_version(&dest), 3);
     }
 
     /// The destination is still never replaced, and refusing it leaves no copy.
@@ -1204,20 +1556,22 @@ mod snapshot_tests {
         }
     }
 
-    /// Beside a directory that is not there, there is nothing to clear. One that
-    /// cannot be listed is an error, not a quiet "nothing found" that would leave
-    /// a torn copy in place.
+    /// Beside a directory that is not there, there is nothing to list. One that cannot
+    /// be listed is an error, not a quiet "nothing found".
     #[test]
-    fn clearing_needs_a_directory_it_can_list() {
+    fn listing_partials_needs_a_directory_it_can_list() {
         let dir = tempfile::tempdir().unwrap();
+        let pending = PendingMigration::open(store_at_v3(dir.path())).unwrap();
         let missing = dir.path().join("absent").join("s.db.v3.bak");
         assert_eq!(
-            PendingMigration::clear_partial_snapshots(&missing).unwrap(),
+            pending.partial_snapshots(&missing).unwrap(),
             Vec::<PathBuf>::new()
         );
         let file = dir.path().join("not-a-directory");
         std::fs::write(&file, b"").unwrap();
-        PendingMigration::clear_partial_snapshots(&file.join("s.db.v3.bak")).unwrap_err();
+        pending
+            .partial_snapshots(&file.join("s.db.v3.bak"))
+            .unwrap_err();
     }
 
     /// A filesystem that cannot sync a directory at all is tolerated: the copy is
@@ -1567,51 +1921,74 @@ mod rejection_tests {
         pending.apply().unwrap();
     }
 
-    /// An art digest that is not lowercase hex (#761). 1.3.0 accepted any 64
-    /// characters, so this takes no hostile writer -- only one that uppercased.
-    /// Lowercasing it is not a safe sanitize, since a canonical row for the same
-    /// bytes may already exist, so it takes the remediation every other refused
-    /// row does: reported with the link that points at it, and deleted with it.
+    fn add_picture(conn: &Connection, art: (&str, &str, Option<i64>), data: &[u8]) -> i64 {
+        let (sha, mime, width) = art;
+        conn.execute(
+            "INSERT INTO art (sha256, mime, width, byte_len, data) \
+             VALUES (?1, ?2, ?3, length(?4), ?4)",
+            rusqlite::params![sha, mime, width, data],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn link_picture(conn: &Connection, art: i64, description: &str) {
+        conn.execute(
+            "INSERT INTO track_art (track_id, art_id, description, ordinal) \
+             SELECT 1, ?1, ?2, 1 + max(ordinal) FROM track_art",
+            rusqlite::params![art, description],
+        )
+        .unwrap();
+    }
+
+    /// Description, digest, bytes, type and width.
+    type Picture = (String, String, Vec<u8>, String, Option<i64>);
+
+    /// Every picture of track 1 but its first.
+    fn pictures(db: &crate::Db) -> Vec<Picture> {
+        let sql = "SELECT description, sha256, data, mime, width \
+                   FROM track_art JOIN art ON art.id = art_id \
+                   WHERE track_id = 1 AND ordinal > 0 ORDER BY ordinal";
+        let mut stmt = db.conn.prepare(sql).unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// An art digest that is not lowercase hex (#761). 1.3.0 accepted any 64 characters,
+    /// so this takes no hostile writer, only one that uppercased. The right digest follows
+    /// from the bytes, so nothing is deleted for it (#852).
     #[test]
-    fn a_non_canonical_art_digest_is_reported_with_its_link_then_repaired() {
+    fn a_picture_filed_under_a_wrong_digest_gets_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.db");
         let conn = store_at_v3(&path);
-        conn.execute(
-            "INSERT INTO art (sha256, mime, width, height, byte_len, data) \
-             VALUES (?1, 'image/png', 1, 1, 1, X'01')",
-            [&"A".repeat(64)],
-        )
-        .unwrap();
-        let uppercased = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
-             VALUES (1, ?1, 4, 'back', 1)",
-            [uppercased],
-        )
-        .unwrap();
+        let art = add_picture(&conn, (&"A".repeat(64), "image/png", Some(9)), b"picture");
+        link_picture(&conn, art, "back");
         drop(conn);
 
         let pending = PendingMigration::open(&path).unwrap();
         let found = pending.inspect_rejections().unwrap();
-        let named: Vec<(&str, u64)> = found
-            .tables()
-            .iter()
+        let named: Vec<_> = (found.tables().iter())
             .map(|t| (t.table, t.rejected))
             .collect();
-        assert_eq!(
-            named,
-            vec![("track_art", 1), ("art", 1)],
-            "the row and the link it would orphan: {found:?}"
-        );
-        assert_eq!(found.relinked(), 0, "no correctly filed twin to move onto");
-
-        let removed = pending.repair().unwrap();
-        assert_eq!(removed.total(), 2);
+        assert_eq!(named, [("art", 1)], "the link is not lost: {found:?}");
+        let counts = |r: &super::Rejections| (r.refiled(), r.relinked(), r.deleted());
+        assert_eq!(counts(&found), (1, 0, 0));
+        assert_eq!(counts(&pending.repair().unwrap()), (1, 0, 0));
         let db = pending.apply().unwrap();
-        let links = db.get_track_art(1).unwrap();
-        assert_eq!(links.len(), 1, "the canonical cover survives: {links:?}");
-        assert_eq!(links[0].description, "cover");
+        let own = crate::art::sha256_hex(b"picture");
+        let kept = (
+            "back".into(),
+            own,
+            b"picture".into(),
+            "image/png".into(),
+            Some(9),
+        );
+        assert_eq!(pictures(&db), [kept]);
     }
 
     /// A `backing_path` past the 64 KiB ceiling (#758). 1.3.0 set none, so a
@@ -1697,59 +2074,174 @@ mod rejection_tests {
         assert_eq!(named, vec![("tracks", 1), ("tags", 1)], "{found:?}");
     }
 
-    /// #761's repair when a correctly filed row already holds the same bytes:
-    /// the link moves onto that row instead of going with the one it pointed at,
-    /// since the picture it serves is byte for byte the same. A non-canonical
-    /// row with no such twin still takes its links with it, which
-    /// `a_non_canonical_art_digest_is_reported_with_its_link_then_repaired` pins.
+    /// Where a correctly filed row already holds the same bytes, the link moves onto that,
+    /// and still says of its picture what it said before (#852).
     #[test]
-    fn a_non_canonical_digest_with_a_canonical_twin_is_relinked_not_dropped() {
+    fn a_picture_filed_twice_is_relinked_with_its_own_type_and_size() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.db");
         let conn = store_at_v3(&path);
-        // The same one byte `store_at_v3` files, correctly, as art 1.
-        conn.execute(
-            "INSERT INTO art (sha256, mime, width, height, byte_len, data) \
-             VALUES (?1, 'image/png', 1, 1, 1, X'00')",
-            [&"A".repeat(64)],
-        )
-        .unwrap();
-        let uppercased = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
-             VALUES (1, ?1, 4, 'back', 1)",
-            [uppercased],
-        )
-        .unwrap();
+        let own = crate::art::sha256_hex(b"picture");
+        // Too wide for V4, which concerns only what links to it by itself.
+        add_picture(&conn, (&own, "image/jpeg", Some(5_000_000_000)), b"picture");
+        for (sha, description) in [("A", "back"), ("B", "leaflet")] {
+            let art = add_picture(&conn, (&sha.repeat(64), "image/png", Some(9)), b"picture");
+            link_picture(&conn, art, description);
+        }
         drop(conn);
 
         let pending = PendingMigration::open(&path).unwrap();
         let found = pending.inspect_rejections().unwrap();
-        let named: Vec<(&str, u64)> = found
-            .tables()
-            .iter()
+        let named: Vec<_> = (found.tables().iter())
             .map(|t| (t.table, t.rejected))
             .collect();
         assert_eq!(
             named,
-            vec![("art", 1)],
-            "the row goes, its link stays: {found:?}"
+            [("art", 2)],
+            "the rows go, their links stay: {found:?}"
         );
-        assert_eq!(found.relinked(), 1, "and the link is reported as moving");
-
-        assert_eq!(pending.repair().unwrap().relinked(), 1);
+        assert_eq!((found.refiled(), found.relinked()), (0, 2));
+        assert_eq!(pending.repair().unwrap().relinked(), 2);
+        pending.rehearse().unwrap();
         let db = pending.apply().unwrap();
-        let links: Vec<(i64, String)> = db
-            .get_track_art(1)
+        let kept = |description: &str| {
+            let (mime, data) = ("image/png".to_owned(), b"picture".to_vec());
+            (description.to_owned(), own.clone(), data, mime, Some(9))
+        };
+        assert_eq!(pictures(&db), [kept("back"), kept("leaflet")]);
+        let rows = "SELECT count(*) FROM art WHERE data = CAST('picture' AS BLOB)";
+        let rows: i64 = db.conn.query_row(rows, [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// The digest a picture should have can be on a row with other bytes. That row is not
+    /// refused, so it keeps it, and the picture goes to a row with its bytes, or away.
+    #[test]
+    fn a_picture_whose_digest_is_taken_is_not_given_it() {
+        for has_twin in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let conn = store_at_v3(&path);
+            let own = crate::art::sha256_hex(b"picture");
+            add_picture(&conn, (&own, "image/jpeg", None), b"another");
+            if has_twin {
+                add_picture(&conn, (&"c".repeat(64), "image/jpeg", None), b"picture");
+            }
+            for (sha, description) in [("A", "back"), ("B", "leaflet")] {
+                let art = add_picture(&conn, (&sha.repeat(64), "image/png", None), b"picture");
+                link_picture(&conn, art, description);
+            }
+            drop(conn);
+
+            let pending = PendingMigration::open(&path).unwrap();
+            let plan = pending.repair().unwrap();
+            let expected = if has_twin { (0, 2, 2) } else { (0, 0, 4) };
+            assert_eq!((plan.refiled(), plan.relinked(), plan.deleted()), expected);
+            pending.rehearse().unwrap();
+            let kept = pictures(&pending.apply().unwrap());
+            assert_eq!(kept.len(), if has_twin { 2 } else { 0 });
+            assert!(
+                kept.iter()
+                    .all(|p| p.1 == "c".repeat(64) && p.2 == b"picture")
+            );
+        }
+    }
+
+    /// Two pictures that each have the digest of the other: neither can get its own while
+    /// the other has it.
+    #[test]
+    fn pictures_with_each_others_digests_both_get_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let conn = store_at_v3(&path);
+        // A digest alone is not refused, but a wrong length is.
+        conn.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        for (data, other) in [(b"one", b"two"), (b"two", b"one")] {
+            let digest = crate::art::sha256_hex(other);
+            let art = add_picture(&conn, (&digest, "image/png", None), data);
+            link_picture(&conn, art, "one of two");
+            conn.execute("DROP TRIGGER IF EXISTS art_reject_content_update", [])
+                .unwrap();
+            conn.execute("UPDATE art SET byte_len = 99 WHERE id = ?1", [art])
+                .unwrap();
+        }
+        drop(conn);
+
+        let pending = PendingMigration::open(&path).unwrap();
+        let plan = pending.repair().unwrap();
+        assert_eq!((plan.refiled(), plan.deleted()), (2, 0));
+        pending.rehearse().unwrap();
+        let kept = pictures(&pending.apply().unwrap());
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|p| p.1 == crate::art::sha256_hex(&p.2)));
+    }
+
+    /// What the check of the rows does not see, the rehearsal does, and the upgrade itself
+    /// takes back: here a table that is not musefs's (#851).
+    #[test]
+    fn an_upgrade_to_a_schema_that_is_not_ours_is_not_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let conn = store_at_v3(&path);
+        conn.execute_batch("CREATE TABLE extra (a)").unwrap();
+        drop(conn);
+
+        let pending = PendingMigration::open(&path).unwrap();
+        assert!(pending.inspect_rejections().unwrap().is_empty());
+        for err in [
+            pending.rehearse().unwrap_err(),
+            pending.apply().unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, crate::DbError::SchemaMismatch { object } if object.contains("extra")),
+                "{err:?}"
+            );
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+    }
+
+    /// What a repair is to do names rows by number, so nothing may write between the two
+    /// (#853).
+    #[test]
+    fn a_repair_claims_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        drop(store_at_v3(&path));
+        let pending = PendingMigration::open(&path).unwrap();
+        pending.repair().unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        other.execute("DELETE FROM tags", []).unwrap_err();
+    }
+
+    /// The room a rehearsal needs is without the pictures, which it does not copy.
+    #[test]
+    fn a_rehearsal_is_sized_without_the_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let conn = store_at_v3(&path);
+        let small = PendingMigration::open(&path)
             .unwrap()
-            .into_iter()
-            .map(|l| (l.art_id, l.description))
-            .collect();
-        assert_eq!(
-            links,
-            vec![(1, "cover".to_string()), (1, "back".to_string())],
-            "both pictures, from the one correctly filed row"
+            .rehearsal_size()
+            .unwrap();
+        add_picture(
+            &conn,
+            (&"c".repeat(64), "image/jpeg", None),
+            &vec![1; 4_000_000],
         );
+        drop(conn);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let large = PendingMigration::open(&path)
+            .unwrap()
+            .rehearsal_size()
+            .unwrap();
+        assert!(small > 0 && small <= size * 3, "{small}");
+        assert!(large.abs_diff(small) < 200_000, "{small} then {large}");
     }
 
     /// A V3 store holding `/lib/a.flac` twice: track 1 as TEXT, the way every

@@ -66,8 +66,11 @@ were running yesterday. Opening a store that needs one refuses with
 That command drives `PendingMigration`, the one door that applies a gated step:
 it opens the store *without* migrating or validating it — the schema is by
 definition not the one this build expects — exposes the versions, the step
-list, an exclusive claim and a `VACUUM INTO` snapshot for the command's
-pre-flight, and hands back an ordinary `Db` once the migration has run.
+list, an exclusive claim, a rehearsal of the upgrade on a throwaway copy, and a
+`VACUUM INTO` snapshot for the command's pre-flight, and hands back an ordinary `Db`
+once the migration has run. The identity check below is part of the upgrade's
+transaction, so a store with something in it that is not musefs's is not upgraded to one
+that no version opens.
 
 **A gated step ships only in a major release.** This is the contract, and the
 compiler enforces it: each entry records the release that introduced it, and a
@@ -423,7 +426,7 @@ it; `tracks_changelog_bi` and `tracks_changelog_bu` log the old id, so a mount
 lets go of it. A row put back under an id used before starts its `content_version`
 past any the id has had (`tracks_reused_id_ai`), so nothing cached for the old row
 matches it. On `art`, `art_reject_replace` aborts one that would put other
-bytes under an existing id. With foreign keys off, one that gives the same image a
+bytes, or another digest, under an existing id. With foreign keys off, one that gives the same image a
 new id leaves the links to the old id dangling.
 
 **And a structural block is replaced, never updated.** `structural_blocks` is

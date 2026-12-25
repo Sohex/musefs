@@ -392,6 +392,19 @@ jobs:
             --ignored --exact structure_only_reads_are_kernel_passthrough \
             --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/passthrough.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/passthrough.log"
+      # The upgrade is tested on stores that the last release made, and with it.
+      - name: Fetch musefs 1.3.0
+        env:
+          NAME: musefs-1.3.0-x86_64-unknown-linux-musl.tar.gz
+          SHA256: 62604f7a7fd35c062b08764c44ad68c874e40e94ba9aaa2e17d100f695c963e0
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          curl -fsSL --retry 5 --retry-all-errors -o "$NAME" \
+            "https://github.com/Sohex/musefs/releases/download/v1.3.0/$NAME"
+          echo "$SHA256  $NAME" | sha256sum -c -
+          tar xzf "$NAME" musefs
+          echo "MUSEFS_1_3_0=$PWD/musefs" >> "$GITHUB_ENV"
       - name: Binary-level end-to-end tests (musefs)
         run: cargo test -p musefs -- --ignored
       - name: latencyfs end-to-end tests

@@ -158,6 +158,7 @@ a store 1.3.0 left. `--snapshot PATH` puts it elsewhere; `--no-snapshot` skips
 it, and the upgrade is then one-way. `migrate` refuses to overwrite an existing
 snapshot, and moves the copy under the snapshot's name only once it is complete,
 so a run killed while copying leaves nothing there to restore from by mistake.
+Such a run leaves a `.partial-` file beside it, which `migrate` names and does not delete.
 On a filesystem without hard links, under FreeBSD, the copy cannot be given its
 name without risking replacing a file, so `migrate` refuses before upgrading:
 put the snapshot on another filesystem with `--snapshot PATH`, or pass
@@ -172,7 +173,8 @@ offers a `vacuum`.
 **3. Rows the new schema refuses** ([#705]). This release tightens what a store
 row may hold ([#693], [#716], [#718]). Before anything is copied or written,
 `migrate` offers every row to the new tables. If any are refused, it reports how
-many per table and stops, with nothing changed. The refused shapes are ones a
+many per table and stops, with nothing changed. It then tries the whole upgrade on a
+throwaway copy without the images, and stops if that fails. The refused shapes are ones a
 writer has to produce by binding the wrong type or by turning the store's
 constraints off:
 
@@ -182,14 +184,15 @@ constraints off:
   row's digest;
 - a picture dimension past `u32`, an empty `backing_path`, or one over 64 KiB
   ([#758]);
-- an art row whose digest is not 64 lowercase hex characters ([#761]);
+- an art row whose digest is not 64 lowercase hex characters ([#761]), or whose length
+  is not that of its image;
 - a tag, picture link or structural block whose track is gone, or a link whose
   image is;
 - the same `backing_path` stored twice, once as text and once as bytes: before
   2.0.0 nothing compared the two spellings, and the upgrade stores both as bytes.
 
 Fix the rows with whatever wrote them, or pass `--repair` to have `migrate`
-delete them. It does so after the confirmation and the snapshot, so the rows are
+delete them, apart from the pictures below. It does so after the confirmation and the snapshot, so the rows are
 still in the copy — which is why `--repair` refuses `--no-snapshot` — and as part
 of the upgrade's own transaction, so if the upgrade then fails nothing has been
 deleted. Deleting a track takes its tags and picture links with it, and the
@@ -198,16 +201,12 @@ carrying tags or picture links (the older one when neither does); when both
 carry some, it refuses and names both track ids, and you delete the one you do
 not want first.
 
-An art row with a non-canonical digest can only have come from a tool other than
-musefs or its plugins, which have always written lowercase. `--repair` deletes
-that row. Where a correctly filed row for the same image already exists, each
-picture link moves onto it and the track keeps the picture; otherwise the links
-are deleted with the row and **each track using it loses that picture**. The row
-is not lowercased for you, because a correctly filed twin may already exist. Fixing it by hand first means inserting a
-correctly filed row, relinking each `track_art` row to it and deleting the old
-one — art rows cannot be updated — and the
-[maintenance guide](guide/maintenance.md#rows-the-new-schema-refuses) walks
-through the catches.
+An art row with a wrong digest or length can only have come from a tool other than
+musefs or its plugins. Its image is fine, so `--repair` keeps it and corrects the row, or
+moves its links to the row that already holds the same image. Each link keeps its own
+type, dimensions and description. The
+[maintenance guide](guide/maintenance.md#rows-the-new-schema-refuses) names the one case
+where the picture is deleted.
 
 **4. Revalidate afterwards.** Accept `migrate`'s offer to revalidate your
 library, or run `musefs revalidate /path/to/music --db library.db` yourself. The
