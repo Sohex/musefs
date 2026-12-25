@@ -36,14 +36,35 @@ pub(crate) fn retry_backoff_for(poll_interval: std::time::Duration) -> std::time
 pub(crate) struct Rendered {
     /// `(track id, path)` in the order the tree is built in.
     pub entries: Vec<(i64, Arc<str>)>,
-    pub snapshot: HashMap<i64, TrackRenderState>,
-    /// Tracks left out for want of a tag the template asks for (`skip_on_missing`).
-    pub hidden: Vec<i64>,
+    pub snapshot: Snapshot,
+}
+
+/// What the last refresh found in the store, for the next one to compare with.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// The tracks in the tree.
+    pub shown: HashMap<i64, TrackRenderState>,
+    /// The tracks left out for want of a tag the template asks for (`skip_on_missing`),
+    /// and their `content_version`. A file can be open from before its track was hidden,
+    /// so what happens to one is still reported.
+    pub hidden: HashMap<i64, i64>,
+}
+
+impl Snapshot {
+    /// The version of a track's bytes, or `None` for a track that is not in the store.
+    fn version(&self, id: i64) -> Option<i64> {
+        (self.shown.get(&id).map(|s| s.content_version)).or_else(|| self.hidden.get(&id).copied())
+    }
+
+    fn ids(&self) -> impl Iterator<Item = i64> {
+        self.shown.keys().chain(self.hidden.keys()).copied()
+    }
 }
 
 /// Outcome of a successful changelog-driven incremental refresh: everything
 /// `poll_refresh_notify` needs to notify and stamp without an O(N) pass.
 struct IncrementalOutcome {
+    /// Tracks that nothing can look up any more: gone from the tree, or from the store.
     removed: Vec<i64>,
     /// Tracks whose bytes the kernel may hold an older version of.
     stale: Vec<i64>,
@@ -94,7 +115,8 @@ impl Musefs {
     /// rule regardless of the source query's ordering.
     ///
     /// Tracks that `render_one` drops (`skip_on_missing` + an unresolved top-level
-    /// field) enter neither `entries` nor the snapshot, so they never materialize.
+    /// field) are not in `entries`, so they never materialize, and are in the snapshot
+    /// as hidden.
     pub(crate) fn render_entries<M>(
         db: &Db<M>,
         template: &Template,
@@ -107,18 +129,20 @@ impl Musefs {
         let keys: Vec<&str> = field_names.iter().map(String::as_str).collect();
         let mut tags_by_track = db.tags_grouped_for_keys(&keys)?;
         let mut entries = Vec::with_capacity(tracks.len());
-        let mut snapshot = HashMap::with_capacity(tracks.len());
-        let mut hidden = Vec::new();
+        let mut snapshot = Snapshot {
+            shown: HashMap::with_capacity(tracks.len()),
+            hidden: HashMap::new(),
+        };
         for &(id, content_version, format) in &tracks {
             let tags = tags_by_track.remove(&id).unwrap_or_default();
             let Some(path) = Self::render_one(template, config, format, &tags) else {
-                hidden.push(id);
+                snapshot.hidden.insert(id, content_version);
                 continue;
             };
             // One allocation per rendered path, shared by the snapshot entry and the
             // build's entry list.
             let path: Arc<str> = Arc::from(path);
-            snapshot.insert(
+            snapshot.shown.insert(
                 id,
                 TrackRenderState {
                     content_version,
@@ -131,7 +155,6 @@ impl Musefs {
         Ok(Rendered {
             entries: Self::order_entries(entries),
             snapshot,
-            hidden,
         })
     }
 
@@ -148,16 +171,14 @@ impl Musefs {
 
     /// Full rebuild: render every track and build the tree from scratch. Used by
     /// `open`, forced `refresh`, and the Stage B fallback. Returns the tree and the
-    /// fresh `track_id -> TrackRenderState` snapshot.
+    /// fresh snapshot.
     pub(crate) fn build_full<M>(
         db: &Db<M>,
         template: &Template,
         config: &MountConfig,
         alloc: &mut InodeAllocator,
-    ) -> Result<(VirtualTree, HashMap<i64, TrackRenderState>)> {
-        let Rendered {
-            entries, snapshot, ..
-        } = Self::render_entries(db, template, config)?;
+    ) -> Result<(VirtualTree, Snapshot)> {
+        let Rendered { entries, snapshot } = Self::render_entries(db, template, config)?;
         Ok((
             VirtualTree::build_with_ci(&entries, alloc, config.case_insensitive),
             snapshot,
@@ -182,30 +203,26 @@ impl Musefs {
             std::hint::spin_loop();
         }
         let _guard = RefreshGuard(&self.refreshing);
-        let (snapshot, _) = self.rebuild_full()?;
+        let snapshot = self.rebuild_full()?;
         *crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot") = snapshot;
         Ok(())
     }
 
-    /// Rebuild + publish the tree via a full render; returns the fresh snapshot and the
-    /// hidden tracks (the caller decides whether/how to diff them). Mirrors `rebuild_incremental`'s
+    /// Rebuild + publish the tree via a full render; returns the fresh snapshot
+    /// (the caller decides whether/how to diff it). Mirrors `rebuild_incremental`'s
     /// ordering: read + render under the pool connection, then lock `inodes` only
     /// across the pure-CPU `build_with` (#90). That leaves the read→publish window
     /// uncovered by any lock, so overlapping calls could publish a stale tree:
     /// callers must be serialized, which they are — the production path runs inside
     /// `poll_refresh_notify`'s `refreshing` CAS, and `refresh` documents the same
     /// no-concurrent-rebuild contract.
-    fn rebuild_full(&self) -> Result<(HashMap<i64, TrackRenderState>, Vec<i64>)> {
+    fn rebuild_full(&self) -> Result<Snapshot> {
         if self.force_rebuild_error.load(Ordering::Acquire) {
             return Err(CoreError::DerivedStateStale(
                 "forced refresh failure".to_string(),
             ));
         }
-        let Rendered {
-            entries,
-            snapshot,
-            hidden,
-        } = self
+        let Rendered { entries, snapshot } = self
             .pool
             .with(|db| Self::render_entries(db, &self.template, &self.config))?;
         let mut alloc = crate::lock::lock_or_flag(&self.inodes, &self.needs_rebuild, "inodes");
@@ -213,7 +230,7 @@ impl Musefs {
         alloc.prune_retired(&tree);
         drop(alloc);
         self.publish_tree(tree);
-        Ok((snapshot, hidden))
+        Ok(snapshot)
     }
 
     /// Full rebuild used to self-heal after a poisoned VFS-state lock: rebuild
@@ -236,7 +253,7 @@ impl Musefs {
         // the next poll instead of being clobbered by a trailing unconditional clear
         // (#369). On success we never clear again, so a concurrent re-raise persists.
         let was_set = self.needs_rebuild.swap(false, Ordering::AcqRel);
-        if let Err(err) = self.rebuild_full_and_notify(on_changed) {
+        if let Err(err) = self.rebuild_full_and_notify(was_set, on_changed) {
             // Rebuild failed: re-arm the request we consumed so the next poll
             // retries. Only restore when we were the one that cleared it — a
             // concurrent re-raise has already set the flag and must not be undone.
@@ -253,27 +270,31 @@ impl Musefs {
     }
 
     /// Rebuild the whole tree, publish it, and notify `on_changed` of what differs from
-    /// the one before.
-    fn rebuild_full_and_notify(&self, on_changed: &mut impl FnMut(Invalidation)) -> Result<()> {
+    /// the one before. With `healing`, a refresh was cut short, and may have entered
+    /// changes in the snapshot that it never reported, so every track counts as changed.
+    fn rebuild_full_and_notify(
+        &self,
+        healing: bool,
+        on_changed: &mut impl FnMut(Invalidation),
+    ) -> Result<()> {
         let old_tree = self.tree.load_full();
         let old =
             crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot").clone();
-        let (new, hidden) = self.rebuild_full()?;
+        let new = self.rebuild_full()?;
         let new_tree = self.tree.load_full();
         let live = new_tree.track_ids();
         self.cache.retain(&live);
         self.size_cache.retain(|k, _| live.contains(k));
-        let version =
-            |of: &HashMap<i64, TrackRenderState>, id| of.get(&id).map(|s| s.content_version);
-        let mut stale: Vec<i64> = (new.keys())
-            .copied()
-            .filter(|&id| version(&old, id) != version(&new, id))
+        let stale: Vec<i64> = (old.ids().chain(new.ids()))
+            .filter(|&id| healing || old.version(id) != new.version(id))
             .collect();
-        stale.extend(old.keys().filter(|id| !new.contains_key(id)));
-        // Nothing here says whether a hidden track changed, and a file opened before it
-        // was hidden can still be read.
-        stale.extend(hidden);
-        self.retire_and_notify(&old_tree, &new_tree, stale, old.into_keys(), on_changed);
+        self.retire_and_notify(
+            &old_tree,
+            &new_tree,
+            stale,
+            old.shown.into_keys(),
+            on_changed,
+        );
         *crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot") = new;
         Ok(())
     }
@@ -318,7 +339,7 @@ impl Musefs {
             let snap = crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot");
             log.changed_ids
                 .iter()
-                .filter_map(|id| snap.get(id).map(|s| (*id, s.clone())))
+                .filter_map(|id| snap.shown.get(id).map(|s| (*id, s.clone())))
                 .collect()
         };
         let mut change = partition_changelog(&prev_states, &log.changed_ids, &keys);
@@ -375,15 +396,29 @@ impl Musefs {
         // Phase 4 (snapshot + inodes locks, pure CPU): mutate in place, apply delta.
         let mut snap = crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot");
         for id in &change.removed {
-            snap.remove(id);
+            snap.shown.remove(id);
         }
         for (&id, state) in &new_states {
-            let old = snap.insert(id, state.clone());
+            let old = snap.shown.insert(id, state.clone());
             if old.is_some_and(|old| old.content_version != state.content_version) {
                 stale.push(id);
             }
         }
         stale.extend(&change.removed);
+        // A track that was hidden and is now deleted is in neither the tree nor the
+        // store, so the change set has nothing on it.
+        let mut removed = change.removed.clone();
+        for id in &log.changed_ids {
+            if snap.hidden.remove(id).is_some() && !key_of.contains_key(id) {
+                stale.push(*id);
+                removed.push(*id);
+            }
+        }
+        for (&id, &(content_version, _)) in &key_of {
+            if !snap.shown.contains_key(&id) {
+                snap.hidden.insert(id, content_version);
+            }
+        }
 
         let mut alloc = crate::lock::lock_or_flag(&self.inodes, &self.needs_rebuild, "inodes");
         let mut tree = self.tree.load_full().tree.clone(); // O(1) im clone
@@ -397,7 +432,7 @@ impl Musefs {
             Err(crate::tree::RebuildError::TestInjected) // test injection
         } else {
             tree.apply_changes_reinserting(
-                &snap,
+                &snap.shown,
                 &change.changed,
                 &change.added,
                 &change.removed,
@@ -412,6 +447,7 @@ impl Musefs {
                 {
                     let mut ref_alloc = alloc.clone();
                     let mut entries: Vec<(i64, Arc<str>)> = snap
+                        .shown
                         .iter()
                         .map(|(&id, s)| (id, Arc::clone(&s.path)))
                         .collect();
@@ -433,6 +469,7 @@ impl Musefs {
                     "incremental tree mutation failed ({reason:?}); falling back to full rebuild"
                 );
                 let mut entries: Vec<(i64, Arc<str>)> = snap
+                    .shown
                     .iter()
                     .map(|(&id, s)| (id, Arc::clone(&s.path)))
                     .collect();
@@ -447,7 +484,7 @@ impl Musefs {
         drop(alloc);
         drop(snap);
         Ok(Some(IncrementalOutcome {
-            removed: change.removed,
+            removed,
             stale,
             moved,
             any_logged: !log.changed_ids.is_empty(),
@@ -589,7 +626,9 @@ impl Musefs {
         let old_tree = self.tree.load_full();
         match self.rebuild_incremental() {
             Ok(Some(out)) => {
-                // O(changed) cache maintenance: drop exactly the removed tracks.
+                // O(changed) cache maintenance: drop exactly the removed tracks. One that is
+                // hidden comes back when an open handle reads it, and goes for good once
+                // it is deleted.
                 for &id in &out.removed {
                     self.cache.remove(id);
                     self.size_cache.remove(&id);
@@ -623,7 +662,7 @@ impl Musefs {
                 let new_seq = self
                     .pool
                     .with(|db| Ok(db.changelog_since(i64::MAX)?.max_seq))?;
-                if let Err(err) = self.rebuild_full_and_notify(&mut on_changed) {
+                if let Err(err) = self.rebuild_full_and_notify(false, &mut on_changed) {
                     *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
                         Some(std::time::Instant::now());
                     return Err(err);

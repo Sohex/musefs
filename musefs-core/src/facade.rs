@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,9 +11,8 @@ use crate::db_pool::DbPool;
 use crate::error::{CoreError, Result};
 use crate::freshness::BackingStamp;
 use crate::reader::{HeaderCache, ResolvedFile, read_at_into, read_at_with_file_into};
-use crate::refresh_diff::TrackRenderState;
 use crate::template::Template;
-use crate::tree::{InodeAllocator, NodeKind, VirtualTree};
+use crate::tree::{InodeAllocator, NodeKind, VirtualTree, track_of_inode};
 
 /// How the mount serves file *contents*. The virtual tree is identical either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,10 +270,19 @@ impl TreeSnapshot {
     }
 }
 
+/// The layout that a handle reads by, and the `layout_gen` it was resolved in: the
+/// value from *before* the resolve, so that a refresh in between leaves it behind and
+/// the next read resolves again. The two are one value because reads of a handle run at
+/// the same time. Kept apart, a slow one could put its old layout under the generation
+/// that a faster one had just recorded for the new.
+struct HeldLayout {
+    generation: u64,
+    resolved: Arc<ResolvedFile>,
+}
+
 struct Handle {
     track_id: i64,
-    resolved: arc_swap::ArcSwap<ResolvedFile>,
-    generation: AtomicU64,
+    layout: arc_swap::ArcSwap<HeldLayout>,
     file: Arc<std::fs::File>,
     readahead: Arc<Mutex<crate::readahead::ReadAhead>>,
     registered: AtomicBool,
@@ -298,7 +306,8 @@ impl Handle {
         Arc::as_ptr(&self.readahead) as usize
     }
 
-    /// Publish a freshly resolved layout for this handle's reads.
+    /// Publish a freshly resolved layout for this handle's reads, resolved in
+    /// `generation`.
     ///
     /// The read-ahead windows hold bytes read through `file`, keyed by backing
     /// offset alone, and a read's post-read check validates the fd only against
@@ -323,14 +332,20 @@ impl Handle {
     /// window cached after the clear was read after the resolve's stat matched
     /// the new stamp, and a change since then moves ctime and fails its check.
     /// The watermark resets because the windows it counts as dispatched are gone.
-    fn publish(&self, fresh: Arc<ResolvedFile>) {
-        let held = self.resolved.load();
+    fn publish(&self, generation: u64, fresh: Arc<ResolvedFile>) -> Arc<HeldLayout> {
+        let layout = self.layout.load();
+        let held = &layout.resolved;
         if held.stamp != fresh.stamp || held.checksums != fresh.checksums {
             self.epoch.fetch_add(1, Ordering::AcqRel);
             crate::readahead::discard_windows(&self.pool, &self.readahead);
             self.prefetched_upto.store(0, Ordering::Relaxed);
         }
-        self.resolved.store(fresh);
+        let fresh = Arc::new(HeldLayout {
+            generation,
+            resolved: fresh,
+        });
+        self.layout.store(Arc::clone(&fresh));
+        fresh
     }
 }
 
@@ -454,7 +469,7 @@ pub struct Musefs {
     inodes: Mutex<InodeAllocator>,
     /// Last-seen render state per track, snapshotted on each rebuild. Drives the
     /// incremental change diff and the `on_changed` cache-invalidation callbacks.
-    snapshot: Mutex<HashMap<i64, TrackRenderState>>,
+    snapshot: Mutex<refresh::Snapshot>,
     force_rebuild_error: AtomicBool,
     /// Forces the poll `data_version` read to fail, so a test can exercise the
     /// read-error backoff stamp without a really-broken poll connection (#369).
@@ -608,11 +623,14 @@ impl Musefs {
             .store(Arc::new(PublishedTree { generation, tree }));
     }
 
+    /// The attributes of a folder or a file. A file that `skip_on_missing` has hidden
+    /// still has some: one that is open is still read, and the kernel asks for its size
+    /// first, by inode alone.
     pub fn getattr(&self, inode: u64) -> Result<Attr> {
         let track_id = {
             let tree = self.tree.load();
             match tree.node(inode) {
-                None => return Err(CoreError::NoEntry(inode)),
+                None => track_of_inode(inode).ok_or(CoreError::NoEntry(inode))?,
                 Some(node) => match &node.kind {
                     NodeKind::Dir => {
                         return Ok(Attr {
@@ -884,7 +902,8 @@ impl Musefs {
                 for _attempt in 0..4 {
                     out.clear();
                     let cur = self.layout_gen.load(Ordering::Acquire);
-                    if h.generation.load(Ordering::Acquire) != cur {
+                    let mut layout = h.layout.load();
+                    if layout.generation != cur {
                         // A refresh changed something; re-resolve (cheap content_version
                         // cache hit when this track is unchanged) and re-stamp.
                         let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
@@ -893,11 +912,9 @@ impl Musefs {
                         if self.layout_gen.load(Ordering::Acquire) != cur {
                             continue;
                         }
-                        h.publish(fresh);
-                        h.generation.store(cur, Ordering::Release);
+                        layout = arc_swap::Guard::from_inner(h.publish(cur, fresh));
                     }
-                    let resolved = h.resolved.load();
-                    let r: &ResolvedFile = &resolved;
+                    let r: &ResolvedFile = &layout.resolved;
                     let served = if r.streams_db_rowid {
                         // Snapshot-consistent: version check + DB-rowid reads
                         // (binary tags AND art) see one WAL snapshot, so a reused
@@ -961,7 +978,7 @@ impl Musefs {
                             return Err(drift);
                         }
                         let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
-                        h.publish(fresh);
+                        h.publish(cur, fresh);
                         continue;
                     }
                     if served?.is_some() {
@@ -969,14 +986,12 @@ impl Musefs {
                     }
                     // Stale layout: force a re-resolve next iteration against the live version.
                     let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
-                    h.publish(fresh);
-                    h.generation
-                        .store(self.layout_gen.load(Ordering::Acquire), Ordering::Release);
+                    h.publish(cur, fresh);
                 }
                 // Pathological constant re-tagging raced every attempt; surface a
                 // retryable error rather than risk wrong bytes.
                 return Err(CoreError::BackingChanged(
-                    h.resolved.load().backing_path.clone(),
+                    h.layout.load().resolved.backing_path.clone(),
                 ));
             }
         }
@@ -1098,8 +1113,10 @@ impl Musefs {
         validate_opened_backing(&file, &resolved)?;
         let key = self.handles.insert(Arc::new(Handle {
             track_id,
-            resolved: arc_swap::ArcSwap::from(resolved),
-            generation: AtomicU64::new(generation),
+            layout: arc_swap::ArcSwap::from_pointee(HeldLayout {
+                generation,
+                resolved,
+            }),
             file,
             readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(
                 self.readahead_pool.per_stream_cap(),

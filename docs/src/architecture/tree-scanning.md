@@ -162,7 +162,9 @@ layer is told what a kernel may have cached that is no longer true (`Invalidatio
 The incremental rebuild finds the names by checking only the tracks it re-inserted into
 the tree, the changed ones and every member of a collision group it rebuilt, so it stays
 O(changed); a full rebuild checks every track. A track that `skip_on_missing` hides is
-reported too when it changes, since it may be open from before it was hidden.
+reported too when it changes or is deleted, since it may be open from before it was
+hidden. Such a file can still be read, and `getattr` answers for its inode, which names
+the track, although no name leads there.
 
 An open handle caches its resolved layout, backing path and stamp included, until the
 layout generation moves, which any poll whose changelog names a track makes it do — not
@@ -170,7 +172,9 @@ only one that changed a render key. The generation moves after the new tree is o
 **before** anything is reported
 ([#838](https://github.com/Sohex/musefs/issues/838)). A page that the kernel drops can be
 read again at once, and if the handle still had the old layout, the old bytes would go
-back into the cache with nothing left to drop them. The generation in
+back into the cache with nothing left to drop them. The layout and the generation it was
+resolved in are one value, so a read that began before the refresh cannot put its old
+layout under the new generation. The generation in
 `musefs_refresh_generation` is another counter, which moves when the refresh is over.
 
 If the mount slept past the ring's capacity, the ring is empty, or a

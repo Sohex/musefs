@@ -185,6 +185,12 @@ pub(crate) fn track_inode(track_id: i64) -> Option<u64> {
         .map(|id| 2 * id + 1)
 }
 
+/// The track whose file has `inode`: [`track_inode`] the other way.
+pub(crate) fn track_of_inode(inode: u64) -> Option<i64> {
+    let id = i64::try_from(inode / 2).ok()?;
+    (track_inode(id) == Some(inode)).then_some(id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NodeKind {
@@ -878,10 +884,9 @@ impl VirtualTree {
     /// (caller falls back to full build). See SP2 Component 3.
     ///
     /// `reinserted` receives every track the mutation inserted: the added and moved
-    /// ones, and every track under a subtree it rebuilt. Inodes are keyed by path,
-    /// so only those tracks can now hold an inode that served a different track
-    /// before the mutation, and a refresh checks them, not the whole tree, for
-    /// inodes that changed hands (#778).
+    /// ones, and every track under a subtree it rebuilt. No other track can have a new
+    /// name, so a refresh checks these, not the whole tree, for names that are gone or
+    /// lead somewhere else (#778).
     ///
     /// Cost is O(changed) when no rendered names collide (#69): a parent dir is
     /// dirtied — and its subtree rebuilt — only when `collision_gate` says the
@@ -1339,6 +1344,13 @@ mod tests {
         assert_eq!(track_inode((1 << 62) - 1), Some((1 << 63) - 1));
         for id in [i64::MIN, -1, 0, 1 << 62, i64::MAX] {
             assert_eq!(track_inode(id), None);
+        }
+        for id in [1, 2, (1 << 62) - 1] {
+            assert_eq!(track_of_inode(track_inode(id).unwrap()), Some(id));
+        }
+        // The root, a folder, and the numbers past the last file's.
+        for inode in [0, 1, 2, 4, (1 << 63) + 1, u64::MAX - 2, u64::MAX] {
+            assert_eq!(track_of_inode(inode), None, "{inode}");
         }
         let mut alloc = InodeAllocator::new(false);
         let odd_ids = [(-1, "A/a.flac".into()), (0, "B/b.flac".into())];

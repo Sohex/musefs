@@ -84,7 +84,8 @@ retags, names that change hands, folders that move, files that are rewritten, re
 added and deleted. Files stay open throughout, and are read while the refresh runs. After
 each refresh, everything the mount serves is compared with a second musefs on the same
 store that has no kernel in front of it. It runs with `--keep-cache` and without, on one
-worker, on a mount that folds case, and with a change log that no longer reaches back.
+worker, on a mount that folds case, with a change log that is emptied, and with tracks
+that `--skip-on-missing` hides.
 
 ```bash
 cargo test -p musefs-fuse --test coherence -- --ignored           # the fixed seeds

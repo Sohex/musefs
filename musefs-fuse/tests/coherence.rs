@@ -87,12 +87,19 @@ impl Rng {
 
 /// How one run is mounted.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an option of its own, and any two go together"
+)]
 struct Setup {
     keep_cache: bool,
     /// Names fold, and every refresh rebuilds the whole tree.
     case_insensitive: bool,
     /// Every refresh finds that the change log no longer reaches back far enough.
     lose_the_log: bool,
+    /// A track without an artist is left out (`skip_on_missing`), and the edits take
+    /// artists away and give them back.
+    hide: bool,
     /// Worker threads; 0 is the default, two per CPU.
     workers: usize,
 }
@@ -123,6 +130,8 @@ struct Track {
     artist: String,
     title: String,
     album: String,
+    /// It has no artist tag, for now.
+    hidden: bool,
 }
 
 struct HeldFile {
@@ -142,13 +151,20 @@ struct HeldDir {
 /// What a mount made now would serve.
 struct Truth {
     core: Musefs,
+    /// The same with nothing left out, for the files of hidden tracks that are open.
+    unhidden: Musefs,
     files: BTreeMap<String, u64>,
     dirs: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Truth {
     fn of(db_path: &Path, setup: Setup) -> Truth {
-        let core = Musefs::open(Db::open(db_path).unwrap(), mount_config(setup)).unwrap();
+        let open = |setup| Musefs::open(Db::open(db_path).unwrap(), mount_config(setup)).unwrap();
+        let core = open(setup);
+        let unhidden = open(Setup {
+            hide: false,
+            ..setup
+        });
         let (mut files, mut dirs) = (BTreeMap::new(), BTreeMap::new());
         let mut todo = vec![(String::new(), musefs_core::VirtualTree::ROOT)];
         while let Some((path, ino)) = todo.pop() {
@@ -168,28 +184,34 @@ impl Truth {
             }
             dirs.insert(path, names);
         }
-        Truth { core, files, dirs }
+        Truth {
+            core,
+            unhidden,
+            files,
+            dirs,
+        }
     }
 
     fn bytes(&self, ino: u64) -> Result<Vec<u8>, String> {
-        let size = self.core.getattr(ino).map_err(|e| e.to_string())?.size;
-        self.core
-            .read(ino, None, 0, size)
-            .map_err(|e| e.to_string())
+        bytes_of(&self.core, ino)
     }
 
+    /// What a file that is open on the track serves, hidden or not.
     fn track(&self, id: i64) -> Result<Vec<u8>, String> {
-        let ino = self
-            .core
-            .lookup_track_inode_for_test(id)
-            .ok_or("the track is not in the tree")?;
-        self.bytes(ino)
+        let ino = (self.unhidden.lookup_track_inode_for_test(id)).ok_or("the track is gone")?;
+        bytes_of(&self.unhidden, ino)
     }
+}
+
+fn bytes_of(core: &Musefs, ino: u64) -> Result<Vec<u8>, String> {
+    let size = core.getattr(ino).map_err(|e| e.to_string())?.size;
+    core.read(ino, None, 0, size).map_err(|e| e.to_string())
 }
 
 fn mount_config(setup: Setup) -> musefs_core::MountConfig {
     let mut cfg = config();
     cfg.case_insensitive = setup.case_insensitive;
+    cfg.skip_on_missing = setup.hide;
     cfg
 }
 
@@ -293,6 +315,7 @@ impl World {
                 artist: format!("Artist {}", owner % 3),
                 title: format!("Title {owner}"),
                 album: "Album 0000".into(),
+                hidden: false,
             });
         }
         let fillers: Vec<i64> = (0..FILLERS)
@@ -348,7 +371,8 @@ impl World {
     fn edit(&mut self) {
         let n = self.rng.below(self.tracks.len());
         let label = format!("track {} ({})", self.tracks[n].id, self.tracks[n].title);
-        match self.rng.below(13) {
+        let kinds = if self.setup.hide { 19 } else { 13 };
+        match self.rng.below(kinds) {
             0 | 1 => {
                 self.note(&format!("{label}: new album, same length"));
                 self.tracks[n].album = self.fresh("Album");
@@ -395,7 +419,22 @@ impl World {
             9 => return self.rewrite_in_place(n, &label),
             10 => return self.rewrite_between_the_samples(n, &label),
             11 => return self.replace_file(n, &label),
-            _ => return self.delete_and_add(n, &label),
+            12 => return self.delete_and_add(n, &label),
+            13 | 14 => {
+                // One that is hidden and open, if there is one: nothing but its inode is
+                // left to report it by.
+                let open = |t: &Track| t.hidden && self.held.iter().any(|h| h.id == t.id);
+                let n = self.tracks.iter().position(open).unwrap_or(n);
+                let label = format!("track {} ({})", self.tracks[n].id, self.tracks[n].title);
+                return self.delete_and_add(n, &label);
+            }
+            _ => {
+                // Some stay, so that there is something to open.
+                let shown = self.tracks.iter().filter(|t| !t.hidden).count();
+                let hidden = !self.tracks[n].hidden && shown > 2;
+                self.note(&format!("{label}: hidden: {hidden}"));
+                self.tracks[n].hidden = hidden;
+            }
         }
         write_tags(&self.db, &self.tracks[n]);
     }
@@ -459,6 +498,7 @@ impl World {
         t.owner = owner;
         t.file = file;
         t.writing = 0;
+        t.hidden = false;
         // Half the time under the name of the one that went.
         if self.rng.one_in(2) {
             self.tracks[n].title = self.fresh("Title");
@@ -515,28 +555,34 @@ impl World {
         for _ in 0..=self.rng.below(3) {
             self.edit();
         }
+        // The last edit of the step, so the refresh that shows it shows them all.
+        tag_fillers(&self.db, &self.fillers, step + 1);
+        let rebuilds = self.core.gap_fallbacks_for_test();
         if self.setup.lose_the_log {
+            // After the edits, so that the log is empty at the end of every step, and the
+            // refresh that finds it so comes on top of any that a reader set off before.
             self.db.delete_changelog_through_for_test(i64::MAX).unwrap();
         }
-        // The last commit of the step, so the refresh that shows it shows them all.
-        tag_fillers(&self.db, &self.fillers, step + 1);
-        self.await_refresh(step + 1);
+        self.await_refresh(step + 1, rebuilds);
         stop.store(true, Ordering::Relaxed);
         for reader in readers {
             reader.join().unwrap();
         }
     }
 
-    fn await_refresh(&self, mark: usize) {
+    /// Wait until a refresh has shown `mark`, and, if the log is lost, until one has had
+    /// to rebuild the tree for it, which `rebuilds` have before.
+    fn await_refresh(&self, mark: usize, rebuilds: u64) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let shown = || {
             let dir = self.core.lookup(musefs_core::VirtualTree::ROOT, "Filler")?;
             self.core.lookup(dir, &format!("mark {mark}.flac"))
         };
         loop {
-            // Read before the tree: once the mark is there, what follows is the end of
-            // the refresh that put it there.
-            if shown().is_some() && !self.core.refresh_in_progress_for_test() {
+            // In this order: once the mark is there, a refresh that is still under way is
+            // the one that put it there, or a later one.
+            let rebuilt = !self.setup.lose_the_log || self.core.gap_fallbacks_for_test() > rebuilds;
+            if rebuilt && shown().is_some() && !self.core.refresh_in_progress_for_test() {
                 return;
             }
             assert!(Instant::now() < deadline, "the refresh never came");
@@ -752,11 +798,13 @@ impl World {
 }
 
 fn write_tags(db: &Db, t: &Track) {
-    let tags = [
-        Tag::new("artist", &t.artist, 0),
+    let mut tags = vec![
         Tag::new("title", &t.title, 0),
         Tag::new("album", &t.album, 0),
     ];
+    if !t.hidden {
+        tags.push(Tag::new("artist", &t.artist, 0));
+    }
     db.replace_tags(t.id, &tags).unwrap();
 }
 
@@ -813,6 +861,7 @@ const SETUP: Setup = Setup {
     keep_cache: true,
     case_insensitive: false,
     lose_the_log: false,
+    hide: false,
     workers: 0,
 };
 
@@ -854,6 +903,26 @@ fn a_refresh_leaves_nothing_old_behind_when_names_fold() {
 #[ignore = "requires /dev/fuse; run with: cargo test -p musefs-fuse -- --ignored"]
 fn a_refresh_leaves_nothing_old_behind_when_the_change_log_ran_out() {
     run(Setup {
+        lose_the_log: true,
+        ..SETUP
+    });
+}
+
+#[test]
+#[ignore = "requires /dev/fuse; run with: cargo test -p musefs-fuse -- --ignored"]
+fn a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden() {
+    run(Setup {
+        hide: true,
+        ..SETUP
+    });
+}
+
+/// The same with every refresh a full rebuild, which finds what changed another way.
+#[test]
+#[ignore = "requires /dev/fuse; run with: cargo test -p musefs-fuse -- --ignored"]
+fn a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden_and_the_log_ran_out() {
+    run(Setup {
+        hide: true,
         lose_the_log: true,
         ..SETUP
     });

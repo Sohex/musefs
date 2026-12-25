@@ -1073,8 +1073,13 @@ see the [Release notes](release-notes.md).
   - A name that is gone is dropped by the refresh, and no longer lingers until its lifetime
     ends. On a case-insensitive mount, a name looked up in another case than the listed one
     is never cached, because no notification would name it.
-  - A track that `--skip-on-missing` hides is reported when it changes, since it may still
-    be open.
+  - A file that is open when `--skip-on-missing` hides its track stays readable. Its size
+    could no longer be asked for, so reads failed with `ENOENT` as soon as the kernel had
+    dropped what it knew. The refresh also reports it when it changes or is deleted.
+  - Two reads of one handle during a refresh could leave the old layout in place under the
+    new generation, to be served until the next refresh. The two are now one value.
+  - A rebuild after a refresh that was cut short by a panic reports every track, since the
+    one before it may have recorded changes without reporting them.
   - A change log that was emptied from outside is a gap whatever the watermark is. After
     one full rebuild over an empty log the watermark was 0, and a second emptying was
     taken for no change.

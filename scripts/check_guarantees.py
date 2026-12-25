@@ -7,8 +7,10 @@ test in backticks: `path/to/file.rs::name` or `path/to/test_file.py::name`. A Ru
 in a module is named by its function alone.
 
 A job runs a test if one of its `cargo test` or `pytest` commands covers it: the crate or
-folder, the feature its file needs, and `--ignored` for a test that is `#[ignore]`d. What
-a job filters by name or skips at run time is not looked at.
+folder, the feature its file needs, and `--ignored` for a test that is `#[ignore]`d. Only
+jobs that can turn a pull request red count, so neither a scheduled workflow nor a job
+with `continue-on-error` does. What a job filters by name or skips at run time is not
+looked at.
 """
 
 from __future__ import annotations
@@ -77,6 +79,7 @@ class CargoRun:
     ignored: bool
     normal: bool
     features: frozenset[str]
+    all_features: bool = False
 
     def covers(self, test: RustTest) -> bool:
         return (
@@ -84,7 +87,7 @@ class CargoRun:
             and (self.target is None or self.target == test.target)
             and (not self.lib or test.target is None)
             and (self.ignored if test.ignored else self.normal)
-            and (test.feature is None or test.feature in self.features)
+            and (test.feature is None or self.all_features or test.feature in self.features)
         )
 
 
@@ -96,10 +99,14 @@ def find_rust_test(root: Path, file: str, name: str) -> RustTest | str:
     if at is None:
         return "no such test"
     # Its attributes, which can span lines, are what stands above it up to the item before.
-    start = at
-    while start > 0 and lines[start - 1] and lines[start - 1][-1] not in "{};":
-        start -= 1
-    attributes = lines[start:at]
+    # Comments among them can end in anything.
+    attributes: list[str] = []
+    for line in reversed(lines[:at]):
+        if not line or line.startswith("//"):
+            continue
+        if line[-1] in "{};":
+            break
+        attributes.append(line)
     if "#[test]" not in attributes:
         return "is not marked #[test]"
     parts = Path(file).parts
@@ -112,19 +119,45 @@ def find_rust_test(root: Path, file: str, name: str) -> RustTest | str:
     )
 
 
+def gating_text(workflow: str) -> str:
+    """The jobs of a workflow that can fail a pull request; nothing if it runs on none."""
+    head, _, jobs = workflow.partition("\njobs:")
+    if not re.search(
+        r"^\s*(pull_request|workflow_call)\b|^on:.*\bpull_request\b", head, re.MULTILINE
+    ):
+        return ""
+    each = re.split(r"^(?=  [\w-]+:)", jobs, flags=re.MULTILINE)
+    allowed_to_fail = re.compile(r"^    continue-on-error:\s*true\b", re.MULTILINE)
+    return "".join(job for job in each if not allowed_to_fail.search(job))
+
+
+def split_commands(line: str) -> list[list[str]]:
+    """The commands on a shell line, as words, parted at `&&`, `;`, `|` and the like."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    commands: list[list[str]] = [[]]
+    for word in lexer:
+        if set(word) <= set("&|;()"):
+            commands.append([])
+        else:
+            commands[-1].append(word)
+    return [command for command in commands if command]
+
+
 def workflow_commands(root: Path) -> list[list[str]]:
-    """Every command line in the workflows and the scripts they call, as words."""
+    """Every test command in the jobs that gate a pull request and the scripts they call."""
+    workflows = sorted((root / ".github/workflows").glob("*.yml"))
+    sources = [gating_text(path.read_text()) for path in workflows]
+    called = "".join(sources)
+    sources += [p.read_text() for p in sorted((root / "scripts").glob("*.sh")) if p.name in called]
     commands = []
-    sources = sorted((root / ".github/workflows").glob("*.yml"))
-    sources += sorted((root / "scripts").glob("*.sh"))
-    for path in sources:
-        text = re.sub(r"\\\n\s*", " ", path.read_text())
-        for line in text.splitlines():
+    for source in sources:
+        for line in re.sub(r"\\\n\s*", " ", source).splitlines():
             line = re.sub(r"^\s*(- )?(run: )?", "", line)
             if line.startswith("#") or not re.search(r"\b(cargo test|pytest)\b", line):
                 continue
             try:
-                commands.append(shlex.split(line, comments=True))
+                commands += split_commands(line)
             except ValueError:
                 continue
     return commands
@@ -142,8 +175,16 @@ def cargo_run(words: list[str]) -> CargoRun | None:
     split = rest.index("--") if "--" in rest else len(rest)
     cargo, harness = rest[:split], rest[split + 1 :]
 
+    # `--flag=value` is `--flag value`.
+    cargo = [
+        part for word in cargo for part in (word.split("=", 1) if word[:2] == "--" else [word])
+    ]
+
+    def values(*flags: str) -> list[str]:
+        return [cargo[i + 1] for i in range(len(cargo) - 1) if cargo[i] in flags]
+
     def value(*flags: str) -> str | None:
-        return next((cargo[i + 1] for i in range(len(cargo) - 1) if cargo[i] in flags), None)
+        return next(iter(values(*flags)), None)
 
     crate = value("-p", "--package")
     if crate is None and "--workspace" not in cargo:
@@ -154,7 +195,8 @@ def cargo_run(words: list[str]) -> CargoRun | None:
         lib="--lib" in cargo,
         ignored="--ignored" in harness or "--include-ignored" in harness,
         normal="--ignored" not in harness,
-        features=frozenset((value("--features", "-F") or "").split(",")),
+        features=frozenset(re.split(r"[,\s]+", ",".join(values("--features", "-F")))),
+        all_features="--all-features" in cargo,
     )
 
 

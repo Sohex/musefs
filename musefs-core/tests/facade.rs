@@ -1123,7 +1123,13 @@ fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
     let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
     let x = alice_inode(&fs, "X.flac");
     let fh = fs.open_handle(x).unwrap();
-    let read = || fs.read(x, Some(fh), 0, 1 << 20).unwrap();
+    // The size first, as the kernel does it.
+    let read = || {
+        let size = fs.getattr(x).unwrap().size;
+        let bytes = fs.read(x, Some(fh), 0, 1 << 20).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        bytes
+    };
 
     let writer = musefs_db::Db::open(&db_path).unwrap();
     let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
@@ -1141,7 +1147,9 @@ fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
     assert_eq!(refresh_notified(&fs), gone);
     let hidden = read();
 
-    writer.replace_tags(ids[0], &[artist_only, album]).unwrap();
+    writer
+        .replace_tags(ids[0], &[artist_only.clone(), album])
+        .unwrap();
     prepare(&db_path);
     assert_eq!(
         refresh_notified(&fs),
@@ -1154,6 +1162,40 @@ fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
     prepare(&db_path);
     assert_eq!(refresh_notified(&fs), [file(x)]);
     assert_eq!(alice_inode(&fs, "X.flac"), x, "back under the inode it had");
+
+    writer
+        .replace_tags(ids[0], std::slice::from_ref(&artist_only))
+        .unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), gone);
+    read();
+    writer.delete_track(ids[0]).unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), [file(x)], "deleted while hidden");
+    assert!(fs.getattr(x).is_err());
+    assert!(fs.read(x, Some(fh), 0, 1 << 20).is_err());
+}
+
+/// A hidden track that nothing happened to is not reported again by every refresh, which
+/// on a mount that folds case is always a full rebuild.
+#[test]
+fn a_hidden_track_that_did_not_change_is_not_reported() {
+    let (_dir, db_path, shown, ids) = collision_mount(&["X", "Y"]);
+    drop(shown);
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+    writer.replace_tags(ids[0], &[artist_only]).unwrap();
+    for case_insensitive in [false, true] {
+        let mut hiding = config();
+        hiding.skip_on_missing = true;
+        hiding.case_insensitive = case_insensitive;
+        let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+        let y = alice_inode(&fs, "Y.flac");
+        retitle_alice(&writer, ids[1], "Y");
+        assert_eq!(refresh_notified(&fs), [file(y)]);
+        force_full_rebuild_refresh(&db_path);
+        assert_eq!(refresh_notified(&fs), []);
+    }
 }
 
 #[test]

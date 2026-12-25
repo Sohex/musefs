@@ -62,6 +62,7 @@ strip = "debuginfo"
 
 # fuser asserts, in debug builds only, that the kernel takes every byte of a message.
 # FreeBSD's takes a dropped name without the NUL at its end and reports one byte less,
-# having done what was asked, and the assertion then kills the refresh thread.
+# having done what was asked, and the assertion then kills the refresh thread. Remove this
+# once fuser allows for it.
 [profile.dev.package.fuser]
 debug-assertions = false

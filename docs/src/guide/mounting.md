@@ -105,7 +105,8 @@ any tag key in the store works):
   resolved via its fallback counts as present, and section fields stay optional).
   Handy when an external tool tags only some tracks, e.g.
   `--template '$!{beets_path}' --skip-on-missing` hides tracks beets left without
-  a `beets_path` (such as deduplicated albums).
+  a `beets_path` (such as deduplicated albums). A file that is open when its track
+  drops out can be read to its end.
 - `[ … ]` — **conditional section**: the bracketed text is emitted only when at
   least one field inside it is present. So `$album[ - CD $disc]` yields
   `Album - CD 2`, or just `Album` on a single-disc release. Write `$[` / `$]`

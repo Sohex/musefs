@@ -51,6 +51,9 @@ mod tests {
 """
 
 CI = """
+on:
+  pull_request:
+
 jobs:
   a:
     steps:
@@ -63,6 +66,10 @@ jobs:
             -- --ignored
       - run: python -m pytest contrib/x/tests -v
 """
+
+
+def job(run, top="on:\n  pull_request:\n", more=""):
+    return f"{top}\njobs:\n  a:\n{more}    steps:\n      - run: {run}\n"
 
 
 @pytest.fixture
@@ -111,7 +118,7 @@ def test_each_reference_is_looked_up(repo, reference, wrong):
 
 def test_an_ignored_test_needs_a_job_that_runs_ignored_ones(repo):
     root, write = repo
-    write(".github/workflows/ci.yml", "      - run: cargo test --workspace\n")
+    write(".github/workflows/ci.yml", job("cargo test --workspace"))
     (problem,) = g.check(root)
     assert problem.endswith("it_holds: no CI job runs it with --ignored")
 
@@ -123,7 +130,7 @@ def test_a_test_behind_a_feature_needs_a_job_that_turns_it_on(repo):
     assert problem.endswith("lib.rs::unit: no CI job runs it")
     write(
         ".github/workflows/more.yml",
-        "      - run: cargo test -p crate-a --features metrics\n",
+        job("cargo test -p crate-a --features metrics"),
     )
     assert g.check(root) == []
 
@@ -151,8 +158,69 @@ def test_which_commands_run_an_ignored_integration_test(command, covers):
 
 def test_a_commented_out_command_runs_nothing(repo):
     root, write = repo
-    write(".github/workflows/ci.yml", "      # - run: cargo test --workspace\n")
+    text = job("cargo test --workspace")
+    write(".github/workflows/ci.yml", text.replace("- run", "# - run"))
     assert g.workflow_commands(root) == []
+
+
+@pytest.mark.parametrize(
+    ("top", "more", "counts"),
+    [
+        ("on:\n  pull_request:\n", "", True),
+        ("on: [push, pull_request]\n", "", True),
+        ("on:\n  workflow_call:\n", "", True),
+        ("on:\n  schedule:\n    - cron: '0 3 * * 1'\n  workflow_dispatch:\n", "", False),
+        ("on:\n  pull_request:\n", "    continue-on-error: true\n", False),
+        ("on:\n  pull_request:\n", "    continue-on-error: false\n", True),
+    ],
+)
+def test_only_a_job_that_can_fail_a_pull_request_counts(repo, top, more, counts):
+    root, write = repo
+    write(".github/workflows/ci.yml", job("cargo test --workspace", top, more))
+    assert bool(g.workflow_commands(root)) == counts
+
+
+def test_a_job_that_may_fail_takes_no_other_with_it(repo):
+    root, write = repo
+    text = job("cargo test -p one", more="    continue-on-error: true\n")
+    text += "  b:\n    steps:\n      - run: cargo test -p two\n"
+    write(".github/workflows/ci.yml", text)
+    assert g.workflow_commands(root) == [["cargo", "test", "-p", "two"]]
+
+
+def test_a_script_counts_when_a_job_calls_it(repo):
+    root, write = repo
+    write("scripts/called.sh", "cargo test -p one\n")
+    write("scripts/by_hand.sh", "cargo test -p two\n")
+    write(".github/workflows/ci.yml", job("./scripts/called.sh"))
+    assert g.workflow_commands(root) == [["cargo", "test", "-p", "one"]]
+
+
+def test_commands_on_one_line_are_taken_apart():
+    line = "cargo test -p a&&cargo test -p b -- --ignored; pytest x/y | tee log"
+    assert g.split_commands(line) == [
+        ["cargo", "test", "-p", "a"],
+        ["cargo", "test", "-p", "b", "--", "--ignored"],
+        ["pytest", "x/y"],
+        ["tee", "log"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    ["--all-features", "--features=x", "--features a,x", "-F a -F x", "--features a --features x"],
+)
+def test_every_way_to_turn_a_feature_on_is_read(flags):
+    run = g.cargo_run(f"cargo test -p crate-a {flags}".split())
+    assert run.covers(g.RustTest("crate-a", None, ignored=False, feature="x"))
+
+
+def test_a_comment_among_the_attributes_hides_none_of_them(repo):
+    root, write = repo
+    text = '#[test]\n#[ignore = "why"]\n/// Ends like code;\n// and so does this }\n\nfn it() {}\n'
+    write("crate-a/tests/odd.rs", "fn before() {}\n" + text)
+    test = g.find_rust_test(root, "crate-a/tests/odd.rs", "it")
+    assert test == g.RustTest("crate-a", "odd", ignored=True, feature=None)
 
 
 def test_a_guarantee_without_tests_is_refused():

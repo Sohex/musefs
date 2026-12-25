@@ -547,6 +547,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     gone or had passed to another track
     ([#866](https://github.com/Sohex/musefs/issues/866)).
   - A name that is gone disappears with the refresh, not when its cache time runs out.
+  - A file that is open when `--skip-on-missing` hides its track can be read to its end,
+    and no longer fails with "No such file".
   - If the change log was emptied from outside twice in a row, the second change was
     missed.
 - **A scan that finds changed bytes always says so**

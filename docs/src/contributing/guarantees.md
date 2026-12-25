@@ -15,7 +15,7 @@ Use this page in two ways:
   test compares with something that does not share the code it checks.
 
 `scripts/check_guarantees.py` runs in CI. It fails when a guarantee has no test, or names
-one that does not exist or that no job runs.
+one that does not exist or that no pull request runs.
 
 ## The mount
 
@@ -23,7 +23,8 @@ one that does not exist or that no job runs.
 
 No read mixes the old version of a file with the new. A name leads to the track that has
 it now, a name that is gone is gone, and a file that was open before the refresh goes on
-being the same track, under whatever name it has. That holds for what the kernel had
+being the same track, under whatever name it has, or none if `--skip-on-missing` has
+hidden it. That holds for what the kernel had
 cached too, with `--keep-cache` and without.
 
 **Limits**
@@ -55,10 +56,15 @@ cached too, with `--keep-cache` and without.
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_on_one_worker`
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_names_fold`
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_the_change_log_ran_out`
+- `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden`
+- `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden_and_the_log_ran_out`
 - `musefs-fuse/tests/held_dir_refresh.rs::a_held_directory_reread_after_a_refresh_cannot_point_a_name_at_another_track`
 - `musefs-core/tests/facade.rs::a_handle_is_ahead_of_the_notifications_of_a_refresh`
 - `musefs-core/tests/facade.rs::a_handle_is_ahead_of_the_notifications_of_a_full_rebuild`
 - `musefs-core/tests/facade.rs::a_change_to_a_hidden_track_is_reported_by_a_refresh`
+- `musefs-core/tests/facade.rs::a_change_to_a_hidden_track_is_reported_by_a_full_rebuild`
+- `musefs-core/src/facade/tests.rs::an_old_layout_that_is_published_late_is_resolved_again`
+- `musefs-core/src/facade/tests.rs::a_rebuild_that_heals_reports_every_track`
 - `musefs-core/tests/checksums.rs::a_full_hash_that_differs_outranks_an_equal_fingerprint`
 - `musefs-core/tests/checksums.rs::a_fingerprint_that_differs_outranks_an_equal_stamp`
 - `musefs-core/tests/checksums.rs::a_header_that_is_copied_when_serving_is_in_the_fingerprint`

@@ -1,5 +1,6 @@
 use super::*;
 use musefs_format::{RegionLayout, Segment};
+use std::collections::HashMap;
 
 #[test]
 fn fh_round_trips_slab_key_and_maps_full_to_error() {
@@ -399,6 +400,46 @@ fn a_restamped_backing_drops_the_handles_read_ahead() {
     );
 }
 
+/// Reads of one handle run at the same time, so one that resolved before a refresh can
+/// publish its layout after one that resolved since. It must not pass for the new one.
+#[test]
+fn an_old_layout_that_is_published_late_is_resolved_again() {
+    let (dir, fs, file_inode, _backing) = mount_over_one_mp3();
+    let fh = fs.open_handle(file_inode).unwrap();
+    let h = fs
+        .handles
+        .get(fh.slab_key())
+        .map(|g| Arc::clone(&g))
+        .unwrap();
+    let old = Arc::clone(&h.layout.load().resolved);
+
+    let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    db.replace_tags(h.track_id, &[musefs_db::Tag::new("title", "Renamed", 0)])
+        .unwrap();
+    assert!(fs.poll_refresh().unwrap());
+    let new = fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+    let current = h.layout.load().generation;
+    assert_eq!(current, 1, "the read took up the new layout");
+
+    h.publish(0, old);
+    assert_eq!(fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap(), new);
+    assert_eq!(h.layout.load().generation, current);
+}
+
+/// A refresh that is cut short may have entered a change in the snapshot and told no one,
+/// so the rebuild that makes up for it goes by none of what the snapshot says.
+#[test]
+fn a_rebuild_that_heals_reports_every_track() {
+    let (_dir, fs, file_inode, _backing) = mount_over_one_mp3();
+    let reported = |fs: &Musefs| {
+        let mut seen = Vec::new();
+        assert!(fs.poll_refresh_notify(|what| seen.push(what)).unwrap());
+        seen
+    };
+    fs.mark_needs_rebuild_for_test();
+    assert_eq!(reported(&fs), [Invalidation::File { inode: file_inode }]);
+}
+
 /// #837, case 3: a rewrite the stamp does not show, because the clock is too coarse and
 /// no inode is kept. The checksums do, and the windows go by them as well.
 #[test]
@@ -411,7 +452,7 @@ fn a_rewrite_only_the_checksums_show_drops_the_handles_read_ahead() {
         .get(fh.slab_key())
         .map(|g| Arc::clone(&g))
         .unwrap();
-    let held = h.resolved.load_full();
+    let held = Arc::clone(&h.layout.load().resolved);
     let cached = h.readahead.lock().unwrap().len();
     assert!(cached > 0, "the read cached a window");
     let epoch = h.epoch.load(Ordering::Acquire);
@@ -427,14 +468,14 @@ fn a_rewrite_only_the_checksums_show_drops_the_handles_read_ahead() {
         Arc::new(fresh)
     };
 
-    h.publish(like(held.checksums.clone()));
+    h.publish(0, like(held.checksums.clone()));
     assert_eq!(h.readahead.lock().unwrap().len(), cached, "the same bytes");
 
     for i in 0..2 {
-        let mut other = h.resolved.load().checksums.clone();
+        let mut other = h.layout.load().resolved.checksums.clone();
         other[i] = Some("e".repeat(64));
         let before = h.epoch.load(Ordering::Acquire);
-        h.publish(like(other));
+        h.publish(0, like(other));
         assert!(h.epoch.load(Ordering::Acquire) > before, "checksum {i}");
     }
     assert!(h.epoch.load(Ordering::Acquire) > epoch);
@@ -1008,9 +1049,7 @@ fn render_entries_returns_paths_and_snapshot() {
         trust_backing_mtime: false,
     };
 
-    let refresh::Rendered {
-        entries, snapshot, ..
-    } = Musefs::render_entries(
+    let refresh::Rendered { entries, snapshot } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,
@@ -1019,8 +1058,8 @@ fn render_entries_returns_paths_and_snapshot() {
     assert_eq!(entries.len(), 1);
     assert_eq!(&*entries[0].1, "Pix/Song.mp3");
     let id = entries[0].0;
-    assert_eq!(&*snapshot[&id].path, "Pix/Song.mp3");
-    assert!(snapshot[&id].content_version >= 1);
+    assert_eq!(&*snapshot.shown[&id].path, "Pix/Song.mp3");
+    assert!(snapshot.shown[&id].content_version >= 1);
 }
 
 #[test]
@@ -1059,9 +1098,7 @@ fn render_entries_skips_tracks_missing_top_level_field_when_enabled() {
         trust_backing_mtime: false,
     };
 
-    let refresh::Rendered {
-        entries, snapshot, ..
-    } = Musefs::render_entries(
+    let refresh::Rendered { entries, snapshot } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,
@@ -1070,8 +1107,14 @@ fn render_entries_skips_tracks_missing_top_level_field_when_enabled() {
     assert_eq!(entries.len(), 1, "the artist-less track must be skipped");
     assert_eq!(&*entries[0].1, "Pix/Song.mp3");
     let id = entries[0].0;
-    assert_eq!(snapshot.len(), 1);
-    assert!(snapshot.contains_key(&id));
+    assert_eq!(snapshot.shown.len(), 1);
+    assert!(snapshot.shown.contains_key(&id));
+    let all = db.list_tracks().unwrap();
+    let left_out = all.iter().find(|t| t.id != id).unwrap();
+    assert_eq!(
+        snapshot.hidden,
+        HashMap::from([(left_out.id, left_out.content_version)])
+    );
 }
 
 #[test]
