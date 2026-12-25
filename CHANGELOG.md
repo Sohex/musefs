@@ -514,6 +514,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). With a
+  template that untagged files all render the same with, 20,000 of them took 40 seconds, and
+  take less than one now. Refreshes had the same fault.
+
 - **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
   on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now
   go before other work. Closing a file on one held up everything

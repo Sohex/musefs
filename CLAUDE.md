@@ -24,6 +24,16 @@ audio bytes are never copied. Read
 [architecture/serving.md](docs/src/architecture/serving.md#the-segment-model) before touching
 read/synthesis paths.
 
+## What musefs promises
+
+[Guarantees](docs/src/contributing/guarantees.md) lists each promise with its limits and
+the tests that prove it. A review, of your own work too, begins with: which of these does
+the change touch, and how else could they break? Sweep for other ways to break the same
+promise, not only for the same code elsewhere. A new promise, in the docs or in a flag's
+help, gets an entry there and a test whose judge shares no code with what it checks. The
+[conventions for data](docs/src/contributing/conventions.md#conventions-for-data) are what
+broke most often.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is

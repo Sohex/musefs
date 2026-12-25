@@ -24,6 +24,11 @@ see the [Release notes](release-notes.md).
   also while it lists folders and looks at files that have not changed. The plugins stop a
   scan that shows none for ten minutes, where they used to stop one that took two.
 
+- **[Review briefs](contributing/review-briefs.md)**, for the reviews before a major release,
+  and [conventions for data](contributing/conventions.md#conventions-for-data). Every
+  command of the docs is now checked against the command line, timed on a small and a large
+  library, and run on a disk that fills up.
+
 - **A page of guarantees**, [what musefs promises](contributing/guarantees.md) with the
   tests that show it, checked in CI by `scripts/check_guarantees.py`
   ([#861](https://github.com/Sohex/musefs/issues/861)). A weekly job runs the cache
@@ -994,6 +999,13 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). Each
+  of them tried ` (2)`, ` (3)` and so on from the start, until one was free, so the time took
+  the square of their number: 40 seconds for 20,000 untagged files, in the first mount and in
+  every refresh that changed them. It is less than one second now, and the names are the
+  same. A refresh also looked through all of a folder whose name ends in a number in
+  brackets, such as `Album (2019)`, once for each of its tracks that changed. It does so once.
 
 - **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
   on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now

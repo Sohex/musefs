@@ -19,7 +19,7 @@ keep working.
 
 **Can I write through the mount?**
 No — and it's not planned. Out-of-band editing against the store *is* the
-design: it's what guarantees your originals can never be corrupted.
+design: it's what keeps your originals [as they are](../contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
 
 **Is it fast enough for a big library on a NAS?**
 That's the design target: synthesized headers are cached, blocking reads run

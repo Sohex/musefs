@@ -54,6 +54,8 @@ store upgrade is one-way without the snapshot `migrate` takes.
   - metadata work on the worker pool is admission-controlled ([#694]);
   - a slow disk no longer holds up files on other disks, or programs that write to the store
     during a scan ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount));
+  - thousands of tracks that render to one name, as untagged ones do, mount in a second
+    where 20,000 took 40 ([#884]);
   - content-addressed art is verified ([#724]);
   - under `--follow-symlinks`, a link is scanned by its target's format, not
     its own name, whether the walk reaches it or it is the scan root ([#766]);
@@ -730,6 +732,7 @@ update is needed alongside musefs.
 [#838]: https://github.com/Sohex/musefs/issues/838
 [#839]: https://github.com/Sohex/musefs/issues/839
 [#866]: https://github.com/Sohex/musefs/issues/866
+[#884]: https://github.com/Sohex/musefs/issues/884
 
 ## v1.2.0
 
