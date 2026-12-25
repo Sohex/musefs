@@ -267,13 +267,16 @@ a library in a time proportional to its size.
 **Tests**
 
 - `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
-  Lidarr that upgrades, renames and deletes without waiting for its syncs, with the real
-  `musefs`.
+  Lidarr that upgrades, renames and deletes, and changes the names of artists, without
+  waiting for its syncs, with the real `musefs`.
+- `contrib/lidarr/tests/test_cli.py::test_all_deletes_nothing_for_a_file_that_another_artist_has`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_whose_row_is_of_something_else_replaces_nothing`
 - `contrib/lidarr/tests/test_lock.py::test_whoever_waits_goes_before_the_one_that_comes_back`
 - `contrib/lidarr/tests/test_cli.py::test_another_sync_gets_in_between_two_artists_of_all`
 - `contrib/lidarr/tests/test_mapping.py::test_each_path_is_resolved_once`
 - `contrib/python-musefs/tests/test_scan.py::test_more_paths_than_fit_on_a_command_line`
 - `contrib/python-musefs/tests/test_scan.py::test_a_scan_that_shows_progress_is_not_stuck`
+- `musefs-cli/src/progress.rs::every_event_shows_that_the_run_goes_on`
 
 ## Not written up yet
 

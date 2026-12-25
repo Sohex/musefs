@@ -130,6 +130,8 @@ On a network disk, reading each file for the first time takes most of it.
 If an artist fails, it is named, the others are still synced, and the exit code
 is 1. After three in a row it gives up, since then it is Lidarr, the store or
 `musefs` that does not work. What was synced stays, and you can run it again.
+An artist or album that is deleted in Lidarr meanwhile is no failure, nor is a file
+that is not there: it is named and skipped.
 
 Imports can go on meanwhile. Their syncs get their turn after the artist that is
 being synced; see [One sync at a time](#one-sync-at-a-time).
@@ -289,8 +291,8 @@ binary are importable/on `PATH`.
 - **An upgrade replaces the old track.** With symlinks the upgrade is a new
   download with a track of its own, so the sync removes the old download's: a row
   this plugin wrote, for the same album, that is not a file Lidarr has now, and
-  whose recordings are all on files it does have. Those files must be there and in
-  the store. The download itself is not touched, but a later `musefs scan` over the downloads directory adds it back as a
+  whose recordings are all on files it does have. Those files must be there, and have
+  those recordings in the store too. The download itself is not touched, but a later `musefs scan` over the downloads directory adds it back as a
   track of its own if it is still there. With hardlinks the new file takes the old
   one's name, and its track.
 - **One Lidarr to a store.** Two that share a store and have the same album would

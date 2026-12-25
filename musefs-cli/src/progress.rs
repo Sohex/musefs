@@ -111,12 +111,21 @@ impl Renderer {
             ) => {
                 bar.set_position(done);
             }
-            (
-                Mode::Plain,
-                ScanProgress::Ingested { done, total, .. }
-                | ScanProgress::Failed { done, total }
-                | ScanProgress::Left { done, total },
-            ) => {
+            (Mode::Plain, ev) => {
+                if let Some(line) = self.plain_line(&ev, self.started.elapsed()) {
+                    eprintln!("{line}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What to print for `ev`, at `now` since the start, when not on a terminal.
+    fn plain_line(&self, ev: &ScanProgress<'_>, now: Duration) -> Option<String> {
+        match *ev {
+            ScanProgress::Ingested { done, total, .. }
+            | ScanProgress::Failed { done, total }
+            | ScanProgress::Left { done, total } => {
                 let prev = self.prev_done.load(Ordering::Relaxed);
                 if let Some(pct) = next_milestone(prev, done, total) {
                     // "processed", not "ingested": `done` counts every file the
@@ -124,19 +133,18 @@ impl Renderer {
                     // what has to reach `total` (#655). Calling 12 failures
                     // "ingested" to make the line hit 100% would trade one
                     // inaccuracy for a worse one.
-                    eprintln!("processed {done}/{total} ({pct}%)");
                     self.prev_done.store(done, Ordering::Relaxed);
-                    self.is_due(self.started.elapsed(), true);
-                } else if self.is_due(self.started.elapsed(), false) {
-                    eprintln!("processed {done}/{total} ({}%)", done * 100 / total.max(1));
+                    self.is_due(now, true);
+                    Some(format!("processed {done}/{total} ({pct}%)"))
+                } else {
+                    self.is_due(now, false).then(|| {
+                        format!("processed {done}/{total} ({}%)", done * 100 / total.max(1))
+                    })
                 }
             }
-            (Mode::Plain, ScanProgress::Discovered { .. } | ScanProgress::Looked)
-                if self.is_due(self.started.elapsed(), false) =>
-            {
-                eprintln!("still working");
-            }
-            _ => {}
+            // Whatever else it is. A target that is one file the store has already gives only
+            // a `Walked`.
+            _ => self.is_due(now, false).then(|| "still working".to_owned()),
         }
     }
 }
@@ -185,6 +193,11 @@ impl ScanReporter {
         Some(ProgressSink::new(move |ev| inner.handle(ev)))
     }
 
+    /// Show that the run goes on, where there is nothing to count.
+    pub(crate) fn looked(&self) {
+        self.inner.handle(ScanProgress::Looked);
+    }
+
     pub(crate) fn start_target(&self) {
         self.inner.prev_done.store(0, Ordering::Relaxed);
         if let Mode::Tty(bar) = &self.inner.mode {
@@ -223,6 +236,35 @@ mod milestone_tests {
         assert!(due(25_000, true));
         assert!(!due(34_999, false), "from any line");
         assert!(due(35_000, false));
+    }
+
+    /// Among them the one event of a target that is a file the store has already: a plugin
+    /// gives thousands, and stops a run that is silent.
+    #[test]
+    fn every_event_shows_that_the_run_goes_on() {
+        let path = Path::new("a.flac");
+        let (done, total) = (1, 1000);
+        for ev in [
+            ScanProgress::Looked,
+            ScanProgress::Discovered { found: 1 },
+            ScanProgress::Walked { total: 0 },
+            ScanProgress::Ingested { done, total, path },
+            ScanProgress::Failed { done, total },
+            ScanProgress::Left { done, total },
+        ] {
+            let renderer = Renderer {
+                mode: Mode::Plain,
+                prev_done: AtomicU64::new(0),
+                started: Instant::now(),
+                last_line: AtomicU64::new(0),
+            };
+            let line = |secs| renderer.plain_line(&ev, Duration::from_secs(secs));
+            assert_eq!(line(9), None);
+            let first = line(10).expect("a line after ten seconds");
+            assert!(first == "still working" || first == "processed 1/1000 (0%)");
+            assert_eq!(line(19), None);
+            assert_eq!(line(20), Some(first));
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from musefs_common import (
     SCAN_TIMEOUT_SECONDS,
     ArtImage,
+    ScanError,
     SyncStats,
     check_schema_version,
     connect,
@@ -89,22 +90,47 @@ def scan_if_enabled(
     """
     if not config.autoscan or not paths:
         return
-    present = [path for path in paths if os.path.exists(path)]
-    for path in sorted(set(paths) - set(present)):
-        # `musefs` stops at one, and would leave the rest undone.
-        warning_printer(f"musefs-lidarr-sync: not scanned, not there: {path!a}", file=sys.stderr)
-    if not present:
-        return
+
+    def there(paths):
+        present = [path for path in paths if os.path.exists(path)]
+        for path in sorted(set(paths) - set(present)):
+            # `musefs` stops at one, and would leave the rest undone.
+            warning_printer(
+                f"musefs-lidarr-sync: not scanned, not there: {path!a}", file=sys.stderr
+            )
+        return present
+
+    present = there(paths)
     for revalidate in (False, True):
-        result = runner(
-            config.musefs_bin,
-            config.db_path,
-            present,
-            revalidate=revalidate,
-            timeout=SCAN_TIMEOUT_SECONDS,
-        )
+        result = None
+        while present:
+            try:
+                result = runner(
+                    config.musefs_bin,
+                    config.db_path,
+                    present,
+                    revalidate=revalidate,
+                    timeout=SCAN_TIMEOUT_SECONDS,
+                )
+                break
+            except ScanError as exc:
+                before, present = present, there(present)
+                if exc.kind != "failed" or len(present) == len(before):
+                    raise  # not for one that went since it was looked for
         if result is not None and result.partial:
             warning_printer(f"musefs-lidarr-sync: {result.warning()}", file=sys.stderr)
+
+
+def _has_store(config: SyncConfig) -> bool:
+    """Whether a scan has made the store yet. Opening one that is not there would leave an
+    empty file in its place."""
+    if not os.path.exists(config.db_path):
+        return False
+    conn = connect(config.db_path)
+    try:
+        return conn.execute("PRAGMA user_version").fetchone()[0] != 0
+    finally:
+        conn.close()
 
 
 def _log_skipped(skipped, *, warning_printer) -> None:
@@ -242,6 +268,8 @@ def sync_rename_prune(
 # Where a row has the release group Lidarr calls an album. Versions before 2.0.0
 # wrote it as the release's id. MBIDs are unique, so looking in both is safe.
 ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
+# And where it has the ids of its tracks.
+TRACK_KEYS = ("musicbrainz_trackid", "musicbrainz_releasetrackid")
 
 
 def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
@@ -254,10 +282,7 @@ def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
     2.0.0 wrote the two under each other's names, so neither is preferred.
     """
     tags = tags_for_track(conn, track_id)
-    lists = [
-        [tag.value for tag in tags if tag.key == key]
-        for key in ("musicbrainz_trackid", "musicbrainz_releasetrackid")
-    ]
+    lists = [[tag.value for tag in tags if tag.key == key] for key in TRACK_KEYS]
     count = max(map(len, lists))
     return count > 0 and any(len(ids) == count and present.issuperset(ids) for ids in lists)
 
@@ -265,12 +290,10 @@ def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
 def managed_rows(config: SyncConfig) -> dict[str, dict[int, bytes]]:
     """The rows this plugin has written, by the id of the album each is of, with the path
     of each, for a sync to take before it asks Lidarr anything; see ``prune_superseded``."""
-    if not os.path.exists(config.db_path):
-        return {}  # the first scan creates it
+    if not _has_store(config):
+        return {}
     conn = connect(config.db_path)
     try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
-            return {}  # nor has one made a store of it yet
         check_schema_version(conn)
         rows = defaultdict(dict)
         for mbid, track_id, path in conn.execute(
@@ -285,6 +308,16 @@ def managed_rows(config: SyncConfig) -> dict[str, dict[int, bytes]]:
         return dict(rows)
     finally:
         conn.close()
+
+
+def _tracks_written(conn, track_id: int, mbid: str) -> set[str]:
+    """The ids of the tracks that this plugin wrote to the row for the album ``mbid``."""
+    tags = {(tag.key, tag.value) for tag in tags_for_track(conn, track_id)}
+    if (MANAGED_KEY, MANAGED_VALUE) not in tags or not any(
+        (key, mbid) in tags for key in ALBUM_KEYS
+    ):
+        return set()
+    return {value for key, value in tags if key in TRACK_KEYS}
 
 
 def _still_written_for(conn, track_id: int, path: bytes, mbid: str) -> bool:
@@ -317,7 +350,9 @@ def prune_superseded(
 
     - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
     - its path is not one of the files Lidarr has for that album;
-    - every track on it is on one of those files, which is there and has a row.
+    - every track on it is on one of those files, which is there and whose row has the
+      track too, for that album. What Lidarr says is not enough: another artist can have
+      the file as well, and its row then has the tags of that one.
 
     The last part is what keeps a library tree that is not there from looking like
     an upgrade of everything: a link that cannot be followed resolves to a path
@@ -356,10 +391,10 @@ def prune_superseded(
             rows = track_ids_for_paths(conn, list(keys.values()))
             current = set(rows.values())
             present = set()
+            mbid = album.get("foreignAlbumId")
             for file_id, key in keys.items():
                 if key in rows and key in on_disk:
-                    present |= mbids_by_file[file_id]
-            mbid = album.get("foreignAlbumId")
+                    present |= mbids_by_file[file_id] & _tracks_written(conn, rows[key], mbid)
             for track_id, path in rows_before.get(mbid, {}).items():
                 if (
                     track_id not in current
@@ -402,6 +437,8 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
     album event matches ``ALBUM_KEYS``, an artist event
     ``musicbrainz_artistid``.
     """
+    if not _has_store(config):
+        return 0
     if event.event_type is EventType.ALBUM_DELETED:
         keys, value = ALBUM_KEYS, event.album_mbid
     else:
@@ -494,7 +531,7 @@ def collect_event_payloads(*, client, event: LidarrEvent) -> EventPayloads:
     if event.artist_id is not None:
         track_files = client.track_files(artist_id=event.artist_id)
         tracks = client.tracks(artist_id=event.artist_id)
-        albums_by_id = {album_id: client.album(album_id) for album_id in _album_ids(track_files)}
+        track_files, albums_by_id = _with_albums(client, track_files)
         artists_by_id = {
             artist_id: client.artist(artist_id)
             for artist_id in _artist_ids(track_files, event.artist_id)
@@ -510,11 +547,26 @@ def collect_event_payloads(*, client, event: LidarrEvent) -> EventPayloads:
     raise ConfigError("Lidarr event must include Lidarr_Artist_Id or Lidarr_Album_Id")
 
 
-def collect_artist_payloads(*, client, artist: dict) -> EventPayloads:
-    """Fetch the track/album data of one artist, for its turn in ``--all``."""
-    artist_id = int(artist["id"])
-    track_files = client.track_files(artist_id=artist_id)
-    albums_by_id = {album_id: client.album(album_id) for album_id in _album_ids(track_files)}
+def _with_albums(client, track_files: list[dict]) -> tuple[list[dict], dict[int, dict]]:
+    """The albums of an artist's files by id, and the files without those of an album that
+    Lidarr no longer has. One can be deleted between two answers, and has an event of its
+    own, which must not cost the others their sync."""
+    albums_by_id, gone = {}, set()
+    for album_id in _album_ids(track_files):
+        try:
+            albums_by_id[album_id] = client.album(album_id)
+        except LidarrApiError as exc:
+            if not exc.gone:
+                raise
+            gone.add(album_id)
+    kept = [file for file in track_files if _int_or_none(file.get("albumId")) not in gone]
+    return kept, albums_by_id
+
+
+def collect_artist_payloads(*, client, artist_id: int) -> EventPayloads:
+    """Fetch all the data of one artist, for its turn in ``--all``."""
+    artist = client.artist(artist_id)
+    track_files, albums_by_id = _with_albums(client, client.track_files(artist_id=artist_id))
     return EventPayloads(
         paths=[track_file["path"] for track_file in track_files],
         track_files=track_files,
@@ -540,6 +592,13 @@ def sync_event_with_payloads(
     """Scan, write tags, then prune what a rename or an upgrade left behind, for one
     event; return its stats."""
     scan_if_enabled(config=config, paths=event.paths, runner=scanner)
+    if not _has_store(config):
+        if config.autoscan:  # none of the files is there, which the scan has said
+            return SyncStats(skipped=len(event.paths))
+        raise ConfigError(
+            f"there is no store at {config.db_path!a}; run `musefs scan` first, or leave "
+            "MUSEFS_LIDARR_AUTOSCAN on"
+        )
     stats = sync_records(
         config=config,
         event=event,

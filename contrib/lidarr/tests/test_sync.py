@@ -8,6 +8,7 @@ from musefs_common import (
     MAX_TAG_VALUE_LEN,
     SCAN_TIMEOUT_SECONDS,
     ArtImage,
+    ScanError,
     ScanResult,
     connect,
     path_param,
@@ -247,6 +248,66 @@ def test_scan_if_enabled_scans_the_files_that_are_there(tmp_path, a_file, capsys
     assert f"not scanned, not there: '{gone}'" in capsys.readouterr().err
     scan_if_enabled(config=config, paths=[gone], runner=runner)
     assert len(scanned) == 2
+
+
+def test_a_file_that_goes_while_it_is_scanned_does_not_stop_the_rest(tmp_path, a_file, capsys):
+    config = SyncConfig(db_path=str(tmp_path / "s.db"), link_mode=LinkMode.SYMLINK)
+    going = tmp_path / "going.flac"
+    going.write_bytes(b"")
+    calls = []
+
+    def runner(_binary, _db, paths, *, revalidate, timeout):
+        calls.append((list(paths), revalidate))
+        going.unlink(missing_ok=True)
+        if str(going) in paths:
+            raise ScanError("failed", binary="musefs", target="2 target(s)", returncode=1)
+
+    scan_if_enabled(config=config, paths=[str(going), a_file], runner=runner)
+    assert calls == [([str(going), a_file], False), ([a_file], False), ([a_file], True)]
+    assert "not there" in capsys.readouterr().err
+
+    for kind in ("failed", "timeout", "not_found"):
+
+        def broken(*_args, kind=kind, **_kwargs):
+            raise ScanError(kind, binary="musefs", target="1 target(s)")
+
+        with pytest.raises(ScanError):
+            scan_if_enabled(config=config, paths=[a_file], runner=broken)
+
+
+@pytest.mark.parametrize("how", ["event", "--all"])
+def test_an_album_that_goes_while_lidarr_is_asked_does_not_stop_the_rest(
+    how, sample_track_file, sample_track, sample_album, sample_artist
+):
+    gone = {**sample_track_file, "id": 31, "albumId": 21}
+    client = FakeClient(
+        track_files=[gone, sample_track_file],
+        tracks=[sample_track],
+        albums=[sample_album],
+        artists=[sample_artist],
+    )
+    album, status = client.album, 404
+
+    def answer(album_id):
+        if album_id == 21:
+            raise LidarrApiError("Lidarr API request failed", status=status)
+        return album(album_id)
+
+    client.album = answer
+    event = LidarrEvent(event_type=EventType.RENAME, raw_type="Rename", artist_id=10)
+
+    def collect():
+        if how == "event":
+            return collect_event_payloads(client=client, event=event)
+        return collect_artist_payloads(client=client, artist_id=10)
+
+    payloads = collect()
+    assert payloads.track_files == [sample_track_file]
+    assert payloads.paths == [sample_track_file["path"]]
+    assert payloads.albums_by_id == {20: sample_album}
+    status = 500
+    with pytest.raises(LidarrApiError):
+        collect()
 
 
 def test_sync_records_writes_tags(
@@ -580,7 +641,7 @@ def test_collect_artist_payloads_asks_for_one_artist(
         artists=[sample_artist],
     )
 
-    payloads = collect_artist_payloads(client=client, artist=sample_artist)
+    payloads = collect_artist_payloads(client=client, artist_id=10)
 
     assert client.track_file_calls == [{"artist_id": 10}]
     assert client.track_calls == [{"artist_id": 10}]
@@ -1119,6 +1180,28 @@ def test_a_file_that_two_track_files_share_replaces_nothing(upgrade):
     upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
     twice = [*upgrade.files(), {**upgrade.files()[0], "id": 31}]
     assert upgrade.prune(track_files=twice) == 0
+    assert upgrade.prune() == 1
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        [("musicbrainz_releasegroupid", "of another artist"), OLD_TAGS[1], MANAGED],
+        [OLD_TAGS[0], ("musicbrainz_trackid", "another"), MANAGED],
+        OLD_TAGS,
+        [],
+    ],
+)
+def test_a_file_whose_row_is_of_something_else_replaces_nothing(upgrade, tags):
+    """Lidarr says that the track is on it, and the store does not: another artist has the
+    file too, or the record was refused. The old row is the only one with the track."""
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    upgrade.tag("new.flac", tags)
+    assert upgrade.prune() == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    upgrade.tag("new.flac", [*OLD_TAGS, MANAGED])
     assert upgrade.prune() == 1
 
 

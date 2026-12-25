@@ -8,7 +8,7 @@ import sys
 from musefs_common import ScanError, SchemaMismatch, SyncStats, realpath_key
 
 from .api import LidarrClient, LidarrConfig, run_preflight
-from .errors import ConfigError, MusefsLidarrError
+from .errors import ConfigError, LidarrApiError, MusefsLidarrError
 from .events import EventType, LidarrEvent, parse_event
 from .lock import store_lock
 from .sync import (
@@ -77,29 +77,39 @@ def _unclaimed(paths: list[str], artist_id: int, claimed: dict[str, int]) -> lis
 
 def _sync_all(client, config, sync_runner) -> int:
     """Sync every artist, one at a time, and let other syncs in between; return the exit
-    code. An artist that fails is named and the others are still synced."""
+    code. An artist that fails is named and the others are still synced.
+
+    The list is only for who there is. What Lidarr says of an artist is asked for in the
+    artist's turn: another sync can have written something newer by then."""
     total = SyncStats()
     failed = in_a_row = 0
     claimed: dict[str, int] = {}  # which artist each path was synced for
     rows_before = managed_rows(config)
-    artists = [artist for artist in client.artists() if artist.get("id") is not None]
-    for count, artist in enumerate(artists, 1):
+    artists = [int(artist["id"]) for artist in client.artists() if artist.get("id") is not None]
+    for count, artist_id in enumerate(artists, 1):
         try:
             with store_lock(config.db_path):
-                payloads = collect_artist_payloads(client=client, artist=artist)
+                payloads = collect_artist_payloads(client=client, artist_id=artist_id)
                 event = LidarrEvent(
                     event_type=EventType.ALBUM_DOWNLOAD,
                     raw_type="ManualAll",
-                    paths=_unclaimed(payloads.paths, artist["id"], claimed),
+                    paths=_unclaimed(payloads.paths, artist_id, claimed),
                 )
                 if event.paths:
                     total.add(_sync(sync_runner, config, rows_before, event, payloads))
             in_a_row = 0
         except SYNC_ERRORS as exc:
+            if isinstance(exc, LidarrApiError) and exc.gone:
+                print(
+                    f"musefs-lidarr-sync: artist {artist_id} is no longer in Lidarr",
+                    file=sys.stderr,
+                )
+                in_a_row = 0
+                continue
             failed += 1
             in_a_row += 1
             print(
-                f"musefs-lidarr-sync: artist {artist.get('id')} was not synced: {exc}",
+                f"musefs-lidarr-sync: artist {artist_id} was not synced: {exc}",
                 file=sys.stderr,
             )
             if in_a_row == MAX_FAILED_IN_A_ROW:

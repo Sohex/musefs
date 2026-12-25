@@ -138,7 +138,7 @@ class LidarrClient:
                     f"api_key={redacted(self._api_key)}"
                 )
                 if exc.code not in _RETRYABLE_STATUS:
-                    raise LidarrApiError(message) from exc
+                    raise LidarrApiError(message, status=exc.code) from exc
                 last_exc = exc
             except (URLError, TimeoutError) as exc:
                 last_exc = exc

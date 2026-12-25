@@ -101,9 +101,16 @@ class Lidarr:
         del self.albums[album]
         self.files = {k: v for k, v in self.files.items() if v["albumId"] != album}
 
+    def retitle(self, artist):
+        """Another name for an artist, which each of the artist's files has."""
+        self.next_id += 1
+        self.artists[artist]["artistName"] = f"Artist {artist} as {self.next_id}"
+        return [file["path"] for file in self.files.values() if file["artistId"] == artist]
+
     def expected(self):
         return {
             os.path.realpath(file["path"]): (
+                self.artists[file["artistId"]]["artistName"],
                 f"{file['albumId']}/{file['track']} of {file['release']}",
                 f"release-{file['release']}",
             )
@@ -138,7 +145,7 @@ class Client:
     def album(self, album_id):
         album = self._answer(lambda: self.lidarr.albums.get(album_id))
         if album is None:
-            raise LidarrApiError("Lidarr API request failed with HTTP 404")
+            raise LidarrApiError("Lidarr API request failed with HTTP 404", status=404)
         return album
 
     def track_files(self, *, artist_id=None, album_id=None):
@@ -186,14 +193,15 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
 
     start(["--all"])
     threads[0].join()
-    for _ in range(14):
+    steps = ["upgrade"] * 3 + ["rename", "retitle", "all", "delete"]
+    # The last two so that nothing makes up for an `--all` that wrote what it was told before.
+    for what in [*rng.choices(steps, k=13), "all", "retitle"]:
         album = rng.choice(sorted(lidarr.albums))
         ids = {
             "Lidarr_Album_Id": str(album),
             "Lidarr_Album_MBId": f"group-{album}",
             "Lidarr_Artist_Id": str(lidarr.albums[album]["artistId"]),
         }
-        what = rng.choice(["upgrade", "upgrade", "upgrade", "rename", "all", "delete"])
         if what == "all":
             start(["--all"])
         elif what == "upgrade":
@@ -209,6 +217,12 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
                 "Lidarr_TrackFile_PreviousPaths": "|".join(map(str, before)),
             }
             start(Lidarr_EventType="Rename", **paths, **ids)
+        elif what == "retitle":
+            artist = rng.choice(sorted(lidarr.artists))
+            with lidarr.state:
+                paths = "|".join(lidarr.retitle(artist))
+            ids = {"Lidarr_Artist_Id": str(artist), "Lidarr_TrackFile_Paths": paths}
+            start(Lidarr_EventType="Rename", **ids)
         elif len(lidarr.albums) > 3:
             with lidarr.state:
                 lidarr.delete(album)
@@ -224,7 +238,7 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
             query = "SELECT backing_path FROM tracks WHERE id = ?"
             path = path_value(conn.execute(query, (track_id,)).fetchone()[0])
             tags = {tag.key: tag.value for tag in tags_for_track(conn, track_id)}
-            stored[path] = (tags["title"], tags["musicbrainz_albumid"])
+            stored[path] = (tags["artist"], tags["title"], tags["musicbrainz_albumid"])
     finally:
         conn.close()
     assert stored == lidarr.expected(), capsys.readouterr().err

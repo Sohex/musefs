@@ -472,11 +472,15 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why.
-fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
+/// A target that cannot be resolved stays, for the pass over it to say why. `looked` is
+/// called for each: a plugin gives thousands, which on a slow disk takes a while.
+fn outermost(targets: &[PathBuf], looked: impl Fn()) -> Vec<(&PathBuf, Vec<PathBuf>)> {
     let resolved: Vec<Option<PathBuf>> = targets
         .iter()
-        .map(|target| std::fs::canonicalize(target).ok())
+        .map(|target| {
+            looked();
+            std::fs::canonicalize(target).ok()
+        })
         .collect();
     let mut first: HashMap<&Path, usize> = HashMap::new();
     for (n, path) in resolved.iter().enumerate() {
@@ -536,7 +540,7 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, || reporter.looked());
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -606,7 +610,7 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, || reporter.looked());
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -1888,6 +1892,16 @@ mod tests {
 
     /// #705: the warning names the count and the command while any track lacks
     /// both values a probe writes, and says nothing once none does.
+    /// Resolving thousands of targets on a slow disk is not to look like being stuck.
+    #[test]
+    fn a_revalidate_reports_for_each_target_before_the_first_pass() {
+        let looked = std::cell::Cell::new(0);
+        let targets = ["/not-there/a", "/not-there/b", "/not-there/b"].map(PathBuf::from);
+        let outer = outermost(&targets, || looked.set(looked.get() + 1));
+        assert_eq!(looked.get(), 3);
+        assert_eq!(outer.len(), 3);
+    }
+
     #[test]
     fn the_owed_revalidate_warning_lasts_until_every_track_is_reprobed() {
         let db = Db::open_in_memory().unwrap();

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import threading
 from functools import partial
+from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
-from musefs_common import ScanError, SyncStats
+from musefs_common import ScanError, SyncStats, connect, replace_tags, tags_for_track
 
 from musefs_lidarr.api import LidarrClient
 from musefs_lidarr.cli_import import run as run_import
@@ -13,6 +14,7 @@ from musefs_lidarr.cli_sync import run as run_sync
 from musefs_lidarr.errors import LidarrApiError
 from musefs_lidarr.events import LidarrEvent
 from musefs_lidarr.lock import store_lock
+from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE
 
 ENV = {"MUSEFS_LIDARR_URL": "http://lidarr.local", "MUSEFS_LIDARR_API_KEY": "secret"}
 
@@ -219,7 +221,10 @@ def test_sync_cli_all_runs_manual_backfill(
 
     class SafeClient:
         def artists(self):
-            return [sample_artist]
+            return [{**sample_artist, "artistName": "as it was when --all began"}]
+
+        def artist(self, artist_id):
+            return sample_artist
 
         def track_files(self, **kwargs):
             return [sample_track_file]
@@ -254,6 +259,7 @@ def test_sync_cli_all_runs_manual_backfill(
     assert rc == 0
     assert calls[0]["event"].raw_type == "ManualAll"
     assert calls[0]["event"].paths == [sample_track_file["path"]]
+    assert calls[0]["artists_by_id"] == {10: sample_artist}
     assert "doctor ok" in capsys.readouterr().out
 
 
@@ -380,6 +386,9 @@ class Artists:
     def artists(self):
         return [{"id": n} for n in self.ids]
 
+    def artist(self, artist_id):
+        return {"id": artist_id}
+
     def track_files(self, *, artist_id):
         self.asked.append(artist_id)
         if artist_id in self.broken:
@@ -497,3 +506,108 @@ def test_all_leaves_a_file_of_two_artists_to_the_first(tmp_path, capsys):
     assert sync_all(client, tmp_path, runner) == 0
     assert synced == [str(tmp_path / name) for name in ("one.flac", "own.flac")]
     assert "two.flac: it is a file of artist 1 as well" in capsys.readouterr().err
+
+
+def test_all_passes_over_artists_that_lidarr_no_longer_has(tmp_path, capsys):
+    """Deleted since the list was made. That is no failure, however many there are."""
+    client = Artists(6)
+
+    def artist(artist_id):
+        if artist_id < 6:
+            raise LidarrApiError("Lidarr API request failed with HTTP 404", status=404)
+        return {"id": artist_id}
+
+    client.artist = artist
+    synced = []
+
+    def runner(*, event, **_kwargs):
+        synced.extend(event.paths)
+        return SyncStats()
+
+    assert sync_all(client, tmp_path, runner) == 0
+    assert client.asked == [6]
+    assert synced == ["/m/6.flac"]
+    assert "artist 5 is no longer in Lidarr" in capsys.readouterr().err
+
+
+def test_all_deletes_nothing_for_a_file_that_another_artist_has(db_path, tmp_path, make_track):
+    """The second artist's track moved to a file that the first has too. Its row is the
+    first's, and the row it had is the only one with the track."""
+    rows = {name: str(tmp_path / f"{name}.flac") for name in ("shared", "own", "old")}
+    ids = {}
+    for name, path in rows.items():
+        Path(path).write_bytes(b"")
+        ids[name] = make_track(path)
+    files = {
+        1: [{"id": 1, "albumId": 1, "artistId": 1, "path": rows["shared"]}],
+        2: [
+            {"id": 2, "albumId": 2, "artistId": 2, "path": rows["shared"]},
+            {"id": 3, "albumId": 2, "artistId": 2, "path": rows["own"]},
+        ],
+    }
+    conn = connect(db_path)
+    tags = {
+        MANAGED_KEY: MANAGED_VALUE,
+        "musicbrainz_releasegroupid": "group-2",
+        "musicbrainz_trackid": "recording-2",
+    }
+    replace_tags(conn, ids["old"], list(tags.items()))
+    conn.commit()
+
+    client = Artists(2)
+    client.track_files = lambda *, artist_id: files[artist_id]
+    client.tracks = lambda *, artist_id: [
+        {"trackFileId": file["id"], "title": "T", "foreignRecordingId": f"recording-{file['id']}"}
+        for file in files[artist_id]
+    ]
+    client.album = lambda n: {"id": n, "title": f"Album {n}", "foreignAlbumId": f"group-{n}"}
+    env = {**ENV, "MUSEFS_DB": db_path, "MUSEFS_LIDARR_AUTOSCAN": "0"}
+    argv = ["--all", "--skip-lidarr-preflight"]
+    assert run_sync(argv, env, client_factory=lambda _: client) == 0
+    try:
+        for name, group in {"old": "group-2", "own": "group-2", "shared": "group-1"}.items():
+            stored = {tag.key: tag.value for tag in tags_for_track(conn, ids[name])}
+            assert stored["musicbrainz_releasegroupid"] == group
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("made", ["not there", "empty"])
+def test_files_that_are_not_there_are_no_failure_before_the_first_scan(made, tmp_path, capsys):
+    """Three in a row, and `--all` would give up, and say that the store has to be migrated."""
+    db = tmp_path / "s.db"
+    if made == "empty":
+        db.write_bytes(b"")
+    env = {**ENV, "MUSEFS_DB": str(db), "MUSEFS_BIN": str(tmp_path / "not-run")}
+    client = Artists(4)
+    argv = ["--all", "--skip-lidarr-preflight"]
+    assert run_sync(argv, env, client_factory=lambda _: client) == 0
+    out, err = capsys.readouterr()
+    assert "synced=0 skipped=4" in out
+    assert err.count("not scanned, not there") == 4
+    assert "migrate" not in err
+    assert db.exists() == (made == "empty")
+
+
+@pytest.mark.parametrize("made", ["not there", "empty"])
+def test_without_autoscan_a_store_that_is_not_there_is_a_failure(made, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    if made == "empty":
+        db.write_bytes(b"")
+    env = {**ENV, "MUSEFS_DB": str(db), "MUSEFS_LIDARR_AUTOSCAN": "0"}
+    client = Artists(1)
+    argv = ["--all", "--skip-lidarr-preflight"]
+    assert run_sync(argv, env, client_factory=lambda _: client) == 1
+    err = capsys.readouterr().err
+    assert "there is no store at" in err and "musefs scan" in err
+    assert "migrate" not in err
+    assert db.exists() == (made == "empty")
+
+
+def test_a_delete_before_the_first_scan_has_nothing_to_delete(tmp_path, capsys):
+    db = tmp_path / "s.db"
+    env = {**ENV, "MUSEFS_DB": str(db), "Lidarr_EventType": "AlbumDeleted"}
+    env["Lidarr_Album_MBId"] = "rg-1"
+    assert run_sync([], env) == 0
+    assert "pruned 0 rows" in capsys.readouterr().out
+    assert not db.exists()

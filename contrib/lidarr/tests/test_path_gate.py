@@ -48,12 +48,14 @@ def _musefs_bin():
             f"`cargo build` before trusting a pass.",
             stacklevel=2,
         )
-    if shutil.which("ffmpeg") is None:
-        pytest.skip("ffmpeg not installed")
     return musefs_bin
 
 
 def _write_flac(path, frequency):
+    if shutil.which("ffmpeg") is None:
+        if os.environ.get("MUSEFS_REQUIRE_BIN"):
+            pytest.fail("ffmpeg not installed")
+        pytest.skip("ffmpeg not installed")
     subprocess.run(
         [
             "ffmpeg",

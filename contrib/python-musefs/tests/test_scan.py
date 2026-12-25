@@ -217,7 +217,8 @@ def test_what_would_delete_or_overwrite_is_not_inherited(monkeypatch, tmp_path):
 
 def test_the_progress_lines_are_those_that_musefs_prints():
     source = Path(__file__).parents[3] / "musefs-cli" / "src" / "progress.rs"
-    printed = re.findall(r'eprintln!\("([^"]*)"', source.read_text())
+    body = re.search(r"fn plain_line\(.*?\n    }\n", source.read_text(), re.DOTALL).group()
+    printed = re.findall(r'"([^"]*)"', re.sub(r"//.*", "", body))
     assert len(printed) == 3
     for line in printed:
         line = re.sub(r"\{\w*\}", "7", line).encode()
