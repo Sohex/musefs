@@ -719,14 +719,14 @@ impl PendingMigration {
     /// A digest that no picture in the store is filed under, and that no other row is given.
     fn free_digest(&self, id: i64) -> Result<String> {
         let mut held = (self.conn).prepare("SELECT 1 FROM main.art WHERE sha256 = ?1")?;
-        let mut n = 0u64;
-        loop {
+        let rows: u64 = (self.conn).query_row("SELECT count(*) FROM main.art", [], |r| r.get(0))?;
+        for n in 0..=rows {
             let digest = format!("{n:048x}{id:016x}");
             if !held.exists([&digest])? {
                 return Ok(digest);
             }
-            n += 1;
         }
+        unreachable!("{rows} rows have {} digests", rows + 1)
     }
 
     /// How many links survive that point at the `art` row `id`.
