@@ -1198,6 +1198,26 @@ fn a_hidden_track_that_did_not_change_is_not_reported() {
     }
 }
 
+/// The same for a track that a refresh hid, when a full rebuild comes after it.
+#[test]
+fn a_full_rebuild_knows_what_a_refresh_hid() {
+    let (_dir, db_path, shown, ids) = collision_mount(&["X", "Y"]);
+    drop(shown);
+    let mut hiding = config();
+    hiding.skip_on_missing = true;
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+    writer.replace_tags(ids[0], &[artist_only]).unwrap();
+    let mut gone = vec![file(x), name(alice, "X.flac")];
+    gone.sort();
+    assert_eq!(refresh_notified(&fs), gone);
+    force_full_rebuild_refresh(&db_path);
+    assert_eq!(refresh_notified(&fs), []);
+}
+
 #[test]
 fn a_change_to_a_hidden_track_is_reported_by_a_refresh() {
     a_change_to_a_hidden_track_is_reported(|_| {});

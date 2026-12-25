@@ -406,10 +406,12 @@ impl Musefs {
         }
         stale.extend(&change.removed);
         // A track that was hidden and is now deleted is in neither the tree nor the
-        // store, so the change set has nothing on it.
+        // store, so the change set has nothing on it. So every deleted one is added here.
+        // One that the change set does have is then named twice, which does no harm.
         let mut removed = change.removed.clone();
         for id in &log.changed_ids {
-            if snap.hidden.remove(id).is_some() && !key_of.contains_key(id) {
+            snap.hidden.remove(id);
+            if !key_of.contains_key(id) {
                 stale.push(*id);
                 removed.push(*id);
             }
