@@ -263,6 +263,13 @@ impl PendingMigration {
         schema::LATEST_VERSION
     }
 
+    /// Refuse a store with something in it that is not musefs's, with
+    /// [`crate::DbError::SchemaMismatch`]. The upgrade would lose it, or a repair would set
+    /// it off. [`PendingMigration::apply`] asks again before it changes anything.
+    pub fn check_ours(&self) -> Result<()> {
+        schema::check_ours(&self.conn, self.current)
+    }
+
     /// Every step this store has yet to receive, in the order they run.
     pub fn pending(&self) -> Vec<schema::PendingStep> {
         schema::pending(self.current)
@@ -360,8 +367,8 @@ impl PendingMigration {
 
     /// Refuse a name that a snapshot cannot have, or would not be safe under (#850).
     ///
-    /// That is one that exists, and the names SQLite uses beside the store: it deletes
-    /// its journal by name. A name with such files beside it is refused as well. They are
+    /// That is one that exists, and any that SQLite would use beside a database, this store
+    /// or another: it deletes a journal by its name. A name with such files beside it is refused as well. They are
     /// from some other store, and SQLite would take them for the snapshot's and replay
     /// them into it.
     pub fn check_snapshot_destination(&self, dest: &Path) -> Result<()> {
@@ -378,6 +385,14 @@ impl PendingMigration {
                 "that is a name SQLite uses for files of the store itself; choose another"
                     .to_owned(),
             ));
+        }
+        // Whether or not that database is there yet.
+        let name = dest.to_string_lossy().to_lowercase();
+        if let Some(suffix) = SIDE_FILES.iter().find(|suffix| name.ends_with(**suffix)) {
+            return Err(invalid(format!(
+                "a name that ends in {suffix} is one SQLite uses for a file of the database \
+                 without that ending, and may delete; choose another"
+            )));
         }
         for suffix in SIDE_FILES {
             let beside = side_file(dest, suffix);
@@ -841,7 +856,7 @@ impl PendingMigration {
         )?;
         let objects = |tables: bool| -> Result<Vec<String>> {
             let sql = "SELECT sql FROM main.sqlite_master \
-                       WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                       WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' \
                          AND (type = 'table') = ?1";
             let mut stmt = self.conn.prepare(sql)?;
             let found = stmt.query_map([tables], |r| r.get(0))?;
@@ -2258,6 +2273,47 @@ mod rejection_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 3);
+    }
+
+    /// A trigger acts on what a repair does, and would go with its table afterwards, so that
+    /// nothing showed it. It is refused by the upgrade itself, whoever asked first or not.
+    #[test]
+    fn a_trigger_that_is_not_ours_does_not_get_to_act_on_a_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let conn = store_at_v3(&path);
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             DELETE FROM track_art; DELETE FROM art; DELETE FROM tracks;
+             INSERT INTO tracks (id, backing_path, format, audio_offset, audio_length,
+                 backing_size, backing_mtime_ns, updated_at)
+             VALUES (1, '/a.flac', 'flac', 0, 0, 0, 0, 0);
+             INSERT INTO art (id, sha256, mime, byte_len, data)
+             VALUES (1, 'short', 'image/png', 3, x'010203');
+             INSERT INTO track_art (track_id, art_id, description, ordinal)
+             VALUES (1, 1, '', 0);
+             CREATE TRIGGER mine AFTER UPDATE OF sha256 ON art
+             BEGIN DELETE FROM track_art WHERE art_id = NEW.id; END;",
+        )
+        .unwrap();
+        drop(conn);
+        let pending = PendingMigration::open(&path).unwrap();
+        assert_eq!(pending.repair().unwrap().refiled(), 1);
+        for err in [
+            pending.check_ours().unwrap_err(),
+            pending.rehearse().unwrap_err(),
+            pending.apply().unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, crate::DbError::SchemaMismatch { object } if object.contains("mine")),
+                "{err:?}"
+            );
+        }
+        let conn = Connection::open(&path).unwrap();
+        let links: i64 = conn
+            .query_row("SELECT count(*) FROM track_art", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(links, 1);
     }
 
     /// What a repair is to do names rows by number, so nothing may write between the two

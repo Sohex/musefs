@@ -149,8 +149,10 @@ files move or drives come back.
 The store is upgraded whole, with every row it had but those that `--repair` said it would
 delete, or it is as it was, and the version before still opens it. That holds when the
 upgrade fails, when it is killed, and for a store that something other than musefs has
-changed. A file under the snapshot's name is a whole copy of the store as it was. No file
-that `migrate` did not make is changed or deleted.
+changed. What someone else added to the store is never lost with the old tables: the
+upgrade is refused. A file under the snapshot's name is a whole copy of the store as it was. No file
+that `migrate` did not make is changed or deleted. A database that is not a musefs store,
+or one of another version, is left as it was by every other command too.
 
 **Limits**
 
@@ -171,6 +173,9 @@ that `migrate` did not make is changed or deleted.
 - `musefs/tests/upgrade_from_release.rs::a_store_of_the_last_release_is_upgraded_or_still_opens_with_it`:
   with the released 1.3.0, which makes the store and opens the snapshot.
 - `musefs-db/src/migrate.rs::an_upgrade_to_a_schema_that_is_not_ours_is_not_committed`
+- `musefs-db/src/schema.rs::what_is_not_musefss_is_named_at_every_version`
+- `musefs-db/src/schema.rs::a_store_of_an_older_version_holds_only_what_is_musefss`
+- `musefs-db/src/lib.rs::open_leaves_a_database_it_refuses_as_it_was`
 - `musefs-db/src/migrate.rs::pictures_with_each_others_digests_both_get_their_own`
 
 ## Not written up yet

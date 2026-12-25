@@ -1596,6 +1596,7 @@ fn run(conn: &mut Connection, policy: GatePolicy, around: &Around<'_>) -> Result
         }
         work = (!around.rehearsal).then(|| (at, std::time::Instant::now()));
     }
+    check_ours(&tx, current)?;
     if let Some(before) = around.before {
         before(&tx)?;
     }
@@ -2250,7 +2251,7 @@ fn read_schema_objects(
 ) -> crate::Result<std::collections::BTreeMap<(String, String), String>> {
     let mut stmt = conn.prepare(
         "SELECT type, name, COALESCE(sql, '') FROM sqlite_master \
-         WHERE name NOT LIKE 'sqlite_%'",
+         WHERE name NOT GLOB 'sqlite_*'",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -2272,7 +2273,83 @@ fn schema_mismatch(key: &(String, String), what: &str) -> crate::error::DbError 
     }
 }
 
+/// Refuse a store of `version` with anything in it that is not musefs's: an object it does
+/// not make, a trigger or an index that is not as it makes it, or a column more.
+///
+/// An upgrade makes the tables anew, so these would go without a word, and a trigger acts
+/// on what the upgrade does before that. What is missing is let through, since the upgrade
+/// makes that too, or fails. So is the text of a table: the releases before 2.0.0 had
+/// another cap in version 2 than [`MIGRATION_V2`] has now.
+pub(crate) fn check_ours(conn: &Connection, version: i64) -> crate::Result<()> {
+    let made = Connection::open_in_memory()?;
+    for (target, migration) in (1i64..).zip(MIGRATIONS) {
+        if target <= version {
+            made.execute_batch(migration.sql).map_err(without_sql)?;
+        }
+    }
+    let reference = read_schema_objects(&made)?;
+    for (key, sql) in &read_schema_objects(conn)? {
+        match reference.get(key) {
+            None => return Err(schema_mismatch(key, "unexpected")),
+            Some(_) if key.0 == "table" => {
+                let ours = columns(&made, &key.1)?;
+                if let Some(more) = columns(conn, &key.1)?.iter().find(|c| !ours.contains(c)) {
+                    let what = format!("a column {more} is unexpected");
+                    return Err(schema_mismatch(key, &what));
+                }
+            }
+            Some(reference) if reference != sql => return Err(schema_mismatch(key, "altered")),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The names of the columns of `table`, generated ones too.
+fn columns(conn: &Connection, table: &str) -> crate::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_xinfo(?1)")?;
+    let names = stmt.query_map([table], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Refuse what [`migrate`] and [`validate_identity`] would, as far as the version and the
+/// schema show it, and write nothing. For an open that has yet to change anything.
+pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<()> {
+    // One read, or a store that another process is creating could show its old version
+    // with its new tables.
+    let tx = conn.unchecked_transaction()?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if found > LATEST_VERSION {
+        return Err(crate::error::DbError::StoreTooNew {
+            found,
+            supported: LATEST_VERSION,
+        });
+    }
+    if reachable(found, GatePolicy::Enforce) < LATEST_VERSION {
+        return Err(gated(found));
+    }
+    if found == LATEST_VERSION {
+        validate_objects(&tx)
+    } else {
+        check_ours(&tx, found)
+    }
+}
+
 pub(crate) fn validate_identity(conn: &Connection) -> crate::Result<()> {
+    validate_objects(conn)?;
+    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = fk.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        return Err(crate::error::DbError::SchemaMismatch {
+            object: format!("foreign key violation in table {table}"),
+        });
+    }
+    Ok(())
+}
+
+/// Whether every object is as this build makes it, and there are no others.
+fn validate_objects(conn: &Connection) -> crate::Result<()> {
     let reference = reference_objects();
     let actual = read_schema_objects(conn)?;
 
@@ -2286,15 +2363,6 @@ pub(crate) fn validate_identity(conn: &Connection) -> crate::Result<()> {
             (None, Some(_)) => return Err(schema_mismatch(key, "unexpected")),
             _ => {}
         }
-    }
-
-    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
-    let mut rows = fk.query([])?;
-    if let Some(row) = rows.next()? {
-        let table: String = row.get(0)?;
-        return Err(crate::error::DbError::SchemaMismatch {
-            object: format!("foreign key violation in table {table}"),
-        });
     }
     Ok(())
 }
@@ -5111,6 +5179,80 @@ mod identity_tests {
         conn.execute_batch("CREATE TABLE sneaky (x)").unwrap();
         let err = validate_identity(&conn).unwrap_err();
         assert!(matches!(err, DbError::SchemaMismatch { .. }));
+    }
+
+    /// `_` stands for any character in a `LIKE`, so this name passed for one of SQLite's.
+    #[test]
+    fn an_object_whose_name_only_looks_like_one_of_sqlites_is_rejected() {
+        let conn = migrated();
+        conn.execute_batch("CREATE TABLE sqliteMetadata (x)")
+            .unwrap();
+        let err = validate_identity(&conn).unwrap_err();
+        assert!(
+            matches!(&err, DbError::SchemaMismatch { object } if object.contains("sqliteMetadata")),
+            "{err:?}"
+        );
+    }
+
+    /// Every version as musefs made it passes, and so does what the releases made, whose
+    /// step to version 2 had a lower cap on a tag. SQLite's own tables are no one's.
+    #[test]
+    fn a_store_of_an_older_version_holds_only_what_is_musefss() {
+        for version in 0..=LATEST_VERSION {
+            let conn = Connection::open_in_memory().unwrap();
+            for migration in &MIGRATIONS[..usize::try_from(version).unwrap()] {
+                let sql = migration.sql;
+                conn.execute_batch(sql).unwrap();
+            }
+            if version == 2 {
+                let released = "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_master SET sql = replace(sql, '16777215', '262144')
+                     WHERE name = 'tags';
+                     PRAGMA writable_schema = OFF";
+                conn.execute_batch(released).unwrap();
+            }
+            conn.execute_batch("ANALYZE").unwrap();
+            check_ours(&conn, version).unwrap_or_else(|e| panic!("{version}: {e}"));
+        }
+    }
+
+    #[test]
+    fn what_is_not_musefss_is_named_at_every_version() {
+        let foreign = [
+            ("CREATE TABLE mine (a)", "table mine (unexpected)"),
+            ("CREATE VIEW mine AS SELECT 1", "view mine (unexpected)"),
+            (
+                "CREATE INDEX mine ON tracks(format)",
+                "index mine (unexpected)",
+            ),
+            (
+                "ALTER TABLE tags ADD COLUMN mine",
+                "table tags (a column mine is unexpected)",
+            ),
+            (
+                "ALTER TABLE tags ADD COLUMN mine AS (key) VIRTUAL",
+                "table tags (a column mine is unexpected)",
+            ),
+            (
+                "DROP TRIGGER tags_ad;
+                 CREATE TRIGGER tags_ad AFTER DELETE ON tags BEGIN SELECT 1; END",
+                "trigger tags_ad (altered)",
+            ),
+        ];
+        for version in 1..=LATEST_VERSION {
+            for (sql, named) in foreign {
+                let conn = Connection::open_in_memory().unwrap();
+                for migration in &MIGRATIONS[..usize::try_from(version).unwrap()] {
+                    conn.execute_batch(migration.sql).unwrap();
+                }
+                conn.execute_batch(sql).unwrap();
+                let err = check_ours(&conn, version).unwrap_err();
+                assert!(
+                    matches!(&err, DbError::SchemaMismatch { object } if object == named),
+                    "{version}, {sql}: {err:?}"
+                );
+            }
+        }
     }
 
     #[test]

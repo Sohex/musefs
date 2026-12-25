@@ -328,7 +328,8 @@ byte-exact one when the index is checked.
 
 **Schema identity.** On open, musefs also validates schema identity: a
 `sqlite_master` comparison against a freshly-migrated reference plus `PRAGMA
-foreign_key_check`, rejecting anything that is not the canonical latest schema
+foreign_key_check`, before it changes anything in the file, its journal mode
+included, rejecting anything that is not the canonical latest schema
 with a message saying the store was altered by something other than musefs:
 restore it from a `musefs migrate` snapshot, or move it aside and let
 `musefs scan` build a new store, whose curated tags and art do not carry over

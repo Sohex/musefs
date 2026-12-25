@@ -172,11 +172,12 @@ offers a `vacuum`.
 
 **3. Rows the new schema refuses** ([#705]). This release tightens what a store
 row may hold ([#693], [#716], [#718]). Before anything is copied or written,
-`migrate` offers every row to the new tables. If any are refused, it reports how
-many per table and stops, with nothing changed. It then tries the whole upgrade on a
-throwaway copy without the images, and stops if that fails. The refused shapes are ones a
-writer has to produce by binding the wrong type or by turning the store's
-constraints off:
+`migrate` refuses a store that something else added a table, view, index, trigger or
+column to, since the upgrade would lose it, and names what it found. Then it offers every
+row to the new tables. If any are refused, it reports how many per table and stops, with
+nothing changed. It then tries the whole upgrade on a throwaway copy without the images,
+and stops if that fails. The refused shapes are ones a writer has to produce by binding
+the wrong type or by turning the store's constraints off:
 
 - a value stored in the wrong class — text in a blob column, bytes in a text
   column, a fractional number where an integer belongs;

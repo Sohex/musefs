@@ -1258,7 +1258,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     if pending.is_current() {
         drop(pending);
         // Its version says nothing about what is in it. Opening it as every other command
-        // does checks that, and puts it back in the journal mode it is used in, which a
+        // does checks that first, and then puts it back in the journal mode it is used in, which a
         // run killed right after its commit has not done.
         let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
         println!(
@@ -1280,6 +1280,16 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         let root = common_library_root(&store.list_backing_paths()?);
         drop(store);
         return revalidate_upgraded(args, &root.ok_or_else(no_library_root)?);
+    }
+
+    match pending.check_ours() {
+        Err(musefs_db::DbError::SchemaMismatch { object }) => anyhow::bail!(
+            "refusing to upgrade {}: it holds something that is not musefs's, and that the \
+             upgrade would lose: {object}. If it is yours, copy what you need of it and drop \
+             it, then run `musefs migrate` again. Nothing has been changed",
+            db.display()
+        ),
+        checked => checked?,
     }
 
     // Refuse a store somebody else is using before reporting anything, so the
@@ -1368,10 +1378,17 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if refused.refiled() > 0 {
             println!(
                 "  {} art row(s) hold a picture under a digest or length that is not its \
-                 own: --repair corrects them and deletes nothing",
+                 own: --repair corrects them",
                 refused.refiled()
             );
         }
+        println!(
+            "In all, --repair deletes {} row(s), corrects {} picture(s) and moves {} picture \
+             link(s).",
+            refused.deleted(),
+            refused.refiled(),
+            refused.relinked()
+        );
         println!(
             "They were written before the constraint that now refuses them, or by a \
              writer with the constraints turned off."

@@ -197,6 +197,8 @@ impl Db<ReadWrite> {
         bound_lengths(conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         if wal {
+            // The journal mode stays with the file, so not in one that is refused.
+            schema::check_before_open(conn)?;
             // journal_mode returns the resulting mode; query_row consumes it
             // (pragma_update would error on a result-returning pragma).
             let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
@@ -352,6 +354,52 @@ mod tests {
         // A read-only connection can run a read pragma without error.
         assert!(r.data_version().is_ok());
         assert_eq!(r.path().unwrap(), path.as_path());
+    }
+
+    /// What is no store of musefs's, or none that this build can use, is refused before
+    /// anything about it changes, the journal mode included.
+    #[test]
+    fn open_leaves_a_database_it_refuses_as_it_was() {
+        let ours = |version| {
+            move |path: &std::path::Path| {
+                schema::seed_store_at_version(path, version).unwrap();
+                let conn = rusqlite::Connection::open(path).unwrap();
+                let mode = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0));
+                assert_eq!(mode, Ok("delete".to_owned()));
+            }
+        };
+        let other = |version: i64| {
+            move |path: &std::path::Path| {
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.execute_batch("CREATE TABLE sqliteThings (a)").unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+            }
+        };
+        type Make = Box<dyn Fn(&std::path::Path)>;
+        let latest = schema::LATEST_VERSION;
+        let mut cases: Vec<(String, Make)> = Vec::new();
+        for version in 0..=latest + 1 {
+            cases.push((format!("other at {version}"), Box::new(other(version))));
+        }
+        for version in 1..latest {
+            cases.push((format!("ours at {version}"), Box::new(ours(version))));
+        }
+        for (what, make) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.db");
+            make(&path);
+            let before = std::fs::read(&path).unwrap();
+            let err = Db::open(&path).expect_err(&what);
+            let named = matches!(
+                err,
+                DbError::SchemaMismatch { .. }
+                    | DbError::StoreNeedsMigration { .. }
+                    | DbError::StoreTooNew { .. }
+            );
+            assert!(named, "{what}: {err:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{what}");
+        }
     }
 
     /// By name, as an open that could migrate it does.

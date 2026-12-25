@@ -656,10 +656,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [#851](https://github.com/Sohex/musefs/issues/851),
   [#853](https://github.com/Sohex/musefs/issues/853)). It removed files beside the
   snapshot by the look of their names, which could be the store itself; now it names them
-  and leaves them. A snapshot name that SQLite uses for the store's own files is refused.
-  The whole upgrade is tried on a throwaway copy before the snapshot is written, and a
-  store with a table that is not musefs's is refused and left as it was, where it used to
-  be upgraded to one that nothing opened.
+  and leaves them. A snapshot name that SQLite uses for the files of a database is refused.
+  The whole upgrade is tried on a throwaway copy before the snapshot is written. A store
+  with a table, view, index, trigger or column that is not musefs's is refused and left as
+  it was, where it used to lose that, or be upgraded to a store that nothing opened.
+
+- **A database that musefs refuses to open is not changed.** Opening one that is not a
+  musefs store, or is of another version, switched it to write-ahead logging first.
 
 - **An MP3 that begins with more than one ID3v2 tag scans**
   ([#767](https://github.com/Sohex/musefs/issues/767)). Both audio locators

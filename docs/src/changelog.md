@@ -1274,8 +1274,8 @@ see the [Release notes](release-notes.md).
   - Nothing is deleted by name. `PendingMigration::partial_snapshots` lists what looks
     like an interrupted snapshot, and replaces `clear_partial_snapshots`, which deleted
     it: with the right `--snapshot`, the store itself or a snapshot still being written.
-  - `PendingMigration::check_snapshot_destination` refuses the names of the store's own
-    side files, which SQLite deletes, and a name that has side files of another store
+  - `PendingMigration::check_snapshot_destination` refuses a name that ends as SQLite's
+    side files do, since SQLite deletes those of any database by name, and a name that has side files of another store
     beside it, which SQLite would replay into the snapshot.
   - `PendingMigration::rehearse` runs the real steps, and the repair, on a temporary copy
     without the image bytes, before the snapshot. What the row check could not name used
@@ -1283,10 +1283,22 @@ see the [Release notes](release-notes.md).
   - The identity check is part of the upgrade's transaction. It ran after the commit, so
     a store with a foreign table ended up at a version that neither this build nor 1.3.0
     opens. A second `migrate` said "nothing to migrate" about it; now it opens the store.
+  - What is not musefs's is refused under the write lock before the repair and the first
+    step, and by `PendingMigration::check_ours` before anything is reported: any object it
+    does not make, a trigger or an index that is not as it makes it, or a column more. The
+    rebuild dropped an index, a trigger or a column without a word, and a trigger could
+    delete the links of a picture that a repair corrected. The text of a table is not
+    compared, since the released version 2 has another cap on a tag.
+  - The identity check left out names `LIKE 'sqlite_%'`, where `_` stands for any
+    character. A table named `sqliteMetadata` with a cascade from `tracks` passed, and was
+    emptied. It is a `GLOB` now.
+  - `Db::open` checks the version and the schema before it sets the journal mode, which
+    stays with the file. A database that it refused was left in WAL mode.
   - A repair corrects a picture's digest and length (`Rejections::refiled`) and deletes
     it only where another row has that digest for other bytes. A link that moves to
     another row keeps its own type and dimensions, as it moves after V4 has put those on
-    the link. `Rejections::deleted` counts what goes.
+    the link. `Rejections::deleted` counts what goes, and the report before the question
+    says how many rows are deleted, corrected and moved.
   - `PendingMigration::repair` claims the store, since its plan names rows by number.
   - The space beside the store is looked up beside the file itself when `--db` is a link.
   - `art_reject_replace` compares the bytes as well as the digest.

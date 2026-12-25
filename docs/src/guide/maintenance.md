@@ -248,6 +248,19 @@ has it open — a mount, a running scan, another `musefs migrate`:
 musefs: the store is in use — unmount the filesystem or stop any scan before migrating: <SQLite error>
 ```
 
+### What is not musefs's
+
+The upgrade makes the store's tables anew, so anything that something else added to it
+would be lost: a table, a view, an index, a trigger, or a column. A trigger could also act
+on what the upgrade does. `migrate` looks for these first, and refuses the store if it
+finds one:
+
+```text
+musefs: refusing to upgrade library.db: it holds something that is not musefs's, and that the upgrade would lose: table my_notes (unexpected). If it is yours, copy what you need of it and drop it, then run `musefs migrate` again. Nothing has been changed
+```
+
+musefs 1.x does not open such a store either.
+
 ### Rows the new schema refuses
 
 Before it writes a snapshot or changes anything, `migrate` checks whether every row in
@@ -261,7 +274,8 @@ If any are found, the command reports them per table and stops:
 2 rows in this store are not valid under the new schema:
   tags: 1 row(s)
   art: 1 row(s)
-  1 art row(s) hold a picture under a digest or length that is not its own: --repair corrects them and deletes nothing
+  1 art row(s) hold a picture under a digest or length that is not its own: --repair corrects them
+In all, --repair deletes 1 row(s), corrects 1 picture(s) and moves 0 picture link(s).
 They were written before the constraint that now refuses them, or by a writer with the constraints turned off.
 musefs: refusing to upgrade library.db: 2 row(s) would be rejected. Pass --repair to delete 1 and correct 1, or fix them yourself first. The upgrade changes nothing until this is resolved
 ```
@@ -313,7 +327,7 @@ when the upgrade puts it back.
 
 Then `migrate` goes through the whole upgrade on a throwaway copy, without the image
 bytes, in SQLite's temporary directory. That finds what a check of the rows cannot, such
-as a table in the store that is not musefs's. If the upgrade would fail, `migrate` says
+as a trigger that is missing. If the upgrade would fail, `migrate` says
 why and stops there, with no snapshot written and nothing changed.
 
 The check reports what the migration would actually do, because it asks the
@@ -345,9 +359,10 @@ has only the name to go by. Such a file is not a usable snapshot, and can be del
 once you have made sure that it is one, and not a file of yours with a name like it, and
 that no other `migrate` is running.
 
-`migrate` refuses a name for the snapshot that SQLite uses for the store's own files
-(`library.db-wal`, `-shm` and `-journal`), and one that has files with those endings
-beside it, which SQLite would take for part of the snapshot.
+`migrate` refuses a name for the snapshot that ends in `-wal`, `-shm` or `-journal`.
+SQLite uses those for the files of the database without that ending, this store or another,
+and deletes them. It also refuses a name that has files with those endings beside it, which
+SQLite would take for part of the snapshot.
 
 If the upgrade fails after the snapshot was written, the snapshot stays. Before you run
 `migrate` again, move it away, or delete it if the store is fine.

@@ -123,6 +123,13 @@ fn dump(path: &Path) -> Vec<(String, Vec<Vec<Value>>)> {
     all
 }
 
+/// Whether the store is as it is, down to how it keeps its journal.
+fn journal_mode(path: &Path) -> String {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap()
+}
+
 fn user_version(path: &Path) -> i64 {
     let conn = Connection::open(path).unwrap();
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
@@ -313,18 +320,15 @@ impl Store {
             7 => {
                 let own = picture(self.picture_bytes(), "image/png", 333);
                 let art = self.art(&digest(&own.data), &own);
+                let trigger =
+                    "SELECT sql FROM sqlite_master WHERE name = 'art_reject_content_update'";
+                let trigger: String = self.conn.query_row(trigger, [], |r| r.get(0)).unwrap();
                 self.conn
                     .execute_batch("DROP TRIGGER art_reject_content_update")
                     .unwrap();
                 self.sql("UPDATE art SET byte_len = 7 WHERE id = ?1", &[&art]);
                 self.link(track, art, own);
-                // It is back in every version the upgrade ends at.
-                self.conn
-                    .execute_batch(
-                        "CREATE TRIGGER art_reject_content_update BEFORE UPDATE ON art
-                         WHEN 0 BEGIN SELECT 1; END",
-                    )
-                    .unwrap();
+                self.conn.execute_batch(&trigger).unwrap();
                 self.did("a picture with a wrong length", Fate::NeedsRepair);
             }
             8 => {
@@ -354,9 +358,27 @@ impl Store {
                 let extra = [
                     ("CREATE TABLE extra (a)", Fate::Refused),
                     ("CREATE VIEW extra AS SELECT 1", Fate::Refused),
-                    // Both go with the tables that the upgrade makes anew, the trigger
-                    // only in a step that a store of version 3 is past.
-                    ("CREATE INDEX extra ON tracks(format)", Fate::Upgrades),
+                    // The upgrade makes the tables anew, and these would go with the old.
+                    ("CREATE INDEX extra ON tracks(format)", Fate::Refused),
+                    ("ALTER TABLE tracks ADD COLUMN rating", Fate::Refused),
+                    (
+                        "CREATE TABLE sqliteMetadata (id INTEGER REFERENCES tracks(id)
+                             ON DELETE CASCADE, note);
+                         INSERT INTO sqliteMetadata SELECT id, 'mine' FROM tracks",
+                        Fate::Refused,
+                    ),
+                    // It acts on what a repair does.
+                    (
+                        "CREATE TRIGGER extra AFTER UPDATE OF sha256 ON art
+                         BEGIN DELETE FROM track_art WHERE art_id = NEW.id; END",
+                        Fate::Refused,
+                    ),
+                    (
+                        "DROP TRIGGER art_ad;
+                         CREATE TRIGGER art_ad AFTER DELETE ON art BEGIN SELECT 1; END",
+                        Fate::Refused,
+                    ),
+                    // This one a step makes anew that a store of version 3 is past.
                     (
                         "DROP TRIGGER tags_ad",
                         [Fate::Upgrades, Fate::Refused][usize::from(self.version == 3)],
@@ -365,7 +387,7 @@ impl Store {
                 if self.did.contains(&"a schema that is not musefs's") {
                     return;
                 }
-                let (sql, fate) = extra[rng.below(4)];
+                let (sql, fate) = extra[rng.below(extra.len())];
                 self.conn.execute_batch(sql).unwrap();
                 self.silent = sql.contains("tags_ad");
                 self.did("a schema that is not musefs's", fate);
@@ -469,26 +491,36 @@ fn one_store(seed: u64) {
     drop(conn);
 
     let default = format!("{name}.v{version}.bak");
-    let snapshot = match rng.below(6) {
+    let snapshot = match rng.below(8) {
         0 => "s".to_owned(),
         1 => format!("{name}-journal"),
         2 => format!("{name}-wal"),
+        // SQLite would delete it with the next write to that one.
+        3 => "other.db-journal".to_owned(),
+        4 => "later.db-WAL".to_owned(),
         _ => default.clone(),
     };
-    let own_side_file = snapshot.starts_with(&format!("{name}-"));
+    let of_a_database = snapshot.starts_with(&format!("{name}-"))
+        || snapshot.starts_with("other")
+        || snapshot.starts_with("later");
+    if snapshot.starts_with("other") {
+        let other = Connection::open(dir.join("other.db")).unwrap();
+        other.execute_batch("CREATE TABLE t (a)").unwrap();
+    }
     let leftover = format!("{snapshot}.partial-4242-0-17");
     if rng.one_in(3) {
         std::fs::write(dir.join(&leftover), b"half a database").unwrap();
         std::fs::write(dir.join(format!("{leftover}-journal")), b"half").unwrap();
     }
     let side_file = rng.one_in(5);
-    if side_file && !own_side_file {
+    if side_file && !of_a_database {
         let side = ["-wal", "-shm", "-journal"][rng.below(3)];
         std::fs::write(dir.join(format!("{snapshot}{side}")), b"another store's").unwrap();
     }
-    let bad_name = own_side_file || side_file;
+    let bad_name = of_a_database || side_file;
 
     let before = dump(&db);
+    let mode = journal_mode(&db);
     let beside = bystanders(&dir, &db);
     let to = dir.join(&snapshot);
     let what = format!("seed {seed}: version {version}, {name} to {snapshot}, {did:?}");
@@ -508,6 +540,7 @@ fn one_store(seed: u64) {
         assert_eq!(ran.is_ok(), upgrades && !bad_name, "{what}");
         if ran.is_err() {
             assert_eq!(dump(&db), before, "{what}");
+            assert_eq!(journal_mode(&db), mode, "{what}");
             assert_eq!(bystanders(&dir, &db), beside, "{what}");
             continue;
         }

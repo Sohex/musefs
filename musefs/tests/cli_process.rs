@@ -1018,6 +1018,43 @@ fn migrate(db: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+/// All that a repair does is said before anyone is asked, or a run without `--repair` ends:
+/// that it corrects a picture is no promise that it deletes nothing.
+#[test]
+fn migrate_says_all_that_a_repair_does_before_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    musefs_db::seed_store_at_version(&db, 2).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+         INSERT INTO art (sha256, mime, byte_len, data) VALUES ('short', 'image/png', 3, x'010203');
+         INSERT INTO tags (track_id, key, value) VALUES (999, 'orphan', 'v');",
+    )
+    .unwrap();
+    drop(conn);
+    let all =
+        "In all, --repair deletes 1 row(s), corrects 1 picture(s) and moves 0 picture link(s).";
+    let asking = |args: &[&str]| {
+        let out = musefs()
+            .args(["migrate", "--db"])
+            .arg(&db)
+            .args(args)
+            .output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The second gets as far as the question, which nobody is there to answer.
+    for said in [asking(&[]), asking(&["--repair"])] {
+        assert!(said.contains(all), "{said}");
+        assert!(!said.contains("deletes nothing"), "{said}");
+    }
+    let done = migrate(&db, &["--repair"]);
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert_eq!((count(&db, "tags"), count(&db, "art")), (0, 1));
+}
+
 /// Without `--yes` and without a terminal to ask on, `migrate` refuses, names the
 /// flag, and leaves the store and its directory as they were.
 /// A store already upgraded is not compacted by a rerun, which has to say so.
@@ -1203,8 +1240,8 @@ fn migrate_refuses_to_choose_between_two_curated_rows_for_one_path() {
     );
 }
 
-/// A table of the name the upgrade builds its first holding table under is not a row that
-/// the check could name. The upgrade is tried on a copy, so it is refused before there is
+/// A trigger that a step takes away, and that is not there, is not a row that the check
+/// could name. The upgrade is tried on a copy, so it is refused before there is
 /// a snapshot to be in the way of the next run (#853).
 #[test]
 fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
@@ -1217,8 +1254,7 @@ fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
         [format!("k{}junk", '\0')],
     )
     .unwrap();
-    conn.execute_batch("CREATE TABLE tracks_hold_v4 (x)")
-        .unwrap();
+    conn.execute_batch("DROP TRIGGER tags_ad").unwrap();
     drop(conn);
     let before = user_version(&db);
 
@@ -1229,7 +1265,7 @@ fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
         stderr.contains("was tried on a copy first. Nothing has been changed"),
         "{stderr}"
     );
-    assert!(stderr.contains("tracks_hold_v4 already exists"), "{stderr}");
+    assert!(stderr.contains("no such trigger: tags_ad"), "{stderr}");
     assert!(stderr.len() < 600, "it does not quote the SQL: {stderr}");
     assert_eq!(user_version(&db), before);
     assert_eq!(count(&db, "tags"), 2, "the refused tag is there");
@@ -1238,6 +1274,38 @@ fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
             .join(format!("library.db.v{before}.bak"))
             .exists()
     );
+}
+
+/// What is not musefs's in a store would go with the tables the upgrade makes anew. That it
+/// is there is said before anything else, by name.
+#[test]
+fn an_upgrade_that_would_lose_what_is_not_musefss_is_refused() {
+    for (sql, named) in [
+        (
+            "CREATE TABLE sqliteMetadata (id INTEGER REFERENCES tracks(id) ON DELETE CASCADE);
+             INSERT INTO sqliteMetadata SELECT id FROM tracks",
+            "table sqliteMetadata (unexpected)",
+        ),
+        (
+            "ALTER TABLE tracks ADD COLUMN rating",
+            "table tracks (a column rating is unexpected)",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = store_before_the_upgrade(dir.path());
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let before = user_version(&db);
+        for extra in [&["--repair"][..], &["--no-snapshot"]] {
+            let out = migrate(&db, extra);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(named), "{stderr}");
+            assert!(stderr.contains("Nothing has been changed"), "{stderr}");
+            assert_eq!(user_version(&db), before);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 }
 
 /// A store that is at this version already, and still is not one of musefs's, is an error
