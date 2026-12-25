@@ -1784,17 +1784,30 @@ def test_tags_go_to_the_right_one_of_two_tracks_of_a_recording(twins):
     assert twins.tags("two.flac")["title"] == "Second"
 
 
-def test_two_tracks_of_a_recording_do_not_go_to_one(upgrade):
+@pytest.mark.parametrize("known", ["each its own", "neither"])
+def test_two_tracks_of_a_recording_do_not_go_to_one(upgrade, known):
     """Lidarr has another release now, on which the recording is only once. Nothing tells
-    which of the two it is."""
+    which of the two it is, also if the rows do not have the track on its release."""
     upgrade.sync("new.flac")
     for name in ("one.flac", "two.flac"):
         upgrade.add_row(name)
-        upgrade.tag(name, [*OLD_TAGS, ("musicbrainz_releasetrackid", name), MANAGED])
+        of = [("musicbrainz_releasetrackid", name)] if known == "each its own" else []
+        upgrade.tag(name, [*OLD_TAGS, *of, MANAGED])
         upgrade.edit(name, [("title", name)])
     assert upgrade.prune() == 0
     assert upgrade.tags("new.flac")["title"] == "Wildlife Analysis"
     assert upgrade.prune(config=replace(upgrade.config, **REPLACE)) == 2
+
+
+def test_an_older_copy_of_the_very_same_track_is_no_other_track(upgrade):
+    upgrade.sync("new.flac")
+    for name in ("older.flac", "old.flac"):
+        upgrade.add_row(name)
+        of = ("musicbrainz_releasetrackid", "on-the-release-before")
+        upgrade.tag(name, [*OLD_TAGS, of, MANAGED])
+    upgrade.edit("old.flac", [("title", "Mine")])
+    assert upgrade.prune() == 2
+    assert upgrade.tags("new.flac")["title"] == "Mine"
 
 
 @pytest.mark.parametrize("row", ["written", "changed", "with replace"])

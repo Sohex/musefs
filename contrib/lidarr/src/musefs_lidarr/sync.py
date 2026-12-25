@@ -698,7 +698,9 @@ def _heir(old, left_behind, usable, tracks: list[dict]) -> int | None:
         its_own = sum_ids(old.tags)
         for other in left_behind:
             theirs = sum_ids(other.tags)
-            if theirs != its_own and any(ids & theirs for ids in lists):
+            # Alike in both ids, it is an older copy of the very same track.
+            same = theirs == its_own and len(lists) == 2
+            if other.id != old.id and not same and any(ids & theirs for ids in lists):
                 return None
     heirs = [i for i, record in usable.items() if _has_same_tracks(old, record, tracks)]
     return heirs[0] if len(heirs) == 1 else None
