@@ -558,6 +558,10 @@ def _with_albums(client, track_files: list[dict]) -> tuple[list[dict], dict[int,
         except LidarrApiError as exc:
             if not exc.gone:
                 raise
+            print(
+                f"musefs-lidarr-sync: skipped album {album_id}: it is no longer in Lidarr",
+                file=sys.stderr,
+            )
             gone.add(album_id)
     kept = [file for file in track_files if _int_or_none(file.get("albumId")) not in gone]
     return kept, albums_by_id

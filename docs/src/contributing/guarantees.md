@@ -257,6 +257,9 @@ a library in a time proportional to its size.
 - It holds for syncs that succeed. One that fails says so and exits with 1, and
   `musefs-lidarr-sync --all` makes up for it. That does not cover a delete: a track that a
   failed delete left stays until its file is gone and the store is pruned.
+- A file that musefs cannot read, or whose tags the store refuses, is named and skipped,
+  and the sync still succeeds. `--all` cannot make up for that until the file or its tags
+  are changed.
 - What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
   store with the next sync of that album.
 - A path that two of Lidarr's track files share is not synced, since there is no telling

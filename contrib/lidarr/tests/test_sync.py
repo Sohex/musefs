@@ -277,7 +277,7 @@ def test_a_file_that_goes_while_it_is_scanned_does_not_stop_the_rest(tmp_path, a
 
 @pytest.mark.parametrize("how", ["event", "--all"])
 def test_an_album_that_goes_while_lidarr_is_asked_does_not_stop_the_rest(
-    how, sample_track_file, sample_track, sample_album, sample_artist
+    how, sample_track_file, sample_track, sample_album, sample_artist, capsys
 ):
     gone = {**sample_track_file, "id": 31, "albumId": 21}
     client = FakeClient(
@@ -305,6 +305,7 @@ def test_an_album_that_goes_while_lidarr_is_asked_does_not_stop_the_rest(
     assert payloads.track_files == [sample_track_file]
     assert payloads.paths == [sample_track_file["path"]]
     assert payloads.albums_by_id == {20: sample_album}
+    assert "skipped album 21: it is no longer in Lidarr" in capsys.readouterr().err
     status = 500
     with pytest.raises(LidarrApiError):
         collect()

@@ -239,7 +239,8 @@ Everything in `__all__`, imported from the top-level `musefs_common` package.
   prune=False, timeout=None)` → `ScanResult` — shell out to `musefs scan`, or to
   `musefs revalidate` with `revalidate=True`; `force` adds `--force` to a scan
   and `prune` adds `--prune` to a revalidate. `target` is one path or an
-  iterable, all handled by one process. Creates the DB if absent. Raises
+  iterable. More than fit on one command line go to several processes, one after
+  the other. Creates the DB if absent. Raises
   `ValueError` for an empty target list, `force` with `revalidate`, or `prune`
   without it, and `ScanError` on a hard failure.
 - `ScanResult(binary, target, verb, returncode, partial, stderr)` — a completed

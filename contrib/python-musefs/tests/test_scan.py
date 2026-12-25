@@ -1,4 +1,5 @@
 import re
+import shlex
 import stat
 from pathlib import Path
 
@@ -13,6 +14,11 @@ def _fake_binary(tmp_path, body):
     p.write_text("#!/bin/sh\n" + body + "\n")
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
     return str(p)
+
+
+def _seen(tmp_path):
+    """The file ``seen``, as a word of a shell script: the folder can have a space in it."""
+    return shlex.quote(str(tmp_path / "seen"))
 
 
 def test_run_scan_success(tmp_path):
@@ -89,7 +95,7 @@ def test_run_scan_takes_a_path_of_any_kind(runs, path):
 
 
 def test_run_scan_takes_a_name_that_is_not_text(tmp_path):
-    binary = _fake_binary(tmp_path, f'printf %s "$2" > {tmp_path}/seen')
+    binary = _fake_binary(tmp_path, f'printf %s "$2" > {_seen(tmp_path)}')
     run_scan(binary, "/db", b"/m/caf\xe9.flac")
     assert (tmp_path / "seen").read_bytes() == b"/m/caf\xe9.flac"
 
@@ -105,7 +111,7 @@ def test_run_scan_hard_failure_error_names_count(runs):
 def test_more_paths_than_fit_on_a_command_line(tmp_path):
     """The kernel refuses these as one (#868): 5 MB, where Linux allows 2 MiB."""
     paths = [f"/music/{n:05}-" + "x" * 110 for n in range(40_000)]
-    binary = _fake_binary(tmp_path, f'shift; for p; do echo "$p"; done >> {tmp_path}/seen')
+    binary = _fake_binary(tmp_path, f'shift; for p; do echo "$p"; done >> {_seen(tmp_path)}')
     assert run_scan(binary, "/db", paths, timeout=60).partial is False
     seen = (tmp_path / "seen").read_text().split("\n")
     assert [line for line in seen if line.startswith("/music")] == paths
@@ -116,7 +122,7 @@ def test_a_low_stack_limit_leaves_less_of_a_command_line(tmp_path):
     resource = pytest.importorskip("resource")
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     paths = [f"/music/{n:05}-" + "x" * 86 for n in range(1_600)]
-    binary = _fake_binary(tmp_path, f'shift; for p; do echo "$p"; done >> {tmp_path}/seen')
+    binary = _fake_binary(tmp_path, f'shift; for p; do echo "$p"; done >> {_seen(tmp_path)}')
     resource.setrlimit(resource.RLIMIT_STACK, (512 * 1024, hard))
     try:
         run_scan(binary, "/db", paths, timeout=60)
@@ -208,7 +214,7 @@ def test_what_would_delete_or_overwrite_is_not_inherited(monkeypatch, tmp_path):
     names = ("MUSEFS_FORCE", "MUSEFS_PRUNE", "MUSEFS_QUIET", "MUSEFS_JOBS")
     for name in names:
         monkeypatch.setenv(name, "from the user")
-    binary = _fake_binary(tmp_path, f"env > {tmp_path}/seen")
+    binary = _fake_binary(tmp_path, f"env > {shlex.quote(str(tmp_path / 'seen'))}")
     run_scan(binary, "/db", "/music", revalidate=True)
     seen = (tmp_path / "seen").read_text()
     assert "PATH=" in seen

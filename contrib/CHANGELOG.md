@@ -72,12 +72,13 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   asks Lidarr anything, and the others wait. It makes
   [two small files beside the store](https://sohex.github.io/musefs/integrations/lidarr.html#one-sync-at-a-time).
   `--all` works through one artist at a time, and lets waiting syncs go first in between.
-  An artist that fails no longer stops the rest: it is named, and the exit code is 1. It
-  asks for each artist's data in that artist's turn.
+  An artist that fails no longer stops the rest: it is named, and the exit code is 1. After
+  three in a row `--all` gives up, and those after them are not synced. It asks for each
+  artist's data in that artist's turn.
 
 - **Lidarr: what goes while a sync runs does not stop it.** An album or an artist that
   Lidarr has deleted since it was asked, or a file that is gone when it is scanned, is
-  passed over. If no file is there and no scan has made the store yet, the files are
+  named and passed over. If no file is there and no scan has made the store yet, the files are
   skipped. That failed, left an empty store behind, and advised a migration.
 
 - **Lidarr: an upgrade deletes the old row only if the new file's row has its tracks.**
