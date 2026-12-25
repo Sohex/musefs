@@ -360,12 +360,12 @@ exclude_re = [
     # wav read_without_audio `want > file_len` -> `>=`: a file that ends where the header of
     # its form does has no chunks, and is `NotWav` either way. Equivalent.
     # guard: op=">" fn="read_without_audio" rows=1
-    'musefs-format/src/wav\.rs:258:17: replace > with >= in read_without_audio',
+    'musefs-format/src/wav\.rs:259:17: replace > with >= in read_without_audio',
 
     # wav data_bounds `fmt > data` -> `>=`: both are payload offsets of different
     # chunks of one walk, which always advances, so they are never equal. Equivalent.
     # guard: op=">" fn="data_bounds" rows=1
-    'musefs-format/src/wav\.rs:191:47: replace > with >= in data_bounds',
+    'musefs-format/src/wav\.rs:192:47: replace > with >= in data_bounds',
 
     # truncate_bytes char-boundary back-off loop `while end > 0 && ...`, `>`->`>=`:
     # equivalent. `end` is usize so `end >= 0` is always true, but byte 0 is always a

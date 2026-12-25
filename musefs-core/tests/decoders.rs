@@ -360,7 +360,8 @@ fn decode(decoder: &str, path: &str) -> Option<(usize, u64)> {
 /// Not every one tells the end of the audio from a tag. What ffmpeg calls the packets of
 /// an MP3 or a FLAC has the tags at its end, and `sox` plays the last frame of an MP3 only
 /// if more bytes follow it, and a WAV with a tag in front as an MP3. Samples in floating
-/// point it scales otherwise if 5 to 7 stray bytes follow them.
+/// point it scales otherwise if 5 to 7 stray bytes follow them. And of a WAV with zeros
+/// after its form, version 14.7.0.9 plays other bytes than its `data` chunk holds.
 fn decoders(name: &str, ext: &str, file: &[u8]) -> Vec<&'static str> {
     let mut decoders = vec!["ffmpeg"];
     decoders.extend(match ext {
@@ -368,6 +369,7 @@ fn decoders(name: &str, ext: &str, file: &[u8]) -> Vec<&'static str> {
         "flac" => &["flac", "sox"],
         "oga" => &["ffmpeg packets", "flac"],
         "wav" if !file.starts_with(b"RIFF") || name == "wav float" => &["ffmpeg packets"],
+        "wav" if file.ends_with(&[0; 8]) => &["ffmpeg packets"],
         "ogg" | "wav" => &["ffmpeg packets", "sox"],
         "opus" => &["ffmpeg packets", "opusdec"],
         _ if name == "alac" => &["ffmpeg packets"],

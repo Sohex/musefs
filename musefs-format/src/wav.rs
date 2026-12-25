@@ -9,6 +9,7 @@ use crate::size;
 use crate::skipped::Skipped;
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::num::NonZeroU64;
 
 /// The served audio bounds of a WAV: the `data` chunk's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,15 +254,16 @@ pub fn read_without_audio<R: Read + Seek>(
 ) -> std::result::Result<WavFront, WavReadError> {
     // The form's header, and whatever tags are in front of it.
     let mut head = Vec::new();
-    let mut want = 12u64;
-    while let Some(missing @ 1..) = want.checked_sub(head.len() as u64) {
+    let (mut have, mut want) = (0, 12u64);
+    while let Some(missing) = NonZeroU64::new(want.saturating_sub(have)) {
         if want > file_len {
             return Err(FormatError::NotWav.into());
         }
         if want > cap {
             return Err(WavReadError::MetadataTooLarge { size: want, cap });
         }
-        append_region(r, want - missing, missing, &mut head)?;
+        append_region(r, have, missing.get(), &mut head)?;
+        have = want;
         want = match id3v2::leading_tags_len(&head)? {
             // It asks for more each time, up to a limit on tags.
             Extent::NeedMore { up_to } => up_to,

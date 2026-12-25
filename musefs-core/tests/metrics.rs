@@ -566,7 +566,8 @@ fn mp3_tail_widening_reads_each_byte_once() {
     let mut audio = vec![0xFF, 0xFB];
     audio.resize(4096, 0);
     common::write_mp3(&path, &audio);
-    let tags = [500, 700, 900];
+    // Longer than any frame, so none is read to see whether it is one's audio (#857).
+    let tags = [12_500, 13_000, 13_500];
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -584,7 +585,7 @@ fn mp3_tail_widening_reads_each_byte_once() {
     assert_eq!((stats.scanned, stats.failed), (1, 0), "the file probes");
     // One window, then one widening per appended tag, newest first: each footer
     // points one tag further back, plus a window for what may sit in front.
-    let final_window = 500 + 700 + 900 + 138;
+    let final_window = tags.iter().sum::<usize>() as u64 + 138;
     assert!(
         len > final_window,
         "the tail window never reaches the ceiling"

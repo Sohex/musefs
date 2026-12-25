@@ -316,6 +316,17 @@ fn a_failed_read_is_no_verdict_on_the_file() {
         let err = probe_body(Path::new(name), &failing, 1 << 20, WINDOW).err();
         assert_eq!(err.and_then(|e| e.raw_os_error()), Some(5), "{name}");
     }
+    // Nor is one by way of the whole probe. A folder opens and does not read.
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["x.wav", "x.m4a", "x.mp3", "x.flac", "x.ogg"] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        for n in 0..20 {
+            std::fs::write(path.join(format!("so that it has a size {n}")), "").unwrap();
+        }
+        let err = probe_file(&path, WINDOW, ChecksumTier::None, &InodeKeeping::default()).err();
+        assert!(err.is_some(), "{name}");
+    }
 }
 
 /// One that is cut short while it is read is read again, whatever the format. One that was
