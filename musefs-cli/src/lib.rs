@@ -470,7 +470,9 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 ///
 /// The outer one covers them. Taken by themselves they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why.
+/// A target that cannot be resolved stays, for the pass over it to say why. So does one
+/// that a walk of the outer one does not get to, because a folder on the way cannot be
+/// listed.
 fn without_nested(targets: &[PathBuf]) -> Vec<PathBuf> {
     let resolved: Vec<Option<PathBuf>> = targets
         .iter()
@@ -479,9 +481,15 @@ fn without_nested(targets: &[PathBuf]) -> Vec<PathBuf> {
     let covering = |n: usize| {
         let inner = resolved[n].as_ref()?;
         (0..targets.len()).find(|&m| {
-            resolved[m]
-                .as_ref()
-                .is_some_and(|outer| inner.starts_with(outer) && (inner != outer || m < n))
+            resolved[m].as_ref().is_some_and(|outer| {
+                inner.starts_with(outer)
+                    && (inner != outer || m < n)
+                    && inner
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|dir| dir.starts_with(outer))
+                        .all(|dir| std::fs::read_dir(dir).is_ok())
+            })
         })
     };
     let mut kept = Vec::new();

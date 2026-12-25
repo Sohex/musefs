@@ -1008,7 +1008,7 @@ see the [Release notes](release-notes.md).
   - A plain `scan` read the known paths once, at the start. A track added since then
     was overwritten with the file's own tags. Its batches now run under
     `WritePolicy::Add`, which leaves a row that is there alone and counts it as
-    already present.
+    already present. Its progress event is the new `ScanProgress::Left`.
   - `revalidate` could insert the row of a track deleted while its file was read. It
     now updates rows and never inserts one.
   - Move recovery gave a row to the file at the new path even if the old file had come

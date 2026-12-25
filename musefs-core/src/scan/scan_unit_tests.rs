@@ -467,6 +467,7 @@ fn scan_emits_discovered_walked_ingested_events() {
             ScanProgress::Walked { total } => format!("walk:{total}"),
             ScanProgress::Ingested { done, total, .. } => format!("ing:{done}/{total}"),
             ScanProgress::Failed { done, total } => format!("fail:{done}/{total}"),
+            ScanProgress::Left { done, total } => format!("left:{done}/{total}"),
         };
         recorder.lock().unwrap().push(line);
     });

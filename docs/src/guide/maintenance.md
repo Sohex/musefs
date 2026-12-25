@@ -66,7 +66,7 @@ left there. Without it that is an error, which exits `1` and prunes nothing unde
 target. The other targets are still done.
 
 A target inside another one is covered by it: `revalidate` says so, and takes only the
-outer one.
+outer one, unless a folder between the two cannot be listed.
 
 A prune can run beside scans and plugins. Before it deletes a track it looks at the file
 once more, while nothing else can write to the store. It keeps the track if the file is

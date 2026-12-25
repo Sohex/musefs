@@ -534,6 +534,39 @@ fn a_target_inside_another_is_covered_by_it() {
     assert_eq!(count(&db, "tracks"), 1);
 }
 
+/// A walk does not get past a folder that cannot be listed, but a target below it may
+/// still be reached by its name, and then has to be taken by itself.
+#[test]
+fn a_target_behind_a_folder_that_cannot_be_listed_is_not_covered() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let (outer, locked) = (dir.path().join("p"), dir.path().join("p/locked"));
+    let inner = locked.join("album");
+    std::fs::create_dir_all(&inner).unwrap();
+    let file = inner.join("a.flac");
+    std::fs::write(&file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    let run = |command: &str, targets: &[&PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    run("scan", &[&inner], &[]);
+    std::fs::write(&file, make_flac(&["TITLE=T"], &[0xBB; 40])).unwrap();
+    mode(0o100);
+    let as_root = std::fs::read_dir(&locked).is_ok();
+    let dry = run("revalidate", &[&inner, &outer], &["--prune", "--dry-run"]);
+    let real = run("revalidate", &[&inner, &outer], &[]);
+    mode(0o700);
+    if !as_root {
+        assert!(!dry.contains("is covered by"), "{dry}");
+        assert!(dry.contains("1 would be updated"), "{dry}");
+        assert!(real.contains("1 updated"), "{real}");
+    }
+}
+
 /// One of a target's drives is offline: its tracks stay, the run says which folders and
 /// how to go on, and does not pass for a clean one.
 #[test]

@@ -5,6 +5,7 @@
 //! leaves the timing to chance, for the gaps nobody has thought of.
 
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 const AUDIO: usize = 40_000;
@@ -111,10 +112,28 @@ fn a_plain_scan_keeps_a_track_added_since_it_began() {
         scan_directory(&other, &path).unwrap();
         retitle(&other, &path, "curated");
     });
-    let stats = scan_directory(&lib.db, &lib.root).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let opts = ScanOptions {
+        jobs: 1,
+        progress: Some(ProgressSink::new(move |event| {
+            let event = match event {
+                ScanProgress::Ingested { path, .. } => path.file_name().unwrap().to_os_string(),
+                ScanProgress::Left { .. } => "left".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(event);
+        })),
+        ..ScanOptions::default()
+    };
+    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
     assert_eq!(lib.title("a").as_deref(), Some("curated"));
     assert_eq!(lib.title("b").as_deref(), Some("embedded"));
     assert_eq!((stats.scanned, stats.already_present), (1, 1));
+    // Only a file that was written is reported as that.
+    let mut events = events.lock().unwrap().clone();
+    events.sort();
+    assert_eq!(events, ["b.flac", "left"]);
 }
 
 /// `--force` asks for the file's own tags, whenever the track came.
@@ -328,6 +347,7 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
     let names: Vec<String> = (0..FILES).map(|n| format!("d{}/{n}", n % 4)).collect();
     let lib = Library::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
     let done = Arc::new(AtomicBool::new(false));
+    let (started, has_started) = std::sync::mpsc::channel();
 
     let worker = {
         let (db, root, done) = (lib.other(), lib.root.clone(), Arc::clone(&done));
@@ -344,10 +364,12 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
                 scan_directory_with(&db, &root, &opts).unwrap();
                 revalidate_with(&db, &root, &opts).unwrap();
                 runs += 1;
+                let _ = started.send(());
             }
             runs
         })
     };
+    has_started.recv().unwrap();
 
     let db = lib.other();
     // Each file by its audio: where it is now, and the title it must have.
@@ -388,7 +410,7 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
         }
     }
     done.store(true, Ordering::Relaxed);
-    assert!(worker.join().unwrap() > 0);
+    assert!(worker.join().unwrap() > 1);
     assert!(titles.iter().flatten().count() > FILES / 4);
     for (path, title) in at.iter().zip(&titles) {
         if title.is_some() {

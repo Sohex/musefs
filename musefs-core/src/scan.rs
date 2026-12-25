@@ -169,12 +169,15 @@ pub enum ScanProgress<'a> {
     },
     /// A dispatched file finished without being committed — it failed to probe
     /// or raced. `done` shares the same 1..=total sequence as [`Self::Ingested`],
-    /// so the two together always reach `total` however many files fail (#655).
+    /// so together they always reach `total` however many files fail (#655).
     ///
     /// There is no `path`: the failure was recorded on a probe worker, and only
     /// the count crosses back to the writer thread a [`ProgressSink`] may be
     /// invoked from. The `warn` line naming the file is the record of *which*.
     Failed { done: u64, total: u64 },
+    /// A file was read and nothing was written for it, because something else had added
+    /// its track by then, or deleted it (#841). `done` is of the same sequence.
+    Left { done: u64, total: u64 },
 }
 
 /// UI-agnostic progress callback for [`ScanOptions`]. Invoked only from the
@@ -3127,21 +3130,24 @@ fn run_pipeline(
             bw.commit()?;
         }
         for (abs_path, partial, what) in committed {
-            if what == Ingested::Left {
+            *finished += 1;
+            let done = *finished;
+            let event = if what == Ingested::Left {
                 left += 1;
+                ScanProgress::Left { done, total }
             } else {
                 if let Some(line) = partial {
                     failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
                 }
                 *scanned += 1;
-            }
-            *finished += 1;
-            if let Some(p) = progress {
-                p.emit(ScanProgress::Ingested {
-                    done: *finished,
+                ScanProgress::Ingested {
+                    done,
                     total,
                     path: &abs_path,
-                });
+                }
+            };
+            if let Some(p) = progress {
+                p.emit(event);
             }
         }
         // Coalesce into one wakeup: the commit frees the whole batch, so a single
