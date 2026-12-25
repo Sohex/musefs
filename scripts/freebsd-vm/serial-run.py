@@ -60,7 +60,12 @@ class SerialConsole:
                 self._buf = self._buf[-MAX_BUF:]
 
     def send(self, line: str) -> None:
-        self._sock.sendall(line.encode() + b"\n")
+        # In small pieces: the guest drops what does not fit its input queue, and a long
+        # line that is cut short leaves its shell waiting for the closing quote.
+        data = line.encode() + b"\n"
+        for i in range(0, len(data), 64):
+            self._sock.sendall(data[i : i + 64])
+            time.sleep(0.05)
 
     def wait_for(self, text: str, timeout: float) -> bool:
         end = time.time() + timeout

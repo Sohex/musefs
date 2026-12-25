@@ -148,23 +148,26 @@ sh scripts/freebsd-vm/run-local.sh
 Host prerequisites (Debian/Ubuntu packages in parens): `qemu-system-x86_64` +
 `qemu-img` (`qemu-system-x86`, `qemu-utils`), `xorriso` (`xorriso`), `curl` +
 `xz` (`curl`, `xz-utils`), `python3`. `/dev/kvm` for acceleration (it runs
-without it, just far slower); ~6 GB free under `.scratch/`.
+without it, just far slower); ~12 GB free under `.scratch/`.
 
 What it does, end to end:
 
 1. Downloads the official `FreeBSD-<rel>-amd64-BASIC-CLOUDINIT-ufs.qcow2` image
    into `.scratch/freebsd/` (cached; downloaded once). That image directs its
    console to the serial line, which is what lets the harness drive it.
-2. Creates a fresh overlay disk from the cached base each run (cheap reset).
-3. Boots the VM headless and logs in as `root` over the serial console (the
-   image has an empty root password — no SSH, no keys, no cloud-init).
-4. Serves this repo over a throwaway HTTP server on qemu's user-net gateway
+2. Serves this repo over a throwaway HTTP server on qemu's user-net gateway
    (`10.0.2.2`); the guest `fetch`es and unpacks it.
-5. Runs `provision.sh` + `run-e2e.sh` over the console and propagates the exit
-   code, then powers the VM off.
+3. Makes a **golden image** with `provision.sh`, so that the packages and the toolchain
+   are installed once, not on every run. It is made again when `provision.sh`, the
+   release or the disk size changes, and after 14 days, to keep up with what CI installs.
+4. Boots a fresh overlay of the golden image each run (cheap reset), headless, and logs
+   in as `root` over the serial console (the image has an empty root password — no SSH,
+   no keys, no cloud-init).
+5. Runs `run-e2e.sh` over the console and propagates the exit code, then powers the VM
+   off.
 
 Tunable via env: `FREEBSD_REL` (default `14.5-RELEASE`), `VM_MEM`, `VM_SMP`,
-`VM_DISK`, `HTTP_PORT`, `RUN_TIMEOUT`.
+`VM_DISK`, `HTTP_PORT`, `RUN_TIMEOUT`, `GOLDEN_DAYS` (`0` makes the golden image again).
 
 To drive your own VM instead, boot any FreeBSD image and, from the repo root
 inside it as root, run `sh scripts/freebsd-vm/provision.sh` then

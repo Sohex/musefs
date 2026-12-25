@@ -31,7 +31,9 @@ rustup-init -y --no-modify-path --profile minimal --default-toolchain stable
 # kernel module and the base-system mount_fusefs(8). `|| true`: already-loaded
 # is fine.
 kldload fusefs || true
+sysrc -f /boot/loader.conf fusefs_load=YES # for later boots: run-local.sh keeps the image
 
 # Allow unprivileged mounts, so the e2e suite can mount as a non-root user if the
 # CI/VM runs tests unprivileged. Harmless when already running as root.
 sysctl vfs.usermount=1 || true
+grep -qx vfs.usermount=1 /etc/sysctl.conf 2>/dev/null || echo vfs.usermount=1 >>/etc/sysctl.conf
