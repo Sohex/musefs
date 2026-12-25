@@ -4030,6 +4030,45 @@ fn samples_outside_mdat_are_refused() {
     }
 }
 
+/// A size of 1 stands for what the sample description says, or for nothing.
+#[test]
+fn quicktime_samples_of_size_one_take_what_the_description_says() {
+    let stsd = |entries: u32, version: u16, samples: u32, bytes: u32| {
+        let mut entry = vec![0u8; 52];
+        entry[..8].copy_from_slice(b"\0\0\0\x34ima4");
+        entry[16..18].copy_from_slice(&version.to_be_bytes());
+        entry[36..40].copy_from_slice(&samples.to_be_bytes());
+        // Per channel, which is not it.
+        entry[40..44].copy_from_slice(&99u32.to_be_bytes());
+        entry[44..48].copy_from_slice(&bytes.to_be_bytes());
+        let count = [&[0; 4][..], &entries.to_be_bytes()].concat();
+        bx(b"stsd", &[count, entry].concat())
+    };
+    let check = |stsd: &[u8], samples: u32| {
+        let stsc = full(b"stsc", &[1, 1, samples, 1]);
+        with_tables(&[stsd.to_vec(), stsc, full(b"stsz", &[1, samples])])
+    };
+    // The chunk is of 8 bytes. ADPCM of 2 bytes for 16 samples:
+    assert_eq!(check(&stsd(1, 1, 16, 2), 64), None);
+    assert_eq!(check(&stsd(1, 1, 16, 2), 80), Some(OUTSIDE));
+    // PCM of 4 bytes for each:
+    assert_eq!(check(&stsd(1, 1, 1, 4), 2), None);
+    assert_eq!(check(&stsd(1, 1, 1, 4), 3), Some(OUTSIDE));
+    assert_eq!(check(&stsd(1, 1, 1, u32::MAX), u32::MAX), Some(OUTSIDE));
+    // It does not say, or not of which.
+    for stsd in [
+        stsd(1, 0, 16, 2),
+        stsd(1, 2, 16, 2),
+        stsd(2, 1, 16, 2),
+        stsd(1, 1, 0, 2),
+        stsd(1, 1, 16, 0),
+        bx(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1, 0]),
+        vec![],
+    ] {
+        assert_eq!(check(&stsd, 80), None, "{stsd:02x?}");
+    }
+}
+
 /// A chunk's samples are those after the ones of the chunks before it, and no more than
 /// are left.
 #[test]

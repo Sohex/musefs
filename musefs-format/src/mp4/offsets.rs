@@ -95,8 +95,9 @@ pub(super) fn saio_tables(moov: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
 /// many samples as `stsc` says, and these follow each other at the sizes in `stsz` or
 /// `stz2`. A track without sizes has no samples.
 ///
-/// QuickTime gives uncompressed audio a size of 1 for each sample, whatever it takes, so
-/// of such a track only the least it can take is checked.
+/// A size of 1 for each is what QuickTime gives audio whose samples take more, as PCM does,
+/// or less, as ADPCM does. The sample description says how much, if it is of a version that
+/// has room for it ([`framing`]). If not, only the start of each chunk is checked.
 fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     let table = |kind| child_payloads(stbl, kind).first().copied();
     let sizes = match (table(b"stsz"), table(b"stz2")) {
@@ -118,6 +119,7 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
         let [first, samples] = [&run[..4], &run[4..8]].map(be_unsigned);
         (first, samples)
     });
+    let framing = table(b"stsd").and_then(framing);
     let mut next_run = runs.next();
     let mut per_chunk = 0;
     let mut sample = 0;
@@ -130,7 +132,12 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
         if samples == 0 {
             continue;
         }
-        let end = start.checked_add(sizes.of(sample, samples)?);
+        let len = match (&sizes.each, framing) {
+            (Each::Alike(1), Some((frames, bytes))) => (samples / frames).checked_mul(bytes),
+            (Each::Alike(1), None) => Some(1),
+            _ => Some(sizes.of(sample, samples)?),
+        };
+        let end = len.and_then(|len| start.checked_add(len));
         if start < mdat.start || end.is_none_or(|end| end > mdat.end) {
             return Some(false);
         }
@@ -138,6 +145,20 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     }
     // More samples than the chunks hold are nowhere, for a player as well.
     Some(true)
+}
+
+/// How many samples a packet of the track's audio holds, and how many bytes that is for all
+/// channels together. It is in a QuickTime sound description of version 1, after the fields
+/// that every version has.
+fn framing(stsd: &[u8]) -> Option<(u64, u64)> {
+    const ENTRY: usize = 8;
+    // With several, `stsc` says which one a chunk goes by.
+    if read_u32_be(stsd, 4).ok()? != 1 || stsd.get(ENTRY + 16..ENTRY + 18)? != [0, 1] {
+        return None;
+    }
+    let samples = read_u32_be(stsd, ENTRY + 36).ok()?;
+    let bytes = read_u32_be(stsd, ENTRY + 44).ok()?;
+    (samples > 0).then_some((samples.into(), bytes.into()))
 }
 
 /// The entries of a table after its version, flags and count, `width` bytes each.

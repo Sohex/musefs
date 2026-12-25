@@ -291,7 +291,8 @@ pub fn read_without_audio<R: Read + Seek>(
     metadata[data_len..].fill(0);
     for chunk in trailing {
         append_region(r, chunk.offset - 8, 8 + chunk.len, &mut metadata)?;
-        metadata.resize(metadata.len().next_multiple_of(2), 0);
+        // By its own length, as the walk has it: tags in front may be of an odd one.
+        metadata.resize(metadata.len() + usize_from(chunk.len % 2), 0);
     }
     let form = start - 12;
     let form_len = u32::try_from(metadata.len() - form - 8).map_err(|_| FormatError::Malformed)?;
@@ -1364,8 +1365,12 @@ mod tests {
 
     #[test]
     fn seeking_reads_the_tags_on_both_sides_of_the_audio_and_nothing_else() {
-        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Id3")]);
-        let front = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Tag2")]);
+        assert_eq!(id3.len() % 2, 1, "it needs a pad byte");
+        // Of an even length and of an odd one.
+        let [front, odd] = ["Front", "Front!"]
+            .map(|title| crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", title)]));
+        assert_ne!(front.len() % 2, odd.len() % 2);
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let list = |name| match order {
                 ByteOrder::Little => info_payload(&[(b"IART", name)]),
@@ -1377,15 +1382,15 @@ mod tests {
                 (b"LIST", list("first")),
                 (b"data", audio.clone()),
                 (b"junk", vec![1; 50_000]),
-                (b"LIST", list("later")),
                 (b"id3 ", id3.clone()),
+                (b"LIST", list("later")),
             ];
             let form = match order {
                 ByteOrder::Little => wav(&chunks),
                 ByteOrder::Big => rifx(&chunks),
             };
-            let form_len = form.len() as u64;
-            for file in [form.clone(), [front.clone(), form].concat()] {
+            for in_front in [&b""[..], &front, &odd] {
+                let file = [in_front, &form].concat();
                 let len = file.len() as u64;
                 let mut reader = long(&file, len);
                 let found = read_without_audio(&mut reader, len, 1 << 20).unwrap();
@@ -1403,13 +1408,12 @@ mod tests {
                     ByteOrder::Little => wav(&kept),
                     ByteOrder::Big => rifx(&kept),
                 };
-                let in_front = &file[..file.len() - usize_from(form_len)];
                 assert_eq!(found.metadata, [in_front, &form].concat());
                 let (kept, whole) = (read_metadata(&found.metadata), read_metadata(&file));
                 assert_eq!(kept.tags, whole.tags);
                 assert_eq!(
                     kept.tags,
-                    pairs(&[("title", "Id3"), ("artist", "later")]),
+                    pairs(&[("title", "Tag2"), ("artist", "later")]),
                     "{order:?}"
                 );
                 assert!(reader.read < 2_000, "{} bytes read", reader.read);

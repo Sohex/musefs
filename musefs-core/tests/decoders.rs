@@ -390,6 +390,22 @@ fn served(dir: &Path) -> Option<Vec<u8>> {
     Some(read_at(&resolved, &db, 0, resolved.total_len).unwrap())
 }
 
+/// Copy files that something is wrong with to `MUSEFS_DECODERS_KEEP`, if that is set, and
+/// tell under which name.
+fn keep(dir: &Path, ext: &str, files: &[(&Path, &str)]) -> String {
+    let Some(to) = std::env::var_os("MUSEFS_DECODERS_KEEP") else {
+        return String::new();
+    };
+    std::fs::create_dir_all(&to).unwrap();
+    // Without the dot that hides it.
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let stem = name.trim_start_matches('.');
+    for (from, what) in files {
+        std::fs::copy(from, Path::new(&to).join(format!("{stem}.{what}.{ext}"))).unwrap();
+    }
+    format!(" ({stem})")
+}
+
 /// What is wrong, if anything is, and whether the scan took the file.
 fn check(name: &str, ext: &str, file: &[u8], may_refuse: bool) -> (Vec<String>, bool) {
     let dir = tempfile::tempdir().unwrap();
@@ -398,12 +414,11 @@ fn check(name: &str, ext: &str, file: &[u8], may_refuse: bool) -> (Vec<String>, 
     let source = music.join(format!("a.{ext}"));
     std::fs::write(&source, file).unwrap();
     let Some(bytes) = served(&music) else {
-        let wrong = if may_refuse {
-            vec![]
-        } else {
-            vec!["refused".to_owned()]
-        };
-        return (wrong, false);
+        if may_refuse {
+            return (vec![], false);
+        }
+        let kept = keep(dir.path(), ext, &[(&source, "source")]);
+        return (vec![format!("refused{kept}")], false);
     };
     let out = dir.path().join(format!("served.{ext}"));
     std::fs::write(&out, bytes).unwrap();
@@ -418,16 +433,12 @@ fn check(name: &str, ext: &str, file: &[u8], may_refuse: bool) -> (Vec<String>, 
             )
         })
     });
-    let wrong: Vec<String> = wrong.collect();
-    if let Some(keep) = std::env::var_os("MUSEFS_DECODERS_KEEP").filter(|_| !wrong.is_empty()) {
-        let stem = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
-        for (from, what) in [(&source, "source"), (&out, "served")] {
-            std::fs::copy(from, Path::new(&keep).join(format!("{stem}.{what}.{ext}"))).unwrap();
+    let mut wrong: Vec<String> = wrong.collect();
+    if !wrong.is_empty() {
+        let kept = keep(dir.path(), ext, &[(&source, "source"), (&out, "served")]);
+        for w in &mut wrong {
+            w.push_str(&kept);
         }
-        return (
-            wrong.into_iter().map(|w| format!("{w} ({stem})")).collect(),
-            true,
-        );
     }
     (wrong, true)
 }
