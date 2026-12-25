@@ -20,6 +20,10 @@ Only files named `.wav` are probed. Of those:
 | Waveform stored as `LIST('wavl')` | Refused as **unsupported**, by name. |
 | `fmt ` chunk after `data` | Refused as **unsupported**, by name. |
 | `RF64` / `BW64` | Refused as **unsupported**, by name. |
+| More than one `data` chunk, or an empty one with something after it | Refused as **damaged** ([#860](https://github.com/Sohex/musefs/issues/860)). |
+
+A second `data` chunk counts where the size in the `RIFF` header leaves it out as well: FFmpeg
+plays that one. Anything else behind that size is ignored.
 
 ### RIFX
 

@@ -243,6 +243,8 @@ fn validate_moov(moov_payload: &[u8], mdat: Range<u64>) -> Result<()> {
     let mut unsupported = false;
     for t in &traks {
         let trak = t.payload(moov_payload);
+        // Before anything is said of what the track is, which its two boxes may differ on.
+        offsets::one_of_each(trak)?;
         // A `trak` with no readable `hdlr` cannot be classified; describe it and
         // let the tally below reject, rather than erroring with no explanation.
         let handler = find_path(trak, &[b"mdia", b"hdlr"])?

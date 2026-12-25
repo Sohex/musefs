@@ -1,6 +1,8 @@
 //! The MPEG audio frame header (ISO/IEC 11172-3 §2.4.1.3, 13818-3 §2.4.2.3), as far
 //! as it takes to find where the next frame begins.
 
+use crate::convert::usize_from;
+
 /// Bytes in a frame header.
 pub(super) const HEADER_LEN: usize = 4;
 
@@ -55,45 +57,83 @@ pub(super) fn may_open(bytes: &[u8]) -> bool {
 
 /// The longest frame looked for: 5,760 bytes is one at 640 kbit/s and 8 kHz, the most
 /// that LAME makes in free format. With a stated length 2,881 are the most.
-const LONGEST: usize = 6 * 1024;
+pub(super) const LONGEST: usize = 6 * 1024;
 
-/// How far back from its end [`runs_through`] looks at the audio: two frames.
+/// How far back from its end [`runs_through`] looks at the audio at least: two frames.
 pub(super) const SEARCH_LEN: u64 = 2 * LONGEST as u64;
 
-/// Does a frame that starts before `before` end exactly where `audio` does, and follow
-/// another of its stream?
+/// Is there a run of frames that starts before `before` and ends exactly where `audio`
+/// does, each beginning where the one before it ends and all of one stream?
 ///
-/// The second frame is what tells a header from bytes that look like one: in a file
-/// that ends in a tag, some 1 in 700 last frames hold four bytes that would do.
+/// It takes two frames, wherever `before` is among them: a second one is what tells a
+/// header from bytes that look like one. In a file that ends in a tag, some 1 in 700 last
+/// frames hold four bytes that would do. Frames can be far shorter than a tag, so more than
+/// one may lie inside it.
 pub(super) fn runs_through(audio: &[u8], before: usize) -> bool {
-    let end = audio.len();
-    let starts = |end: usize| end.saturating_sub(LONGEST)..end.saturating_sub(HEADER_LEN);
-    let stated = |at: usize, end: usize| {
-        parse(&audio[at..]).filter(|header| header.frame_len == (end - at) as u64)
-    };
-    starts(end).filter(|&at| at < before).any(|last| {
-        if let Some(header) = stated(last, end) {
-            return starts(last)
-                .any(|at| stated(at, last).is_some_and(|other| other.stream == header.stream));
-        }
-        // Without a stated length, frames are all of one, but for their padding.
-        let Some((stream, padding)) = parse_free(&audio[last..]) else {
-            return false;
+    // By where a frame starts, the stream of a run from there to the end.
+    let mut runs: Vec<Option<[u8; 2]>> = vec![None; audio.len()];
+    for at in (0..audio.len()).rev() {
+        let Some(header) = parse(&audio[at..]) else {
+            continue;
         };
-        let unpadded = (end - last).saturating_sub(padding);
-        starts(last).any(|at| {
-            parse_free(&audio[at..])
-                .is_some_and(|(other, padding)| other == stream && last - at == unpadded + padding)
-        })
-    })
+        let next = at + usize_from(header.frame_len);
+        if next == audio.len() {
+            runs[at] = Some(header.stream);
+        } else if runs.get(next) == Some(&Some(header.stream)) {
+            if at < before {
+                return true;
+            }
+            runs[at] = Some(header.stream);
+        }
+    }
+    (audio.len().saturating_sub(LONGEST)..audio.len())
+        .any(|last| free_runs_through(audio, last, before))
+}
+
+/// The same for frames that state no length, of which the last starts at `last`: they are
+/// all of one length, but for their padding.
+fn free_runs_through(audio: &[u8], last: usize, before: usize) -> bool {
+    let Some((stream, padding)) = parse_free(&audio[last..]) else {
+        return false;
+    };
+    let unpadded = (audio.len() - last).saturating_sub(padding);
+    if unpadded <= HEADER_LEN {
+        return false;
+    }
+    let mut starts = vec![last];
+    while !starts.is_empty() {
+        let mut earlier = Vec::new();
+        for at in starts {
+            for padding in [0, slot(stream)] {
+                let Some(start) = at.checked_sub(unpadded + padding) else {
+                    continue;
+                };
+                if parse_free(&audio[start..]) == Some((stream, padding)) {
+                    if start < before {
+                        return true;
+                    }
+                    earlier.push(start);
+                }
+            }
+        }
+        earlier.dedup();
+        starts = earlier;
+    }
+    false
+}
+
+/// The bytes of a frame's padding, by the stream.
+fn slot(stream: [u8; 2]) -> usize {
+    if stream[0] >> 1 & 3 == 3 { 4 } else { 1 }
 }
 
 /// What a free-format header, one that states no bitrate, has of [`Header::stream`],
 /// and the length of its padding.
 fn parse_free(bytes: &[u8]) -> Option<([u8; 2], usize)> {
     let &[_, b1, b2, _] = bytes.first_chunk::<HEADER_LEN>()?;
-    let slot = if b1 >> 1 & 3 == 3 { 4 } else { 1 };
-    (may_open(bytes) && b2 >> 4 == 0).then(|| (stream_of(b1, b2), slot * usize::from(b2 >> 1 & 1)))
+    let stream = stream_of(b1, b2);
+    let padding = slot(stream) * usize::from(b2 >> 1 & 1);
+    (may_open(bytes) && b2 >> 4 == 0).then_some((stream, padding))
 }
 
 fn stream_of(b1: u8, b2: u8) -> [u8; 2] {

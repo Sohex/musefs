@@ -341,7 +341,7 @@ not have, the scan refuses it, and says why.
 **Tests**
 
 - `musefs-core/tests/decoders.rs::every_decoder_plays_the_served_file_as_it_plays_the_source`:
-  files from real encoders, damaged or made ambiguous in 13 ways, played by FFmpeg,
+  files from real encoders, damaged or made ambiguous in 15 ways, played by FFmpeg,
   `mpg123`, `flac`, `sox`, `faad` and `opusdec`.
 - `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
 

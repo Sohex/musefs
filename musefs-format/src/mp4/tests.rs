@@ -3245,10 +3245,10 @@ fn synthesize_strips_keyed_meta_from_a_chaptered_m4b_keeping_chapters() {
 
 #[test]
 fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
-    // `validate_moov` parses only a track's first `mdia`, so a second one can be
-    // garbled inside. The reader still ingests the keyed `meta` in its readable
-    // prefix; synthesis must drop that same box, copying the unreadable rest
-    // through, rather than failing the file or serving the stale value.
+    // The scan refuses a track with two `mdia` (#859), and synthesis does not depend on
+    // that. The reader ingests the keyed `meta` in the readable prefix of a garbled one;
+    // synthesis must drop that same box, copying the unreadable rest through, rather
+    // than failing the file or serving the stale value.
     let keyed = keyed_meta(&[("com.apple.quicktime.title", text("Old"))]);
     let junk = [0, 0, 0, 99, b'j', b'u', b'n', b'k'];
     let garbled = bx(b"mdia", &[keyed.clone(), junk.to_vec()].concat());
@@ -3259,8 +3259,22 @@ fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
         vec![("title".to_string(), "Old".to_string())]
     );
 
-    let (_, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
-    let mp = &s.moov[8..];
+    assert_eq!(refusal(&buf), Some(SEVERAL));
+    let mut scan = read_structure(&mp4_around(
+        &bx(b"trak", &soun_mdia(&[])),
+        b"AUDIODATA",
+        &[0],
+    ))
+    .unwrap();
+    scan.moov = child_box_bytes(&buf, b"moov").remove(0);
+    let layout = synthesize_layout(&scan, &[TagInput::new("title", "New")], &[], &[]).unwrap();
+    let served = serve_unstreamed(&layout, &buf);
+    assert_eq!(
+        read_tags(&served),
+        vec![("title".to_string(), "New".to_string())]
+    );
+    let moov = child_box_bytes(&served, b"moov").remove(0);
+    let mp = &moov[8..];
     let new_trak = child_boxes(mp).unwrap()[1];
     assert_eq!(new_trak.total_len, trak.len() - keyed.len());
     let trak_payload = new_trak.payload(mp);
@@ -3969,6 +3983,8 @@ fn full(kind: &[u8; 4], body: &[u32]) -> Vec<u8> {
 
 const OUTSIDE: FormatError = FormatError::Damaged("its sample tables point outside the `mdat` box");
 const UNREADABLE: FormatError = FormatError::Damaged("its sample tables cannot be read");
+const SEVERAL: FormatError =
+    FormatError::Damaged("a track has two of a box that it can have one of");
 
 /// What becomes of a file with one chunk at the start of 8 bytes of audio, and `tables`.
 fn with_tables(tables: &[Vec<u8>]) -> Option<FormatError> {
@@ -4027,6 +4043,112 @@ fn samples_outside_mdat_are_refused() {
         vec![listed(&[1])],
     ] {
         assert_eq!(with_tables(&tables), Some(UNREADABLE), "{tables:02x?}");
+    }
+}
+
+/// A run that breaks the rules leaves it to the player what its chunks hold.
+#[test]
+fn runs_of_chunks_that_break_the_rules_are_refused() {
+    let sizes = full(b"stsz", &[4, 2]);
+    // What each run says: its first chunk, the samples of a chunk, and their description.
+    for (runs, fine) in [
+        (&[[1, 2, 1]][..], true),
+        (&[[1, 1, 1], [2, 1, 1]], true),
+        (&[[1, 1, 1], [2, 1, 2], [9, 1, 1]], true),
+        (&[], false),
+        (&[[0, 2, 1]], false),
+        (&[[2, 2, 1]], false),
+        (&[[1, 0, 1]], false),
+        (&[[1, 2, 0]], false),
+        (&[[1, 2, 1], [2, 0, 1]], false),
+        (&[[1, 2, 1], [2, 1, 0]], false),
+        (&[[1, 2, 1], [1, 2, 1]], false),
+        (&[[1, 2, 1], [3, 2, 1], [2, 2, 1]], false),
+    ] {
+        let count = u32::try_from(runs.len()).unwrap();
+        let stsc = full(b"stsc", &[&[count], runs.as_flattened()].concat());
+        let expected = (!fine).then_some(UNREADABLE);
+        assert_eq!(
+            with_tables(&[stsc.clone(), sizes.clone()]),
+            expected,
+            "{runs:?}"
+        );
+        // With no samples there are none to look for.
+        let none = full(b"stsz", &[0, 0]);
+        assert_eq!(with_tables(&[stsc, none]), None, "{runs:?}");
+    }
+}
+
+/// One player takes the first of two boxes and another the last.
+#[test]
+fn two_of_a_box_that_there_can_be_one_of_are_refused() {
+    let dinf = bx(b"dinf", &full(b"dref", &[0]));
+    let moov = |doubled: Option<&str>, late: bool| {
+        // Each box that is in `doubled` twice, with other boxes between the two or not.
+        let two = |kind: &[u8; 4], one: &[u8]| {
+            let kind = std::str::from_utf8(kind).unwrap();
+            if doubled != Some(kind) {
+                return one.to_vec();
+            }
+            let between = if late { bx(b"free", b"") } else { vec![] };
+            [one, &between, one].concat()
+        };
+        let also = |kind: &str, with: Vec<u8>| if doubled == Some(kind) { with } else { vec![] };
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let stbl = [
+                two(b"stsd", &full(b"stsd", &[0])),
+                two(b"stco", &full(b"stco", &[1, at])),
+                also("co64", full(b"co64", &[1, 0, at])),
+                two(b"stsc", &full(b"stsc", &[1, 1, 2, 1])),
+                two(b"stsz", &full(b"stsz", &[4, 2])),
+                also("stz2", full(b"stz2", &[4, 0])),
+            ]
+            .concat();
+            let dinf = two(b"dinf", &bx(b"dinf", &two(b"dref", &full(b"dref", &[0]))));
+            let minf = [dinf, two(b"stbl", &bx(b"stbl", &stbl))].concat();
+            let hdlr = two(b"hdlr", &bx(b"hdlr", &hdlr));
+            let mdia = [hdlr, two(b"minf", &bx(b"minf", &minf))].concat();
+            // More than one is fine of those that say nothing of where samples are.
+            let udta = bx(b"udta", b"").repeat(2);
+            let trak = [two(b"mdia", &bx(b"mdia", &mdia)), udta].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &trak)].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", b"8 bytes!"),
+            ];
+            boxes.concat()
+        };
+        build(u32::try_from(build(0).len() - 8).unwrap())
+    };
+    assert!(contains(&moov(None, false), &dinf));
+    for late in [false, true] {
+        assert_eq!(refusal(&moov(None, late)), None);
+        for kind in [
+            "mdia", "hdlr", "minf", "dinf", "dref", "stbl", "stsd", "stsc", "stsz", "stz2", "stco",
+            "co64",
+        ] {
+            assert_eq!(refusal(&moov(Some(kind), late)), Some(SEVERAL), "{kind}");
+        }
+    }
+}
+
+/// Two boxes that differ on what a track is make it damaged, not one of a kind that is not
+/// served: `--prune` removes the rows of those.
+#[test]
+fn a_track_of_two_kinds_is_damaged() {
+    let video = {
+        let hdlr = [&[0u8; 8][..], b"vide", &[0; 12]].concat();
+        bx(b"mdia", &bx(b"hdlr", &hdlr))
+    };
+    let sound = soun_mdia(&[]);
+    for both in [
+        [video.clone(), sound.clone()].concat(),
+        [sound, video].concat(),
+    ] {
+        let buf = mp4_around(&bx(b"trak", &both), b"AUDIODATA", &[0]);
+        assert_eq!(refusal(&buf), Some(SEVERAL));
     }
 }
 

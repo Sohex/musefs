@@ -32,6 +32,18 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "mp3",
         "-c:a libmp3lame -b:a 96k -write_xing 0 -id3v2_version 0",
     ),
+    // Frames shorter than an ID3v1 tag, of 104 and 72 bytes. The second is so small a file
+    // that with a tag ffmpeg takes a Xing header for wrong, and plays the padding too.
+    (
+        "mp3 32k",
+        "mp3",
+        "-c:a libmp3lame -b:a 32k -id3v2_version 0",
+    ),
+    (
+        "mp3 8k",
+        "mp3",
+        "-ar 8000 -ac 1 -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0",
+    ),
     ("mpeg layer 2", "mp3", "-c:a mp2 -b:a 160k -f mp2"),
     ("mp3 free format", "mp3", "lame"),
     ("flac", "flac", "-c:a flac"),
@@ -165,6 +177,96 @@ fn be(file: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(file[at..at + 4].try_into().unwrap())
 }
 
+/// The boxes in `file[from..to]`: the kind of each, and where it starts and ends.
+fn boxes(file: &[u8], from: usize, to: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = from;
+    while at + 8 <= to {
+        let end = at + be(file, at) as usize;
+        out.push((file[at + 4..at + 8].try_into().unwrap(), at, end));
+        at = end;
+    }
+    out
+}
+
+/// Where the boxes on the way to `stbl` of each track start, and `stbl` itself.
+fn sample_tables(file: &[u8]) -> Vec<Vec<usize>> {
+    let children = |at: usize, kind: &[u8; 4]| {
+        let within = boxes(file, at + 8, at + be(file, at) as usize);
+        within
+            .into_iter()
+            .filter(|b| b.0 == *kind)
+            .map(|b| b.1)
+            .collect::<Vec<_>>()
+    };
+    let moov = find(file, b"moov") - 4;
+    let traks = children(moov, b"trak").into_iter();
+    traks
+        .map(|trak| {
+            let mdia = children(trak, b"mdia")[0];
+            let minf = children(mdia, b"minf")[0];
+            vec![moov, trak, mdia, minf, children(minf, b"stbl")[0]]
+        })
+        .collect()
+}
+
+/// A table of the audio track, whole.
+fn table(file: &[u8], kind: &[u8; 4]) -> Vec<u8> {
+    let stbl = sample_tables(file)[0][4];
+    let within = boxes(file, stbl + 8, stbl + be(file, stbl) as usize);
+    let (_, start, end) = *within.iter().find(|b| b.0 == *kind).unwrap();
+    file[start..end].to_vec()
+}
+
+/// Put `new` in the place of that table, and set right what that moves.
+fn set_table(file: &mut Vec<u8>, kind: &[u8; 4], new: &[u8]) {
+    let path = sample_tables(file)[0].clone();
+    let within = boxes(file, path[4] + 8, path[4] + be(file, path[4]) as usize);
+    let (_, start, end) = *within.iter().find(|b| b.0 == *kind).unwrap();
+    let grown = u32::try_from(new.len())
+        .unwrap()
+        .wrapping_sub(u32::try_from(end - start).unwrap());
+    for at in path {
+        let size = be(file, at).wrapping_add(grown);
+        put(file, at, &size.to_be_bytes());
+    }
+    file.splice(start..end, new.iter().copied());
+    if find(file, b"mdat") > start {
+        for path in sample_tables(file) {
+            let stbl = path[4];
+            let within = boxes(file, stbl + 8, stbl + be(file, stbl) as usize);
+            for (_, start, _) in within.into_iter().filter(|b| b.0 == *b"stco") {
+                for n in 0..be(file, start + 12) as usize {
+                    let at = start + 16 + 4 * n;
+                    let moved = be(file, at).wrapping_add(grown);
+                    put(file, at, &moved.to_be_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// A table of 32-bit numbers, with a count of its `rows`.
+fn full_table(kind: &[u8; 4], rows: usize, numbers: &[u32]) -> Vec<u8> {
+    let len = u32::try_from(16 + 4 * numbers.len()).unwrap();
+    let mut out = [&len.to_be_bytes()[..], kind, &[0; 4]].concat();
+    out.extend(u32::try_from(rows).unwrap().to_be_bytes());
+    out.extend(numbers.iter().flat_map(|n| n.to_be_bytes()));
+    out
+}
+
+/// End the `mdat` of an M4A early. What it loses is in a box of its own, so that the rest
+/// can be read.
+fn cut_mdat(f: &mut [u8], rng: &mut Rng) {
+    let at = find(f, b"mdat") - 4;
+    let len = be(f, at);
+    let gone = 8 + u32::try_from(rng.below(len as usize - 16)).unwrap();
+    let split = at + (len - gone) as usize;
+    put(f, at, &(len - gone).to_be_bytes());
+    let head = [&gone.to_be_bytes()[..], b"free"].concat();
+    put(f, split, &head);
+}
+
 /// The checksum of an Ogg page (RFC 3533 §6), whose own field is zero.
 fn ogg_crc(page: &[u8]) -> u32 {
     page.iter().fold(0, |crc, &byte| {
@@ -216,7 +318,7 @@ const DAMAGES: &[Damage] = &[
         f.extend(id3v1_trailer());
     }),
     ("the end is missing", true, |f, _, rng| {
-        let gone = 1 + rng.below(3000);
+        let gone = 1 + rng.below((f.len() / 2).min(3000));
         f.truncate(f.len() - gone);
     }),
     ("junk at the end", true, |f, _, rng| {
@@ -250,16 +352,7 @@ const DAMAGES: &[Damage] = &[
                 put(f, 4, &wrong.saturating_add(36).to_le_bytes());
             }
         }
-        "m4a" => {
-            // What `mdat` loses goes to a box of its own, so that the rest can be read.
-            let at = find(f, b"mdat") - 4;
-            let len = be(f, at);
-            let gone = 8 + u32::try_from(rng.below(len as usize - 16)).unwrap();
-            let split = at + (len - gone) as usize;
-            put(f, at, &(len - gone).to_be_bytes());
-            let head = [&gone.to_be_bytes()[..], b"free"].concat();
-            put(f, split, &head);
-        }
+        "m4a" => cut_mdat(f, rng),
         "oga" => {
             put(
                 f,
@@ -291,15 +384,78 @@ const DAMAGES: &[Damage] = &[
                 } else {
                     find(f, b"data")
                 };
-                f.splice(at..at, chunk(samples));
-                let form = u32::try_from(f.len() - 8).unwrap();
-                put(f, 4, &form.to_le_bytes());
+                if rng.below(4) == 0 {
+                    // Of mono, where the other says stereo.
+                    let fmt = find(f, b"fmt ");
+                    let mut other = f[fmt..fmt + 8 + le(f, fmt + 4) as usize].to_vec();
+                    other[10] = 1;
+                    f.splice(at..at, other);
+                } else {
+                    f.splice(at..at, chunk(samples));
+                }
+                // The form need not say that it goes on.
+                if rng.below(2) == 0 {
+                    let form = u32::try_from(f.len() - 8).unwrap();
+                    put(f, 4, &form.to_le_bytes());
+                }
             }
             "m4a" => {
                 let extra = [&12u32.to_be_bytes()[..], b"mdat", b"more"].concat();
                 f.extend(extra);
             }
             _ => {}
+        },
+    ),
+    ("two sample tables of a kind", true, |f, ext, rng| {
+        if ext == "m4a" {
+            cut_mdat(f, rng);
+            let kind: &[u8; 4] = [b"stsz", b"stsz", b"stco", b"stsc"][rng.below(4)];
+            let right = table(f, kind);
+            let mut wrong = right.clone();
+            // The count of `stsz`, and the first entry of the others.
+            let at = if kind == b"stsc" { 20 } else { 16 };
+            let number = be(&wrong, at) as usize;
+            let other = u32::try_from(1 + rng.below(number)).unwrap();
+            put(&mut wrong, at, &other.to_be_bytes());
+            let both = if rng.below(2) == 0 {
+                [wrong, right]
+            } else {
+                [right, wrong]
+            };
+            set_table(f, kind, &both.concat());
+        }
+    }),
+    (
+        "a second chunk that no run is right for",
+        true,
+        |f, ext, rng| {
+            if ext == "m4a" {
+                let (offsets, sizes) = (table(f, b"stco"), table(f, b"stsz"));
+                let count = be(&sizes, 16) as usize;
+                if be(&offsets, 12) != 1 || be(&sizes, 12) != 0 || count < 2 {
+                    return;
+                }
+                let first = 1 + rng.below(count - 1);
+                let len: u32 = (0..first).map(|n| be(&sizes, 20 + 4 * n)).sum();
+                let start = be(&offsets, 16);
+                let [a, b] = [first, count - first].map(|n| u32::try_from(n).unwrap());
+                // (first chunk, samples in each, description) of each run.
+                let runs = [
+                    vec![1, a, 1, 2, 0, 1],
+                    vec![1, a, 1, 2, b, 0],
+                    vec![1, a, 1, 1, b, 1],
+                    vec![1, a, 1, 0, b, 1],
+                    vec![2, b, 1],
+                    vec![1, 0, 1, 2, b, 1],
+                    vec![0, a, 1, 2, b, 1],
+                    vec![1, a, 1, 2, b, 1],
+                ];
+                let runs = &runs[rng.below(runs.len())];
+                set_table(f, b"stco", &full_table(b"stco", 2, &[start, start + len]));
+                set_table(f, b"stsc", &full_table(b"stsc", runs.len() / 3, runs));
+                // The second chunk may be outside now, or not.
+                cut_mdat(f, rng);
+            }
         },
     ),
     ("a wrong number in a sample table", true, |f, ext, rng| {
@@ -360,8 +516,9 @@ fn decode(decoder: &str, path: &str) -> Option<(usize, u64)> {
 /// Not every one tells the end of the audio from a tag. What ffmpeg calls the packets of
 /// an MP3 or a FLAC has the tags at its end, and `sox` plays the last frame of an MP3 only
 /// if more bytes follow it, and a WAV with a tag in front as an MP3. Samples in floating
-/// point it scales otherwise if 5 to 7 stray bytes follow them. And of a WAV with zeros
-/// after its form, version 14.7.0.9 plays other bytes than its `data` chunk holds.
+/// point it scales otherwise if 5 to 7 stray bytes follow them, and those of 24 bits it
+/// begins to read inside of the header of `data` then. And of a WAV with zeros after its
+/// form, version 14.7.0.9 plays other bytes than its `data` chunk holds.
 fn decoders(name: &str, ext: &str, file: &[u8]) -> Vec<&'static str> {
     let mut decoders = vec!["ffmpeg"];
     decoders.extend(match ext {
@@ -370,6 +527,11 @@ fn decoders(name: &str, ext: &str, file: &[u8]) -> Vec<&'static str> {
         "oga" => &["ffmpeg packets", "flac"],
         "wav" if !file.starts_with(b"RIFF") || name == "wav float" => &["ffmpeg packets"],
         "wav" if file.ends_with(&[0; 8]) => &["ffmpeg packets"],
+        "wav"
+            if (5..8).contains(&(file.len() as u64).saturating_sub(8 + u64::from(le(file, 4)))) =>
+        {
+            &["ffmpeg packets"]
+        }
         "ogg" | "wav" => &["ffmpeg packets", "sox"],
         "opus" => &["ffmpeg packets", "opusdec"],
         _ if name == "alac" => &["ffmpeg packets"],

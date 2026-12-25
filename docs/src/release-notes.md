@@ -305,7 +305,7 @@ A few files need more than that:
   play from the mount, and the others fail to open. A prune deletes the tags you
   edited along with the track: `--prune --dry-run` lists what would go, and why.
 - **Damaged files that 1.3.0 stored and 2.0.0 refuses**: an M4A whose sample tables point
-  outside its `mdat` box ([#859](https://github.com/Sohex/musefs/issues/859)), an Ogg FLAC with
+  outside its `mdat` box, contradict themselves or are there twice ([#859](https://github.com/Sohex/musefs/issues/859)), an Ogg FLAC with
   a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV
   with two `data` chunks, or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)).
   1.3.0 served them with audio missing. They count as `unparseable` in every

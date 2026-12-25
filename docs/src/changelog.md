@@ -993,13 +993,19 @@ see the [Release notes](release-notes.md).
 ### Fixed
 
 - **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
-  ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether an audio frame runs through it.
+  ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether audio
+  frames run through it, however short they are.
 
 - **`scan` refuses files whose audio it could not place, instead of serving part of it.**
-  These are an M4A whose sample tables point outside its `mdat` box ([#859](https://github.com/Sohex/musefs/issues/859)),
+  These are an M4A whose sample tables point outside its `mdat` box, contradict themselves or are
+  there twice ([#859](https://github.com/Sohex/musefs/issues/859)),
   an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
-  `data` chunks or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
+  `data` chunks, the second inside or outside the size in its header, or an empty one with audio
+  behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
   as `unparseable`, and the log says `damaged file` and why.
+
+- **The scan's read counters** (`musefs_scan_bytes_total` and the number of reads) counted nothing
+  for an M4A. They count every read now, of refused files too.
 
 - **A disk error while scanning an M4A** is reported as one, as for the other formats, and no
   longer as an `unparseable` file. And an MP3 or Ogg file that is cut short while a scan reads

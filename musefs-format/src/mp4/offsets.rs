@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use super::{
-    FormatError, Result, be_unsigned, child_boxes, child_payloads, find_path, is_keyed_meta,
-    meta_children, read_u32_be, read_u64_be,
+    FormatError, Result, be_unsigned, child_boxes, child_boxes_lenient, child_payloads, find_path,
+    is_keyed_meta, meta_children, read_u32_be, read_u64_be,
 };
 use crate::convert::usize_from;
 
@@ -21,6 +21,8 @@ const EXTERNAL: FormatError =
 
 const SAMPLES: FormatError = FormatError::Damaged("its sample tables point outside the `mdat` box");
 const SAMPLE_TABLES: FormatError = FormatError::Damaged("its sample tables cannot be read");
+const SEVERAL_TABLES: FormatError =
+    FormatError::Damaged("a track has two of a box that it can have one of");
 
 /// Refuse a `moov` that names places synthesis cannot keep right, given the file range
 /// of the audio payload.
@@ -56,6 +58,47 @@ pub(super) fn validate(moov: &[u8], mdat: Range<u64>) -> Result<()> {
         if ilocs.into_iter().any(locates_by_file_offset) {
             return Err(ILOC);
         }
+    }
+    Ok(())
+}
+
+/// Refuse a track that has two of any box that is read of it, or on the way to one. One player
+/// goes by the first and another by the last, so what is made sure of one would say nothing of
+/// the other. The sizes of samples are in one of two kinds of box, and so are chunk offsets.
+pub(super) fn one_of_each(trak: &[u8]) -> Result<()> {
+    /// A box, those in it of which there can be one, and where to go on in it.
+    struct Within(&'static [&'static [[u8; 4]]], &'static [([u8; 4], Within)]);
+    const TRAK: Within = Within(
+        &[&[*b"mdia"]],
+        &[(
+            *b"mdia",
+            Within(&[&[*b"hdlr"], &[*b"minf"]], &[(*b"minf", MINF)]),
+        )],
+    );
+    const MINF: Within = Within(
+        &[&[*b"dinf"], &[*b"stbl"]],
+        &[
+            (*b"dinf", Within(&[&[*b"dref"]], &[])),
+            (*b"stbl", Within(STBL, &[])),
+        ],
+    );
+    const STBL: &[&[[u8; 4]]] = &[
+        &[*b"stsd"],
+        &[*b"stsc"],
+        &[*b"stsz", *b"stz2"],
+        &[*b"stco", *b"co64"],
+    ];
+    fn any_twice(payload: &[u8], Within(ones, deeper): &Within) -> bool {
+        let boxes = child_boxes_lenient(payload);
+        let count = |kinds: &[[u8; 4]]| boxes.iter().filter(|b| kinds.contains(&b.kind)).count();
+        ones.iter().any(|kinds| count(kinds) > 1)
+            || deeper.iter().any(|(kind, within)| {
+                let inner = boxes.iter().find(|b| b.kind == *kind);
+                inner.is_some_and(|b| any_twice(b.payload(payload), within))
+            })
+    }
+    if any_twice(trak, &TRAK) {
+        return Err(SEVERAL_TABLES);
     }
     Ok(())
 }
@@ -115,10 +158,11 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
         .chunks_exact(width)
         .map(be_unsigned);
     let runs = entries(table(b"stsc")?, 12)?;
-    let mut runs = runs.as_chunks::<12>().0.iter().map(|run| {
-        let [first, samples] = [&run[..4], &run[4..8]].map(be_unsigned);
-        (first, samples)
-    });
+    let runs: Vec<_> = runs.as_chunks::<12>().0.iter().map(run).collect();
+    if sizes.count > 0 && !are_in_order(&runs) {
+        return None;
+    }
+    let mut runs = runs.into_iter().map(|[first, samples, _]| (first, samples));
     let framing = table(b"stsd").and_then(framing);
     let mut next_run = runs.next();
     let mut per_chunk = 0;
@@ -145,6 +189,24 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     }
     // More samples than the chunks hold are nowhere, for a player as well.
     Some(true)
+}
+
+/// An entry of `stsc`: the first chunk that it is for, how many samples each has, and the
+/// number of their description.
+fn run(entry: &[u8; 12]) -> [u64; 3] {
+    [&entry[..4], &entry[4..8], &entry[8..]].map(be_unsigned)
+}
+
+/// Do the entries of `stsc` say how many samples each chunk has? From the first chunk on,
+/// each for later ones than the entry before it, and with samples and a description, both
+/// counted from 1. A player guesses what is meant by any other, and may find samples in
+/// chunks that have none by this.
+fn are_in_order(runs: &[[u64; 3]]) -> bool {
+    runs.first().is_some_and(|[first, ..]| *first == 1)
+        && runs.is_sorted_by(|[before, ..], [after, ..]| before < after)
+        && runs
+            .iter()
+            .all(|[_, samples, description]| *samples > 0 && *description > 0)
 }
 
 /// How many samples a packet of the track's audio holds, and how many bytes that is for all

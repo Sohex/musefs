@@ -43,8 +43,8 @@ pub struct Mp3Trailer {
 /// walk does not know where the audio begins, so it reports every tag it can
 /// see; [`super::locate_audio_bounded`] keeps only those after the frame sync.
 ///
-/// Audio may hold the very bytes a tag opens with. So where a frame ends just where the
-/// tag would, having begun before it, there is no tag (#857).
+/// Audio may hold the very bytes a tag opens with. So where a run of frames ends just where
+/// the tag would, having begun before it, there is no tag (#857).
 ///
 /// `NeedMore { up_to }` counts back from the end of the file: retry with the
 /// file's last `up_to` bytes, which is always more than `tail` holds. More than
@@ -110,15 +110,17 @@ pub fn locate_trailer(tail: &[u8], file_len: u64) -> Result<Extent<Mp3Trailer>> 
     Ok(Extent::Complete(Mp3Trailer { tags }))
 }
 
-/// Are the bytes from `start` to `end`, which look like a tag, the end of an audio frame?
+/// Are the bytes from `start` to `end`, which look like a tag, the end of audio frames?
 /// The answer goes by the same bytes however much of the file `tail` holds, or asks for
 /// them: `up_to` counts back from the end of the file.
 fn is_audio(tail: &[u8], file_len: u64, start: u64, end: u64) -> Extent<bool> {
     let from = end.saturating_sub(frame::SEARCH_LEN);
-    // One that no frame could span.
+    // One that long does not come about by chance.
     if start <= from {
         return Extent::Complete(false);
     }
+    // The frame that runs into it may be the first of several, and as long as any.
+    let from = from.min(start.saturating_sub(frame::LONGEST as u64));
     let tail_start = file_len - tail.len() as u64;
     let Some(skip) = from.checked_sub(tail_start) else {
         return Extent::NeedMore {
@@ -306,6 +308,67 @@ mod tests {
                 assert_eq!(whole(&other).unwrap().len(), 1, "{what}, another rate");
             }
         }
+    }
+
+    /// Frames can be shorter than a tag, so that several end in what looks like one.
+    #[test]
+    fn a_tag_that_a_run_of_short_frames_goes_through_is_audio() {
+        let v1 = id3v1_trailer();
+        for (header, len, what) in [
+            ([0xFF, 0xFB, 0x10, 0], 104, "32k, 44.1 kHz"),
+            ([0xFF, 0xF3, 0x14, 0], 24, "MPEG-2, 8k, 24 kHz"),
+            ([0xFF, 0xFF, 0x12, 0], 36, "layer I, 32k, padded"),
+            ([0xFF, 0xFB, 0x00, 0], 60, "free format"),
+        ] {
+            let frames = mpeg(header, len, &[]).repeat(20);
+            for front in [0, 40_000] {
+                let mut file = [vec![0; front], frames.clone()].concat();
+                let start = file.len() - 128;
+                // Where the tag would open is in the middle of a frame.
+                assert_ne!((start - front) % len, 0, "{what}");
+                let headers: Vec<_> = (0..20).map(|n| front + n * len).collect();
+                assert!(headers.iter().all(|h| h + 4 <= start || *h >= start + 3));
+                file[start..start + 3].copy_from_slice(b"TAG");
+                assert_eq!(whole(&file).unwrap(), vec![], "{what} after {front}");
+
+                // One of another stream among those in the tag, and the run is broken. Free
+                // format states no length: every other frame makes a run of twice as long.
+                if header[2] >> 4 == 0 {
+                    continue;
+                }
+                let last = file.len() - len;
+                file[last + 1] ^= 0x10;
+                assert_eq!(whole(&file).unwrap(), vec![id3v1(start)], "{what}");
+            }
+            // A tag of its own behind them is one.
+            let file = [&frames[..], &v1].concat();
+            assert_eq!(whole(&file).unwrap(), vec![id3v1(frames.len())], "{what}");
+        }
+    }
+
+    /// The frame that a long tag would begin in may itself be long.
+    #[test]
+    fn a_long_tag_is_audio_when_a_long_frame_runs_into_it() {
+        let tag = with_id3v24_footer(&{
+            let mut body = id3v24_text_tag(&[]);
+            body.resize(10 + 8000, 0);
+            body[6..10].copy_from_slice(&[0, 0, 62, 64]);
+            body
+        });
+        // 6 frames of 1440 bytes, the first of which begins 1000 bytes ahead of the tag.
+        let header = [0xFF, 0xF5, 0xE8, 0];
+        let len = tag.len() + 1000;
+        let mut file = vec![0; 20_000 + len];
+        let start = 20_000 + 1000;
+        file[start..].copy_from_slice(&tag);
+        assert_eq!(whole(&file).unwrap(), vec![id3v2(start, start + tag.len())]);
+        let mut at = file.len();
+        while at > start {
+            at -= 1440;
+            file[at..at + 4].copy_from_slice(&header);
+        }
+        assert!(start - at < 1440);
+        assert_eq!(whole(&file).unwrap(), vec![]);
     }
 
     /// Each `NeedMore` names exactly how far back from the end the next thing

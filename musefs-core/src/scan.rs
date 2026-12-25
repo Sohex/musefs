@@ -1195,6 +1195,23 @@ fn extend_window(file: &std::fs::File, prefix: &mut Vec<u8>, len: u64) -> std::i
     Ok(())
 }
 
+/// A backing file read through `Read` and `Seek`, with each read counted.
+struct Counted<'a>(&'a std::fs::File);
+
+impl std::io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        crate::metrics::on_scan_read(n as u64);
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Counted<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
 /// The window to read after a probe over `have` bytes answered
 /// `NeedMore { up_to }`: what it asked for, but at least twice what it had, and
 /// never past `cap`.
@@ -1511,7 +1528,7 @@ fn probe_body(
 ) -> std::io::Result<ProbeBody> {
     // M4A: seek reader, never touches mdat.
     if has_ext(path, "m4a") || has_ext(path, "m4b") {
-        let mut f = file;
+        let mut f = Counted(file);
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
             Err(mp4::Mp4ScanError::Io(e)) => return Err(e),
@@ -1554,10 +1571,9 @@ fn probe_body(
 
     // WAV: seeks from chunk to chunk, past the audio, since tags may follow it.
     if has_ext(path, "wav") {
-        let mut f = file;
+        let mut f = Counted(file);
         let failure = match wav::read_without_audio(&mut f, file_len, MAX_PROBE_BYTES) {
             Ok(wav) => {
-                crate::metrics::on_scan_read(wav.metadata.len() as u64);
                 let probed = wav_probed(&wav.metadata, &wav.front, &wav.bounds);
                 return Ok(ProbeBody::Parsed(probed));
             }
