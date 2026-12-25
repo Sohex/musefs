@@ -117,15 +117,20 @@ def test_merge_delete_keys_clears_case_variant(db_path):
         conn.close()
 
 
+@pytest.mark.parametrize("fmt", ["flac", "mp3", "m4a", "opus", "vorbis", "oggflac", "wav"])
 @pytest.mark.parametrize("canonical, native", sorted(NATIVE_NAMES.items()))
-def test_a_key_replaces_the_name_an_older_scan_gave_the_same_field(canonical, native, db_path):
+def test_a_key_replaces_the_name_an_older_scan_gave_the_same_field(canonical, native, fmt, db_path):
     """A store of 1.x has the field of an MP3 or an M4A under its name in the file. The mount
-    makes one field of both, which would have the old value beside the new one."""
+    makes one field of both, which would have the old value beside the new one. In the other
+    formats a tag of that name is another field."""
     conn = connect(db_path)
     for removed in (False, True):
-        track = insert_track(conn, f"/m/{removed}.mp3")
+        track = insert_track(conn, f"/m/{removed}", fmt)
         replace_tags(conn, track, [(native.upper(), "old"), ("TIT2", "stays")])
         merge_tags(conn, track, [] if removed else [(canonical, "new")], [canonical])
         left = [(tag.key, tag.value) for tag in tags_for_track(conn, track)]
-        assert left == [("TIT2", "stays")] + ([] if removed else [(canonical, "new")])
+        want = [("TIT2", "stays")] + ([] if removed else [(canonical, "new")])
+        if fmt not in ("mp3", "m4a", "wav"):
+            want.append((native.upper(), "old"))
+        assert sorted(left) == sorted(want)
     conn.close()

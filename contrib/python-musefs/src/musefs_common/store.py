@@ -513,7 +513,9 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # lowercase (``label``). Vorbis keys render case-insensitively, so an
     # exact-case delete would leave the scan row and render a duplicate (#407).
     cleared = set(by_key) | set(delete_keys or ())
-    cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
+    row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if row and row[0] in ("mp3", "wav", "m4a"):  # elsewhere it is another field
+        cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
     for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",

@@ -10,7 +10,9 @@ import os
 
 from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_mime
 
-MANAGED_FLEXATTR = "musefs_managed"
+MANAGED_FLEXATTR = "musefs_managed_keys"
+# Where the releases before 2.0.0 kept theirs, in a form that does not tell from this one.
+OLD_MANAGED_FLEXATTR = "musefs_managed"
 
 
 def _fold(key):
@@ -19,37 +21,41 @@ def _fold(key):
 
 
 def read_managed(item, extra_fields=None):
-    """The keys that the per-item ``musefs_managed`` flexattr holds, or None if that does not
-    show for certain what they were.
+    """The keys that the plugin has written for ``item``, and whether that is all of them.
 
-    Before 2.0.0 they were joined by commas, which a key can have in it (#848). A sync deletes
-    by them, and part of a key can be the name of a tag that something else wrote. So such a
-    list counts only if every name in it is one that the plugin wrote: where one is not, any
-    beside it can be the rest of the same key."""
-    raw = getattr(item, MANAGED_FLEXATTR, None)
-    if not raw:
-        return []
+    A sync deletes by these. It is not all if there is a list from before 2.0.0 that can be
+    read in two ways, or in none: its keys were joined by commas, which a key can have in it,
+    and part of one can be the name of a tag that something else wrote (#848)."""
     try:
-        keys = json.loads(str(raw))
+        keys = json.loads(getattr(item, MANAGED_FLEXATTR, None) or "[]")
     except ValueError:
         keys = None
-    if isinstance(keys, list):
-        return [key for key in keys if isinstance(key, str) and key]
-    mapped = set((extra_fields or {}).values())
-    known = _old_keys(item) | mapped
-    names = [name for name in str(raw).split(",") if name]
-    keys = []
-    while names:
-        # The longest first: `x,year` that is mapped is one key, and not `x` and a tag `year`.
-        for n in range(len(names), 0, -1):
-            key = ",".join(names[:n])
-            if key in (mapped if n > 1 else known):
-                break
-        else:
-            return None
-        keys.append(key)
-        del names[:n]
-    return keys
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        return [], False  # someone else changed it
+    raw = getattr(item, OLD_MANAGED_FLEXATTR, None)
+    if not raw:
+        return keys, True
+    old = _split_old_list(str(raw), _old_keys(item), set((extra_fields or {}).values()))
+    return sorted({*keys, *(old or ())}), old is not None
+
+
+def _split_old_list(raw, own, mapped):
+    """The keys that joined by commas are ``raw``, or None unless there is one answer. Each is
+    in ``own`` or in ``mapped``, and they were sorted, without any twice."""
+    names = raw.split(",")
+    lengths = {1} | {key.count(",") + 1 for key in mapped}
+    found = []
+
+    def split(start, keys):
+        if start == len(names):
+            found.append(keys)
+        for end in (start + n for n in lengths if start + n <= len(names)):
+            key = ",".join(names[start:end])
+            if len(found) < 2 and (key in own or key in mapped) and (not keys or keys[-1] < key):
+                split(end, [*keys, key])
+
+    split(0, [])
+    return found[0] if len(found) == 1 else None
 
 
 def _old_keys(item):
@@ -76,6 +82,8 @@ def persist_managed(writes):
     fires ``after_write``, which would re-enter the plugin's reconcile loop."""
     for item, keys in writes:
         item[MANAGED_FLEXATTR] = format_managed(keys)
+        if getattr(item, OLD_MANAGED_FLEXATTR, None):
+            item[OLD_MANAGED_FLEXATTR] = ""
         item.store()
 
 
@@ -371,7 +379,7 @@ def build_records(items, *, fields=None, stats, write_path=True, restored=(), lo
     ``(item, managed_keys)`` the caller persists *after a successful commit* via
     ``persist_managed``, leaving out any whose record was not written.
 
-    ``musefs_managed`` is an *accumulating* set (keys ever managed): each record's
+    ``musefs_managed_keys`` is an *accumulating* set (keys ever managed): each record's
     ``delete_keys`` is ``prev - keys(M)`` and the persisted set is the union
     ``prev | keys(M)``, so a key dropped from M stays a tombstone and keeps getting
     re-deleted on every sync until it re-enters M. For an item whose path is in
@@ -390,10 +398,9 @@ def build_records(items, *, fields=None, stats, write_path=True, restored=(), lo
             if path and all(_fold(key) != _fold("beets_path") for key, _ in pairs):
                 pairs.append(("beets_path", path))
         keys_now = {key for key, _ in pairs}
-        prev = read_managed(item, fields)
-        if prev is None:
-            unclear += 1
-        prev = set(prev or ())
+        prev, clear = read_managed(item, fields)
+        prev = set(prev)
+        unclear += not clear
         if os.fsdecode(item.path) in restored:
             delete_keys = []
             managed = sorted(keys_now)
@@ -412,8 +419,8 @@ def build_records(items, *, fields=None, stats, write_path=True, restored=(), lo
         managed_writes.append((item, managed))
     if unclear and log is not None:
         log.warning(
-            "musefs: {} track(s) have a list of tags from before 2.0.0 that has a name in it "
-            "which is not the plugin's, so nothing is deleted by it",
+            "musefs: the list of the tags that the plugin wrote is not clear for {} track(s), "
+            "mostly one from before 2.0.0, so nothing is deleted by it",
             unclear,
         )
     return records, managed_writes

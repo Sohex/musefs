@@ -147,12 +147,13 @@ A few plugins ignore that gate or are redundant in this mode:
   than the mount can serve is refused for that track, and counted as invalid
   ([the limits](../architecture/store.md#what-one-track-can-hold)).
 - **Deletions stick:** the plugin records the keys it manages per track in a
-  `musefs_managed` beets flexattr (stored in the beets DB only — never in your
+  `musefs_managed_keys` beets flexattr (stored in the beets DB only — never in your
   audio files or the musefs store). Remove a tag in beets and the next sync
   removes it from the view, and every later one keeps it out, whether or not the
-  file was re-scanned. Before 2.0.0 that list could not show where one key ended and the
-  next began. If it has a name in it that is not the plugin's, such as that of a mapping
-  you have since removed, nothing is deleted by it, and a tag you removed in beets before
+  file was re-scanned. Before 2.0.0 that list was `musefs_managed`, and could not show
+  where one key ended and the next began. If it can be read in two ways, or has a name in
+  it that is not the plugin's, such as that of a mapping you have since removed, nothing is
+  deleted by it, and a tag you removed in beets before
   the upgrade can stay in the view. `beet musefs --restore-backing`
   puts back what the file itself has.
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in

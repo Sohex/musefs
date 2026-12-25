@@ -227,7 +227,7 @@ def test_only_what_was_restored_forgets_what_is_to_be_deleted(
     conn = connect(db_path)
     for _, tid, item in tracks:
         merge_tags(conn, tid, [("comment", "from beets")], [])
-        item["musefs_managed"] = '["comment", "title"]'
+        item["musefs_managed_keys"] = '["comment", "title"]'
     conn.commit()
     conn.close()
     (tmp_path / "gone.flac").unlink()
@@ -250,7 +250,7 @@ def test_only_what_was_restored_forgets_what_is_to_be_deleted(
         plugin._pending = items
         plugin._reconcile_pending()
     assert not [path for path in forced if "gone" in path]
-    managed = {os.path.basename(real)[:-5]: _core.read_managed(i) for real, _, i in tracks}
+    managed = {os.path.basename(real)[:-5]: _core.read_managed(i)[0] for real, _, i in tracks}
     kept, forgotten = ["comment", "title"], ["title"]
     assert managed == {"a": forgotten, "b": forgotten, "bad": kept, "c": forgotten, "gone": kept}
     conn = connect(db_path)
@@ -540,14 +540,14 @@ def test_a_record_that_was_not_written_claims_no_keys(db_path, tmp_path, monkeyp
         raising=False,
     )
     assert plugin._sync(db_path, [item]).synced == 0
-    assert not getattr(item, "musefs_managed", "")
+    assert not getattr(item, "musefs_managed_keys", "")
 
     if why == "no track":
         tid = _seed_track_with_tag(db_path, real, "composer", "keep")
     item["composer"] = ""
     assert plugin._sync(db_path, [item]).synced == 1
     assert _text_tags(db_path, tid)["composer"] == "keep"
-    assert "composer" not in json.loads(item.musefs_managed)
+    assert "composer" not in json.loads(item.musefs_managed_keys)
 
 
 def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch):
@@ -576,7 +576,7 @@ def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch
     assert tags["artist"] == "New"  # M wins
     assert tags["comment"] == "keep"  # unmanaged B persists (merge, not replace)
     # Managed set persisted via store().
-    assert json.loads(item.musefs_managed) == ["artist"]
+    assert json.loads(item.musefs_managed_keys) == ["artist"]
 
 
 def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch):
@@ -588,7 +588,7 @@ def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch
     tid = _seed_track_with_tag(db_path, real, "grouping", "old")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = json.dumps([
+    item["musefs_managed_keys"] = json.dumps([
         "grouping",
         "title",
     ])  # grouping managed before; now dropped
@@ -622,7 +622,7 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
     tid = _seed_track_with_tag(db_path, real, "grouping", "frombacking")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = json.dumps(["grouping", "title"])
+    item["musefs_managed_keys"] = json.dumps(["grouping", "title"])
     plugin = MusefsPlugin()
     monkeypatch.setattr(
         plugin,
@@ -634,4 +634,4 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
 
     tags = _text_tags(db_path, tid)
     assert tags["grouping"] == "frombacking"  # backing value left in place
-    assert json.loads(item.musefs_managed) == ["title"]  # tombstones cleared
+    assert json.loads(item.musefs_managed_keys) == ["title"]  # tombstones cleared

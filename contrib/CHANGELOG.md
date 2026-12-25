@@ -184,9 +184,10 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 - **beets: a key with a comma in it no longer takes another tag with it** (musefs #848).
   The list of keys that the plugin wrote was joined by commas, so a field mapped to
-  `x,manual` made a later sync delete the tag `manual`. It is now JSON. An old list is read
-  if every name in it is one that the plugin wrote. If not, nothing is deleted by it: the
-  name can be of a mapping that is no longer in the config, and have been part of a key.
+  `x,manual` made a later sync delete the tag `manual`. It is now JSON, under
+  `musefs_managed_keys`. The old list, `musefs_managed`, is still read, if there is one way
+  to read it as keys that the plugin wrote. If not, nothing is deleted by it: a name in it
+  can be of a mapping that is no longer in the config, and have been part of a key.
 
 - **beets: `--restore-backing` only touches the files being synced.** Where a folder had
   taken the place of a file, it reset the tags of everything in that folder. And a track

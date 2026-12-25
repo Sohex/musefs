@@ -158,7 +158,7 @@ lowercase (`label`), rather than leaving the original row behind as a duplicate.
 
 When the user removes a tag in the host, merge mode needs to delete the
 now-orphaned store row. The beets plugin solves this with an **accumulating
-managed-key set** (the `musefs_managed` pattern), worth copying:
+managed-key set** (the `musefs_managed_keys` pattern), worth copying:
 
 - Persist, per file, the set of keys you have *ever* written (beets uses a
   flexattr; any per-file host metadata works).

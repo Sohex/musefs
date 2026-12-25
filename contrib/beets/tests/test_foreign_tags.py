@@ -114,9 +114,10 @@ class World:
     def old_list(self):
         """The plugin's list of its keys as the releases before 2.0.0 wrote it."""
         for item in self.items:
-            raw = item.get("musefs_managed") or ""
-            if raw.startswith("["):
-                item["musefs_managed"] = ",".join(sorted(json.loads(raw)))
+            keys = json.loads(item.get("musefs_managed_keys") or "[]")
+            if keys:
+                item["musefs_managed"] = ",".join(sorted(keys))
+                item["musefs_managed_keys"] = ""
                 item.store()
 
     def a_folder_in_its_place(self):

@@ -14,9 +14,9 @@ def _item(**kw):
 
 def test_read_managed_empty_and_parsed():
     it = _item()
-    assert _core.read_managed(it) == []
-    it["musefs_managed"] = '["artist", "x,manual"]'
-    assert _core.read_managed(it) == ["artist", "x,manual"]
+    assert _core.read_managed(it) == ([], True)
+    it["musefs_managed_keys"] = '["artist", "x,manual"]'
+    assert _core.read_managed(it) == (["artist", "x,manual"], True)
 
 
 def test_read_managed_reads_an_old_list_whole_or_not_at_all():
@@ -25,10 +25,10 @@ def test_read_managed_reads_an_old_list_whole_or_not_at_all():
     own = "artist,beets_path,date,grouping,mb_artistids,moodkey,musicbrainz_trackid"
     it["musefs_managed"] = f"{own},x,manual"
     fields = {"mood": "moodkey", "mine": "x,manual"}
-    assert _core.read_managed(it, fields) == [*own.split(","), "x,manual"]
+    assert _core.read_managed(it, fields) == ([*own.split(","), "x,manual"], True)
     # Where a name is not one of the plugin's, any beside it can be the rest of the same key.
-    assert _core.read_managed(it, {"mood": "moodkey"}) is None
-    assert _core.read_managed(it) is None
+    assert _core.read_managed(it, {"mood": "moodkey"}) == ([], False)
+    assert _core.read_managed(it) == ([], False)
 
 
 @pytest.mark.parametrize("name", ["year", "month", "day", "genres", "artists", "releasetype"])
@@ -36,9 +36,11 @@ def test_an_old_list_has_no_name_that_the_plugin_never_wrote(name):
     """A part of a key that was mapped once, and that beets has a field of the name of."""
     it = _item(_media_tag_fields={"year", "genres", "artists", "albumtypes"})
     it["musefs_managed"] = f"artist,title,{name}"
-    assert _core.read_managed(it) is None
-    assert _core.read_managed(it, {"mapped": f"title,{name}"}) == ["artist", f"title,{name}"]
-    assert _core.read_managed(it, {"mapped": name}) == ["artist", "title", name]
+    assert _core.read_managed(it) == ([], False)
+    whole = {"mapped": f"title,{name}"}
+    assert _core.read_managed(it, whole) == (["artist", f"title,{name}"], True)
+    it["musefs_managed"] = ",".join(sorted(["artist", "title", name]))
+    assert _core.read_managed(it, {"mapped": name}) == (sorted(["artist", "title", name]), True)
 
 
 @pytest.mark.parametrize(
@@ -62,7 +64,50 @@ def test_an_old_list_of_what_the_releases_wrote_is_read_whole(fields):
     it = _item(_media_tag_fields=names - {"arranger", "composer", "genre", "lyricist"})
     for keys in (first, {later.get(key, key) for key in first}):
         it["musefs_managed"] = ",".join(sorted(keys))
-        assert set(_core.read_managed(it)) == keys
+        assert _core.read_managed(it) == (sorted(keys), True)
+
+
+@pytest.mark.parametrize(
+    "raw, mapped",
+    [
+        ("artist,title", "artist,title"),  # two of beets' fields, or the one that is mapped
+        ("title,,", "x"),
+        ('["artist"]', "x"),
+        ('["artist"]', '["title"]'),
+        ("title,artist", "x"),  # it was sorted, so these are the parts of one key
+        ("artist,artist", "x"),
+    ],
+)
+def test_an_old_list_with_two_readings_or_none_is_not_clear(raw, mapped):
+    it = _item()
+    it["musefs_managed"] = raw
+    assert _core.read_managed(it, {"mapped": mapped}) == ([], False)
+
+
+@pytest.mark.parametrize("key", ["title,", '["artist"]', "title,artist", "a,,b", ",", " x "])
+def test_an_old_list_of_a_mapped_key_is_that_key(key):
+    it = _item()
+    it["musefs_managed"] = key
+    assert _core.read_managed(it, {"mapped": key}) == ([key], True)
+
+
+@pytest.mark.parametrize("raw", ["title", "7", '{"title": 1}', "[7]", '["title"'])
+def test_a_list_that_is_not_one_deletes_nothing(raw):
+    it = _item()
+    it["musefs_managed_keys"] = raw
+    assert _core.read_managed(it) == ([], False)
+
+
+def test_what_an_older_release_wrote_since_counts_too():
+    """After a downgrade there is a list under each name."""
+    it = _item()
+    it["musefs_managed_keys"] = '["comment"]'
+    it["musefs_managed"] = "title"
+    assert _core.read_managed(it) == (["comment", "title"], True)
+    it["musefs_managed"] = "title,x"
+    assert _core.read_managed(it) == (["comment"], False)
+    _core.persist_managed([(it, ["title"])])
+    assert _core.read_managed(it) == (["title"], True)
 
 
 def test_an_old_list_that_is_not_clear_deletes_nothing_and_says_so():
@@ -88,13 +133,13 @@ def test_format_managed_sorts_and_dedupes():
 def test_persist_managed_writes_flexattr_via_store():
     it = _item()
     _core.persist_managed([(it, ["artist", "title"])])
-    assert it.musefs_managed == '["artist", "title"]'
+    assert it.musefs_managed_keys == '["artist", "title"]'
     assert it.stored == 1
 
 
 def test_build_records_delete_keys_and_union_persist():
     it = _item(title="T", artist="A")
-    it["musefs_managed"] = json.dumps([
+    it["musefs_managed_keys"] = json.dumps([
         "artist",
         "title",
         "grouping",
@@ -133,7 +178,7 @@ def test_build_records_beets_path_is_managed():
 
 def test_a_key_that_only_changed_its_case_is_not_deleted():
     it = _item(mapped="v")
-    it["musefs_managed"] = '["title"]'
+    it["musefs_managed_keys"] = '["title"]'
     records, writes = _core.build_records(
         [it], fields={"mapped": "Title"}, stats=SyncStats(), write_path=False
     )
