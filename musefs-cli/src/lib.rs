@@ -3,6 +3,7 @@
 //! files), `mount` (serve a read-only FUSE view of that store), and the store
 //! maintenance commands `vacuum` and `migrate`.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -466,44 +467,45 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The targets without those that lie inside another one, or are the same.
+/// The targets that lie in no other one, each with the canonical paths of those inside it.
 ///
-/// The outer one covers them. Taken by themselves they were counted twice, and a prune
+/// Those are part of its pass. In one of their own they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why. So does one
-/// that a walk of the outer one does not get to, because a folder on the way cannot be
-/// listed.
-fn without_nested(targets: &[PathBuf]) -> Vec<PathBuf> {
+/// A target that cannot be resolved stays, for the pass over it to say why.
+fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
     let resolved: Vec<Option<PathBuf>> = targets
         .iter()
         .map(|target| std::fs::canonicalize(target).ok())
         .collect();
-    let covering = |n: usize| {
-        let inner = resolved[n].as_ref()?;
-        (0..targets.len()).find(|&m| {
-            resolved[m].as_ref().is_some_and(|outer| {
-                inner.starts_with(outer)
-                    && (inner != outer || m < n)
-                    && inner
-                        .ancestors()
-                        .skip(1)
-                        .take_while(|dir| dir.starts_with(outer))
-                        .all(|dir| std::fs::read_dir(dir).is_ok())
-            })
-        })
-    };
-    let mut kept = Vec::new();
-    for (n, target) in targets.iter().enumerate() {
-        match covering(n) {
-            Some(m) => eprintln!(
-                "musefs: {} is covered by {}",
-                target.display(),
-                targets[m].display()
-            ),
-            None => kept.push(target.clone()),
+    let mut first: HashMap<&Path, usize> = HashMap::new();
+    for (n, path) in resolved.iter().enumerate() {
+        if let Some(path) = path {
+            first.entry(path).or_insert(n);
         }
     }
-    kept
+    let mut nested = vec![Vec::new(); targets.len()];
+    let mut outer = Vec::new();
+    for (n, path) in resolved.iter().enumerate() {
+        // The shortest of the paths above it that is a target lies in no other one.
+        let above = path.iter().flat_map(|path| path.ancestors());
+        match above.filter_map(|dir| first.get(dir)).last() {
+            Some(&m) if m != n => {
+                eprintln!(
+                    "musefs: {} is covered by {}",
+                    targets[n].display(),
+                    targets[m].display()
+                );
+                if *path != resolved[m] {
+                    nested[m].extend(path.clone());
+                }
+            }
+            _ => outer.push(n),
+        }
+    }
+    outer
+        .into_iter()
+        .map(|n| (&targets[n], std::mem::take(&mut nested[n])))
+        .collect()
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
@@ -533,15 +535,17 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = &without_nested(targets);
+    let targets = outermost(targets);
+    let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
-    for target in targets {
+    for (target, nested) in targets {
+        opts.nested = nested;
         reporter.start_target();
         let start = Instant::now();
         let stats = match musefs_core::revalidate_with(&db, target, &opts) {
             // One unmounted drive says nothing about the targets after it.
-            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
+            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
                 continue;
@@ -567,8 +571,7 @@ pub fn run_revalidate(
     warn_if_revalidate_owed(&db, db_path)?;
     anyhow::ensure!(
         refused == 0,
-        "refused to prune {refused} of {} targets, as reported above",
-        targets.len()
+        "refused to prune {refused} of {count} targets, as reported above"
     );
     Ok(undone)
 }
@@ -602,14 +605,16 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = &without_nested(targets);
+    let targets = outermost(targets);
+    let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
-    for target in targets {
+    for (target, nested) in targets {
+        opts.nested = nested;
         reporter.start_target();
         let start = Instant::now();
         let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts) {
-            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
+            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
                 continue;
@@ -638,8 +643,7 @@ pub fn run_prune_preview(
     reporter.finish();
     anyhow::ensure!(
         refused == 0,
-        "would refuse to prune {refused} of {} targets, as reported above",
-        targets.len()
+        "would refuse to prune {refused} of {count} targets, as reported above"
     );
     Ok(undone)
 }

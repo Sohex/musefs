@@ -542,6 +542,10 @@ struct Refused {
 struct WalkTally<'a> {
     skips: SkipTally,
     failures: &'a FailureTally,
+    /// The directories of [`ScanOptions::nested`] that the walk has not got to.
+    nested: HashSet<PathBuf>,
+    /// Paths left out because the walk has their file by another one.
+    doubles: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,35 +617,70 @@ fn collect_audio(
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
 ) -> std::io::Result<SkipTally> {
-    collect_audio_with(root, out, follow_symlinks, None, &FailureTally::default())
+    let failures = FailureTally::default();
+    collect_audio_with(root, &[], out, follow_symlinks, None, &failures).map(|(skips, _)| skips)
 }
 
+/// Walk `root`, and those of `nested` that this does not get to. Also returns the paths to
+/// give to [`add_tracked`].
 fn collect_audio_with(
     root: &Path,
+    nested: &[PathBuf],
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     progress: Option<&ProgressSink>,
     failures: &FailureTally,
-) -> std::io::Result<SkipTally> {
+) -> std::io::Result<(SkipTally, Vec<PathBuf>)> {
     let mut visited = HashSet::new();
     let mut files_visited = HashSet::new();
+    let (mut dirs, files): (Vec<_>, Vec<_>) = nested.iter().cloned().partition(|t| t.is_dir());
+    // One inside another comes after it, and may have been walked with it.
+    dirs.sort();
     let mut tally = WalkTally {
         skips: SkipTally::default(),
         failures,
+        nested: dirs.iter().cloned().collect(),
+        doubles: files,
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
     }
-    collect_audio_inner(
-        root,
-        out,
-        follow_symlinks,
-        &mut visited,
-        &mut files_visited,
-        &mut tally,
-        progress,
-    )?;
-    Ok(tally.skips)
+    for dir in std::iter::once(root).chain(dirs.iter().map(PathBuf::as_path)) {
+        if dir != root && !tally.nested.contains(dir) {
+            continue;
+        }
+        collect_audio_inner(
+            dir,
+            out,
+            follow_symlinks,
+            &mut visited,
+            &mut files_visited,
+            &mut tally,
+            progress,
+        )?;
+    }
+    Ok((tally.skips, tally.doubles))
+}
+
+/// Add those of `paths` that have a track to `files`, unless they are there already.
+///
+/// A file with several names is ingested once when links are followed (#302). But where
+/// more than one of them has a track, each is a row of its own to keep up to date.
+fn add_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, paths: Vec<PathBuf>) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
+    for path in paths {
+        if !have.contains(&path)
+            && is_supported_audio(&path)
+            && db.get_track_by_path(&path)?.is_some()
+        {
+            files.push(path.clone());
+            have.insert(path);
+        }
+    }
+    Ok(())
 }
 
 fn collect_audio_inner(
@@ -658,6 +697,7 @@ fn collect_audio_inner(
     // the symlink arm below and `probe_file` (#534). The top-level root is
     // validated upstream by `scan_directory_with`'s canonicalize, so a genuine
     // bad root is still reported there.
+    tally.nested.remove(root);
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) => {
@@ -702,7 +742,15 @@ fn collect_audio_inner(
             )?;
         } else if ftype.is_file() {
             if is_supported_audio(&path) {
-                push_file(&path, out, follow_symlinks, files_visited, None, progress);
+                push_file(
+                    &path,
+                    out,
+                    follow_symlinks,
+                    files_visited,
+                    &mut tally.doubles,
+                    None,
+                    progress,
+                );
             } else {
                 tally.skips.record(&path);
             }
@@ -747,6 +795,7 @@ fn collect_audio_inner(
                             out,
                             follow_symlinks,
                             files_visited,
+                            &mut tally.doubles,
                             Some(&meta),
                             progress,
                         );
@@ -841,6 +890,7 @@ fn push_file(
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     files_visited: &mut HashSet<(u64, u64)>,
+    doubles: &mut Vec<PathBuf>,
     known_meta: Option<&std::fs::Metadata>,
     progress: Option<&ProgressSink>,
 ) {
@@ -860,6 +910,7 @@ fn push_file(
     match key {
         Some(k) if !files_visited.insert(k) => {
             log::debug!("skipping duplicate backing target {}", path.display());
+            doubles.push(path.to_path_buf());
         }
         _ => {
             out.push(path.to_path_buf());
@@ -1805,6 +1856,10 @@ pub struct ScanOptions {
     /// track has its file, which otherwise fails as
     /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
     pub prune_confirmed: bool,
+    /// Revalidate only: canonical paths below the root that were asked for by name. The
+    /// walk of the root can miss one, behind a folder that cannot be listed. They are part
+    /// of the same pass, so each track below the root is updated and pruned once.
+    pub nested: Vec<PathBuf>,
 }
 
 impl Default for ScanOptions {
@@ -1821,6 +1876,7 @@ impl Default for ScanOptions {
             prune: false,
             prune_recursive: false,
             prune_confirmed: false,
+            nested: Vec::new(),
         }
     }
 }
@@ -2811,13 +2867,16 @@ fn scan_directory_in(
             tally.record(root);
         }
     } else {
-        tally = collect_audio_with(
+        let (skips, doubles) = collect_audio_with(
             root,
+            &[],
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
             &failures,
         )?;
+        tally = skips;
+        add_tracked(db, &mut files, doubles)?;
     }
     let mut already_present = 0u64;
     if !opts.force {
@@ -3511,13 +3570,15 @@ fn revalidate_pass<M>(
             files.push(root.to_path_buf());
         }
     } else {
-        collect_audio_with(
+        let (_, doubles) = collect_audio_with(
             root,
+            &opts.nested,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
             &failures,
         )?;
+        add_tracked(db, &mut files, doubles)?;
     }
     if let Some(writer) = writer {
         writer.apply_bulk_pragmas_self()?;
@@ -3528,6 +3589,7 @@ fn revalidate_pass<M>(
     struct Stored {
         stamp: BackingStamp,
         id: i64,
+        content_version: i64,
         format: Format,
         has_fingerprint: bool,
         has_content_hash: bool,
@@ -3550,6 +3612,7 @@ fn revalidate_pass<M>(
             let stored = Stored {
                 stamp: BackingStamp::from_track(&t),
                 id: t.id,
+                content_version: t.content_version,
                 format: t.format,
                 has_fingerprint: t.fingerprint.is_some(),
                 has_content_hash: t.content_hash.is_some(),
@@ -3734,6 +3797,14 @@ fn revalidate_pass<M>(
             let Some(track) = db.get_track_by_path(&path)? else {
                 continue;
             };
+            // What the pass read before it probed the file, and not what is there by now:
+            // someone may have tagged the track since.
+            if !existing.get(&path).is_some_and(|read| {
+                (read.id, read.content_version) == (track.id, track.content_version)
+            }) {
+                log::info!("kept {}: its track has changed meanwhile", path.display());
+                continue;
+            }
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.

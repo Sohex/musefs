@@ -140,7 +140,9 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_move_is_not_recognised_once_the_old_file_is_back`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
 - `musefs-db/tests/tracks.rs::delete_track_if_spares_a_row_changed_since`
+- `musefs-core/src/scan/ogg_probe_tests.rs::revalidate_prune_spares_a_refused_file_whose_track_was_edited_since`
 - `musefs/tests/cli_process.rs::a_target_inside_another_is_covered_by_it`
+- `musefs/tests/cli_process.rs::a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once`
 
 ## Not written up yet
 

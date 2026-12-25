@@ -193,6 +193,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   (musefs #855). `sync_one` and the helpers that write take the write lock before
   they read, so they wait their turn under the busy timeout. `sync_one` also looks the
   track up under it, so a scan that finds the file moved cannot come in between.
+  `prune_missing` does the same when called inside an open transaction, and holds the
+  lock while it looks at the files.
 
 - **beets: a sync claims only the tags it wrote.** The plugin remembers which keys
   it has written, to delete them once beets drops them. It also remembered those of

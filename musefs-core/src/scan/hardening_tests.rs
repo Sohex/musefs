@@ -354,7 +354,7 @@ fn a_followed_link_that_cannot_be_resolved_is_a_walk_error() {
 
     let failures = FailureTally::default();
     let mut out = Vec::new();
-    let skips = collect_audio_with(dir.path(), &mut out, true, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, true, None, &failures).unwrap();
     assert!(out.is_empty());
     assert_eq!(skips.total, 0);
     assert_eq!(failures.walk_summary().unwrap(), "walk errors 3: symlink=3");
@@ -384,8 +384,9 @@ fn followed_links_are_discovered_by_their_targets() {
     });
 
     let mut out = Vec::new();
-    let skips = collect_audio_with(
+    let (skips, _) = collect_audio_with(
         library.path(),
+        &[],
         &mut out,
         true,
         Some(&sink),
@@ -917,7 +918,7 @@ fn collect_audio_records_an_unreadable_subdir_in_the_failure_tally() {
 
     let failures = super::FailureTally::default();
     let mut out = Vec::new();
-    let skips = collect_audio_with(dir.path(), &mut out, false, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, false, None, &failures).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(
@@ -2365,4 +2366,52 @@ fn an_m4a_with_a_bad_chunk_offset_table_is_unsupported_and_pruned() {
     };
     let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
     assert_eq!((stats.failed, stats.pruned), (1, 1));
+}
+
+/// What was asked for by name inside the root is found once: where the walk of the root
+/// gets to it, and where it does not.
+#[cfg(unix)]
+#[test]
+fn nested_targets_are_walked_once_wherever_they_are() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (locked, open) = (root.join("locked"), root.join("open"));
+    let album = locked.join("album");
+    std::fs::create_dir_all(album.join("cd1")).unwrap();
+    std::fs::create_dir_all(locked.join("other")).unwrap();
+    std::fs::create_dir(&open).unwrap();
+    let files = [
+        "locked/album/a.flac",
+        "locked/album/cd1/b.flac",
+        "open/c.flac",
+    ];
+    for file in files.into_iter().chain(["locked/other/d.flac"]) {
+        std::fs::write(root.join(file), b"").unwrap();
+    }
+    // The inner one first, and one that the walk of the other covers.
+    let nested = [
+        album.join("cd1"),
+        album.clone(),
+        open,
+        files.map(|f| root.join(f))[0].clone(),
+    ];
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o100);
+    let as_root = std::fs::read_dir(&locked).is_ok();
+    let mut walks = Vec::new();
+    for follow in [false, true] {
+        let (mut out, failures) = (Vec::new(), FailureTally::default());
+        let (_, doubles) =
+            collect_audio_with(&root, &nested, &mut out, follow, None, &failures).unwrap();
+        out.sort();
+        walks.push((out, doubles));
+    }
+    mode(0o700);
+    if !as_root {
+        for (out, doubles) in walks {
+            assert_eq!(out, files.map(|file| root.join(file)));
+            assert_eq!(doubles, [root.join(files[0])]);
+        }
+    }
 }

@@ -339,7 +339,8 @@ so symlink cycles terminate, and by a second file-level `(dev, ino)` set so a
 file reached via both a real path and a symlink is ingested once rather than
 upserting its canonical track row twice. Because that set keys on `(dev, ino)`,
 multiple hardlinks to the same inode are likewise collapsed to a single track
-under `--follow-symlinks`. Broken or looping symlinks are logged and counted as
+under `--follow-symlinks`. Those that have a track of their own already, from a
+scan without the flag, are still each updated by `revalidate` and `scan --force`. Broken or looping symlinks are logged and counted as
 `symlink` walk errors without aborting the scan. The `root` argument is always
 followed regardless of the flag; only links encountered during recursion are
 gated.

@@ -294,6 +294,38 @@ fn revalidate_prune_spares_a_refused_file_rewritten_since_the_refusal() {
     assert!(db.list_tracks().unwrap().is_empty());
 }
 
+/// Nor is a track deleted that someone has tagged since the pass read it, although its
+/// file is as it was refused.
+#[test]
+fn revalidate_prune_spares_a_refused_file_whose_track_was_edited_since() {
+    for hook in [&AFTER_KNOWN_HOOK, &BEFORE_PRUNE_REFUSED_HOOK] {
+        let dir = tempfile::tempdir().unwrap();
+        let chained = dir.path().join("edited-chained.opus");
+        std::fs::write(&chained, chained_opus_bytes()).unwrap();
+        let store = dir.path().join("store.db");
+        let db = musefs_db::Db::open(&store).unwrap();
+        plant_stored_row(&db, &chained);
+        let id = db.list_tracks().unwrap()[0].id;
+        set_hook(hook, move || {
+            let other = musefs_db::Db::open(&store).unwrap();
+            other
+                .replace_tags(id, &[musefs_db::Tag::new("title", "Mine", 0)])
+                .unwrap();
+        });
+        let opts = ScanOptions {
+            prune: true,
+            ..ScanOptions::default()
+        };
+        let pruned = crate::revalidate_with(&db, dir.path(), &opts);
+        clear_hook(hook);
+        assert_eq!(pruned.unwrap().pruned, 0);
+        assert_eq!(db.get_tags(id).unwrap()[0].value, "Mine");
+        // The next pass has seen the edit.
+        let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
+        assert_eq!(stats.pruned, 1);
+    }
+}
+
 /// A scan that finds a moved file gives the row its new path. One landing after a
 /// prune found the old path gone keeps the row, and its curated tags.
 #[test]

@@ -49,6 +49,12 @@ def _is_legacy(conn):
     return getattr(conn, "autocommit", _LEGACY) == _LEGACY
 
 
+def _lock_for_writing(conn):
+    """Have the open transaction take the write lock now, with a write that changes
+    nothing."""
+    conn.execute("DELETE FROM tracks WHERE 0")
+
+
 @contextlib.contextmanager
 def _savepoint(conn, name):
     """Make a DELETE+INSERT block atomic regardless of the connection's
@@ -73,10 +79,10 @@ def _savepoint(conn, name):
         conn.execute("BEGIN")
     conn.execute(f"SAVEPOINT {name}")
     try:
-        # Take the write lock now, with a write that changes nothing. A block that began
-        # with a read would be refused its first write if another connection committed in
-        # between, whatever the busy timeout, and could act on what is no longer so.
-        conn.execute("DELETE FROM tracks WHERE 0")
+        # A block that began with a read would be refused its first write if another
+        # connection committed in between, whatever the busy timeout, and could act on what
+        # is no longer so.
+        _lock_for_writing(conn)
         yield
     except BaseException:
         try:
@@ -352,7 +358,14 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
     message)`` for each row kept because its path could not be stat'd; a pass
     that pruned nothing can then tell an intact library from an unreachable one.
+
+    Inside a transaction of the caller's, the write lock is taken at the start and held
+    while the files are looked at. Without one, others can write meanwhile.
     """
+    if conn.in_transaction:
+        # A transaction that began with a read is refused its first write if another
+        # connection has committed since, whatever the busy timeout.
+        _lock_for_writing(conn)
     rows = list(_rows_to_prune(conn, track_ids))
     gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
     if track_ids is None and gone and len(gone) == len(rows) and not confirm:

@@ -255,6 +255,38 @@ def test_sync_one_looks_the_track_up_with_the_write_lock_held(db_path, monkeypat
         conn.close()
 
 
+@pytest.mark.parametrize("mode", ["begin", "pep249", "own"])
+@pytest.mark.parametrize("some", [True, False])
+def test_prune_missing_is_not_refused_its_write_for_having_read(
+    db_path, tmp_path, monkeypatch, mode, some
+):
+    """In a transaction of the caller's, the first read settles what the rest may write."""
+    if mode == "pep249" and not hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"):
+        pytest.skip("needs Python 3.12")
+    conn = connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        (tmp_path / "here.flac").touch()
+        gone = insert_track(conn, str(tmp_path / "gone.flac"))
+        insert_track(conn, str(tmp_path / "here.flac"))
+        conn.commit()
+        if mode == "begin":
+            conn.execute("BEGIN")
+        elif mode == "pep249":
+            conn.autocommit = False
+        is_gone = store_module._backing_is_gone
+
+        def looked(*args):
+            _other_program_can_write(db_path)
+            return is_gone(*args)
+
+        monkeypatch.setattr(store_module, "_backing_is_gone", looked)
+        assert prune_missing(conn, [gone] if some else None) == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def test_prune_missing_looks_again_with_the_write_lock_held(db_path, tmp_path, monkeypatch):
     conn = connect(db_path)
     try:
