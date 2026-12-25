@@ -1,0 +1,25 @@
+{
+  "about": "What a prune of a whole library deletes. Run by musefs-core/src/scan/second_writer_tests.rs and contrib/python-musefs/tests/test_prune_cases.py, so that `musefs revalidate --prune` and `prune_missing` cannot come to differ. `files` are scanned. `remove` then deletes files or folders, and `empty` leaves a folder there with nothing in it. `between` is what another program does after the prune has looked at the files and before it deletes a row. `refused` says that nothing is deleted at all. `left` are the files whose tracks remain.",
+  "cases": [
+    {"name": "nothing is gone", "files": ["a/1", "a/2"], "left": ["a/1", "a/2"]},
+    {"name": "one file of a folder", "files": ["a/1", "a/2"], "remove": ["a/1"], "left": ["a/2"]},
+    {"name": "a folder that is gone", "files": ["a/1", "b/1"], "remove": ["a"], "left": ["a/1", "b/1"]},
+    {"name": "a folder that is gone, confirm", "files": ["a/1", "b/1"], "remove": ["a"], "confirm": true, "left": ["a/1", "b/1"]},
+    {"name": "a folder that is gone, recursive", "files": ["a/1", "b/1"], "remove": ["a"], "recursive": true, "left": ["b/1"]},
+    {"name": "an empty folder", "files": ["a/1", "b/1"], "empty": ["a"], "left": ["a/1", "b/1"]},
+    {"name": "an empty folder, recursive", "files": ["a/1", "b/1"], "empty": ["a"], "recursive": true, "left": ["a/1", "b/1"]},
+    {"name": "an empty folder, confirm", "files": ["a/1", "b/1"], "empty": ["a"], "confirm": true, "left": ["b/1"]},
+    {"name": "below an empty folder", "files": ["a/x/1", "b/1"], "empty": ["a"], "recursive": true, "left": ["a/x/1", "b/1"]},
+    {"name": "below an empty folder, confirm", "files": ["a/x/1", "b/1"], "empty": ["a"], "confirm": true, "left": ["a/x/1", "b/1"]},
+    {"name": "below an empty folder, both", "files": ["a/x/1", "b/1"], "empty": ["a"], "recursive": true, "confirm": true, "left": ["b/1"]},
+    {"name": "everything", "files": ["a/1", "b/1"], "remove": ["a/1", "b/1"], "refused": true, "left": ["a/1", "b/1"]},
+    {"name": "everything, recursive", "files": ["a/1", "b/1"], "remove": ["a", "b"], "recursive": true, "refused": true, "left": ["a/1", "b/1"]},
+    {"name": "everything, both", "files": ["a/1", "b/1"], "remove": ["a", "b"], "recursive": true, "confirm": true, "left": []},
+    {"name": "the file comes back", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"restore": "a/1"}, "left": ["a/1", "a/2"]},
+    {"name": "one of two comes back", "files": ["a/1", "a/2", "a/3"], "remove": ["a/1", "a/2"], "between": {"restore": "a/1"}, "left": ["a/1", "a/3"]},
+    {"name": "the track is retagged", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"retag": "a/1"}, "left": ["a/1", "a/2"]},
+    {"name": "the track is retagged, confirm", "files": ["a/1"], "remove": ["a/1"], "confirm": true, "recursive": true, "between": {"retag": "a/1"}, "left": ["a/1"]},
+    {"name": "the track is found somewhere else", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"move": ["a/1", "a/3"]}, "left": ["a/2", "a/3"]},
+    {"name": "the track gets another inode", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"restamp": "a/1"}, "left": ["a/1", "a/2"]}
+  ]
+}

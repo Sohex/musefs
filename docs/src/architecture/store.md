@@ -520,10 +520,19 @@ revalidate pass via `beet musefs --revalidate`). The `prune_missing` helper in
 to own pruning themselves; like `revalidate --prune` it deletes only on a
 confirmed "not found", keeps any row whose path it merely failed to stat, and
 needs telling before it deletes the rows of a folder that is gone or empty, or of
-[a whole library](../guide/maintenance.md#what-a-prune-keeps). Link-tree writers (e.g. the Lidarr integration) never
+[a whole library](../guide/maintenance.md#what-a-prune-keeps). Both look at the file
+again with the write lock held, and delete a row only as they read it: its path, stamp,
+inode and `content_version`. One table of cases,
+`musefs-core/tests/data/prune_cases.json`, is run against both. Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
 source-reported album/artist deletion removes the rows carrying the matching
 MusicBrainz id.
+
+A transaction that reads before it writes should start with `BEGIN IMMEDIATE`, as those
+of `musefs-db` do. One that starts with a read is refused its first write at once
+(`SQLITE_BUSY_SNAPSHOT`) if anything else has committed in between. The busy timeout does
+not apply to that. The helpers in `musefs_common` that write take the lock before they
+read, unless your transaction has already read something.
 
 Connections are mode-typed (`Db<ReadWrite>` / `Db<ReadOnly>`), opened in WAL
 mode with a busy timeout. The serve path uses a `DbPool` whose per-thread

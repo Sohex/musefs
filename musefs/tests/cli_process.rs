@@ -396,10 +396,11 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
-/// What the prune of one target deletes is gone by the next, in the dry run as well: a
-/// folder in the library whose files are all gone does not stop either.
+/// A folder whose files are all gone may be a drive that is not mounted when it is the
+/// target. Beside the library that it is a part of it is judged as one of its folders,
+/// in either order, and in the dry run as well.
 #[test]
-fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
+fn a_folder_is_judged_by_the_target_that_covers_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("m.db");
     let root = dir.path().join("music");
@@ -423,9 +424,8 @@ fn a_prune_dry_run_counts_earlier_targets_as_pruned() {
     std::fs::write(inner.join("cover.jpg"), b"x").unwrap();
 
     let dry = ["--prune", "--dry-run"];
-    // By itself, or first, the folder may be a drive that is not mounted.
     assert_eq!(run("revalidate", &[&inner], &dry).0, Some(1));
-    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(1));
+    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(0));
     let (code, stdout, stderr) = run("revalidate", &[&root, &inner], &dry);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout.matches("would prune ").count(), 1, "{stdout}");
@@ -478,6 +478,10 @@ fn a_refused_prune_goes_on_to_the_next_target() {
     std::fs::remove_file(roots[0].join("b.flac")).unwrap();
     std::fs::remove_file(roots[1].join("a.flac")).unwrap();
 
+    let (code, stderr) = run("revalidate", &roots, &["--prune", "--dry-run"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let refusal = "would refuse to prune 1 of 2 targets";
+    assert!(stderr.contains(refusal), "{stderr}");
     let (code, stderr) = run("revalidate", &roots, &["--prune"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
@@ -489,6 +493,129 @@ fn a_refused_prune_goes_on_to_the_next_target() {
     let (code, stderr) = run("revalidate", &roots, &["--prune", "--confirm"]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// A target inside another is covered by that one: nothing is refused for it and then
+/// deleted after all, and a dry run counts each file once (#854).
+#[test]
+fn a_target_inside_another_is_covered_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let (outer, inner) = (dir.path().join("p"), dir.path().join("p/child"));
+    std::fs::create_dir_all(&inner).unwrap();
+    for file in [outer.join("a.flac"), inner.join("b.flac")] {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    std::fs::write(inner.join("cover.jpg"), b"jpeg").unwrap();
+    let run = |command: &str, targets: &[&PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        let text = [&out.stdout[..], &out.stderr].concat();
+        (out.status.code(), String::from_utf8(text).unwrap())
+    };
+    assert_eq!(run("scan", &[&outer], &[]).0, Some(0));
+    std::fs::remove_file(inner.join("b.flac")).unwrap();
+    std::fs::write(outer.join("a.flac"), make_flac(&["TITLE=T"], &[0xBB; 40])).unwrap();
+
+    let covered = format!("{} is covered by {}", inner.display(), outer.display());
+    for targets in [[&inner, &outer, &outer], [&outer, &inner, &outer]] {
+        let (code, said) = run("revalidate", &targets, &["--prune", "--dry-run"]);
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains(&covered), "{said}");
+        assert_eq!(said.matches("dry run of").count(), 1, "{said}");
+        assert!(said.contains("1 would be updated"), "{said}");
+        assert_eq!(said.matches("would prune ").count(), 1, "{said}");
+    }
+    let (code, said) = run("revalidate", &[&inner, &outer], &["--prune"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&covered), "{said}");
+    assert!(!said.contains("refused"), "{said}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// A walk does not get past a folder that cannot be listed, but a target below it may
+/// still be reached by its name: a folder, or a file.
+#[test]
+fn a_target_behind_a_folder_that_cannot_be_listed_is_updated_with_the_outer_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let (outer, locked) = (dir.path().join("p"), dir.path().join("p/locked"));
+    let inner = locked.join("album");
+    std::fs::create_dir_all(&inner).unwrap();
+    let file = inner.join("a.flac");
+    std::fs::write(&file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    let run = |command: &str, targets: &[&PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    run("scan", &[&inner], &[]);
+    std::fs::write(&file, make_flac(&["TITLE=T"], &[0xBB; 40])).unwrap();
+    mode(0o100);
+    let as_root = std::fs::read_dir(&locked).is_ok();
+    let dry = [&inner, &file]
+        .map(|target| run("revalidate", &[target, &outer], &["--prune", "--dry-run"]));
+    let real = run("revalidate", &[&file, &outer], &[]);
+    mode(0o700);
+    if !as_root {
+        for dry in dry {
+            assert!(dry.contains("is covered by"), "{dry}");
+            assert!(dry.contains("1 would be updated"), "{dry}");
+        }
+        assert!(real.contains("1 updated"), "{real}");
+    }
+}
+
+/// What is stored under both of two targets is pruned once, with the outer one: a refusal
+/// for the inner one was followed by the outer one deleting its tracks. The dry run says
+/// the same, and so does the other order.
+#[test]
+fn a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (outer, locked) = (dir.path().join("p"), dir.path().join("p/locked"));
+    let inner = locked.join("album");
+    std::fs::create_dir_all(&inner).unwrap();
+    let files = [outer.join("here.flac"), inner.join("gone.flac")];
+    for file in &files {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    std::fs::write(inner.join("cover.jpg"), b"jpeg").unwrap();
+    let run = |db: &PathBuf, command: &str, targets: &[&PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(db);
+        let out = musefs.args(extra).output().unwrap();
+        let text = [&out.stdout[..], &out.stderr].concat();
+        (out.status.code(), String::from_utf8(text).unwrap())
+    };
+    let stores = ["1.db", "2.db"].map(|name| dir.path().join(name));
+    for db in &stores {
+        assert_eq!(run(db, "scan", &[&outer], &[]).0, Some(0));
+    }
+    std::fs::remove_file(&files[1]).unwrap();
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o100);
+    let mut said = Vec::new();
+    for (db, targets) in stores.iter().zip([[&inner, &outer], [&outer, &inner]]) {
+        said.push(run(db, "revalidate", &targets, &["--prune", "--dry-run"]));
+        said.push(run(db, "revalidate", &targets, &["--prune"]));
+    }
+    mode(0o700);
+    let said_first = said[0].0;
+    for (n, (code, said)) in said.iter().enumerate() {
+        assert_eq!(*code, said_first, "{n}: {said}");
+        assert!(!said.contains("refuse"), "{n}: {said}");
+        assert!(!said.contains("Nothing was deleted"), "{n}: {said}");
+        let would = ["1 would be pruned", "1 pruned"][n % 2];
+        assert_eq!(said.matches(would).count(), 1, "{n}: {said}");
+    }
+    for db in &stores {
+        assert_eq!(count(db, "tracks"), 1);
+    }
 }
 
 /// One of a target's drives is offline: its tracks stay, the run says which folders and
@@ -651,7 +778,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     std::fs::remove_file(file("kept.flac")).unwrap();
     let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "--dry-run"], None);
     assert_eq!((code, &*stdout), (Some(1), ""), "{stderr}");
-    assert!(stderr.contains("would refuse to prune 2 of 2"), "{stderr}");
+    assert!(stderr.contains("refusing to prune"), "{stderr}");
     let all = ["revalidate", "--prune", "--confirm", "--dry-run"];
     let (code, stdout, stderr) = run(&db, &all, None);
     assert_eq!(code, Some(0), "{stderr}");

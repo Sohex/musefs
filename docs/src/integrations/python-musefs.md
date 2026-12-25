@@ -288,6 +288,10 @@ for a custom write loop)
   without `confirm=True`. The flags do what `musefs revalidate`'s
   [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
   do. Tracks named in `track_ids` are yours to judge, and are not held to this.
+  Either way each file is looked at again with the write lock held, and a row that has
+  changed since it was read, by a scan or by a tagger, is kept for the next prune.
+  Called inside a transaction of yours, it takes the write lock first and holds it while
+  it looks at the files.
 - `delete_tracks(conn, track_ids)` → count — unconditionally delete the given
   track rows (intent-based, unlike `prune_missing`'s on-disk existence check);
   their `tags` and `track_art` rows cascade away.

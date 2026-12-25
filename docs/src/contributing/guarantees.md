@@ -102,13 +102,54 @@ every change that the store records, and are not sent back to files that did not
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind`: compares the mtime
   of every file after each refresh as well.
 
+## The store
+
+### Curated tags and tracks go only when someone asked for that
+
+A plain `scan` adds tracks and changes no tags of one that is there. `revalidate` changes
+no tags, adds no track, and deletes none without `--prune`. A prune deletes the tracks of
+files that are gone, or that musefs does not serve, under its target and nowhere else. All
+of this holds while plugins, other scans and prunes write to the same store, and while
+files move or drives come back.
+
+**Limits**
+
+- `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
+- A copy that is scanned while the original's drive is offline looks like a move, and
+  takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
+- A drive that takes its folder with it when it is unplugged looks like a deleted folder
+  to `--prune --recursive` ([what a prune keeps](../guide/maintenance.md#what-a-prune-keeps)).
+- The last look at a file comes just before its track is deleted or moved. A file that
+  comes back in the instant between the two is missed. A scan of it in that instant finds
+  the track still there; the next one adds it again.
+- Programs that write to the store without `musefs_common` have only the
+  [store contract](../architecture/store.md#the-external-writer-contract) to hold them to
+  this.
+
+**Tests**
+
+- `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
+  one program scans, revalidates and prunes without pause while another moves files and
+  sets titles.
+- `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
+  a table of cases, with something else writing between the look and the delete.
+- `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:
+  the same table, for `prune_missing`.
+- `musefs-core/src/scan/second_writer_tests.rs::a_plain_scan_keeps_a_track_added_since_it_began`
+- `musefs-core/src/scan/second_writer_tests.rs::a_revalidate_does_not_bring_back_a_deleted_track`
+- `musefs-core/src/scan/second_writer_tests.rs::a_move_is_not_recognised_once_the_old_file_is_back`
+- `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
+- `musefs-db/tests/tracks.rs::delete_track_if_spares_a_row_changed_since`
+- `musefs-core/src/scan/ogg_probe_tests.rs::revalidate_prune_spares_a_refused_file_whose_track_was_edited_since`
+- `musefs/tests/cli_process.rs::a_target_inside_another_is_covered_by_it`
+- `musefs/tests/cli_process.rs::a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once`
+
 ## Not written up yet
 
 These are promised too, and move up as their tests are written
 ([#874](https://github.com/Sohex/musefs/issues/874)):
 
 - The audio served is the source's, or the file is refused.
-- Curated tags and tracks go only when someone asked for that.
 - A plugin removes only what it wrote.
 - After `musefs migrate`, there is always a store or a snapshot that opens.
 - What a writer accepts, the mount can open.

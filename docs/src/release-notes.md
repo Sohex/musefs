@@ -368,6 +368,9 @@ keeps](guide/maintenance.md#what-a-prune-keeps) lists the cases. A scheduled pru
 no change, but now fails on such a day, and after you delete a folder until you run it
 with the flag.
 
+If you give `revalidate` a folder and another folder inside it, it now takes only the
+outer one and says so. The inner one used to be judged by itself as well.
+
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:
 
@@ -533,7 +536,8 @@ directly.
     `set_backing_fault`, `set_fault_pread`);
   - `musefs-db`: the `*_for_test` methods on `Db`, `seed_store_at_version`,
     `get_art` and `Art`, `get_art_meta`, `get_track_art`, `tags_grouped`,
-    `read_binary_tag_chunk` and `user_version`;
+    `read_binary_tag_chunk` and `user_version`, and `delete_track` (use
+    `delete_track_if`);
   - `musefs-format`: `ogg::page_test_support`, `ogg::patch_page_header` and
     `mp4::read_binary_tags` (use `read_binary_tags_reporting`);
   - `musefs-fuse`: `spawn` and `spawn_with`.

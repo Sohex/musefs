@@ -65,6 +65,13 @@ A target under which no stored track has its file needs `--confirm` too, whateve
 left there. Without it that is an error, which exits `1` and prunes nothing under that
 target. The other targets are still done.
 
+A target inside another one is covered by it: `revalidate` says so, and does both in one
+pass. What is pruned, and which flags that needs, goes by the outer one.
+
+A prune can run beside scans and plugins. Before it deletes a track it looks at the file
+once more, while nothing else can write to the store. It keeps the track if the file is
+back, or if the track has been tagged or given another file since the prune read it.
+
 This is clunky, and partly on purpose. Music collections overwhelmingly grow rather
 than shrink, so removing something from the store is rare, and the rough edges help to
 make sure that it is always deliberate.

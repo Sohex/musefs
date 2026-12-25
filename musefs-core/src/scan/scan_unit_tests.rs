@@ -467,6 +467,7 @@ fn scan_emits_discovered_walked_ingested_events() {
             ScanProgress::Walked { total } => format!("walk:{total}"),
             ScanProgress::Ingested { done, total, .. } => format!("ing:{done}/{total}"),
             ScanProgress::Failed { done, total } => format!("fail:{done}/{total}"),
+            ScanProgress::Left { done, total } => format!("left:{done}/{total}"),
         };
         recorder.lock().unwrap().push(line);
     });
@@ -1573,8 +1574,7 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
         prune: true,
         ..ScanOptions::default()
     };
-    let none = std::collections::BTreeSet::new();
-    let (preview, tracks) = crate::preview_prune(&db, dir.path(), &opts, &none).unwrap();
+    let (preview, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
     assert!(tracks.is_empty());
     assert_eq!((preview.updated, preview.failed), (0, 1), "{preview:?}");
     let pruned = crate::revalidate_with(&db, dir.path(), &opts).unwrap();

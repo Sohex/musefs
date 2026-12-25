@@ -81,21 +81,18 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
     ``dry_run`` writes the record and rolls it back, so the store judges it as it
     would the real thing. That takes the write lock, which the caller's
     transaction holds until it is rolled back."""
-    track_id = track_id_for_path(conn, record.key)
-    if track_id is None:
-        stats.skipped += 1
-        return
-
-    kept = []
-    for img in record.art or []:
-        if len(img.data) > MAX_ART_BYTES:
-            stats.skipped_art += 1
-        else:
-            kept.append(img)
+    kept = [img for img in record.art or [] if len(img.data) <= MAX_ART_BYTES]
     will_link_art = bool(kept)
 
     try:
         with _savepoint(conn, "musefs_sync_one"):
+            # Inside, where nothing else can write: a scan that finds the file moved
+            # gives its row another path, and these tags are for this one.
+            track_id = track_id_for_path(conn, record.key)
+            if track_id is None:
+                stats.skipped += 1
+                return
+            stats.skipped_art += len(record.art or []) - len(kept)
             if merge:
                 merge_tags(conn, track_id, record.pairs, record.delete_keys or [])
             else:

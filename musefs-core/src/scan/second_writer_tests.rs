@@ -1,0 +1,428 @@
+//! Scans and prunes while something else writes to the store and moves files about: a
+//! plugin, a second scan, or a drive that comes back.
+//!
+//! The hooks put the other writer in the gaps where it does the most harm. The last test
+//! leaves the timing to chance, for the gaps nobody has thought of.
+
+use super::*;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+const AUDIO: usize = 40_000;
+
+fn flac(id: u32) -> Vec<u8> {
+    let mut audio = Vec::with_capacity(AUDIO);
+    while audio.len() < AUDIO {
+        audio.extend_from_slice(&id.to_be_bytes());
+        audio.extend_from_slice(&u32::try_from(audio.len()).unwrap().to_be_bytes());
+    }
+    let mut info = vec![0u8; 34];
+    info[10..14].copy_from_slice(&[0x0A, 0xC4, 0x42, 0xF0]);
+    info[18..22].copy_from_slice(&id.to_be_bytes());
+    let title = b"TITLE=embedded";
+    let len = u32::try_from(title.len()).unwrap().to_le_bytes();
+    let comments = [&[0, 0, 0, 0, 1, 0, 0, 0][..], &len, title].concat();
+    let mut out = b"fLaC".to_vec();
+    for (kind, body) in [(0u8, &info), (0x80 | 4, &comments)] {
+        out.push(kind);
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&audio);
+    out
+}
+
+struct Library {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    db: Db,
+}
+
+impl Library {
+    fn new() -> Library {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("music");
+        std::fs::create_dir(&root).unwrap();
+        let db = Db::open(dir.path().join("m.db")).unwrap();
+        Library { dir, root, db }
+    }
+
+    fn with(names: &[&str]) -> Library {
+        let lib = Library::new();
+        for (n, name) in names.iter().enumerate() {
+            lib.write(name, u32::try_from(n).unwrap());
+        }
+        scan_directory(&lib.db, &lib.root).unwrap();
+        lib
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(format!("{name}.flac"))
+    }
+
+    fn write(&self, name: &str, id: u32) {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, flac(id)).unwrap();
+    }
+
+    /// Another program's connection.
+    fn other(&self) -> Db {
+        Db::open(self.dir.path().join("m.db")).unwrap()
+    }
+
+    fn title(&self, name: &str) -> Option<String> {
+        title_of(&self.db, &self.path(name))
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = (self.db.list_tracks().unwrap().iter())
+            .map(|t| {
+                let name = t.backing_path.strip_prefix(&self.root).unwrap();
+                name.with_extension("").to_str().unwrap().to_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn title_of(db: &Db, path: &Path) -> Option<String> {
+    let id = db.get_track_by_path(path).unwrap()?.id;
+    let tags = db.get_tags(id).unwrap();
+    tags.into_iter()
+        .find(|t| t.key.eq_ignore_ascii_case("title"))
+        .map(|t| t.value)
+}
+
+fn retitle(db: &Db, path: &Path, title: &str) {
+    let id = db.get_track_by_path(path).unwrap().unwrap().id;
+    db.replace_tags(id, &[Tag::new("title", title, 0)]).unwrap();
+}
+
+/// A scan without `--force` leaves a track alone that something else has added and
+/// tagged since the scan began (#841).
+#[test]
+fn a_plain_scan_keeps_a_track_added_since_it_began() {
+    let lib = Library::new();
+    lib.write("a", 1);
+    lib.write("b", 2);
+    let (other, path) = (lib.other(), lib.path("a"));
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        scan_directory(&other, &path).unwrap();
+        retitle(&other, &path, "curated");
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let opts = ScanOptions {
+        jobs: 1,
+        progress: Some(ProgressSink::new(move |event| {
+            let event = match event {
+                ScanProgress::Ingested { path, .. } => path.file_name().unwrap().to_os_string(),
+                ScanProgress::Left { .. } => "left".into(),
+                _ => return,
+            };
+            seen.lock().unwrap().push(event);
+        })),
+        ..ScanOptions::default()
+    };
+    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!(lib.title("a").as_deref(), Some("curated"));
+    assert_eq!(lib.title("b").as_deref(), Some("embedded"));
+    assert_eq!((stats.scanned, stats.already_present), (1, 1));
+    // Only a file that was written is reported as that.
+    let mut events = events.lock().unwrap().clone();
+    events.sort();
+    assert_eq!(events, ["b.flac", "left"]);
+}
+
+/// `--force` asks for the file's own tags, whenever the track came.
+#[test]
+fn a_forced_scan_replaces_the_tags_of_such_a_track_too() {
+    let lib = Library::new();
+    lib.write("a", 1);
+    let (other, path) = (lib.other(), lib.path("a"));
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        scan_directory(&other, &path).unwrap();
+        retitle(&other, &path, "curated");
+    });
+    let opts = ScanOptions {
+        force: true,
+        ..ScanOptions::default()
+    };
+    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!(lib.title("a").as_deref(), Some("embedded"));
+    assert_eq!((stats.scanned, stats.already_present), (1, 0));
+}
+
+/// `revalidate` updates tracks and never adds one, so one that was deleted while its
+/// file was being read stays deleted (#841).
+#[test]
+fn a_revalidate_does_not_bring_back_a_deleted_track() {
+    let lib = Library::with(&["a", "b"]);
+    lib.write("a", 7);
+    lib.write("b", 8);
+    let (other, path) = (lib.other(), lib.path("a"));
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        let id = other.get_track_by_path(&path).unwrap().unwrap().id;
+        other.delete_track(id).unwrap();
+    });
+    let stats = revalidate(&lib.db, &lib.root).unwrap();
+    assert_eq!(lib.names(), ["b"]);
+    assert_eq!((stats.updated, stats.failed, stats.raced), (1, 0, 0));
+}
+
+/// Nothing can write between a scan's look at a row and its own write, so the scan is
+/// not turned away by the store for having looked first (#855).
+#[test]
+fn a_scan_holds_the_write_lock_from_its_first_look() {
+    let lib = Library::with(&["a"]);
+    lib.write("b", 2);
+    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let locked = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&locked);
+    set_hook(&DURING_INGEST_HOOK, move || {
+        let wrote = other.execute("UPDATE tracks SET updated_at = updated_at + 1", []);
+        saw.store(wrote.is_err(), Ordering::Relaxed);
+    });
+    scan_directory(&lib.db, &lib.root).unwrap();
+    assert!(locked.load(Ordering::Relaxed));
+    assert_eq!(lib.names(), ["a", "b"]);
+}
+
+/// A file that has come back while its copy was being hashed keeps its track, and the
+/// copy gets one of its own (#842).
+#[test]
+fn a_move_is_not_recognised_once_the_old_file_is_back() {
+    let lib = Library::with(&["a"]);
+    let opts = ScanOptions {
+        checksum: ChecksumTier::Full,
+        ..ScanOptions::default()
+    };
+    revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    retitle(&lib.db, &lib.path("a"), "curated");
+    let (old, new) = (lib.path("a"), lib.path("moved"));
+    std::fs::rename(&old, &new).unwrap();
+    set_hook(&DURING_FULL_HASH_HOOK, move || {
+        std::fs::copy(&new, &old).unwrap();
+    });
+    // The confirm hashes on the thread that writes, which is the one with the hook.
+    scan_directory(&lib.db, &lib.root).unwrap();
+    assert_eq!(lib.names(), ["a", "moved"]);
+    assert_eq!(lib.title("a").as_deref(), Some("curated"));
+    assert_eq!(lib.title("moved").as_deref(), Some("embedded"));
+}
+
+/// A prune deletes nothing outside its target, whatever a link in it leads to (#840).
+#[test]
+fn a_prune_does_not_follow_a_link_out_of_its_target() {
+    let lib = Library::with(&["a"]);
+    let outside = lib.dir.path().canonicalize().unwrap().join("other");
+    std::fs::create_dir(&outside).unwrap();
+    let wav = outside.join("o.wav");
+    let chunk = |id: &[u8], body: &[u8]| {
+        let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+        [id, &len, body].concat()
+    };
+    let fmt = chunk(
+        b"fmt ",
+        b"\x01\0\x01\0\x44\xAC\0\0\x88\x58\x01\0\x02\0\x10\0",
+    );
+    let body = [&b"WAVE"[..], &fmt, &chunk(b"data", &[7; 64])].concat();
+    std::fs::write(&wav, chunk(b"RIFF", &body)).unwrap();
+    scan_directory(&lib.db, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, lib.root.join("link")).unwrap();
+    std::fs::write(&wav, chunk(b"RF64", &body)).unwrap();
+
+    let opts = ScanOptions {
+        prune: true,
+        follow_symlinks: true,
+        ..ScanOptions::default()
+    };
+    let (_, listed) = preview_prune(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!(listed, []);
+    let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!(stats.pruned, 0);
+    assert!(lib.db.get_track_by_path(&wav).unwrap().is_some());
+    // It is the target's own that go.
+    assert_eq!(revalidate_with(&lib.db, &outside, &opts).unwrap().pruned, 1);
+}
+
+/// The table that `prune_missing` is held to as well.
+#[test]
+fn a_prune_deletes_what_the_shared_table_says() {
+    let table = include_str!("../../tests/data/prune_cases.json");
+    let table: serde_json::Value = serde_json::from_str(table).unwrap();
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        list.iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect()
+    };
+    for case in table["cases"].as_array().unwrap() {
+        let what = case["name"].as_str().unwrap();
+        let files = strings(&case["files"]);
+        let lib = Library::with(&files.iter().map(String::as_str).collect::<Vec<_>>());
+        for name in strings(&case["remove"]) {
+            let folder = lib.root.join(&name);
+            if folder.is_dir() {
+                std::fs::remove_dir_all(folder).unwrap();
+            } else {
+                std::fs::remove_file(lib.path(&name)).unwrap();
+            }
+        }
+        for name in strings(&case["empty"]) {
+            std::fs::remove_dir_all(lib.root.join(&name)).unwrap();
+            std::fs::create_dir(lib.root.join(&name)).unwrap();
+        }
+        let opts = ScanOptions {
+            prune: true,
+            prune_recursive: case["recursive"] == true,
+            prune_confirmed: case["confirm"] == true,
+            ..ScanOptions::default()
+        };
+        let left = strings(&case["left"]);
+        let preview = preview_prune(&lib.db, &lib.root, &opts);
+
+        let between = case["between"].as_object();
+        if let Some((change, arg)) = between.and_then(|b| b.iter().next()) {
+            let (change, other) = (change.clone(), lib.other());
+            let of = |name: &serde_json::Value| lib.path(name.as_str().unwrap());
+            let path = of(if arg.is_array() { &arg[0] } else { arg });
+            let to = arg.is_array().then(|| of(&arg[1]));
+            set_hook(&BEFORE_DELETE_HOOK, move || {
+                let sql = rusqlite::Connection::open(other.path().unwrap()).unwrap();
+                match change.as_str() {
+                    "restore" => std::fs::write(&path, flac(0)).unwrap(),
+                    "retag" => retitle(&other, &path, "curated"),
+                    "move" => {
+                        std::fs::write(to.as_ref().unwrap(), flac(0)).unwrap();
+                        let col = |p: &Path| p.as_os_str().as_encoded_bytes().to_vec();
+                        let changed = sql.execute(
+                            "UPDATE tracks SET backing_path = ?1 WHERE backing_path = ?2",
+                            [col(to.as_ref().unwrap()), col(&path)],
+                        );
+                        assert_eq!(changed.unwrap(), 1);
+                    }
+                    "restamp" => {
+                        let id = other.get_track_by_path(&path).unwrap().unwrap().id;
+                        let sql = sql.execute(
+                            "UPDATE tracks SET backing_ino = COALESCE(backing_ino, 0) + 1 WHERE id = ?1",
+                            [id],
+                        );
+                        assert_eq!(sql.unwrap(), 1);
+                    }
+                    other => panic!("{other}?"),
+                }
+            });
+        }
+        let ran = revalidate_with(&lib.db, &lib.root, &opts);
+        clear_hook(&BEFORE_DELETE_HOOK);
+        if case["refused"] == true {
+            for refused in [preview.err(), ran.err()] {
+                assert!(
+                    matches!(refused, Some(crate::CoreError::LibraryMissing { .. })),
+                    "{what}: {refused:?}"
+                );
+            }
+        } else {
+            let pruned = ran.unwrap().pruned;
+            assert_eq!(usize_from(pruned), files.len() - left.len(), "{what}");
+            if between.is_none() {
+                assert_eq!(preview.unwrap().0.pruned, pruned, "{what}: the preview");
+            }
+        }
+        assert_eq!(lib.names(), left, "{what}");
+    }
+}
+
+/// While one program scans, revalidates and prunes without pause, another moves files
+/// about, scans some itself and gives them titles. None of the first one's runs may
+/// fail, and a title given to a file that has been there since is still there.
+#[test]
+fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
+    const FILES: usize = 24;
+    const EDITS: usize = 600;
+    let names: Vec<String> = (0..FILES).map(|n| format!("d{}/{n}", n % 4)).collect();
+    let lib = Library::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let done = Arc::new(AtomicBool::new(false));
+    let (started, has_started) = std::sync::mpsc::channel();
+
+    let worker = {
+        let (db, root, done) = (lib.other(), lib.root.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let mut opts = ScanOptions {
+                jobs: 2,
+                prune: true,
+                prune_recursive: true,
+                ..ScanOptions::default()
+            };
+            let mut runs = 0u32;
+            while !done.load(Ordering::Relaxed) {
+                opts.checksum = [ChecksumTier::Fingerprint, ChecksumTier::Full][runs as usize % 2];
+                scan_directory_with(&db, &root, &opts).unwrap();
+                revalidate_with(&db, &root, &opts).unwrap();
+                runs += 1;
+                let _ = started.send(());
+            }
+            runs
+        })
+    };
+    has_started.recv().unwrap();
+
+    let db = lib.other();
+    // Each file by its audio: where it is now, and the title it must have.
+    let mut at: Vec<PathBuf> = names.iter().map(|n| lib.path(n)).collect();
+    let mut titles: Vec<Option<String>> = vec![None; FILES];
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        usize_from(rng) % n
+    };
+    for edit in 0..EDITS {
+        let n = below(FILES);
+        match below(4) {
+            // A drive that drops out for a moment. The track may go with it.
+            0 => {
+                let away = lib.dir.path().join("away");
+                std::fs::rename(&at[n], &away).unwrap();
+                titles[n] = None;
+                std::thread::yield_now();
+                std::fs::rename(&away, &at[n]).unwrap();
+            }
+            1 => {
+                let to = lib.path(&format!("d{}/{n}-{edit}", below(4)));
+                std::fs::rename(&at[n], &to).unwrap();
+                at[n] = to;
+                titles[n] = None;
+            }
+            // As a plugin does it: a scan of the one file, and then its tags.
+            _ => {
+                let title = format!("title {edit}");
+                let set = || {
+                    scan_directory(&db, &at[n]).unwrap();
+                    let track = db.get_track_by_path(&at[n]).unwrap()?;
+                    db.replace_tags(track.id, &[Tag::new("title", &title, 0)])
+                        .ok()
+                };
+                // A prune that saw the file away can be deleting the track just as this
+                // scan reads it. The file is back, so that can happen only once.
+                if set().is_none() {
+                    set().expect("a second scan brings the track back");
+                }
+                titles[n] = Some(title);
+            }
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    assert!(worker.join().unwrap() > 0);
+    assert!(titles.iter().flatten().count() > FILES / 4);
+    for (path, title) in at.iter().zip(&titles) {
+        if title.is_some() {
+            assert_eq!(title_of(&db, path), *title, "{}", path.display());
+        }
+    }
+}

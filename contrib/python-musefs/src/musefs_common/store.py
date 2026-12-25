@@ -46,6 +46,12 @@ def _is_legacy(conn):
     return getattr(conn, "autocommit", _LEGACY) == _LEGACY
 
 
+def _lock_for_writing(conn):
+    """Have the open transaction take the write lock now, with a write that changes
+    nothing."""
+    conn.execute("DELETE FROM tracks WHERE 0")
+
+
 @contextlib.contextmanager
 def _savepoint(conn, name):
     """Make a DELETE+INSERT block atomic regardless of the connection's
@@ -54,6 +60,9 @@ def _savepoint(conn, name):
     outermost call owns a transaction for the block (commit on success, rollback
     on failure). Nested calls only nest -- they never BEGIN or commit -- so a
     sync_one savepoint may wrap these per-function savepoints safely.
+
+    The write lock is held from the start of the block, so nothing else writes between
+    what the block reads and what it writes.
 
     ``name`` must be a hardcoded SQL identifier (it is interpolated into the SQL,
     so never pass caller-controlled text)."""
@@ -67,6 +76,10 @@ def _savepoint(conn, name):
         conn.execute("BEGIN")
     conn.execute(f"SAVEPOINT {name}")
     try:
+        # A block that began with a read would be refused its first write if another
+        # connection committed in between, whatever the busy timeout, and could act on what
+        # is no longer so.
+        _lock_for_writing(conn)
         yield
     except BaseException:
         try:
@@ -204,19 +217,36 @@ def tags_for_track(conn, track_id):
     return [TagRow(key, value, value_blob) for key, value, value_blob in rows]
 
 
+# What says that a row is still the one that was read: where its file is and what was
+# known of it, and its tags, which move ``content_version``.
+_AS_READ = (
+    "id",
+    "backing_path",
+    "backing_size",
+    "backing_mtime_ns",
+    "backing_ctime_ns",
+    "backing_ino",
+    "content_version",
+)
+
+
 def _rows_to_prune(conn, track_ids):
-    """Yield ``(track_id, backing_path)`` for the rows a prune should consider:
+    """Yield the ``_AS_READ`` columns of the rows a prune should consider:
     every track, or just ``track_ids`` (ids with no row are skipped). A repeated
     id is considered once, in first-seen order, so a caller that passes
     duplicates neither over-counts the prune nor reports one path twice."""
     if track_ids is None:
-        for track_id, raw_path in conn.execute("SELECT id, backing_path FROM tracks"):
-            yield track_id, path_value(raw_path)
+        yield from conn.execute(f"SELECT {', '.join(_AS_READ)} FROM tracks")
         return
     for track_id in dict.fromkeys(track_ids):
-        row = conn.execute("SELECT backing_path FROM tracks WHERE id=?", (track_id,)).fetchone()
-        if row is not None:
-            yield track_id, path_value(row[0])
+        yield from conn.execute(f"SELECT {', '.join(_AS_READ)} FROM tracks WHERE id=?", (track_id,))
+
+
+def _delete_as_read(conn, row):
+    """Delete one of the ``_rows_to_prune``, unless it has changed since: a scan can have
+    pointed it at its moved file, or someone tagged it. Returns how many went."""
+    where = " AND ".join(f"{column} = ?" for column in _AS_READ)
+    return conn.execute(f"DELETE FROM tracks WHERE {where}", tuple(row)).rowcount
 
 
 def _backing_is_gone(track_id, path, unreadable):
@@ -318,16 +348,23 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     left, or one that cannot be listed, or nothing at all.
     Tracks named in ``track_ids`` are the caller's to judge.
 
+    Each file is looked at once more with the write lock held, and a row that has
+    changed since it was read is kept: tagged, restamped, or pointed at another file.
+    The next prune sees to it.
+
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
     message)`` for each row kept because its path could not be stat'd; a pass
     that pruned nothing can then tell an intact library from an unreachable one.
+
+    Inside a transaction of the caller's, the write lock is taken at the start and held
+    while the files are looked at. Without one, others can write meanwhile.
     """
+    if conn.in_transaction:
+        # A transaction that began with a read is refused its first write if another
+        # connection has committed since, whatever the busy timeout.
+        _lock_for_writing(conn)
     rows = list(_rows_to_prune(conn, track_ids))
-    gone = [
-        (track_id, path_param(path))
-        for track_id, path in rows
-        if _backing_is_gone(track_id, path, unreadable)
-    ]
+    gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
     if track_ids is None and gone and len(gone) == len(rows) and not confirm:
         raise LibraryMissing(len(gone))
     if track_ids is None:
@@ -335,21 +372,25 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
         # drive that comes or goes meanwhile then shows in one or the other.
         folders = {}
         known = []
-        for track_id, raw in gone:
-            path = path_value(raw)
+        for row in gone:
+            track_id, path = row[0], path_value(row[1])
             why = _kept_with_its_folder(path, folders, recursive, confirm)
             if why is None:
                 if _backing_is_gone(track_id, path, unreadable):
-                    known.append((track_id, raw))
+                    known.append(row)
             elif unreadable is not None:
                 unreadable.append((track_id, path, why))
         gone = known
-    # By path too: a scan can point a row at its moved file while the paths are being
-    # looked at, and the path found gone is then not that row's any more.
-    return sum(
-        conn.execute("DELETE FROM tracks WHERE id = ? AND backing_path = ?", row).rowcount
-        for row in gone
-    )
+    if not gone:
+        return 0
+    # Look again with the write lock held: a file can have come back by now, and a row
+    # can have changed.
+    with _savepoint(conn, "musefs_prune_missing"):
+        return sum(
+            _delete_as_read(conn, row)
+            for row in gone
+            if _backing_is_gone(row[0], path_value(row[1]), unreadable)
+        )
 
 
 def replace_tags(conn, track_id, pairs):
