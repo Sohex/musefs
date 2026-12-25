@@ -184,8 +184,15 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 - **A prune no longer races another writer.** `prune_missing` deleted by id after
   looking at the path, so a row a scan had meanwhile pointed at its moved file went
-  too; it now deletes by id and path. A Lidarr album or artist delete reads which
-  rows are its own and deletes them in one write transaction.
+  too. It now looks at each file again with the write lock held, and deletes a row
+  only if nothing about it has changed since it was read, its tags included
+  (musefs #842). A Lidarr album or artist delete reads which rows are its own and
+  deletes them in one write transaction.
+
+- **A sync is not refused with `database is locked` for having read first**
+  (musefs #855). `sync_one` and the helpers that write take the write lock before
+  they read, so they wait their turn under the busy timeout. `sync_one` also looks the
+  track up under it, so a scan that finds the file moved cannot come in between.
 
 - **beets: a sync claims only the tags it wrote.** The plugin remembers which keys
   it has written, to delete them once beets drops them. It also remembered those of

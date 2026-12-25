@@ -200,6 +200,13 @@ restores it. A pass over a file that has not changed keeps the hash it already
 has, so a cheap pass never undoes an expensive one. A `chmod` counts as a change here:
 it moves the file's ctime, and a fingerprint is not enough to stand in for a full hash.
 
+**Copies.** A row moves only while its old file is gone, and the scan looks again just
+before it moves the row. A copy of a file that is still there gets a track of its own. If
+the original's drive is offline when you scan the copy, musefs cannot tell that from a
+move: the track goes to the copy, with the tags you edited. Once the drive is back, a
+scan gives the original a new track, with the tags in the file. Bring the drive back
+before you scan if the original is to keep its tags.
+
 Run `scan` after a move and ideally **before** any `revalidate` — `revalidate`
 only refreshes already tracked rows, so a moved file must be re-seeded before
 the maintenance pass can see it. Use `revalidate --prune` only when you are

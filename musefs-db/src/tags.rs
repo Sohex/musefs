@@ -239,7 +239,7 @@ pub(crate) fn set_binary_tags_in(
 
 impl Db<ReadWrite> {
     pub fn replace_tags(&self, track_id: i64, tags: &[Tag]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         replace_tags_in(&tx, track_id, tags)?;
         tx.commit()?;
         Ok(())
@@ -248,7 +248,7 @@ impl Db<ReadWrite> {
     /// Replace the track's binary tag rows (value_blob IS NOT NULL); text rows
     /// (managed by `replace_tags`) are untouched. Binary rows store '' in `value`.
     pub fn set_binary_tags(&self, track_id: i64, tags: &[BinaryTag]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         set_binary_tags_in(&tx, track_id, tags)?;
         tx.commit()?;
         Ok(())

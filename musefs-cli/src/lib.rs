@@ -466,6 +466,38 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The targets without those that lie inside another one, or are the same.
+///
+/// The outer one covers them. Taken by themselves they were counted twice, and a prune
+/// could refuse one, say that nothing was deleted, and delete it with the next (#854).
+/// A target that cannot be resolved stays, for the pass over it to say why.
+fn without_nested(targets: &[PathBuf]) -> Vec<PathBuf> {
+    let resolved: Vec<Option<PathBuf>> = targets
+        .iter()
+        .map(|target| std::fs::canonicalize(target).ok())
+        .collect();
+    let covering = |n: usize| {
+        let inner = resolved[n].as_ref()?;
+        (0..targets.len()).find(|&m| {
+            resolved[m]
+                .as_ref()
+                .is_some_and(|outer| inner.starts_with(outer) && (inner != outer || m < n))
+        })
+    };
+    let mut kept = Vec::new();
+    for (n, target) in targets.iter().enumerate() {
+        match covering(n) {
+            Some(m) => eprintln!(
+                "musefs: {} is covered by {}",
+                target.display(),
+                targets[m].display()
+            ),
+            None => kept.push(target.clone()),
+        }
+    }
+    kept
+}
+
 /// Open the DB once and revalidate each target, preserving curated metadata.
 /// Returns how many files and tracks it left undone: those that failed, and those a
 /// prune kept because their folder is gone too.
@@ -493,6 +525,7 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
+    let targets = &without_nested(targets);
     let mut undone = 0u64;
     let mut refused = 0usize;
     for target in targets {
@@ -561,14 +594,13 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
+    let targets = &without_nested(targets);
     let mut undone = 0u64;
     let mut refused = 0usize;
-    // What the prunes of the targets before have deleted, by the time of the next.
-    let mut listed = std::collections::BTreeSet::new();
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
-        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts, &listed) {
+        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts) {
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if targets.len() > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
@@ -594,7 +626,6 @@ pub fn run_prune_preview(
                 );
             }
         });
-        listed.extend(tracks.into_iter().map(|track| track.path));
     }
     reporter.finish();
     anyhow::ensure!(

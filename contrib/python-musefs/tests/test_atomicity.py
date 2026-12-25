@@ -10,12 +10,15 @@ from musefs_common import (
     connect,
     merge_tags,
     path_param,
+    prune_missing,
     replace_tags,
     replace_track_art,
     sync_files,
     sync_one,
     upsert_art,
 )
+from musefs_common import store as store_module
+from musefs_common import sync as sync_module
 
 
 class _FailInsert(sqlite3.Connection):
@@ -207,3 +210,65 @@ def test_sync_files_deferred_batch_rolls_back_as_unit(db_path):
         assert check.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0
     finally:
         check.close()
+
+
+def _other_program_can_write(db_path):
+    other = connect(db_path)
+    other.execute("PRAGMA busy_timeout = 0")
+    try:
+        other.execute("UPDATE tracks SET updated_at = updated_at + 1")
+        other.commit()
+    except sqlite3.OperationalError as err:
+        assert "locked" in str(err)
+        return False
+    finally:
+        other.close()
+    return True
+
+
+def test_sync_one_looks_the_track_up_with_the_write_lock_held(db_path, monkeypatch):
+    """A scan that points the row at a moved file cannot come between the lookup and the
+    tags, and the sync is not refused its write for having read first (musefs #855)."""
+    conn = connect(db_path)
+    try:
+        insert_track(conn, "/m/a.flac")
+        conn.commit()
+        lookup, wrote = sync_module.track_id_for_path, []
+
+        def looked_up(conn, key):
+            track_id = lookup(conn, key)
+            wrote.append(_other_program_can_write(db_path))
+            return track_id
+
+        monkeypatch.setattr(sync_module, "track_id_for_path", looked_up)
+        stats = SyncStats()
+        sync_one(conn, Record(key="/m/a.flac", pairs=[("title", "T")]), stats)
+        conn.commit()
+        assert wrote == [False]
+        assert stats.synced == 1
+        # An unmatched path lets the lock go again.
+        sync_one(conn, Record(key="/m/none.flac", pairs=[]), stats)
+        conn.commit()
+        assert stats.skipped == 1
+        assert _other_program_can_write(db_path)
+    finally:
+        conn.close()
+
+
+def test_prune_missing_looks_again_with_the_write_lock_held(db_path, tmp_path, monkeypatch):
+    conn = connect(db_path)
+    try:
+        track_id = insert_track(conn, str(tmp_path / "gone.flac"))
+        conn.commit()
+        is_gone, wrote = store_module._backing_is_gone, []
+
+        def looked(*args):
+            wrote.append(_other_program_can_write(db_path))
+            return is_gone(*args)
+
+        monkeypatch.setattr(store_module, "_backing_is_gone", looked)
+        # What the other program writes in the first look is not what the prune compares.
+        assert prune_missing(conn, [track_id]) == 1
+        assert wrote == [True, False]
+    finally:
+        conn.close()

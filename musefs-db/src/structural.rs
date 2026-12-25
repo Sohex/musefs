@@ -151,7 +151,7 @@ fn stored_set_is(
 impl Db<ReadWrite> {
     /// Replace the track's structural blocks (FLAC STREAMINFO/SEEKTABLE).
     pub fn set_structural_blocks(&self, track_id: i64, blocks: &[StructuralBlock]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         set_structural_blocks_in(&tx, track_id, blocks)?;
         tx.commit()?;
         Ok(())

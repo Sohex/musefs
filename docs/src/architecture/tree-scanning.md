@@ -388,8 +388,9 @@ folder that vanished with it is still there but empty, as an unmounted drive's i
 unless `--confirm` is. When every track under the root is gone the pass fails and
 deletes nothing, unless `--confirm` is given. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
-pass keeps its tracks. The delete itself requires the row to be as it was read, since
-another scan may have pointed it at a moved file. `--dry-run` (`preview_prune`)
+pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
+the file one last time, and requires the row to be as it was read, since another scan may
+have pointed it at a moved file or a plugin tagged it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
 would delete. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its

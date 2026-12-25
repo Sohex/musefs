@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
@@ -1742,10 +1742,31 @@ pub enum MatchStrictness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritePolicy {
     /// Full upsert: track row, checksums, tags, binary tags, structural blocks,
-    /// and art.
+    /// and art. What `scan --force` asks for.
     Full,
-    /// Layer-A-only refresh: track row, checksums, and structural blocks.
+    /// The same for a file that has no track, and nothing for one that has: a plain
+    /// scan. It leaves out the files it knows before it reads any, but a track can be
+    /// added while it reads (#841).
+    Add,
+    /// Layer-A-only refresh: track row, checksums, and structural blocks. Of a track
+    /// that is there: one that was deleted meanwhile is not brought back.
     StructuralOnly,
+}
+
+impl WritePolicy {
+    /// Does it write tags and art?
+    fn writes_metadata(self) -> bool {
+        self != WritePolicy::StructuralOnly
+    }
+}
+
+/// What became of a probed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ingested {
+    Written,
+    /// The [`WritePolicy`] had nothing to write: the track was added, or deleted, by
+    /// something else since the pass began.
+    Left,
 }
 
 /// Knobs for a scan. `jobs == 0` means "use available parallelism".
@@ -2551,8 +2572,27 @@ fn ingest_unit(
     unit: Unit,
     strictness: MatchStrictness,
     policy: WritePolicy,
-) -> Result<()> {
+) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
+    #[cfg(test)]
+    fire_hook(&DURING_INGEST_HOOK);
+    match (policy, &existing) {
+        (WritePolicy::Add, Some(_)) => {
+            log::info!(
+                "kept {}: something else added its track meanwhile",
+                unit.abs_path.display()
+            );
+            return Ok(Ingested::Left);
+        }
+        (WritePolicy::StructuralOnly, None) => {
+            log::info!(
+                "left out {}: its track was deleted meanwhile",
+                unit.abs_path.display()
+            );
+            return Ok(Ingested::Left);
+        }
+        _ => {}
+    }
     // One decision serves both columns and every write path below: `Set` what
     // this pass computed, and for what it did not, `Keep` only where the row's
     // bytes are provably the same ones. Tier alone cannot make that call — it
@@ -2562,27 +2602,21 @@ fn ingest_unit(
     let hash_write = ChecksumWrite::from_computed(unit.content_hash.as_deref(), unchanged);
 
     if policy == WritePolicy::StructuralOnly {
-        return refresh_structural_into(
+        refresh_structural_into(
             w,
             &unit.abs_path,
             unit.stamp,
             unit.probed,
             fp_write,
             hash_write,
-        );
+        )?;
+        return Ok(Ingested::Written);
     }
-    // Known path => ordinary upsert (re-scan of an in-place file).
-    if existing.is_some() {
-        return ingest_into(
-            w,
-            &unit.abs_path,
-            unit.stamp,
-            unit.probed,
-            fp_write,
-            hash_write,
-        );
-    }
-    if let Some(fp) = unit.fingerprint.as_deref() {
+    // A known path is an ordinary upsert, the re-scan of a file in place. For any other,
+    // see whether it is a file that has moved.
+    if existing.is_none()
+        && let Some(fp) = unit.fingerprint.as_deref()
+    {
         let candidates: Vec<musefs_db::Track> = w
             .tracks_by_fingerprint(fp)?
             .into_iter()
@@ -2641,9 +2675,12 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // `existing` is None here (the known-path arm returned above), so
+            // The hash may have taken a while, and a drive can have come back in it. A
+            // file that is there again keeps its track, and this one is a copy (#842).
+            let back = confirmed && !is_gone(&cand.backing_path);
+            // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
-            if confirmed {
+            if confirmed && !back {
                 w.retarget_track(
                     cand.id,
                     &unit.abs_path,
@@ -2658,9 +2695,15 @@ fn ingest_unit(
                     // nothing either (#689).
                     ChecksumWrite::from_computed(new_hash.as_deref(), false),
                 )?;
-                return Ok(());
+                return Ok(Ingested::Written);
             }
-            if !confirmed {
+            if back {
+                log::warn!(
+                    "{} is back, so {} is a copy of it; inserting fresh",
+                    cand.backing_path.display(),
+                    unit.abs_path.display(),
+                );
+            } else {
                 log::warn!(
                     "fingerprint match for {} not confirmed (strictness {:?}); inserting fresh",
                     unit.abs_path.display(),
@@ -2682,7 +2725,8 @@ fn ingest_unit(
         unit.probed,
         fp_write,
         hash_write,
-    )
+    )?;
+    Ok(Ingested::Written)
 }
 
 /// Upsert a track from a probed backing file through a direct `&Db`. Thin
@@ -2792,6 +2836,8 @@ fn scan_directory_in(
         files.retain(|path| !existing.contains(path));
         already_present = (before - files.len()) as u64;
     }
+    #[cfg(test)]
+    fire_hook(&AFTER_KNOWN_HOOK);
     if let Some(p) = &opts.progress {
         p.emit(ScanProgress::Walked {
             total: files.len() as u64,
@@ -2802,14 +2848,18 @@ fn scan_directory_in(
         Some(db),
         files,
         opts,
-        WritePolicy::Full,
+        if opts.force {
+            WritePolicy::Full
+        } else {
+            WritePolicy::Add
+        },
         &failures,
         &Arc::default(),
         inodes,
     )?;
     // skipped is tallied during the walk, not the pipeline
     stats.skipped = tally.total;
-    stats.already_present = already_present;
+    stats.already_present += already_present;
     // Per-extension breakdown of the skip count, so a large `skipped` is
     // diagnosable (#341). Log-only: never folded into `stats`/the CLI summary.
     //
@@ -2935,14 +2985,15 @@ fn run_pipeline(
                         // failing a stored track for them would be inventing a
                         // failure. It only restores metadata onto links the file
                         // already supplied (#746), which the store still checks.
-                        if policy == WritePolicy::Full
+                        if policy.writes_metadata()
                             && let Err(e) = check_storable(&abs_path, &probed)
                         {
                             failures.record(SkipReason::Oversize, format_args!("skipping {e}"));
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        let partial = (policy == WritePolicy::Full)
+                        let partial = policy
+                            .writes_metadata()
                             .then(|| partial_metadata(&abs_path, &probed.skipped))
                             .flatten();
                         let weight = payload_weight(&probed);
@@ -3010,16 +3061,17 @@ fn run_pipeline(
     // (#655): a bar stalled at 93% reads as "this was aborted", which is the
     // wrong story for a scan that completed and is about to report `failed N`.
     let mut finished = 0u64;
+    let mut left = 0u64;
     // Failures already folded into `finished`. Workers tally on their own
     // threads; only the counts cross back here, because a `ProgressSink` may be
     // invoked from the writer and the walk but never from a probe worker.
     let mut failures_seen = 0u64;
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
-    let flush = |batch: &mut Vec<Unit>,
-                 batch_bytes: &mut u64,
-                 scanned: &mut u64,
-                 finished: &mut u64|
+    let mut flush = |batch: &mut Vec<Unit>,
+                     batch_bytes: &mut u64,
+                     scanned: &mut u64,
+                     finished: &mut u64|
      -> Result<()> {
         if batch.is_empty() {
             return Ok(());
@@ -3031,7 +3083,7 @@ fn run_pipeline(
         // `Ingested` reports committed files, so buffer the paths and emit only
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
-        let mut committed: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
         for mut unit in batch.drain(..) {
             released += unit.weight;
             let partial = unit.partial.take();
@@ -3042,10 +3094,10 @@ fn run_pipeline(
             // without taking the batch down with them (#662).
             let written = match &mut bw {
                 Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
-                None => Ok(()),
+                None => Ok(Ingested::Written),
             };
             match written {
-                Ok(()) => committed.push((abs_path, partial)),
+                Ok(what) => committed.push((abs_path, partial, what)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
                 // committable. Count it like any other per-file failure and
@@ -3074,11 +3126,15 @@ fn run_pipeline(
         if let Some(bw) = bw {
             bw.commit()?;
         }
-        for (abs_path, partial) in committed {
-            if let Some(line) = partial {
-                failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+        for (abs_path, partial, what) in committed {
+            if what == Ingested::Left {
+                left += 1;
+            } else {
+                if let Some(line) = partial {
+                    failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+                }
+                *scanned += 1;
             }
-            *scanned += 1;
             *finished += 1;
             if let Some(p) = progress {
                 p.emit(ScanProgress::Ingested {
@@ -3198,8 +3254,8 @@ fn run_pipeline(
 
     let stats = ScanStats {
         scanned,
-        skipped: 0, // counted at walk time; filled in by scan_directory_with
-        already_present: 0,
+        skipped: 0,            // counted at walk time; filled in by scan_directory_with
+        already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
     };
@@ -3218,8 +3274,8 @@ fn run_pipeline(
     // gone back to stalling short of 100% (#655).
     debug_assert_eq!(
         finished, total,
-        "progress must reach the walked total (scanned {} + failed {} + raced {})",
-        stats.scanned, stats.failed, stats.raced
+        "progress must reach the walked total (scanned {} + left {} + failed {} + raced {})",
+        stats.scanned, left, stats.failed, stats.raced
     );
     Ok(stats)
 }
@@ -3403,9 +3459,6 @@ impl Kept {
 /// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
 /// the tracks it would delete, in the order it would. Writes nothing.
 ///
-/// `already` holds the paths of tracks that prunes of other roots would have deleted
-/// before this one, which are taken to be gone from the store.
-///
 /// It is the same pass over the same files, so it takes about as long, fails where the
 /// prune would, and counts in `updated` and `pruned` what would have been. Only what
 /// the store itself would refuse to write is not foreseen.
@@ -3413,13 +3466,12 @@ pub fn preview_prune<M>(
     db: &Db<M>,
     root: &Path,
     opts: &ScanOptions,
-    already: &BTreeSet<PathBuf>,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     let opts = ScanOptions {
         prune: true,
         ..opts.clone()
     };
-    revalidate_pass(db, None, root, &opts, &Arc::default(), already)
+    revalidate_pass(db, None, root, &opts, &Arc::default())
 }
 
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
@@ -3430,7 +3482,7 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
-    revalidate_pass(db, Some(db), root, opts, inodes, &BTreeSet::new()).map(|(stats, _)| stats)
+    revalidate_pass(db, Some(db), root, opts, inodes).map(|(stats, _)| stats)
 }
 
 /// One revalidate of `root`, writing through `writer`, or a preview of it without one.
@@ -3441,7 +3493,6 @@ fn revalidate_pass<M>(
     root: &Path,
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
-    already: &BTreeSet<PathBuf>,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
@@ -3489,7 +3540,6 @@ fn revalidate_pass<M>(
     };
     let existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
-        .filter(|t| !already.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
                 stamp: BackingStamp::from_track(&t),
@@ -3519,6 +3569,8 @@ fn revalidate_pass<M>(
     } else {
         db.track_ids_with_structural_blocks()?
     };
+    #[cfg(test)]
+    fire_hook(&AFTER_KNOWN_HOOK);
 
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
@@ -3595,17 +3647,19 @@ fn revalidate_pass<M>(
         &unsupported,
         inodes,
     )?;
-    let refused = std::mem::take(
+    let mut refused = std::mem::take(
         &mut *unsupported
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    // With links followed the walk leads out of `root`, and a prune does not (#840).
+    refused.retain(|refused| refused.path.starts_with(root));
 
     if opts.prune {
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) || already.contains(&track.backing_path) {
+            if !track.backing_path.starts_with(root) {
                 continue;
             }
             stored += 1;
@@ -3646,14 +3700,23 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        let mut prune = |track: musefs_db::Track, reason: PruneReason| -> Result<()> {
+        // `still` is why the track goes. It is asked again once nothing else can write.
+        let mut prune = |track: musefs_db::Track,
+                         reason: PruneReason,
+                         still: &dyn Fn(&Path) -> bool|
+         -> Result<()> {
             let path = &track.backing_path;
             if let Some(writer) = writer {
-                if !writer.delete_track_as_read(&track)? {
-                    log::info!("kept {}: another scan updated it", path.display());
+                if !writer.delete_track_if(&track, || still(path))? {
+                    log::info!(
+                        "kept {}: its file or its track has changed meanwhile",
+                        path.display()
+                    );
                     return Ok(());
                 }
                 log::info!("pruned {}: {reason}", path.display());
+            } else if !still(path) {
+                return Ok(());
             }
             pruned.push(PrunedTrack {
                 path: track.backing_path,
@@ -3662,23 +3725,22 @@ fn revalidate_pass<M>(
             Ok(())
         };
         for Refused { path, stamp, why } in refused {
-            // The row before the file: a scan that has since stored a new file here
-            // then shows in one or the other.
             let Some(track) = db.get_track_by_path(&path)? else {
                 continue;
             };
             // The probe recorded `stamp`, so compare the way it recorded it
             // (#757): with an inode exactly when it holds one, which needs no
             // second question to the filesystem.
-            let as_refused = std::fs::metadata(&path).is_ok_and(|meta| {
-                BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
-            });
-            if as_refused {
-                prune(track, PruneReason::Unsupported(why))?;
-            }
+            prune(track, PruneReason::Unsupported(why), &|path| {
+                std::fs::metadata(path).is_ok_and(|meta| {
+                    BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
+                })
+            })?;
         }
+        #[cfg(test)]
+        fire_hook(&BEFORE_DELETE_HOOK);
         for track in gone {
-            prune(track, PruneReason::Gone)?;
+            prune(track, PruneReason::Gone, &is_gone)?;
         }
         if let Some(writer) = writer {
             writer.gc_orphan_art()?;
@@ -3915,6 +3977,12 @@ type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 thread_local! {
     static DURING_FULL_HASH_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     static BEFORE_PRUNE_REFUSED_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// A scan or revalidate has read which tracks there are, and not yet any file.
+    static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked at the row for a file, and is about to write it.
+    static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// A prune has looked at every file, and deleted nothing yet.
+    static BEFORE_DELETE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 fn fire_hook(hook: &'static std::thread::LocalKey<TestHook>) {
@@ -3944,5 +4012,7 @@ mod ogg_probe_tests;
 mod refusal_tests;
 #[cfg(test)]
 mod scan_unit_tests;
+#[cfg(test)]
+mod second_writer_tests;
 #[cfg(test)]
 mod wav_probe_tests;

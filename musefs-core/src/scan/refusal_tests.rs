@@ -102,8 +102,7 @@ fn a_file_of_a_kind_not_served_is_refused_by_name() {
             prune: true,
             ..ScanOptions::default()
         };
-        let (preview, tracks) =
-            crate::preview_prune(&db, dir.path(), &prune, &BTreeSet::new()).unwrap();
+        let (preview, tracks) = crate::preview_prune(&db, dir.path(), &prune).unwrap();
         assert_eq!(db.list_tracks().unwrap().len(), 1, "{name}");
         let path = std::fs::canonicalize(&path).unwrap();
         assert_eq!(tracks.len(), 1, "{name}");
@@ -141,7 +140,7 @@ fn an_unchanged_file_not_served_is_refused_by_every_revalidate() {
     for _ in 0..2 {
         let stats = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
         assert_eq!((stats.failed, stats.unchanged), (1, 0));
-        let (_, tracks) = crate::preview_prune(&db, dir.path(), &opts, &BTreeSet::new()).unwrap();
+        let (_, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].path, path);
     }
@@ -205,7 +204,7 @@ fn a_file_that_only_fails_to_parse_is_not_pruned() {
     big.set_len(MAX_PROBE_BYTES + 1).unwrap();
 
     let opts = ScanOptions::default();
-    let (stats, tracks) = crate::preview_prune(&db, dir.path(), &opts, &BTreeSet::new()).unwrap();
+    let (stats, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
     assert_eq!((stats.failed, stats.pruned), (2, 1));
     assert!(tracks[0].path.ends_with("gone.wav"));
     assert_eq!(tracks[0].reason, crate::PruneReason::Gone);

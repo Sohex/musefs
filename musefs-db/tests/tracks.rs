@@ -164,27 +164,74 @@ fn delete_track_cascades_tags_and_track_art() {
     assert!(db.get_art(art_id).unwrap().is_some());
 }
 
-/// Each column a scan moves when it repoints or restamps a row keeps the row.
+/// A row that is not as it was read stays: repointed or restamped by a scan, or tagged.
 #[test]
-fn delete_track_as_read_spares_a_row_changed_since() {
+fn delete_track_if_spares_a_row_changed_since() {
     let db = Db::open_in_memory().unwrap();
     let id = db.upsert_track(&new_track("/m/a.flac")).unwrap();
     let read = db.get_track(id).unwrap().unwrap();
-    let changes: [fn(&mut musefs_db::Track); 5] = [
+    let changes: [fn(&mut musefs_db::Track); 7] = [
         |t| t.id += 1,
         |t| t.backing_path = "/m/b.flac".into(),
         |t| t.backing_size += 1,
         |t| t.backing_mtime_ns += 1,
         |t| t.backing_ctime_ns += 1,
+        |t| t.backing_ino = Some(t.backing_ino.unwrap_or(0) + 1),
+        |t| t.content_version += 1,
     ];
     for change in changes {
         let mut changed = read.clone();
         change(&mut changed);
-        assert!(!db.delete_track_as_read(&changed).unwrap(), "{changed:?}");
+        assert!(
+            !db.delete_track_if(&changed, || true).unwrap(),
+            "{changed:?}"
+        );
         assert!(db.get_track(id).unwrap().is_some());
     }
-    assert!(db.delete_track_as_read(&read).unwrap());
+    assert!(!db.delete_track_if(&read, || false).unwrap());
+    assert!(db.get_track(id).unwrap().is_some());
+    assert!(db.delete_track_if(&read, || true).unwrap());
     assert!(db.get_track(id).unwrap().is_none());
+}
+
+/// The file is looked at again where nothing else can write, or it would be no more use
+/// than the look before.
+#[test]
+fn delete_track_if_asks_with_the_write_lock_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let db = Db::open(&path).unwrap();
+    let id = db.upsert_track(&new_track("/m/a.flac")).unwrap();
+    let read = db.get_track(id).unwrap().unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let write = "UPDATE tracks SET updated_at = updated_at + 1";
+    let kept = !db
+        .delete_track_if(&read, || {
+            assert!(other.execute(write, []).is_err());
+            false
+        })
+        .unwrap();
+    assert!(kept);
+    other.execute(write, []).expect("the lock is let go again");
+}
+
+/// A transaction that reads first is not refused its write when something else commits
+/// in between, because nothing can (#855).
+#[test]
+fn a_bulk_writer_holds_the_write_lock_from_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_track(&new_track("/m/a.flac")).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let mut writer = db.bulk_writer().unwrap();
+    let write = "UPDATE tracks SET updated_at = updated_at + 1";
+    assert!(other.execute(write, []).is_err());
+    writer.upsert_track(&new_track("/m/b.flac")).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(other.execute(write, []).unwrap(), 2);
 }
 
 #[test]

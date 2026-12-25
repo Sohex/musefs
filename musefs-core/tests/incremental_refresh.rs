@@ -1100,8 +1100,7 @@ fn a_prune_keeps_the_tracks_of_a_folder_that_vanished() {
     );
 
     opts.prune = true;
-    let none = std::collections::BTreeSet::new();
-    let (stats, listed) = musefs_core::preview_prune(&db, &root, &opts, &none).unwrap();
+    let (stats, listed) = musefs_core::preview_prune(&db, &root, &opts).unwrap();
     assert_eq!((stats.pruned, stats.kept), (1, 3));
     assert_eq!(listed[0].path, files[0]);
 

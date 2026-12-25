@@ -329,7 +329,7 @@ impl Db<ReadWrite> {
     }
 
     pub fn set_track_art(&self, track_id: i64, items: &[TrackArt]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         set_track_art_in(&tx, track_id, items)?;
         tx.commit()?;
         Ok(())
@@ -339,7 +339,7 @@ impl Db<ReadWrite> {
     /// pictures onto the links it supplied, leaving every other link alone, and
     /// return how many changed (#746).
     pub fn refresh_embedded_art(&self, track_id: i64, pictures: &[EmbeddedArt]) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let changed = refresh_embedded_art_in(&tx, track_id, pictures)?;
         tx.commit()?;
         Ok(changed)
