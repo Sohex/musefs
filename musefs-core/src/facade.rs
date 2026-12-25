@@ -199,7 +199,31 @@ impl std::ops::Deref for PublishedTree {
     }
 }
 
+/// Something a kernel may have cached that a refresh made untrue.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Invalidation {
+    /// What this file serves has changed, or it is gone: its pages and attributes.
+    File { inode: u64 },
+    /// This entry of the folder `parent` is gone, or is another file or folder now.
+    Name { parent: u64, name: Arc<str> },
+}
+
 impl TreeSnapshot {
+    /// The child of `parent` that `name` finds, and whether that is the name it is
+    /// listed under. On a case-insensitive mount other spellings find it too, and a
+    /// refresh reports only the listed one when the name goes ([`Invalidation::Name`]),
+    /// so no other may be cached.
+    pub fn lookup(&self, parent: u64, name: &str) -> Option<(u64, bool)> {
+        let child = self.0.lookup(parent, name)?;
+        Some((child, self.0.lists(parent, name, child)))
+    }
+
+    /// Whether `parent` lists `child` as `name`.
+    pub fn lists(&self, parent: u64, name: &str, child: u64) -> bool {
+        self.0.lists(parent, name, child)
+    }
+
     /// Where the pinned generation falls in the order of publication: every
     /// tree a refresh publishes has a higher one than every tree before it, and
     /// clones of one snapshot agree.
@@ -283,12 +307,14 @@ impl Handle {
     /// a resolve vouches for it at its new ctime (#830);
     /// after that the held fd matches again, so a window cached before the
     /// rewrite would pass and be served behind the new header. A layout resolved
-    /// against a different stamp therefore drops the windows first.
+    /// against a different stamp, or different checksums, therefore drops the windows
+    /// first. The checksums speak for a rewrite that left the stamp as it was, which
+    /// takes a filesystem with coarse timestamps and no lasting inodes (#837); a retag
+    /// changes neither, and keeps the windows.
     ///
-    /// The stamp alone decides, not the path: the windows came through this
-    /// handle's own fd, which a retarget does not reopen, and the stamp is what
-    /// that fd's bytes are checked against. `!=` rather than `matches_live`,
-    /// since neither side is a live stat.
+    /// The path does not decide: the windows came through this handle's own fd, which
+    /// a retarget does not reopen, and the stamp is what that fd's bytes are checked
+    /// against. `!=` rather than `matches_live`, since neither side is a live stat.
     ///
     /// The order is load-bearing. The epoch moves first, so a prefetch that read
     /// the old file and stores after the clear is refused by the epoch check it
@@ -298,7 +324,8 @@ impl Handle {
     /// the new stamp, and a change since then moves ctime and fails its check.
     /// The watermark resets because the windows it counts as dispatched are gone.
     fn publish(&self, fresh: Arc<ResolvedFile>) {
-        if self.resolved.load().stamp != fresh.stamp {
+        let held = self.resolved.load();
+        if held.stamp != fresh.stamp || held.checksums != fresh.checksums {
             self.epoch.fetch_add(1, Ordering::AcqRel);
             crate::readahead::discard_windows(&self.pool, &self.readahead);
             self.prefetched_upto.store(0, Ordering::Relaxed);
@@ -393,10 +420,13 @@ pub struct Musefs {
     tree: ArcSwap<PublishedTree>,
     cache: HeaderCache,
     last_data_version: AtomicI64,
-    /// Bumped on every non-empty refresh (see `poll_refresh_notify`). Open handles
-    /// stamp their `gen` with the current value at `open_handle` and re-resolve
-    /// when the global value moves ahead of theirs, so a held handle cannot serve
-    /// a layout that was invalidated by a refresh the kernel did not yet see.
+    /// Moved by every refresh that found a change, before it has the kernel drop
+    /// anything (see `retire_and_notify`). Open handles stamp their `generation` with
+    /// the current value at `open_handle` and re-resolve when this one moves ahead of
+    /// theirs, so a held handle cannot serve a layout the refresh has retired.
+    layout_gen: AtomicU64,
+    /// Moved by the same refresh once it is over, notifications and all. This is the
+    /// one that telemetry reports, so whoever waits for a refresh waits for all of it.
     refresh_gen: AtomicU64,
     handles: sharded_slab::Slab<Arc<Handle>>,
     readahead_pool: Arc<crate::readahead::ReadAheadPool>,
@@ -420,8 +450,7 @@ pub struct Musefs {
     /// Single-flight guard: only the thread that flips this `false → true`
     /// performs the rebuild; concurrent callers see it set and return immediately.
     refreshing: AtomicBool,
-    /// Persistent path→inode allocator: carries stable inodes across tree rebuilds
-    /// so open FUSE handles continue to resolve to the same node after a refresh.
+    /// Persistent inode allocator: carries stable inodes across tree rebuilds.
     inodes: Mutex<InodeAllocator>,
     /// Last-seen render state per track, snapshotted on each rebuild. Drives the
     /// incremental change diff and the `on_changed` cache-invalidation callbacks.
@@ -507,6 +536,7 @@ impl Musefs {
         Ok(Musefs {
             cache: HeaderCache::new(config.mode),
             last_data_version: AtomicI64::new(last_data_version),
+            layout_gen: AtomicU64::new(0),
             refresh_gen: AtomicU64::new(0),
             tree: ArcSwap::from_pointee(PublishedTree {
                 generation: 0,
@@ -853,14 +883,14 @@ impl Musefs {
                 // `BackingChanged` return below for what that surfaces.
                 for _attempt in 0..4 {
                     out.clear();
-                    let cur = self.refresh_gen.load(Ordering::Acquire);
+                    let cur = self.layout_gen.load(Ordering::Acquire);
                     if h.generation.load(Ordering::Acquire) != cur {
                         // A refresh changed something; re-resolve (cheap content_version
                         // cache hit when this track is unchanged) and re-stamp.
                         let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
                         // If a refresh raced the resolve, `fresh` may already be stale;
                         // don't publish it under `cur` — retry against the newer gen.
-                        if self.refresh_gen.load(Ordering::Acquire) != cur {
+                        if self.layout_gen.load(Ordering::Acquire) != cur {
                             continue;
                         }
                         h.publish(fresh);
@@ -941,7 +971,7 @@ impl Musefs {
                     let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
                     h.publish(fresh);
                     h.generation
-                        .store(self.refresh_gen.load(Ordering::Acquire), Ordering::Release);
+                        .store(self.layout_gen.load(Ordering::Acquire), Ordering::Release);
                 }
                 // Pathological constant re-tagging raced every attempt; surface a
                 // retryable error rather than risk wrong bytes.
@@ -1054,9 +1084,9 @@ impl Musefs {
         // Snapshot the generation BEFORE resolving: if a refresh lands during the
         // resolve, stamping the post-refresh gen onto this (pre-refresh) layout
         // would make the first read skip re-resolution and serve stale bytes. With
-        // the pre-resolve gen, a racing refresh leaves gen behind refresh_gen, so
+        // the pre-resolve gen, a racing refresh leaves gen behind layout_gen, so
         // the next read re-resolves.
-        let generation = self.refresh_gen.load(Ordering::Acquire);
+        let generation = self.layout_gen.load(Ordering::Acquire);
         let resolved = self.pool.with(|db| self.cache.resolve(db, track_id))?;
         crate::metrics::on_open();
         // Opens the semi-trusted DB path verbatim — see the trust-boundary note

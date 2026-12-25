@@ -44,8 +44,8 @@ fn an_identical_reupsert_leaves_updated_at_and_content_version_alone() {
 }
 
 /// Each column the upsert writes is a real change when it differs, and moves
-/// `updated_at` on its own: an `AND` slipped into the guard would let the other
-/// six agreeing hide it.
+/// `updated_at` and `content_version` on its own, once: an `AND` slipped into the
+/// guard would let the other six agreeing hide it.
 #[test]
 fn every_column_the_upsert_writes_moves_updated_at_when_it_changes() {
     let (_dir, db, raw) = aged_store();
@@ -64,13 +64,141 @@ fn every_column_the_upsert_writes_moves_updated_at_when_it_changes() {
         age(&raw, id);
         let mut changed = new_track(&path);
         change(&mut changed);
+        let before = db.track_content_version(id).unwrap();
 
         db.upsert_track(&changed).unwrap();
 
+        let t = db.get_track(id).unwrap().unwrap();
         assert!(
-            db.get_track(id).unwrap().unwrap().updated_at > AGED,
+            t.updated_at > AGED,
             "a changed {column} is a change, so updated_at must move"
         );
+        assert_eq!(t.content_version, before + 1, "{column}");
+    }
+}
+
+/// The served mtime is made of `updated_at` and `content_version`, and a mount goes by
+/// the second alone to know that a file changed. So a pass that finds the same bytes
+/// under a new ctime, or in a new place, moves neither. One that moved `updated_at` on
+/// its own gave the file two mtimes, the one already handed out and the one a fresh
+/// lookup would get.
+#[test]
+fn updated_at_never_moves_without_content_version() {
+    use ChecksumWrite::{Clear, Set};
+    let (_dir, db, raw) = aged_store();
+    let fp = "a".repeat(64);
+    let t = new_track("/m/a.mp3");
+    let id = db.upsert_track_with_checksums(&t, Set(&fp), Clear).unwrap();
+    age(&raw, id);
+    let before = db.track_content_version(id).unwrap();
+    let check = |what: &str| {
+        let t = db.get_track(id).unwrap().unwrap();
+        assert_eq!((t.updated_at, t.content_version), (AGED, before), "{what}");
+    };
+
+    db.upsert_track_with_checksums(&ctime_restamp(&t), Set(&fp), Clear)
+        .unwrap();
+    check("a chmod");
+    db.retarget_track(
+        id,
+        std::path::Path::new("/m/moved.mp3"),
+        t.backing_size,
+        t.backing_mtime_ns,
+        t.backing_ctime_ns + 2,
+        t.backing_ino,
+        t.audio_offset,
+        t.audio_length,
+        Set(&fp),
+        Clear,
+    )
+    .unwrap();
+    check("a rename");
+}
+
+/// The other way round: structural blocks change what is served as tags do, and moved
+/// `content_version` alone.
+#[test]
+fn a_structural_block_change_moves_updated_at() {
+    let (_dir, db, raw) = aged_store();
+    let id = db.upsert_track(&new_track("/m/a.flac")).unwrap();
+    for (what, blocks) in [
+        (
+            "inserted",
+            vec![StructuralBlock {
+                kind: "STREAMINFO".into(),
+                ordinal: 0,
+                body: vec![1; 34],
+            }],
+        ),
+        ("deleted", vec![]),
+    ] {
+        age(&raw, id);
+        db.set_structural_blocks(id, &blocks).unwrap();
+        assert!(
+            db.get_track(id).unwrap().unwrap().updated_at > AGED,
+            "{what}"
+        );
+    }
+}
+
+/// #837: two checksums of one kind that differ belong to different bytes, whatever the
+/// stamp says. It can say nothing: where timestamps are coarse and inode numbers are
+/// not kept, a rewrite leaves it as it was. A checksum with nothing to differ from,
+/// because the row had none or keeps none, is no evidence of a change.
+#[test]
+fn a_differing_checksum_bumps_whatever_the_stamp_says() {
+    use ChecksumWrite::{Clear, Keep, Set};
+    let (fp, other_fp) = ("a".repeat(64), "b".repeat(64));
+    let (hash, other_hash) = ("c".repeat(64), "d".repeat(64));
+    let cases: [(&str, [ChecksumWrite; 2], [ChecksumWrite; 2], i64); 6] = [
+        (
+            "another fingerprint",
+            [Set(&fp), Keep],
+            [Set(&other_fp), Clear],
+            1,
+        ),
+        (
+            "another full hash under one fingerprint",
+            [Set(&fp), Set(&hash)],
+            [Set(&fp), Set(&other_hash)],
+            1,
+        ),
+        (
+            "both another",
+            [Set(&fp), Set(&hash)],
+            [Set(&other_fp), Set(&other_hash)],
+            1,
+        ),
+        ("the first of each", [Keep, Keep], [Set(&fp), Set(&hash)], 0),
+        (
+            "a full hash cleared",
+            [Set(&fp), Set(&hash)],
+            [Set(&fp), Clear],
+            0,
+        ),
+        ("both cleared", [Set(&fp), Set(&hash)], [Clear, Clear], 0),
+    ];
+    for (what, stored, written, bumps) in cases {
+        // Through both statements that write checksums.
+        for alone in [false, true] {
+            let db = Db::open_in_memory().unwrap();
+            let t = new_track("/m/a.mp3");
+            let id = db
+                .upsert_track_with_checksums(&t, stored[0], stored[1])
+                .unwrap();
+            let before = db.track_content_version(id).unwrap();
+            if alone {
+                db.set_track_checksums(id, written[0], written[1]).unwrap();
+            } else {
+                db.upsert_track_with_checksums(&t, written[0], written[1])
+                    .unwrap();
+            }
+            assert_eq!(
+                db.track_content_version(id).unwrap(),
+                before + bumps,
+                "{what}, checksums alone: {alone}"
+            );
+        }
     }
 }
 
@@ -86,15 +214,16 @@ fn ctime_restamp(t: &NewTrack) -> NewTrack {
 }
 
 /// A ctime-only restamp bumps `content_version` unless a checksum written in the
-/// same statement proves the bytes unchanged: a fingerprint or content hash that
-/// was stored before and is written again with the same value. Without the bump
+/// same statement proves the bytes unchanged: the best one the row had, written again
+/// with the same value. The fingerprint samples the audio, so it does not stand in for
+/// a content hash the row had (#837). Without the bump
 /// a rewrite that kept its size and mtime served the same `content_version`, so
 /// the served mtime held still and a kernel cache kept the old pages.
 #[test]
 fn a_ctime_only_restamp_bumps_unless_a_checksum_proves_the_bytes_unchanged() {
     use ChecksumWrite::{Clear, Keep, Set};
     let (fp, other, hash) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-    let cases: [(&str, [ChecksumWrite; 2], [ChecksumWrite; 2], bool); 7] = [
+    let cases: [(&str, [ChecksumWrite; 2], [ChecksumWrite; 2], bool); 9] = [
         (
             "a changed fingerprint",
             [Set(&fp), Keep],
@@ -130,6 +259,18 @@ fn a_ctime_only_restamp_bumps_unless_a_checksum_proves_the_bytes_unchanged() {
             [Set(&fp), Set(&hash)],
             [Clear, Set(&hash)],
             false,
+        ),
+        (
+            "the same fingerprint over another content hash",
+            [Set(&fp), Set(&hash)],
+            [Set(&fp), Set(&other)],
+            true,
+        ),
+        (
+            "the same fingerprint where the content hash was not computed",
+            [Set(&fp), Set(&hash)],
+            [Set(&fp), Clear],
+            true,
         ),
         (
             "both the same",

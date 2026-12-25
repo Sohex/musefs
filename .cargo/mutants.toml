@@ -125,7 +125,7 @@ exclude_re = [
     # before the loop ended, so the ceiling branch is never reached at the boundary
     # and the mutant is equivalent.
     # guard: op=">" fn="probe_body" rows=3
-'musefs-core/src/scan\.rs:1524:41:',
+'musefs-core/src/scan\.rs:1559:41:',
     # `unparseable`'s diagnostic `file_len > MAX_PROBE_BYTES`: picks which of two
     # wordings the skip message carries (naming the probe ceiling, or not). It has
     # no effect on the returned verdict, its reason bucket, or any persisted state,
@@ -133,11 +133,11 @@ exclude_re = [
     # shim, like the metrics counters above. (Was in `probe_body` before #651 moved
     # the message out of the log call and into this helper.)
     # guard: op=">" fn="unparseable" rows=3
-'musefs-core/src/scan\.rs:1540:31:',
+'musefs-core/src/scan\.rs:1575:31:',
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2852:46:',
+'musefs-core/src/scan\.rs:2900:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -149,7 +149,7 @@ exclude_re = [
     # (`scan_bytes_read`), which lives behind the `metrics` feature the in-diff
     # gate does not build — the same class as the batching-cadence entries below.
     # guard: op="&&" fn="probe_body" rows=1
-'musefs-core/src/scan\.rs:1465:41:',
+'musefs-core/src/scan\.rs:1500:41:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
@@ -162,30 +162,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:2988:22:',
+'musefs-core/src/scan\.rs:3036:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3092:33:',
+'musefs-core/src/scan\.rs:3140:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3092:48:',
+'musefs-core/src/scan\.rs:3140:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3092:63:',
+'musefs-core/src/scan\.rs:3140:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3106:37:',
+'musefs-core/src/scan\.rs:3154:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3108:41:',
+'musefs-core/src/scan\.rs:3156:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3108:56:',
+'musefs-core/src/scan\.rs:3156:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3108:71:',
+'musefs-core/src/scan\.rs:3156:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3093:21:',
+'musefs-core/src/scan\.rs:3141:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3109:29:',
+'musefs-core/src/scan\.rs:3157:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -207,9 +207,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:3486:29:',
+'musefs-core/src/scan\.rs:3534:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:3655:29: replace \+ with -',
+'musefs-core/src/scan\.rs:3703:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -364,7 +364,7 @@ exclude_re = [
     # initializers — the equivalence rests on unobservability, not on the
     # const being out of reach.)
     # guard: op="/" fn="" rows=2
-    'musefs-core/src/reader\.rs:83:60: replace / with [%*]',
+    'musefs-core/src/reader\.rs:86:60: replace / with [%*]',
     # read_segments_into splice loop's overlap guard `if ov_start < ov_end`,
     # `<`->`<=`: the same equivalence class as serve_ogg_window's overlap-emit
     # guards above. When the bound is equal the overlap is empty (n = ov_end -
@@ -417,27 +417,23 @@ exclude_re = [
     # non-terminating-loop precedent. InodeAllocator::key() transforms a path into
     # the inode map key (case-folded on folded mounts, identity otherwise).
     # Replacing its body with a constant — `Default::default()` is the empty
-    # `Arc<str>` since #629 made the key a shared handle — makes every path intern
-    # to one key, so every node collapses onto a single inode and becomes its own
+    # `Arc<str>` since #629 made the key a shared handle — makes every folder intern
+    # to one key, so every folder collapses onto a single inode and becomes its own
     # parent; path_of's `while cur != ROOT` walk then spins forever (observed
     # canceling the in-diff CI job). One const-return at one site. key()'s real
     # behavior is pinned functionally: the fold-vs-identity branch is exercised by
     # folded_dir_recase_keeps_survivor_inode (folded) and
     # case_sensitive_keeps_both_dirs_separate (identity).
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::key -> RenderedPath with',
-    # intern const-returns `-> 0` / `-> 1`: same hang-class. A constant inode for
-    # every path collides all nodes (inode 0, or ROOT for 1) into a self-parenting
-    # cycle, so path_of loops forever. intern's real contract — a fresh inode per
-    # new path, reuse on repeat — is pinned by
-    # build_with_keeps_inodes_stable_across_rebuilds and the prune_retired tests.
-    # Both const-returns share site 62:9 (one site). The `+= -> -=` sibling at
-    # 67:19 underflows `next` to a panic and IS caught, so it stays in scope.
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::intern -> u64 with [01]',
-    # intern next-bump `self.next += 1` -> `*= 1`: leaves `next` pinned at 2, so
-    # every new path interns to inode 2 — the same self-parenting hang. The
-    # `+= -> -=` variant at this site underflows to a panic and IS caught; only the
-    # no-op `*=` is excluded.
-    'musefs-core/src/tree\.rs:\d+:\d+: replace \+= with \*= in InodeAllocator::intern',
+    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::key -> Name with',
+    # folder and count_up const-returns `-> 0` / `-> 1`: same hang-class. A constant
+    # inode for every folder collides them all (inode 0, or ROOT for 1) into a
+    # self-parenting cycle, so path_of loops forever. The real contract, a fresh inode
+    # per new path and reuse on repeat, is pinned by
+    # build_with_keeps_inodes_stable_across_rebuilds and the prune_retired tests. The
+    # `+=` mutants of count_up are caught: `-=` underflows, and `*=` overflows in the
+    # 2,200 folders of tree_footprint.
+    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::folder -> u64 with [01]',
+    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::count_up -> u64 with [01]',
 
     # Db::with_raw_conn is #[cfg(feature = "fuzzing")] — a test/fuzz-only raw
     # rusqlite-connection escape hatch enabled solely by the out-of-workspace fuzz

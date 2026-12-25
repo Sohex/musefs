@@ -608,3 +608,173 @@ fn revalidate_does_not_keep_a_content_hash_an_unrecorded_inode_cannot_vouch_for(
         );
     }
 }
+
+/// #837: what a rewrite can leave unchanged, and what must happen all the same.
+mod rewrites_the_stamp_or_the_samples_miss {
+    use super::*;
+    use musefs_db::Track;
+    use std::path::{Path, PathBuf};
+
+    struct Lib {
+        _dir: tempfile::TempDir,
+        file: PathBuf,
+        db_path: PathBuf,
+        db: Db,
+    }
+
+    fn scanned(name: &str, tier: ChecksumTier, write: impl FnOnce(&Path)) -> Lib {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::canonicalize(dir.path()).unwrap().join(name);
+        write(&file);
+        let db_path = dir.path().join("m.db");
+        let db = Db::open(&db_path).unwrap();
+        scan_directory_with(&db, &file, &opts(tier)).unwrap();
+        Lib {
+            _dir: dir,
+            file,
+            db_path,
+            db,
+        }
+    }
+
+    impl Lib {
+        fn row(&self) -> Track {
+            self.db.list_tracks().unwrap().remove(0)
+        }
+
+        /// Flip the byte at `at` and put mtime back: only ctime says anything.
+        fn rewrite(&self, at: usize) {
+            let modified = std::fs::metadata(&self.file).unwrap().modified().unwrap();
+            // Past the filesystem's timestamp granularity.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut bytes = std::fs::read(&self.file).unwrap();
+            bytes[at] ^= 0xFF;
+            std::fs::write(&self.file, bytes).unwrap();
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&self.file)
+                .unwrap();
+            f.set_modified(modified).unwrap();
+        }
+
+        /// Give the row the file's ctime, as a clock too coarse to see the rewrite would.
+        fn hide_the_rewrite(&self) {
+            rusqlite::Connection::open(&self.db_path)
+                .unwrap()
+                .execute(
+                    "UPDATE tracks SET backing_ctime_ns = ?1",
+                    [common::real_ctime_ns(&self.file)],
+                )
+                .unwrap();
+        }
+    }
+
+    /// Case 1: the samples miss the rewrite, and the full hash does not.
+    #[test]
+    fn a_full_hash_that_differs_outranks_an_equal_fingerprint() {
+        let lib = scanned("a.flac", ChecksumTier::Full, |p| {
+            common::write_flac(p, &["TITLE=T"], &colliding_audio(0xAA));
+        });
+        let before = lib.row();
+        let marker =
+            usize::try_from(before.bounds.audio_offset()).unwrap() + AUDIO_SAMPLE_BYTES + 16;
+        lib.rewrite(marker);
+        revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Full)).unwrap();
+        let after = lib.row();
+        assert_eq!(after.fingerprint, before.fingerprint, "the samples miss it");
+        assert_ne!(after.content_hash, before.content_hash);
+        assert_eq!(after.content_version, before.content_version + 1);
+    }
+
+    /// Case 1 below the full tier: the pass cannot tell, and the row knew better before
+    /// it, so it does not get to say that nothing changed.
+    #[test]
+    fn a_fingerprint_does_not_vouch_for_a_row_that_had_a_full_hash() {
+        let lib = scanned("a.flac", ChecksumTier::Full, |p| {
+            common::write_flac(p, &["TITLE=T"], &colliding_audio(0xAA));
+        });
+        let before = lib.row();
+        let marker =
+            usize::try_from(before.bounds.audio_offset()).unwrap() + AUDIO_SAMPLE_BYTES + 16;
+        lib.rewrite(marker);
+        revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Fingerprint)).unwrap();
+        let after = lib.row();
+        assert_eq!(after.fingerprint, before.fingerprint);
+        assert_eq!(after.content_hash, None);
+        assert_eq!(after.content_version, before.content_version + 1);
+        // Once, and not on every pass after it.
+        revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Fingerprint)).unwrap();
+        assert_eq!(lib.row().content_version, after.content_version);
+    }
+
+    /// Case 2: the stamp misses the rewrite. The full hash the row had is not of these
+    /// bytes, and kept beside the new fingerprint it was never computed again.
+    #[test]
+    fn a_fingerprint_that_differs_outranks_an_equal_stamp() {
+        let lib = scanned("a.flac", ChecksumTier::Full, |p| {
+            common::write_flac(p, &["TITLE=T"], &colliding_audio(0xAA));
+        });
+        lib.rewrite(usize::try_from(lib.row().backing_size).unwrap() - 1);
+        lib.hide_the_rewrite();
+        let before = lib.row();
+        let mut forced = opts(ChecksumTier::Fingerprint);
+        forced.force = true;
+        scan_directory_with(&lib.db, &lib.file, &forced).unwrap();
+        let after = lib.row();
+        assert_ne!(after.fingerprint, before.fingerprint);
+        assert_eq!(after.content_hash, None, "it was the old file's");
+        assert!(after.content_version > before.content_version);
+
+        revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Full)).unwrap();
+        assert!(lib.row().content_hash.is_some(), "and it is computed again");
+    }
+
+    /// What a served header copies from the file's own is in the fingerprint, so a file
+    /// given another sample rate is another file even when nothing else says so.
+    #[test]
+    fn a_header_that_is_copied_when_serving_is_in_the_fingerprint() {
+        type Write = fn(&Path);
+        let cases: [(&str, Write, &[u8], usize); 3] = [
+            // The sample rate, 4 bytes into the chunk's payload.
+            (
+                "a.wav",
+                |p| _ = common::write_wav(p, &[7; 4000]),
+                b"fmt ",
+                12,
+            ),
+            // In the movie header, which is no tag.
+            (
+                "a.m4a",
+                |p| _ = common::write_m4a(p, &[7; 4000]),
+                b"mvhd",
+                7,
+            ),
+            // The input sample rate in the head packet.
+            (
+                "a.opus",
+                |p| _ = common::write_ogg(p, &[7; 4000]),
+                b"OpusHead",
+                12,
+            ),
+        ];
+        for (name, write, marker, past) in cases {
+            let lib = scanned(name, ChecksumTier::Fingerprint, write);
+            let before = lib.row();
+            let bytes = std::fs::read(&lib.file).unwrap();
+            let at = bytes
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap_or_else(|| panic!("{name} has no {marker:?}"));
+            assert!(at + past < usize::try_from(before.bounds.audio_offset()).unwrap());
+            lib.rewrite(at + past);
+            revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Fingerprint)).unwrap();
+            let after = lib.row();
+            assert_ne!(
+                after.backing_ctime_ns, before.backing_ctime_ns,
+                "{name} was probed"
+            );
+            assert_ne!(after.fingerprint, before.fingerprint, "{name}");
+            assert_eq!(after.content_version, before.content_version + 1, "{name}");
+        }
+    }
+}

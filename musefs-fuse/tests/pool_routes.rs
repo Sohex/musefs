@@ -153,12 +153,10 @@ fn every_op_takes_its_route_through_the_worker_pool() {
             Some(&BTreeSet::from([PoolRoute::ReadLane])),
             "reads take their own lane, never the metadata gate: {seen:?}"
         );
-        for op in ["poll_refresh", "poll_refresh_notify"] {
-            assert!(
-                !seen.contains_key(op),
-                "{op} runs on the refresh lane: {seen:?}"
-            );
-        }
+        assert!(
+            !seen.contains_key("poll_refresh_notify"),
+            "a refresh runs on its own lane: {seen:?}"
+        );
 
         // Answered without the pool at all.
         clear(&trace);

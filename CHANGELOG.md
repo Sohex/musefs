@@ -449,11 +449,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per track, measured over 200,000 tracks). The tuning guide now documents the
   footprint and how to size a host against it
   ([#617](https://github.com/Sohex/musefs/issues/617)).
-- Each entry's rendered path is stored once and shared between the inode
-  allocator and the refresh snapshot instead of being allocated twice, taking a
-  further ~7% off the tree's resident cost. The saving tracks path length, so a
-  deeper `--template` gains proportionally more
-  ([#629](https://github.com/Sohex/musefs/issues/629)).
+- The mount no longer keeps a second copy of every file's rendered path to find its
+  inode by, taking a further ~15% off the tree's resident cost. The saving tracks path
+  length, so a deeper `--template` gains proportionally more
+  ([#629](https://github.com/Sohex/musefs/issues/629),
+  [#836](https://github.com/Sohex/musefs/issues/836)).
+- **A file's inode number belongs to its track** and stays the same when the file is
+  renamed, across refreshes and remounts. It used to belong to the path
+  ([#836](https://github.com/Sohex/musefs/issues/836)).
 - Full tree rebuilds and the head of every scan read only the columns they use
   instead of materializing whole track rows
   ([#621](https://github.com/Sohex/musefs/issues/621)).
@@ -529,15 +532,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refused the file as unparseable where `revalidate --prune` could not act on
   it.
 
-- **A refresh that hands a name to another track drops the kernel's cache for
-  it** ([#778](https://github.com/Sohex/musefs/issues/778)). An inode belongs to a
-  rendered name, so when a refresh changed which of two colliding tracks wins
-  `X.flac`, the name kept its inode while the track behind it changed. Nothing
-  told the kernel: `stat` reported the previous track's size, and under
-  `--keep-cache` reads returned its bytes, until the attribute timeout passed.
-  Every inode whose track changes is now invalidated. Only the tracks a refresh
-  re-inserted are checked, so an ordinary refresh stays proportional to what
-  changed.
+- **After a refresh, the mount serves nothing old.** Several ways are closed in which a
+  read could get a file's previous bytes, or another track's:
+  - Two tracks that traded names, or a name that passed to another track, changed what an
+    open file was reading, and `stat` and `--keep-cache` reads could go on giving the
+    previous track's size and bytes. An open file now stays the track it was opened as,
+    whatever it is called ([#836](https://github.com/Sohex/musefs/issues/836),
+    [#778](https://github.com/Sohex/musefs/issues/778)).
+  - A read at the moment of a refresh could put a file's old bytes back in the kernel's
+    cache for good ([#838](https://github.com/Sohex/musefs/issues/838)).
+  - With `--keep-cache false`, a file that stayed open kept its old pages
+    ([#839](https://github.com/Sohex/musefs/issues/839)).
+  - Listing a folder that was opened before a refresh could bring back a name that was
+    gone or had passed to another track
+    ([#866](https://github.com/Sohex/musefs/issues/866)).
+  - A name that is gone disappears with the refresh, not when its cache time runs out.
+  - If the change log was emptied from outside twice in a row, the second change was
+    missed.
+- **A scan that finds changed bytes always says so**
+  ([#837](https://github.com/Sohex/musefs/issues/837)). `revalidate --checksum full` could
+  find that a file no longer matched its full hash and leave the mount serving the old
+  bytes, because the fingerprint, which samples the audio, still agreed. A different
+  fingerprint beside an unchanged size, mtime and ctime was not acted on either, and left
+  the old file's full hash in place. And a WAV, Ogg or M4A whose own header changed, a
+  WAV's sample rate for one, kept its fingerprint.
 
 - **A served M4A no longer carries the file's QuickTime keyed metadata beside
   the store's tags** ([#771](https://github.com/Sohex/musefs/issues/771)).
@@ -583,8 +601,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   added another track.
 
 - **A rewrite that changes only a file's ctime invalidates its synthesized
-  file**, unless a fingerprint or content hash written with the new stamp proves
-  the bytes unchanged. A same-size rewrite that restored its mtime left
+  file**, unless the best checksum the track had is written again with the new stamp and
+  so proves the bytes unchanged. A same-size rewrite that restored its mtime left
   `content_version` and the served mtime untouched, so a kernel page cache kept
   serving the old bytes; a chmod still does not bump.
 
@@ -815,8 +833,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the row's `updated_at`, which a synthesized file's whole second follows, and
   every FLAC re-probe rewrote its structural blocks, bumping the
   `content_version` its nanoseconds follow. A revalidate over unchanged files
-  made every file look modified to rsync, Syncthing and backup tools. Both are
-  now written only when something actually differs.
+  made every file look modified to rsync, Syncthing and backup tools. The served mtime now
+  moves only when something that is served does, so a `chmod` or a move of the backing
+  file leaves it alone too.
 
 - **A revalidate no longer keeps a `content_hash` its row cannot vouch for.**
   Deciding whether an uncomputed checksum may be kept compared the stored stamp

@@ -22,6 +22,7 @@ use fuser::{
 };
 use musefs_core::CoreError;
 use musefs_core::Fh;
+use musefs_core::Invalidation;
 use musefs_core::Musefs;
 use musefs_core::TreeSnapshot;
 use musefs_core::convert::usize_from;
@@ -60,11 +61,11 @@ pub struct FuseConfig {
     pub max_background: u16,
     /// Keep the kernel page cache across opens (`FOPEN_KEEP_CACHE`). On by
     /// default (#432): the one measured storage win (~3× faster repeat-open on
-    /// HDD/NFS). A store change that raises a track's `content_version`
-    /// invalidates its inode at the next refresh (`poll_refresh_notify` →
-    /// `inval_inode`). A backing file rewritten in place changes nothing in the
-    /// store, so pages cached before the rewrite stay readable from a file that
-    /// is already open; those reads never reach the daemon.
+    /// HDD/NFS). It decides only what a new open starts out with. Either way a
+    /// refresh has the kernel drop the pages of every track the store changed, open
+    /// files included (#839). A backing file rewritten in place changes nothing in the
+    /// store until it is revalidated, so pages cached before the rewrite stay readable
+    /// from a file that is already open; those reads never reach the daemon.
     pub keep_cache: bool,
     /// uid presented for every entry (the marker, synthetic dirs, real files).
     pub uid: u32,
@@ -1052,6 +1053,8 @@ fn plan_round(slots: &[Option<Resolution>], opens_page: bool) -> RoundPlan {
 /// another — the round that finishes starts the next — so nothing here is
 /// contended except by the resolutions within one round.
 struct PlusFill {
+    /// The folder listed.
+    dir: u64,
     /// The listing being paged, shared with the directory handle (#675).
     listing: Arc<DirListing>,
     /// The reply, until the round that fills or exhausts it sends it. `None`
@@ -1136,6 +1139,25 @@ fn inline_plus_entry(
         attr,
         ttl: style.ttl,
     })
+}
+
+/// Whether the kernel may cache this entry of a listing of `dir`: whether `now`, the
+/// tree as it is, still has it.
+///
+/// A folder that was opened before a refresh goes on being listed as it was, by design
+/// (#675). But an entry sent with attributes also tells the kernel that the name leads to
+/// that inode, and for a folder or file that is gone or renamed, that would bring it back
+/// for as long as the entry is cached (#866). Such an entry is sent with no cache time, so
+/// that the name is listed and the next use of it asks.
+///
+/// A refresh right after this check is no gap. The kernel holds the folder's lock while it
+/// waits for the listing, and dropping a name waits for that lock.
+///
+/// `.` and `..` are not cached as names at all, and musefs's own entries never change.
+fn still_listed(now: &TreeSnapshot, dir: u64, child: u64, name: &str) -> bool {
+    now.lists(dir, name, child)
+        || platform::spotlight::is_marker(child)
+        || metrics_dir::is_metrics_ino(child)
 }
 
 /// A size no file can have: the kernel's `fuse_valid_size` rejects anything
@@ -1306,12 +1328,14 @@ fn start_plus_fill(
     sent: &Arc<SentAttrs>,
     style: AttrStyle,
     expose_metrics: bool,
+    dir: INodeNo,
     listing: Arc<DirListing>,
     page: PageStart,
     reply: ReplyDirectoryPlus,
 ) {
     let start = page.index.min(listing.len());
     let fill = Arc::new(PlusFill {
+        dir: dir.0,
         listing,
         reply: Mutex::new(Some(reply)),
         core: Arc::clone(core),
@@ -1414,9 +1438,13 @@ fn finish_plus_round(round: &PlusRound) {
     let next = round.start + round.slots.len();
     let slots: Vec<Option<Resolution>> = round.slots.iter().map(|s| s.get().copied()).collect();
     let plan = plan_round(&slots, round.start == fill.page_start);
+    let now = fill.core.tree_snapshot();
     for (i, emit) in (round.start..).zip(&plan.emits) {
         let (child, kind, name) = &fill.listing[i];
-        let entry = plus_entry_for(*emit, *child, *kind, &fill.sent, &fill.style);
+        let mut entry = plus_entry_for(*emit, *child, *kind, &fill.sent, &fill.style);
+        if !still_listed(&now, fill.dir, *child, name) {
+            entry.ttl = Duration::ZERO;
+        }
         // The stored cookie resumes at the *next* entry, as in
         // `reply_dir_entries`: the kernel hands it back to resume from here.
         if reply.add(
@@ -1518,6 +1546,33 @@ fn release_dir_handle(handles: &mut DirHandles, fh: u64) {
         if shared.handles == 0 {
             handles.shared.remove(&key);
         }
+    }
+}
+
+/// Have the kernel forget what a refresh made untrue. It has often forgotten already,
+/// or never knew, which the notifier takes for success.
+///
+/// The name of an entry is invalidated, not merely expired. A `lookup` that renews a
+/// cached name can be answered from the old tree and reach the kernel after this; one
+/// that expired would come back to life with it, and one that is gone does not.
+fn drop_cached(notifier: &OnceLock<Notifier>, sent: &SentAttrs, what: &Invalidation) {
+    if let Invalidation::File { inode } = what {
+        // Its attrs go with its pages, so they are no longer anything to preserve.
+        sent.forget(*inode);
+    }
+    let Some(notifier) = notifier.get() else {
+        return;
+    };
+    let dropped = match what {
+        Invalidation::File { inode } => notifier.inval_inode(INodeNo(*inode), 0, 0),
+        Invalidation::Name { parent, name } => {
+            notifier.inval_entry(INodeNo(*parent), OsStr::new(&**name))
+        }
+        // Core reports nothing else; a kind added there needs its own answer here.
+        _ => return,
+    };
+    if let Err(e) = dropped {
+        serve_warn!("the kernel would not drop {what:?} from its cache: {e}");
     }
 }
 
@@ -1658,6 +1713,10 @@ pub struct MusefsFs {
 
 impl MusefsFs {
     pub fn new(core: Musefs, config: FuseConfig) -> MusefsFs {
+        MusefsFs::over(Arc::new(core), config)
+    }
+
+    fn over(core: Arc<Musefs>, config: FuseConfig) -> MusefsFs {
         // Work is I/O-bound (especially on NFS), so the auto default oversizes
         // the pool vs CPUs. An explicit `--workers` wins: besides concurrency,
         // the pool size bounds the per-worker DB connections and their memory
@@ -1675,7 +1734,7 @@ impl MusefsFs {
         let stateless_listings =
             StatelessListings::with_cap(configured_stateless_listing_cap(&config));
         MusefsFs {
-            core: Arc::new(core),
+            core,
             // `ThreadPool`'s queue is unbounded, so nothing reaches it ungated:
             // reads reserve against `MAX_INFLIGHT_READS` and get EAGAIN over it
             // (#308); every other job goes through `Workers`' admission gate and
@@ -1716,8 +1775,13 @@ impl MusefsFs {
     /// Fire `poll_refresh` on the refresh lane (off the dispatch thread), but only
     /// when due: a cheap synchronous `poll_due()` check gates submission so a
     /// metadata-op storm doesn't flood the pool, and a `poll_pending` single-flight
-    /// gate bounds in-flight poll tasks to one (#89). When keep-cache is enabled,
-    /// also drop the kernel page cache for every inode whose content changed.
+    /// gate bounds in-flight poll tasks to one (#89). The refresh has the kernel drop
+    /// what it cached of everything that changed.
+    ///
+    /// Dropping a name waits for the kernel's lock on its folder, which a `lookup` or
+    /// `readdir` holds until musefs answers it. Those are answered by the dispatch
+    /// thread and the pool, so the refresh lane may wait for them, and neither of those
+    /// two may ever wait for the refresh.
     fn fire_poll_refresh(&self) {
         if !self.core.poll_due() {
             return;
@@ -1735,32 +1799,14 @@ impl MusefsFs {
         // can't stick `true` forever and silently disable refresh (#369).
         let guard = PollPendingGuard(Arc::clone(&self.poll_pending));
         let core = Arc::clone(&self.core);
-        if self.config.keep_cache {
-            let notifier = Arc::clone(&self.notifier);
-            let sent = Arc::clone(&self.sent_attrs);
-            execute_guarded(&self.refresh, "poll_refresh_notify", move || {
-                let _guard = guard;
-                if let Err(e) = core.poll_refresh_notify(|ino| {
-                    // The kernel is about to discard what it holds for the
-                    // inode, so those attrs are no longer anything to preserve.
-                    sent.forget(ino);
-                    if let Some(n) = notifier.get()
-                        && let Err(inval_err) = n.inval_inode(INodeNo(ino), 0, 0)
-                    {
-                        log::warn!("inval_inode({ino}) failed: {inval_err}");
-                    }
-                }) {
-                    log::warn!("poll_refresh_notify failed: {e}");
-                }
-            });
-        } else {
-            execute_guarded(&self.refresh, "poll_refresh", move || {
-                let _guard = guard;
-                if let Err(e) = core.poll_refresh() {
-                    log::warn!("poll_refresh failed: {e}");
-                }
-            });
-        }
+        let notifier = Arc::clone(&self.notifier);
+        let sent = Arc::clone(&self.sent_attrs);
+        execute_guarded(&self.refresh, "poll_refresh_notify", move || {
+            let _guard = guard;
+            if let Err(e) = core.poll_refresh_notify(|what| drop_cached(&notifier, &sent, &what)) {
+                log::warn!("poll_refresh_notify failed: {e}");
+            }
+        });
     }
 
     /// Assemble and render the `.musefs-metrics/metrics` body (#394). Best-effort:
@@ -1875,7 +1921,7 @@ impl Filesystem for MusefsFs {
         }
         // Inode resolution is an in-memory tree read; the attr (which may touch
         // the DB/disk) is computed on the worker pool.
-        let Some(child) = self.core.lookup(parent.0, name) else {
+        let Some((child, as_listed)) = self.core.tree_snapshot().lookup(parent.0, name) else {
             return reply.error(fuser::Errno::ENOENT);
         };
         let core = Arc::clone(&self.core);
@@ -1886,7 +1932,13 @@ impl Filesystem for MusefsFs {
             self.config.file_mode,
             self.config.dir_mode,
             self.mount_time,
-            self.config.ttl,
+            // Another spelling, on a case-insensitive mount, is never cached: a refresh
+            // names only the listed one when it has the kernel drop an entry.
+            if as_listed {
+                self.config.ttl
+            } else {
+                Duration::ZERO
+            },
         );
         // `reply` stays outside the panic boundary so a residual synthesis panic
         // is answered (EIO) instead of unwinding the worker and hanging the
@@ -2413,6 +2465,7 @@ impl Filesystem for MusefsFs {
                 &self.sent_attrs,
                 style,
                 true,
+                ino,
                 Arc::new(metrics_dir::dir_listing()),
                 PageStart::untagged(offset),
                 reply,
@@ -2466,6 +2519,7 @@ impl Filesystem for MusefsFs {
                             &sent,
                             style,
                             expose_metrics,
+                            ino,
                             listing,
                             start,
                             reply,
@@ -2484,6 +2538,7 @@ impl Filesystem for MusefsFs {
             &self.sent_attrs,
             style,
             expose_metrics,
+            ino,
             listing,
             PageStart::untagged(offset),
             reply,
@@ -2573,8 +2628,22 @@ pub fn spawn_with(
     fs_name: &str,
     config: FuseConfig,
 ) -> std::io::Result<BackgroundSession> {
+    spawn_shared(Arc::new(core), mountpoint, fs_name, config)
+}
+
+/// [`spawn_with`] over a core the caller keeps a handle on, so that a test can ask
+/// it whether a refresh has finished without going through the mount: anything it
+/// asked there would change what the kernel has cached, which is what the coherence
+/// tests are about. Test scaffolding, behind `test-support` (#710).
+#[cfg(any(test, feature = "test-support"))]
+pub fn spawn_shared(
+    core: Arc<Musefs>,
+    mountpoint: &Path,
+    fs_name: &str,
+    config: FuseConfig,
+) -> std::io::Result<BackgroundSession> {
     let allow_other = config.allow_other;
-    let fs = MusefsFs::new(core, config);
+    let fs = MusefsFs::over(core, config);
     let cell = fs.notifier_cell();
     let session = new_session(fs, mountpoint, fs_name, allow_other)?;
     // Set the notifier BEFORE `spawn()` starts the dispatch thread, so the first
@@ -2964,6 +3033,21 @@ mod tests {
                 .map(|(i, name)| (i as u64 + 2, FileType::RegularFile, (*name).to_string()))
                 .collect(),
         )
+    }
+
+    /// #866: an entry of an old listing may be cached only if the tree still has it. The
+    /// entries musefs adds itself are in no tree, and never change.
+    #[test]
+    fn only_what_the_tree_lists_or_musefs_adds_may_be_cached() {
+        let (_dir, _fs, now) = test_snapshot();
+        let root = musefs_core::VirtualTree::ROOT;
+        assert!(!still_listed(&now, root, 3, "gone.flac"));
+        assert!(still_listed(
+            &now,
+            root,
+            metrics_dir::METRICS_DIR_INO,
+            metrics_dir::METRICS_DIR_NAME
+        ));
     }
 
     /// #695: tag 0 is the plain index a held listing always used, and a tag

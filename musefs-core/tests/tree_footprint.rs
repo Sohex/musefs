@@ -132,8 +132,8 @@ fn virtual_tree_resident_cost_per_track_stays_under_ceiling() {
     );
     assert_eq!(
         interned,
-        tree.node_count(),
-        "a freshly built tree interns exactly one path per node"
+        usize_from(dirs) + 1,
+        "a freshly built tree interns one path per folder, the root's included"
     );
 
     assert!(

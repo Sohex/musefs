@@ -37,6 +37,7 @@ fn validate_opened_backing_rejects_mismatched_descriptor_metadata() {
             secs: crate::freshness::BackingStamp::from_metadata(&expected_meta).display_secs(),
             content_version: 0,
         },
+        checksums: [None, None],
         last_page: std::sync::Mutex::new(None),
         cache_bytes: 0,
         streams_db_rowid: false,
@@ -396,6 +397,53 @@ fn a_restamped_backing_drops_the_handles_read_ahead() {
         0,
         "the dropped windows must be uncharged"
     );
+}
+
+/// #837, case 3: a rewrite the stamp does not show, because the clock is too coarse and
+/// no inode is kept. The checksums do, and the windows go by them as well.
+#[test]
+fn a_rewrite_only_the_checksums_show_drops_the_handles_read_ahead() {
+    let (dir, fs, file_inode, backing) = mount_over_one_mp3();
+    let fh = fs.open_handle(file_inode).unwrap();
+    fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+    let h = fs
+        .handles
+        .get(fh.slab_key())
+        .map(|g| Arc::clone(&g))
+        .unwrap();
+    let held = h.resolved.load_full();
+    let cached = h.readahead.lock().unwrap().len();
+    assert!(cached > 0, "the read cached a window");
+    let epoch = h.epoch.load(Ordering::Acquire);
+    let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    let like = |checksums: [Option<String>; 2]| {
+        // The cache is dropped by the end of the statement, and its hold on the entry.
+        let resolved = HeaderCache::new(Mode::Synthesis)
+            .resolve(&db, h.track_id)
+            .unwrap();
+        let mut fresh = Arc::into_inner(resolved).expect("no one else holds it");
+        assert_eq!(fresh.stamp, held.stamp);
+        fresh.checksums = checksums;
+        Arc::new(fresh)
+    };
+
+    h.publish(like(held.checksums.clone()));
+    assert_eq!(h.readahead.lock().unwrap().len(), cached, "the same bytes");
+
+    for i in 0..2 {
+        let mut other = h.resolved.load().checksums.clone();
+        other[i] = Some("e".repeat(64));
+        let before = h.epoch.load(Ordering::Acquire);
+        h.publish(like(other));
+        assert!(h.epoch.load(Ordering::Acquire) > before, "checksum {i}");
+    }
+    assert!(h.epoch.load(Ordering::Acquire) > epoch);
+    assert_eq!(h.readahead.lock().unwrap().len(), 0);
+
+    drop(h);
+    std::fs::remove_file(backing).unwrap();
+    fs.release_handle(fh);
+    assert_eq!(fs.pool_charged(), 0);
 }
 
 /// The same restamp, racing a prefetch that read the old file before it and
@@ -960,7 +1008,9 @@ fn render_entries_returns_paths_and_snapshot() {
         trust_backing_mtime: false,
     };
 
-    let (entries, snapshot) = Musefs::render_entries(
+    let refresh::Rendered {
+        entries, snapshot, ..
+    } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,
@@ -1009,7 +1059,9 @@ fn render_entries_skips_tracks_missing_top_level_field_when_enabled() {
         trust_backing_mtime: false,
     };
 
-    let (entries, snapshot) = Musefs::render_entries(
+    let refresh::Rendered {
+        entries, snapshot, ..
+    } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,

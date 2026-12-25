@@ -16,6 +16,11 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **A page of guarantees**, [what musefs promises](contributing/guarantees.md) with the
+  tests that show it, checked in CI by `scripts/check_guarantees.py`
+  ([#861](https://github.com/Sohex/musefs/issues/861)). A weekly job runs the cache
+  coherence harness on random seeds.
+
 - **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
   each track, with the reason: its file is gone, or is in a form musefs does not
   serve. It writes nothing to the store. A prune printed only a total, and deletes the
@@ -885,15 +890,22 @@ see the [Release notes](release-notes.md).
   gained a "Memory footprint" section. The full rendered paths were still stored
   twice at this point; the next entry shares those as well.
 
-- Each entry's rendered path is stored once and shared between the inode
-  allocator's map key and `TrackRenderState.path`, rather than allocated
-  independently by each ([#629](https://github.com/Sohex/musefs/issues/629)).
-  Measured over 200,000 tracks with 41-byte paths: 1150 to 1078 bytes per track
-  (-6%); with 137-byte paths the saving is -14%. What it removes is exactly one
-  whole path per track, so the gain tracks path length and template depth rather
-  than track count — a flat `--template` gains little. Sharing is conditional: a
-  disambiguated leaf keeps its own allocation, since keying it on the path its
-  bare-named sibling already interned would collapse two nodes onto one inode.
+- The inode allocator no longer keeps a path per file, since a file's inode is made from
+  its track's id ([#629](https://github.com/Sohex/musefs/issues/629),
+  [#836](https://github.com/Sohex/musefs/issues/836)). Measured over 200,000 tracks with
+  41-byte paths: 1150 to 973 bytes per track (-15%). The saving grows with path length and
+  template depth. Only directories are still interned by path, and `musefs_inode_paths`
+  counts those.
+
+- **A file's inode is `2 × track id + 1`**, and stays with the track when it is renamed,
+  across refreshes and remounts ([#836](https://github.com/Sohex/musefs/issues/836)).
+  Directories have even inodes, interned by path as before.
+
+- **`poll_refresh_notify` reports an `Invalidation`** instead of an inode: `File { inode }`
+  for a file whose bytes or attributes changed or that is gone, and `Name { parent, name }`
+  for a directory entry that is gone or leads elsewhere. `TreeSnapshot` gains `lookup`,
+  which says whether a name is the listed one, and `lists`. `ResolvedFile` gains
+  `checksums`.
 
 - Full tree rebuilds and the head of every scan read projected columns instead
   of materializing a whole `Track` per row
@@ -1033,21 +1045,56 @@ see the [Release notes](release-notes.md).
   leaves curated tags and art alone. MP3 is left out, since its bounds may
   legitimately exclude more.
 
-- **A refresh that hands a name to another track drops the kernel's cache for
-  it** ([#778](https://github.com/Sohex/musefs/issues/778)). Inodes are keyed by the
-  disambiguated path and never reused, so a name keeps its inode across
-  refreshes. When a refresh changed which track wins a name collision, `X.flac`
-  kept its inode while the track behind it changed, and the notifier reported
-  only a track whose `content_version` rose on a stable rendered path and the
-  old inode of a track that moved or was removed. The kernel kept the previous
-  track's attributes and, under `--keep-cache`, its pages: `stat` reported the
-  old size and reads returned the old bytes until the attribute timeout passed.
-  Both notifiers now also compare the old and new trees' inode-to-track mapping.
-  A full rebuild checks every track, which it already costs; the incremental
-  refresh checks only the tracks it re-inserted — added, moved, and every track
-  under a collision subtree it rebuilt — where a re-rank and its cascade can hand
-  an inode over. An inode whose track and content are unchanged is not
-  invalidated, since each invalidation drops the kernel's cache for it.
+- **After a refresh, the mount serves nothing old.** Found by reviews of the finished
+  branch and by a new harness, `musefs-fuse/tests/coherence.rs`, which edits a mounted
+  library at random and compares every read with a second musefs.
+  - **An inode belonged to a path, not a track**
+    ([#836](https://github.com/Sohex/musefs/issues/836),
+    [#778](https://github.com/Sohex/musefs/issues/778)). When a refresh changed which
+    track wins a name collision, or two tracks traded names, the inode went with the name.
+    A file held open then read the other track under the same inode, with the kernel's
+    pages of both, and `stat` could report the previous size until the attribute timeout.
+    Files now have the inode of their track, and the refresh has the kernel drop the
+    names that changed hands with `inval_entry`. The incremental refresh looks only at the
+    tracks it re-inserted, a full rebuild at all of them.
+  - **A read during a refresh could make old pages permanent**
+    ([#838](https://github.com/Sohex/musefs/issues/838)). Open handles re-resolve when a
+    generation counter moves, and it moved after the kernel had been told to drop its
+    pages. A page read again in between came from the old layout, and nothing dropped it a
+    second time. Handles now go by a counter of their own that moves first.
+    `musefs_refresh_generation` still moves when the refresh is over.
+  - **Without `--keep-cache`, nothing was invalidated at all**
+    ([#839](https://github.com/Sohex/musefs/issues/839)). That was right for files opened
+    afterwards and not for those that stayed open, whose pages the kernel keeps.
+  - **A held directory could bring an old name back**
+    ([#866](https://github.com/Sohex/musefs/issues/866)). `readdirplus` over a listing
+    from before a refresh sent its entries with the full lifetime. An entry that the
+    current tree does not have is now sent with none.
+  - A name that is gone is dropped by the refresh, and no longer lingers until its lifetime
+    ends. On a case-insensitive mount, a name looked up in another case than the listed one
+    is never cached, because no notification would name it.
+  - A track that `--skip-on-missing` hides is reported when it changes, since it may still
+    be open.
+  - A change log that was emptied from outside is a gap whatever the watermark is. After
+    one full rebuild over an empty log the watermark was 0, and a second emptying was
+    taken for no change.
+
+- **A scan that finds changed bytes always says so**
+  ([#837](https://github.com/Sohex/musefs/issues/837)). Weaker evidence outranked
+  stronger in three places:
+  - `tracks_geometry_au` left `content_version` alone when either checksum was unchanged,
+    so an equal fingerprint, which samples the audio, outranked a different full hash. It
+    now bumps for any checksum that differs from the stored one of its kind, and a changed
+    ctime is excused only by the best checksum the row had.
+  - `records_same_bytes` kept a full hash when the stamp agreed, even beside a new
+    fingerprint that did not. A later `--checksum full` pass then skipped the row as
+    complete.
+  - An open handle dropped its read-ahead only when the stamp changed. It now goes by the
+    checksums as well.
+
+  The fingerprint also takes in what a served header copies from the file's own: what
+  stands before the audio of a WAV or an Ogg, and an M4A's `ftyp` and `moov`. A WAV whose
+  sample rate changed kept its fingerprint.
 
 - **A served M4A no longer carries the file's QuickTime keyed metadata beside
   the store's tags** ([#771](https://github.com/Sohex/musefs/issues/771)). Synthesis
@@ -1128,9 +1175,9 @@ see the [Release notes](release-notes.md).
   bounds, size, mtime or inode, but not ctime, so a same-size rewrite that put the
   old mtime back left the served mtime unmoved, and under `--keep-cache` the
   kernel kept serving pages from before it. A ctime change now bumps too, unless
-  a fingerprint or content hash that was already stored is written again
-  unchanged in the same statement: that proves the bytes, so a chmod or a link
-  change does not bring back the churn #757 removed. A first fingerprint proves
+  the content hash that was already stored, or the fingerprint if there was none, is
+  written again unchanged in the same statement: that proves the bytes, so a chmod or a
+  link change does not bring back the churn #757 removed. A first fingerprint proves
   nothing and does not stop the bump. `Db::upsert_track_with_checksums` writes the
   stamp and both checksums in one statement so the trigger can see both, and the
   scanner's ingest and re-probe write through it, so a `revalidate` of such a
@@ -1435,10 +1482,11 @@ see the [Release notes](release-notes.md).
   every FLAC re-probe bumped by deleting and
   re-inserting the track's `STREAMINFO`/`SEEKTABLE` rows. A revalidate over
   unchanged files, to raise the checksum tier say, made every file look modified
-  to rsync, Syncthing and backup tools. A re-probe now stamps `updated_at` only
-  when a column it writes differs from what is stored, and leaves a
-  byte-identical block set alone. Any real difference, down to one byte or a
-  swapped ordinal, still records a change.
+  to rsync, Syncthing and backup tools. `updated_at` is now moved only by the triggers
+  that bump `content_version`, never by the re-probe itself, and a byte-identical block
+  set is left alone. So a chmod or a move of the backing file, which rewrite the row and
+  change nothing that is served, leave the served mtime alone too. Any real difference,
+  down to one byte or a swapped ordinal, still records a change.
 
 - **A revalidate no longer keeps a `content_hash` its row cannot vouch for.**
   Deciding whether an uncomputed checksum may be kept compared the stored stamp

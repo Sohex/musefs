@@ -298,7 +298,7 @@ pub fn render_prometheus(
     gauge(
         &mut out,
         "musefs_inode_paths",
-        "Interned paths in the inode allocator.",
+        "Directory paths kept for their inodes.",
         core.inode_paths,
     );
 

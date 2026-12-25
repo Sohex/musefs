@@ -14,7 +14,7 @@ and numbers).
 | `--poll-interval-ms` | `1000` | Debounce window for detecting external DB edits. |
 | `--read-ahead-budget-mib` | `64` | Per-mount RAM budget (MiB) for **backing read-ahead**: the daemon coalesces a stream's small FUSE reads into one large positioned read, so the backing client can pipeline/parallelize them. **The biggest lever for slow/high-latency backing** — ~5–6× single-stream throughput over a 200 ms-RTT NFS mount; neutral on local disk. Shared across all active streams with LRU eviction; `0` disables it. |
 | `--read-ahead-prefetch` | disabled | Advanced: add background prefetch threads on top of read amplification. Worth enabling on **high-latency network backing** — over NFS at 200 ms round-trip it reads a single stream ~30% faster than amplification alone (6.3 → 8.2 MB/s) and finishes four concurrent streams ~5% sooner. Off by default because that is the only backing where it pays: on local disk and low-latency storage it reads the stream a second time speculatively (about 2x the backing bytes) for no gain. |
-| `--keep-cache <true\|false>` | `true` | Keep the kernel page cache across opens. **On by default** — it is the one measured storage win: repeat opens of a file are served from cache instead of re-read over slow storage (~3× faster reopen on HDD/NFS in our benches). A re-tag recorded in the store drops the affected files' cached pages at the mount's next refresh. An in-place rewrite of a *backing* file writes nothing to the store, so a file that is already open can keep serving its cached bytes; the next open fails with `EIO` if the rewrite changed the file's size, mtime, ctime or inode (a same-size rewrite in place on a filesystem with coarse timestamps can change none of them). Disable with `--keep-cache false` (e.g. on a memory-constrained host where the page cache is contended). |
+| `--keep-cache <true\|false>` | `true` | Keep the kernel page cache across opens. **On by default** — it is the one measured storage win: repeat opens of a file are served from cache instead of re-read over slow storage (~3× faster reopen on HDD/NFS in our benches). A re-tag recorded in the store drops the affected files' cached pages at the mount's next refresh, whichever way this is set. An in-place rewrite of a *backing* file writes nothing to the store, so a file that is already open can keep serving its cached bytes; the next open fails with `EIO` if the rewrite changed the file's size, mtime, ctime or inode (a same-size rewrite in place on a filesystem with coarse timestamps can change none of them). Disable with `--keep-cache false` (e.g. on a memory-constrained host where the page cache is contended). |
 | `--attr-ttl-ms` | `1000` | How long the kernel may trust cached entry/attr lookups. Higher cuts `lookup`/`getattr` traffic — useful for metadata-heavy clients (library scanners) over high-latency backing — but bounds how fast external edits become visible. |
 | `--trust-backing-mtime` | disabled | Serve `getattr` from the metadata cache without re-statting the backing file. Worth setting only where a `stat` is expensive — NFS, SMB, a spun-down array — since the cache hit otherwise pays one synchronous round trip per track on every traversal after the first. `open` and every read that reaches musefs keep validating, so the flag lets no byte of a changed backing file through musefs; what goes stale is the size/mtime a `stat` reports for a backing file changed without a corresponding store update, until the next `open`. It has no bearing on pages the kernel already cached under `--keep-cache` (see that row). See [freshness](../architecture/tree-scanning.md#freshness-two-version-counters). |
 | `--max-readahead-kib` | `512` | *Kernel* read-ahead window (clamped to the kernel maximum). Distinct from `--read-ahead-budget-mib` (the daemon-level read-ahead, which is the effective one): this kernel knob does **not** speed up musefs streaming, since reads reach the daemon in fixed FUSE-sized chunks regardless. On HDD, values well above the default can even hurt. Leave at the default unless your own profiling shows otherwise. |
@@ -30,8 +30,8 @@ a performance knob — see [Platform support](installation.md#platform-support).
 library it is not the biggest number. Two other components dominate, and they grow
 at different moments:
 
-- **The virtual tree** — one node per rendered file and directory, plus the inode
-  allocator's path map — is built at mount, held resident for the lifetime of the
+- **The virtual tree** — one node per rendered file and directory, plus the paths of the
+  directories — is built at mount, held resident for the lifetime of the
   mount, and scales with the **track count**, not with I/O.
 - **Per-worker SQLite read connections.** Metadata ops run on a worker pool
   (2× the CPU count by default; see `--workers`), and each worker lazily opens
@@ -72,12 +72,11 @@ the system policy to `madvise` — brought the post-enumeration figure down to
 
 From 2.0.0 the tree stores each name once and shares that one allocation with every
 index keyed on it, which cut the tree's own resident cost from 1.71 KB to 1.28 KB per
-track (−25%) on a 200,000-track build. Rendered paths are now shared the same way:
-the inode allocator's key and the refresh snapshot's entry for a track are one
-allocation rather than two, so the tree carries one fewer whole path per track. That
-is worth −78 B/track (−7%) on a short `$artist/$album/$title` corpus and −173 B/track
-(−14%) when the same three levels carry long names — the saving is one full path, so
-it grows with the template's depth and with name length.
+track (−25%) on a 200,000-track build. A file's inode is now made from its track's id, so
+the tree no longer keeps the path of every file to find its inode by. Only the
+directories need one. With that, the same build takes 0.97 KB per track with short names,
+and more is saved the deeper the template and the longer the names. (The table above was
+measured before this.)
 
 `musefs-core/tests/tree_footprint.rs` re-measures the per-track cost on every
 `cargo test` run and fails above a ceiling, so a regression surfaces without a
@@ -94,9 +93,8 @@ Gauges in the metrics surface below size a live mount:
   is the Rust heap only, not an RSS proxy. Watch the process gauge for capacity
   and the difference between it and the allocator gauges for C-side growth.
 - `musefs_tree_nodes` (live virtual-tree inodes: files plus directories) and
-  `musefs_inode_paths` (paths interned by the inode allocator — up to 2× the live
-  node count between prunes, since retired paths are kept until they outnumber
-  live ones) track the tree's share.
+  `musefs_inode_paths` (directory paths kept for their inodes; those of directories that
+  are gone stay until they outnumber the live ones) track the tree's share.
 
 ## Metrics
 

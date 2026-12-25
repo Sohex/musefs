@@ -13,7 +13,7 @@ fn fold(name: &str) -> String {
 /// folding leaves it unchanged (an all-lowercase value), a fresh one otherwise —
 /// so a folded mount pays for a second copy only where it must. Serves both the
 /// folded-children index (keyed on a node `Name`) and the inode allocator (keyed
-/// on a whole `RenderedPath`); the two aliases are the same type.
+/// on a folder's whole path).
 fn fold_key(name: &Name) -> Name {
     let folded = fold(name);
     if folded == **name {
@@ -68,39 +68,51 @@ pub enum RebuildError {
     TestInjected,
 }
 
-/// Assigns stable inodes keyed by rendered path, persisted across tree rebuilds:
-/// an unchanged path keeps its inode, a new path gets a fresh one, and a retired
-/// inode is never recycled (a stale FUSE handle can't alias a different node).
-/// Retired paths are dropped by `prune_retired` once they outnumber live ones,
-/// bounding the map at 2x the live tree between prunes; a path that returns
-/// after a prune gets a fresh inode rather than its old one.
-/// In case-insensitive mounts the key is case-folded, so a track keeps its
-/// inode when an unrelated deletion flips a merged directory's display casing
-/// (#305).
+/// Assigns the tree's inodes, and is kept across rebuilds so that they hold still.
+///
+/// A file's inode belongs to its *track*, for as long as the store has the track. The
+/// kernel keeps one page cache per inode, and an open handle goes on reading the track
+/// it was opened on, so an inode that passed from one track to another put two songs
+/// in one cache (#836). Tied to the track, it also follows the file through a rename:
+/// a handle that is held open keeps its attributes, and a later change reaches it.
+///
+/// A folder's inode belongs to its path, since nothing else identifies it: an unchanged
+/// path keeps its inode and a new one gets a fresh one. Retired paths are dropped by
+/// `prune_retired` once they outnumber live ones, bounding the map at 2x the live
+/// folders between prunes; a path that returns after a prune gets a fresh inode rather
+/// than its old one. In case-insensitive mounts the key is case-folded, so a folder
+/// keeps its inode when an unrelated deletion flips a merged directory's display
+/// casing (#305).
+///
+/// No inode is ever used for a second thing: files have the odd numbers above the
+/// root's, straight from the track id, which the store never hands out twice (#678),
+/// and folders the even ones, counted up.
 #[derive(Debug, Clone)]
 pub struct InodeAllocator {
-    paths: ImHashMap<RenderedPath, u64>,
+    paths: ImHashMap<Name, u64>,
     next: u64,
     fold_keys: bool,
+    /// Inodes of tracks whose id is out of [`track_inode`]'s range.
+    strays: ImHashMap<i64, u64>,
 }
 
 impl InodeAllocator {
     pub fn new(case_insensitive: bool) -> InodeAllocator {
         let mut paths = ImHashMap::new();
-        paths.insert(RenderedPath::from(""), VirtualTree::ROOT); // root path "" -> inode 1
+        paths.insert(Name::from(""), VirtualTree::ROOT); // root path "" -> inode 1
         InodeAllocator {
             paths,
             next: 2,
             fold_keys: case_insensitive,
+            strays: ImHashMap::new(),
         }
     }
 
-    /// Transform a path into its map key: case-folded when the mount is
+    /// Transform a folder's path into its map key: case-folded when the mount is
     /// case-insensitive (so a survivor keeps its inode when an unrelated deletion
     /// flips a merged directory's display casing, #305), identity otherwise.
-    /// Folding reuses `path`'s own allocation when it leaves the bytes unchanged
-    /// (`fold_key`), so a folded mount pays for a second copy only where it must.
-    fn key(&self, path: &RenderedPath) -> RenderedPath {
+    /// Folding reuses `path`'s own allocation when it leaves the bytes unchanged.
+    fn key(&self, path: &Name) -> Name {
         if self.fold_keys {
             fold_key(path)
         } else {
@@ -108,46 +120,69 @@ impl InodeAllocator {
         }
     }
 
-    /// The inode for `path` (the disambiguated path from root), reused if seen
-    /// before, else freshly allocated. Takes a shared handle rather than a `&str`
-    /// so a first-time insert stores the caller's allocation instead of copying
-    /// the same bytes a second time (#629); `Arc<str>` hashes and compares by
-    /// value, so the lookup goes through `Borrow<str>` unchanged.
-    fn intern(&mut self, path: &RenderedPath) -> u64 {
+    /// The inode for the folder at `path` (the disambiguated path from root), reused if
+    /// seen before, else freshly allocated.
+    fn folder(&mut self, path: &Name) -> u64 {
         let key = self.key(path);
         if let Some(&ino) = self.paths.get(&*key) {
             return ino;
         }
-        let ino = self.next;
-        self.next += 1;
+        let ino = self.count_up();
         self.paths.insert(key, ino);
         ino
     }
 
-    /// Drop retired entries once they outnumber live ones (map > 2x live nodes),
+    /// The inode for the file that serves `track_id`.
+    fn file(&mut self, track_id: i64) -> u64 {
+        if let Some(ino) = track_inode(track_id) {
+            return ino;
+        }
+        if let Some(&ino) = self.strays.get(&track_id) {
+            return ino;
+        }
+        let ino = self.count_up();
+        self.strays.insert(track_id, ino);
+        ino
+    }
+
+    fn count_up(&mut self) -> u64 {
+        let ino = self.next;
+        self.next += 2;
+        ino
+    }
+
+    /// Drop retired folders once they outnumber live ones (map > 2x live folders),
     /// keeping each live path's existing inode. `next` is untouched, so a retired
     /// inode is never reissued. A retired path that reappears after a prune gets a
-    /// fresh inode: a kernel dentry cached for its old inode resolves ENOENT for
-    /// at most one entry TTL, the same degradation as any vanished path.
+    /// fresh inode, and the kernel has dropped the old one's name since the refresh that
+    /// retired it.
     ///
     /// An entry is live exactly when its inode is still in the tree, so retaining
     /// on that predicate keeps the same set as rebuilding the map from
-    /// `path_of`: `intern` allocates a fresh inode on every key miss, so key ->
+    /// `path_of`: `folder` allocates a fresh inode on every key miss, so key ->
     /// inode is injective, and a node can only hold the inode its own current
-    /// path interned to. Retaining also leaves each survivor's key allocation in
-    /// place — the one the refresh snapshot shares — where a rebuild would hand
-    /// every live path a fresh copy and undo the sharing (#629).
+    /// path interned to.
     pub(crate) fn prune_retired(&mut self, tree: &VirtualTree) {
-        if self.paths.len() <= 2 * tree.nodes.len() {
+        if self.paths.len() <= 2 * tree.children.len() {
             return;
         }
         self.paths.retain(|_, ino| tree.nodes.contains_key(ino));
     }
 
-    /// Number of interned paths (telemetry: inode-allocator footprint, #394).
+    /// Number of interned folder paths (telemetry: inode-allocator footprint, #394).
     pub fn interned_path_count(&self) -> usize {
         self.paths.len()
     }
+}
+
+/// The inode of the file that serves `track_id`, or `None` for an id no store hands
+/// out: SQLite counts up from 1, so only a store written by other means has one below
+/// that, or past the 2^62 that leave the number in range.
+pub(crate) fn track_inode(track_id: i64) -> Option<u64> {
+    u64::try_from(track_id)
+        .ok()
+        .filter(|id| (1..1 << 62).contains(id))
+        .map(|id| 2 * id + 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,14 +199,10 @@ pub enum NodeKind {
 /// so sharing is invisible to lookups and to the equivalence oracle.
 type Name = Arc<str>;
 
-/// A rendered path as the mount stores it: one refcounted allocation shared by
-/// the refresh snapshot's `TrackRenderState` and by the inode allocator's key for
-/// the same path. Unlike a leaf name a full path scales with tree depth and the
-/// `--template` shape, so the second copy the two used to keep independently was
-/// the leading per-track term left after #617. Sharing needs the two to agree
-/// byte for byte, which they do unless truncation, disambiguation, or an
-/// empty/`.`/`..` component made the materialized path differ from the rendered
-/// one; `insert_file` falls back to its own allocation there.
+/// A rendered path as the mount stores it: one refcounted allocation shared by the
+/// refresh snapshot's `TrackRenderState` and the entries a tree is built from. Unlike a
+/// leaf name a full path scales with tree depth and the `--template` shape, so a copy
+/// of one per track shows.
 type RenderedPath = Arc<str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +215,7 @@ pub struct Node {
 }
 
 /// An in-memory virtual filesystem tree: directories derived from path components
-/// and files mapped to track ids. Inodes are stable for the lifetime of the tree.
+/// and files mapped to track ids. See [`InodeAllocator`] for what an inode stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualTree {
     nodes: ImHashMap<u64, Node>,
@@ -212,8 +243,8 @@ impl VirtualTree {
     }
 
     /// Case-sensitive build (the default everywhere except a folded mount).
-    /// Inodes are assigned via `alloc` (keyed by rendered path), stable across
-    /// rebuilds that reuse the same allocator.
+    /// Inodes are assigned via `alloc`, stable across rebuilds that reuse the same
+    /// allocator.
     pub fn build_with(entries: &[(i64, RenderedPath)], alloc: &mut InodeAllocator) -> VirtualTree {
         VirtualTree::build_with_ci(entries, alloc, false)
     }
@@ -297,6 +328,42 @@ impl VirtualTree {
         }
     }
 
+    /// Whether `parent` lists `child` as `name`, spelled just so. On a folding mount
+    /// [`lookup`](VirtualTree::lookup) finds a child under other spellings too.
+    pub fn lists(&self, parent: u64, name: &str, child: u64) -> bool {
+        self.children
+            .get(&parent)
+            .is_some_and(|kids| kids.get(name) == Some(&child))
+    }
+
+    /// The names by which `track_ids` and the folders above them could be found in this
+    /// tree and cannot in `new`: `(parent, name)`, each once. A name that now means
+    /// another file or folder is one, and so is one whose spelling changed.
+    pub(crate) fn names_gone_from(
+        &self,
+        new: &VirtualTree,
+        track_ids: impl IntoIterator<Item = i64>,
+    ) -> Vec<(u64, Arc<str>)> {
+        let mut gone = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in track_ids {
+            let mut at = self.inode_of_track(id);
+            while let Some(ino) = at
+                && ino != Self::ROOT
+                && seen.insert(ino)
+            {
+                let Some(node) = self.nodes.get(&ino) else {
+                    break;
+                };
+                if !new.lists(node.parent, &node.name, ino) {
+                    gone.push((node.parent, Arc::clone(&node.name)));
+                }
+                at = Some(node.parent);
+            }
+        }
+        gone
+    }
+
     pub fn is_dir(&self, inode: u64) -> bool {
         matches!(self.nodes.get(&inode).map(|n| &n.kind), Some(NodeKind::Dir))
     }
@@ -345,18 +412,7 @@ impl VirtualTree {
         let truncated = truncate_component(raw_name, true);
         let raw_name = truncated.as_ref();
         let (name, rendered) = self.intern_names(dir, raw_name);
-        let full = join_path(&dir_path, &name);
-        // Hand the allocator the caller's allocation whenever the materialized
-        // path is the rendered one byte for byte — the common case, since only
-        // truncation, disambiguation, or a dropped empty/`.`/`..` component can
-        // make them differ. The allocator's key is then the same `Arc` the
-        // refresh snapshot holds rather than a second copy of the path (#629).
-        let full = if full == **path {
-            Arc::clone(path)
-        } else {
-            RenderedPath::from(full)
-        };
-        let inode = alloc.intern(&full);
+        let inode = alloc.file(track_id);
         self.track_to_inode.insert(track_id, inode);
         self.nodes.insert(
             inode,
@@ -390,7 +446,7 @@ impl VirtualTree {
         }
         let (unique, rendered) = self.intern_names(parent, name);
         let full = join_path(parent_path, &unique);
-        let inode = alloc.intern(&RenderedPath::from(full.as_str()));
+        let inode = alloc.folder(&Name::from(full.as_str()));
         self.nodes.insert(
             inode,
             Node {
@@ -1168,8 +1224,8 @@ mod tests {
         );
         // root + Alice + Alice/Song.flac + Bob + Bob/Tune.flac
         assert_eq!(tree.node_count(), 5);
-        // interned: "" (root) + the four component paths above
-        assert_eq!(alloc.interned_path_count(), 5);
+        // interned: "" (root) + the two folders; a file needs no path
+        assert_eq!(alloc.interned_path_count(), 3);
     }
 
     /// Every stored handle for the child `name` of `dir`: the `children` key,
@@ -1247,41 +1303,112 @@ mod tests {
         assert!(Arc::ptr_eq(handles[2], &node.name), "rendered inner key");
     }
 
+    /// #836: an open handle and the kernel's pages both go by the inode, so it has to
+    /// stay with the track whatever the track is called, and never pass to another.
     #[test]
-    fn rendered_path_is_shared_with_the_inode_allocator_key() {
-        // The whole point of #629: the caller's rendered path and the allocator's
-        // key for it are ONE allocation, not two. Only the file leaf can share —
-        // a directory's path is a prefix the caller never materialized.
-        let path = RenderedPath::from("Alice/Song.flac");
+    fn a_file_inode_stays_with_its_track() {
         let mut alloc = InodeAllocator::new(false);
-        VirtualTree::build_with(&[(10, Arc::clone(&path))], &mut alloc);
-        let (key, _) = alloc
-            .paths
-            .get_key_value("Alice/Song.flac")
-            .expect("leaf path interned");
-        assert!(
-            Arc::ptr_eq(key, &path),
-            "the allocator must key on the caller's allocation, not a copy"
-        );
-    }
-
-    #[test]
-    fn colliding_leaf_interns_under_its_disambiguated_path() {
-        // Sharing is only sound while the materialized path IS the rendered one.
-        // A disambiguated leaf keyed on what it rendered from would collect the
-        // inode already issued to the sibling that kept the bare name, collapsing
-        // two live nodes onto one.
-        let mut alloc = InodeAllocator::new(false);
-        let t = VirtualTree::build_with(
-            &[(10, "D/song.flac".into()), (20, "D/song.flac".into())],
+        let before = VirtualTree::build_with(
+            &[(10, "D/X.flac".into()), (20, "D/Y.flac".into())],
             &mut alloc,
         );
-        let bare = t.inode_of_track(10).expect("track 10 inode");
-        let bumped = t.inode_of_track(20).expect("track 20 inode");
-        assert_ne!(bare, bumped, "disambiguated siblings need distinct inodes");
-        // root + D + both leaves, each interned under its own path.
-        assert_eq!(t.node_count(), 4);
-        assert_eq!(alloc.interned_path_count(), 4);
+        let (ten, twenty) = (before.inode_of_track(10), before.inode_of_track(20));
+        assert!(ten.is_some() && twenty.is_some() && ten != twenty);
+        let after = VirtualTree::build_with(
+            &[(10, "D/Y.flac".into()), (20, "E/X.flac".into())],
+            &mut alloc,
+        );
+        let d = after.lookup(VirtualTree::ROOT, "D").unwrap();
+        assert_eq!(after.lookup(d, "Y.flac"), ten);
+        assert_eq!(after.inode_of_track(20), twenty);
+        // Both render the one name, and are still two files.
+        let same = VirtualTree::build_with(
+            &[(10, "D/X.flac".into()), (20, "D/X.flac".into())],
+            &mut alloc,
+        );
+        assert_eq!(same.inode_of_track(10), ten);
+        assert_eq!(same.inode_of_track(20), twenty);
+        assert_eq!(same.node_count(), 4);
+    }
+
+    /// Files have odd inodes above the root's and folders even ones, so neither can
+    /// ever be the other, whatever ids a store holds.
+    #[test]
+    fn files_and_folders_never_share_an_inode() {
+        assert_eq!(track_inode(1), Some(3));
+        assert_eq!(track_inode((1 << 62) - 1), Some((1 << 63) - 1));
+        for id in [i64::MIN, -1, 0, 1 << 62, i64::MAX] {
+            assert_eq!(track_inode(id), None);
+        }
+        let mut alloc = InodeAllocator::new(false);
+        let odd_ids = [(-1, "A/a.flac".into()), (0, "B/b.flac".into())];
+        let entries = [&odd_ids[..], &[(1, "C/c.flac".into())]].concat();
+        let tree = VirtualTree::build_with(&entries, &mut alloc);
+        assert_eq!(tree.node_count(), 7, "root, three folders and three files");
+        assert_eq!(tree.inode_of_track(1), Some(3));
+        let again = VirtualTree::build_with(&entries, &mut alloc);
+        assert!(tree.equiv(&again), "an id out of range keeps its inode too");
+    }
+
+    /// Every name that no longer leads where it did, once, folders included.
+    #[test]
+    fn names_gone_are_those_that_vanished_or_mean_something_else() {
+        let mut alloc = InodeAllocator::new(false);
+        let old = VirtualTree::build_with(
+            &[
+                (1, "A/X.flac".into()),
+                (2, "A/Y.flac".into()),
+                (3, "Gone/In/Z.flac".into()),
+                (4, "A/Stays.flac".into()),
+            ],
+            &mut alloc,
+        );
+        let new = VirtualTree::build_with(
+            &[
+                (1, "A/Y.flac".into()),
+                (2, "A/Other.flac".into()),
+                (4, "A/Stays.flac".into()),
+            ],
+            &mut alloc,
+        );
+        let at = |path: &str| {
+            path.split('/').fold(VirtualTree::ROOT, |dir, name| {
+                old.lookup(dir, name).unwrap()
+            })
+        };
+        let mut gone = old.names_gone_from(&new, [1, 2, 3, 4]);
+        gone.sort();
+        let mut want: Vec<(u64, Arc<str>)> = vec![
+            (at("A"), "X.flac".into()),
+            (at("A"), "Y.flac".into()),
+            (at("Gone/In"), "Z.flac".into()),
+            (at("Gone"), "In".into()),
+            (VirtualTree::ROOT, "Gone".into()),
+        ];
+        want.sort();
+        assert_eq!(gone, want);
+        assert!(old.names_gone_from(&old, [1, 2, 3, 4]).is_empty());
+    }
+
+    /// On a folding mount a merged folder can change its spelling and keep its inode.
+    /// The old spelling still finds it, but a kernel that cached it would go on doing
+    /// so once the folder is gone, when only the new spelling is known.
+    #[test]
+    fn a_name_that_changed_its_spelling_is_gone() {
+        let mut alloc = InodeAllocator::new(true);
+        let old = VirtualTree::build_with_ci(
+            &[(1, "abba/a.flac".into()), (2, "ABBA/b.flac".into())],
+            &mut alloc,
+            true,
+        );
+        let new = VirtualTree::build_with_ci(&[(2, "ABBA/b.flac".into())], &mut alloc, true);
+        let abba = old.lookup(VirtualTree::ROOT, "abba").unwrap();
+        assert_eq!(new.lookup(VirtualTree::ROOT, "abba"), Some(abba));
+        assert!(!new.lists(VirtualTree::ROOT, "abba", abba));
+        assert_eq!(
+            old.names_gone_from(&new, [2]),
+            vec![(VirtualTree::ROOT, "abba".into())]
+        );
     }
 
     #[test]
@@ -1348,10 +1475,10 @@ mod tests {
             let tree = VirtualTree::build_with(&entries, &mut alloc);
             alloc.prune_retired(&tree);
             assert!(
-                alloc.paths.len() <= 2 * tree.nodes.len(),
+                alloc.paths.len() <= 2 * tree.children.len(),
                 "gen {generation}: map {} exceeds 2x live {}",
                 alloc.paths.len(),
-                tree.nodes.len()
+                tree.children.len()
             );
         }
     }
@@ -1381,7 +1508,6 @@ mod tests {
         let mut alloc = InodeAllocator::new(false);
         let t1 = VirtualTree::build_with(&[(1, "Gone/x.flac".into())], &mut alloc);
         let gone_dir = t1.lookup(VirtualTree::ROOT, "Gone").unwrap();
-        let gone_file = t1.lookup(gone_dir, "x.flac").unwrap();
         // Churn well past the threshold so a prune drops the retired entries.
         for generation in 0..10 {
             let t = VirtualTree::build_with(
@@ -1397,13 +1523,7 @@ mod tests {
         // Rebirth: same rendered path, strictly fresh inodes (next is monotone).
         let t2 = VirtualTree::build_with(&[(1, "Gone/x.flac".into())], &mut alloc);
         let d2 = t2.lookup(VirtualTree::ROOT, "Gone").unwrap();
-        let f2 = t2.lookup(d2, "x.flac").unwrap();
-        assert!(
-            d2 > gone_file && f2 > gone_file,
-            "fresh inodes, never recycled"
-        );
-        assert_ne!(d2, gone_dir);
-        assert_ne!(f2, gone_file);
+        assert!(d2 > gone_dir, "a fresh inode, never a recycled one");
     }
 
     #[test]
@@ -1413,25 +1533,25 @@ mod tests {
         let mut alloc = InodeAllocator::new(false);
         let t1 = VirtualTree::build_with(&[(1, "A/x.flac".into())], &mut alloc);
         let a_dir = t1.lookup(VirtualTree::ROOT, "A").unwrap();
-        // paths: "", A, A/x.flac = 3
+        // paths: "", A = 2
         let t2 = VirtualTree::build_with(&[(1, "B/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t2); // paths 5, live 3 -> 5 <= 6, no prune
-        let t3 = VirtualTree::build_with(&[(1, "B/y.flac".into())], &mut alloc);
-        alloc.prune_retired(&t3); // paths 6, live 3 -> 6 <= 6, still no prune
+        alloc.prune_retired(&t2); // paths 3, live 2 -> 3 <= 4, no prune
+        let t3 = VirtualTree::build_with(&[(1, "C/y.flac".into())], &mut alloc);
+        alloc.prune_retired(&t3); // paths 4, live 2 -> 4 <= 4, still no prune
         assert_eq!(
             alloc.paths.get("A"),
             Some(&a_dir),
             "at exactly 2x live the retired entries must survive"
         );
-        let t4 = VirtualTree::build_with(&[(1, "C/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t4); // paths 8 > 6: prune fires
+        let t4 = VirtualTree::build_with(&[(1, "D/x.flac".into())], &mut alloc);
+        alloc.prune_retired(&t4); // paths 5 > 4: prune fires
         assert!(
             !alloc.paths.contains_key("A"),
             "past 2x live the prune must fire"
         );
         assert_eq!(
             alloc.paths.len(),
-            t4.nodes.len(),
+            t4.children.len(),
             "pruned map is exactly the live set"
         );
     }

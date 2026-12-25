@@ -4,9 +4,9 @@
 //! the call sites by the runtime `expose_metrics` flag rather than `#[cfg]`.
 //!
 //! Reserved inodes sit at the very top of the u64 space, following the marker's
-//! rationale: `InodeAllocator` starts at 2 and only increments with no ceiling,
-//! so the top band is unreachable in practice (a fixed mid-range constant would
-//! NOT be safe). They are disjoint from the macOS marker (`u64::MAX`).
+//! rationale: a file's inode is made from its track's id and a folder's is counted up
+//! from 2 with no ceiling, so the top band is unreachable in practice (a fixed mid-range
+//! constant would NOT be safe). They are disjoint from the macOS marker (`u64::MAX`).
 
 use std::time::SystemTime;
 

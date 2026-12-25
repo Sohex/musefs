@@ -57,8 +57,11 @@ store upgrade is one-way without the snapshot `migrate` takes.
     its own name, whether the walk reaches it or it is the scan root ([#766]);
   - a FLAC or Ogg file over 64 MiB is no longer stored with its audio cut
     short, and a row stored that way is corrected by a revalidate;
-  - a refresh that hands a name to another track drops the kernel's cached
-    attributes and pages for it ([#778]);
+  - after a refresh nothing old is left: a file that is open stays the track it was
+    opened as, even if two tracks trade names, and what the kernel had cached of the old
+    version is dropped with and without `--keep-cache` ([#778], [#836], [#838], [#839],
+    [#866]);
+  - a scan that finds changed bytes always makes the mount drop the old ones ([#837]);
   - an inode is recorded only where the filesystem keeps its numbers across a
     remount, so a library on an SMB share or a FUSE mount does not go dark
     after one ([#757]);
@@ -675,6 +678,11 @@ break a downstream consumer.
 update is needed alongside musefs.
 
 [#602]: https://github.com/Sohex/musefs/issues/602
+[#836]: https://github.com/Sohex/musefs/issues/836
+[#837]: https://github.com/Sohex/musefs/issues/837
+[#838]: https://github.com/Sohex/musefs/issues/838
+[#839]: https://github.com/Sohex/musefs/issues/839
+[#866]: https://github.com/Sohex/musefs/issues/866
 
 ## v1.2.0
 

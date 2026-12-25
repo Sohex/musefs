@@ -34,6 +34,9 @@ pub struct ResolvedFile {
     pub stamp: BackingStamp,
     /// The row's own stamp, which says whether this entry still describes the row.
     pub row_stamp: BackingStamp,
+    /// The row's fingerprint and full hash, which say whether two entries read the same
+    /// bytes even where their stamps are equal (#837).
+    pub checksums: [Option<String>; 2],
     /// The timestamp this file reports, both halves derived together in
     /// `build`'s `match self.mode` so they cannot describe different things.
     pub mtime: crate::VirtualMtime,
@@ -418,6 +421,7 @@ impl HeaderCache {
             backing_path: PathBuf::from(&track.backing_path),
             stamp,
             row_stamp: BackingStamp::from_track(track),
+            checksums: [track.fingerprint.clone(), track.content_hash.clone()],
             mtime,
             last_page: Mutex::new(None),
             cache_bytes,
@@ -793,6 +797,7 @@ mod ogg_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 8,
             streams_db_rowid: false,
@@ -1167,6 +1172,7 @@ mod ogg_art_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
@@ -1226,6 +1232,7 @@ mod ogg_art_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
@@ -1312,6 +1319,7 @@ mod cache_bound_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: inline_len as u64,
             streams_db_rowid: false,
@@ -1768,6 +1776,7 @@ mod binary_tag_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,
@@ -1806,6 +1815,7 @@ mod binary_tag_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 3,
             streams_db_rowid: false,
@@ -1869,6 +1879,7 @@ mod binary_tag_serve_tests {
                 secs: 0,
                 content_version: 0,
             },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,

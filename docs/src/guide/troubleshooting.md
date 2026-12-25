@@ -69,7 +69,7 @@ it. Raising verbosity during an interactive scan is safe.
   metadata: …`, and the count of such files at the end. The file is served; see
   [Scanning](scanning.md#scan).
 - Degraded-but-correct fallbacks: `incremental tree mutation failed …; falling
-  back to full rebuild`, `poll_refresh failed`, `inval_inode(…) failed`.
+  back to full rebuild`, `poll_refresh failed`, `the kernel would not drop …`.
 - Tag keys dropped during Vorbis synthesis (`track N: dropping tag key … (not a
   valid field name)`). Like the serve-path failures above, these go through the
   [warn limiter](#the-serve-path-warn-limiter).

@@ -207,8 +207,7 @@ vendor kernel that did not take the patch — the size would be written into an
 inode the kernel holds as a negative `i_size`, and that inode's page cache
 truncated. That is why the out-of-range size goes only where the kernel holds no
 attributes musefs sent: an inode it has never been told about, or one whose
-attributes it has discarded, such as an inode a refresh handed to another track
-([#778](https://github.com/Sohex/musefs/issues/778)). The over-cap path depends
+attributes it has discarded, such as that of a track a refresh found changed. The over-cap path depends
 on none of this.
 
 ### Admission to the worker pool
@@ -241,9 +240,9 @@ negotiated at mount.
 A served file's bytes come from two places — the backing file, and the tags and
 art in the store — so its mtime has to move when *either* does. The mount
 reports the later of the backing file's second and the row's `updated_at`, which
-covers a backing rewrite and a metadata edit alike. `updated_at` moves only when
-the store records a change: a re-probe that finds the file exactly as recorded
-leaves it, and `content_version`, alone
+covers a backing rewrite and a metadata edit alike. `updated_at` moves only together with
+`content_version`, by the same triggers. A re-probe that finds the file as recorded, or
+finds the same bytes under a new ctime or path, leaves both alone
 ([#757](https://github.com/Sohex/musefs/issues/757)), so a revalidate over
 unchanged files does not make them look modified.
 
@@ -308,7 +307,8 @@ a second after 1970.
 When `--expose-metrics` is on, the root directory gains a synthetic
 `.musefs-metrics/` entry backed by reserved inodes at `u64::MAX - 1` (dir) and
 `u64::MAX - 2` (file) — the same "top of the u64 space" trick the Spotlight
-marker uses, since `InodeAllocator` starts at 2 and only increments. The
+marker uses. A file's inode is made from its track's id and a folder's is counted up from
+2, so neither gets there. The
 directory and file are disjoint from the macOS Spotlight marker at `u64::MAX`.
 
 The metrics file is `/proc`-style: it advertises `st_size == 0` and is served
