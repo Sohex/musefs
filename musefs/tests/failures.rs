@@ -154,7 +154,9 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
     ];
     for (what, from, args, done) in commands {
         let (mut good, mut bad) = (0, 0);
-        for kib in (0..).map(|n| 8 * n * n) {
+        let mut last = None;
+        // The last of them has 72 MiB, which is room for anything here.
+        for kib in (0..=96).map(|n| 8 * n * n) {
             let db = dir
                 .path()
                 .join(format!("{}-{kib}.db", what.replace(' ', "")));
@@ -175,6 +177,7 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
                 good += 1;
             } else {
                 bad += 1;
+                last = Some(out);
             }
             assert!(!db.exists() || sound(&db), "{what}: the store is damaged");
             if good == 3 {
@@ -182,6 +185,7 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
             }
         }
         println!("{what}: {bad} failed, {good} did it all");
+        assert_eq!(good, 3, "{what}: {bad} failed, the last with {last:?}");
         assert!(bad > 0, "{what}: there was always room");
     }
 }
