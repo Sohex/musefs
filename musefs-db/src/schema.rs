@@ -1502,8 +1502,6 @@ pub(crate) struct Around<'a> {
     pub after: Option<Work<'a>>,
     /// The run is on a throwaway copy, so nothing is announced.
     pub rehearsal: bool,
-    /// The run makes the schema the others are compared with.
-    pub is_reference: bool,
 }
 
 pub(crate) type Work<'a> = &'a dyn Fn(&Connection) -> Result<()>;
@@ -1612,7 +1610,7 @@ fn run(conn: &mut Connection, policy: GatePolicy, around: &Around<'_>) -> Result
     }
     // Before the commit: past it a store with something in it that is not musefs's is at
     // a version that neither this build nor the one before it opens (#851).
-    if current < stop && stop == latest && !around.is_reference {
+    if stop == latest {
         validate_identity(&tx)?;
     }
     tx.commit()?;
@@ -1709,6 +1707,22 @@ mod migration_logging_tests {
     fn store_at_v1(conn: &Connection) {
         conn.execute_batch(super::MIGRATION_V1).unwrap();
         conn.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+
+    /// A rehearsal upgrades a copy, so it announces no upgrade of the store.
+    #[test]
+    fn a_rehearsal_announces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        store_at_v1(&Connection::open(&path).unwrap());
+        let pending = crate::PendingMigration::open(&path).unwrap();
+        let captured = capture();
+        pending.rehearse().unwrap();
+        let records = captured.records();
+        assert!(
+            records.iter().all(|(level, _)| *level >= Level::Debug),
+            "{records:?}"
+        );
     }
 
     /// The announcement fires only for an upgrade this call actually performs.
@@ -2221,14 +2235,12 @@ fn reference_objects() -> &'static std::collections::BTreeMap<(String, String), 
     static REF: std::sync::OnceLock<std::collections::BTreeMap<(String, String), String>> =
         std::sync::OnceLock::new();
     REF.get_or_init(|| {
-        let mut conn =
-            Connection::open_in_memory().expect("in-memory connection for schema reference");
-        let around = Around {
-            is_reference: true,
-            ..Around::default()
-        };
-        run(&mut conn, GatePolicy::Bypass, &around)
-            .expect("reference migration must succeed on a fresh DB");
+        let conn = Connection::open_in_memory().expect("in-memory connection for schema reference");
+        // Not through `run`, which compares what it made with this.
+        for migration in MIGRATIONS {
+            (conn.execute_batch(migration.sql))
+                .expect("reference migration must succeed on a fresh DB");
+        }
         read_schema_objects(&conn).expect("reading reference schema must succeed")
     })
 }

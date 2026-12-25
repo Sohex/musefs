@@ -2130,16 +2130,21 @@ mod rejection_tests {
             for (sha, description) in [("A", "back"), ("B", "leaflet")] {
                 let art = add_picture(&conn, (&sha.repeat(64), "image/png", None), b"picture");
                 link_picture(&conn, art, description);
+                if sha == "A" {
+                    link_picture(&conn, art, "the same again");
+                }
             }
             drop(conn);
 
             let pending = PendingMigration::open(&path).unwrap();
+            // Unrepaired, these rows stop the upgrade, and so its rehearsal.
+            pending.rehearse().unwrap_err();
             let plan = pending.repair().unwrap();
-            let expected = if has_twin { (0, 2, 2) } else { (0, 0, 4) };
+            let expected = if has_twin { (0, 3, 2) } else { (0, 0, 5) };
             assert_eq!((plan.refiled(), plan.relinked(), plan.deleted()), expected);
             pending.rehearse().unwrap();
             let kept = pictures(&pending.apply().unwrap());
-            assert_eq!(kept.len(), if has_twin { 2 } else { 0 });
+            assert_eq!(kept.len(), if has_twin { 3 } else { 0 });
             assert!(
                 kept.iter()
                     .all(|p| p.1 == "c".repeat(64) && p.2 == b"picture")
@@ -2240,7 +2245,7 @@ mod rejection_tests {
             .unwrap()
             .rehearsal_size()
             .unwrap();
-        assert!(small > 0 && small <= size * 3, "{small}");
+        assert!(small > 100_000 && small <= size * 3, "{small}");
         assert!(large.abs_diff(small) < 200_000, "{small} then {large}");
     }
 
