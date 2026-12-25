@@ -12,8 +12,7 @@ from .errors import ScanError
 # without its output a scan that takes long looks like one that is stuck.
 _NOT_INHERITED = ("MUSEFS_FORCE", "MUSEFS_PRUNE", "MUSEFS_QUIET")
 
-# How much of a command line the targets of one `musefs` take, in bytes. Linux allows
-# 2 MiB with the environment, by default, and macOS half that.
+# The most that the targets of one `musefs` take of a command line, in bytes.
 _ARGV_BYTES = 256 * 1024
 
 # What `musefs` prints to show that it is getting on. It says nothing of what went wrong.
@@ -55,12 +54,27 @@ class ScanResult:
         )
 
 
+def _room():
+    """How many bytes of targets fit on a command line, with as much again to spare. The
+    environment takes from the same. Linux allows a quarter of the stack limit, which is
+    2 MiB by default and at least 128 KiB, and macOS 1 MiB."""
+    try:
+        allowed = os.sysconf("SC_ARG_MAX")
+    except (AttributeError, OSError, ValueError):
+        allowed = -1
+    if allowed <= 0:
+        allowed = 128 * 1024
+    taken = sum(len(os.fsencode(f"{name}={value}")) + 9 for name, value in os.environ.items())
+    return min(_ARGV_BYTES, (allowed - taken) // 2)
+
+
 def _batches(targets):
     """``targets`` in runs that each fit on a command line."""
+    room = _room()
     batch, size = [], 0
     for target in targets:
         length = len(os.fsencode(target)) + 9  # its end, and a pointer to it
-        if batch and size + length > _ARGV_BYTES:
+        if batch and size + length > room:
             yield batch
             batch, size = [], 0
         batch.append(target)
@@ -119,7 +133,8 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
     environment are not passed on; every other ``MUSEFS_*`` variable is.
 
     ``timeout`` is how many seconds musefs may go without a sign of life, not how long it
-    may take. It writes a line at least every ten seconds while it gets on.
+    may take. While it gets on it writes a line every ten seconds, or once the file it is
+    at is done.
 
     Exit codes are three-state: ``0`` success, ``PARTIAL_EXIT_CODE`` (2) partial
     success, anything else a hard failure. Returns a ``ScanResult`` for the first

@@ -65,7 +65,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **`run_scan`'s `timeout` is for a scan that shows no sign of life** (musefs #868), not
   for one that takes long, and `SCAN_TIMEOUT_SECONDS` is 600 instead of 120. A first scan
   of a large library, or of one on a slow disk, was stopped after two minutes. `musefs`
-  now prints a line at least every ten seconds while it gets on.
+  now prints a line every ten seconds while it gets on, or once the file it is at is
+  done.
 
 - **Lidarr: one sync at a time** (musefs #869). Each takes a lock on the store before it
   asks Lidarr anything, and the others wait. It makes

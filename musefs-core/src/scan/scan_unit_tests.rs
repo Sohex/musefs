@@ -533,7 +533,7 @@ fn a_revalidate_that_changes_nothing_still_reports() {
         count.load(Ordering::Relaxed)
     };
     // The folder and the three files, and the three tracks.
-    assert_eq!((looked(false), looked(true)), (4, 7));
+    assert_eq!((looked(false), looked(true)), (6, 9));
     std::fs::remove_file(dir.path().join("a.flac")).unwrap();
     std::fs::remove_file(dir.path().join("b.flac")).unwrap();
     let opts = ScanOptions::default();

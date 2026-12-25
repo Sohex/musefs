@@ -1112,6 +1112,16 @@ def test_a_replacement_whose_file_is_gone_replaces_nothing(upgrade):
     assert upgrade.names() == ["new.flac", "old.flac"]
 
 
+def test_a_file_that_two_track_files_share_replaces_nothing(upgrade):
+    """It is not written either, since there is no telling whose tags it should have."""
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    twice = [*upgrade.files(), {**upgrade.files()[0], "id": 31}]
+    assert upgrade.prune(track_files=twice) == 0
+    assert upgrade.prune() == 1
+
+
 def test_an_album_lidarr_has_no_files_for_is_left_alone(upgrade):
     upgrade.sync("only.flac")
     assert upgrade.prune(track_files=[]) == 0

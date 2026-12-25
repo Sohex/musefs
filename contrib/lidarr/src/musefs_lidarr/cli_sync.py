@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 
-from musefs_common import ScanError, SchemaMismatch, SyncStats
+from musefs_common import ScanError, SchemaMismatch, SyncStats, realpath_key
 
 from .api import LidarrClient, LidarrConfig, run_preflight
 from .errors import ConfigError, MusefsLidarrError
@@ -59,11 +59,28 @@ def _sync(sync_runner, config, rows_before, event, payloads) -> SyncStats:
     )
 
 
+def _unclaimed(paths: list[str], artist_id: int, claimed: dict[str, int]) -> list[str]:
+    """Those of an artist's paths that are not those of an artist before, too. There is one
+    row for both, and it would get the tags of whichever comes last."""
+    free = []
+    for path in paths:
+        first = claimed.setdefault(realpath_key(path), artist_id)
+        if first == artist_id:
+            free.append(path)
+        else:
+            print(
+                f"musefs-lidarr-sync: skipped {path}: it is a file of artist {first} as well",
+                file=sys.stderr,
+            )
+    return free
+
+
 def _sync_all(client, config, sync_runner) -> int:
     """Sync every artist, one at a time, and let other syncs in between; return the exit
     code. An artist that fails is named and the others are still synced."""
     total = SyncStats()
     failed = in_a_row = 0
+    claimed: dict[str, int] = {}  # which artist each path was synced for
     rows_before = managed_rows(config)
     artists = [artist for artist in client.artists() if artist.get("id") is not None]
     for count, artist in enumerate(artists, 1):
@@ -73,7 +90,7 @@ def _sync_all(client, config, sync_runner) -> int:
                 event = LidarrEvent(
                     event_type=EventType.ALBUM_DOWNLOAD,
                     raw_type="ManualAll",
-                    paths=payloads.paths,
+                    paths=_unclaimed(payloads.paths, artist["id"], claimed),
                 )
                 if event.paths:
                     total.add(_sync(sync_runner, config, rows_before, event, payloads))

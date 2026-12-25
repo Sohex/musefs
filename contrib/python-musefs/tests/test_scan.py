@@ -111,6 +111,21 @@ def test_more_paths_than_fit_on_a_command_line(tmp_path):
     assert [line for line in seen if line.startswith("/music")] == paths
 
 
+def test_a_low_stack_limit_leaves_less_of_a_command_line(tmp_path):
+    """128 KiB on Linux, with the environment, and these are 160 KB."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    paths = [f"/music/{n:05}-" + "x" * 86 for n in range(1_600)]
+    binary = _fake_binary(tmp_path, f'shift; for p; do echo "$p"; done >> {tmp_path}/seen')
+    resource.setrlimit(resource.RLIMIT_STACK, (512 * 1024, hard))
+    try:
+        run_scan(binary, "/db", paths, timeout=60)
+    finally:
+        resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
+    seen = (tmp_path / "seen").read_text().split("\n")
+    assert [line for line in seen if line.startswith("/music")] == paths
+
+
 def test_the_result_of_several_command_lines_is_one(monkeypatch):
     answers = [(0, ""), (2, "skipping b"), (0, "a warning"), (2, "skipping d")]
     monkeypatch.setattr(scan, "_ARGV_BYTES", 1)

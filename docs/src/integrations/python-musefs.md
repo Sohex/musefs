@@ -84,8 +84,9 @@ Nor does it pass on `MUSEFS_QUIET`, since it goes by what `musefs` prints. Every
 
 You can give `run_scan` any number of files. More than fit on one command line go to
 several, one after the other, and the result is of them all. `timeout` is not how long the
-scan may take, but how long it may show no sign of life: `musefs` prints a line at least
-every ten seconds while it gets on, so a large library is not cut off.
+scan may take, but how long it may show no sign of life: `musefs` prints a line every ten
+seconds while it gets on, or once the file it is at is done, so a large library is not cut
+off.
 
 Pruning is not part of a sync. Deleting the rows of files that are gone takes
 their tags and art along, and storage that is briefly missing looks the same, so

@@ -259,6 +259,8 @@ a library in a time proportional to its size.
   failed delete left stays until its file is gone and the store is pruned.
 - What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
   store with the next sync of that album.
+- A path that two of Lidarr's track files share is not synced, since there is no telling
+  whose tags it should have ([Notes](../integrations/lidarr.md#notes)).
 - The syncs have to run on one machine
   ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
 

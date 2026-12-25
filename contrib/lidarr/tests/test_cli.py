@@ -476,3 +476,24 @@ def test_what_goes_wrong_is_a_message(tmp_path, capsys):
     argv = ["--skip-lidarr-preflight"]
     assert run_sync(argv, env, client_factory=lambda _: client, sync_runner=runner) == 1
     assert "gave no sign of life for 600s" in capsys.readouterr().err
+
+
+def test_all_leaves_a_file_of_two_artists_to_the_first(tmp_path, capsys):
+    """Each has a turn of its own, and the second would write over what the first wrote."""
+    client = Artists(3)
+    shared = tmp_path / "shared.flac"
+    for name in ("one.flac", "two.flac"):
+        (tmp_path / name).symlink_to(shared)
+    names = {1: "one.flac", 2: "two.flac", 3: "own.flac"}
+    client.track_files = lambda *, artist_id: [
+        {"id": artist_id, "albumId": artist_id, "path": str(tmp_path / names[artist_id])}
+    ]
+    synced = []
+
+    def runner(*, event, **_kwargs):
+        synced.extend(event.paths)
+        return SyncStats()
+
+    assert sync_all(client, tmp_path, runner) == 0
+    assert synced == [str(tmp_path / name) for name in ("one.flac", "own.flac")]
+    assert "two.flac: it is a file of artist 1 as well" in capsys.readouterr().err

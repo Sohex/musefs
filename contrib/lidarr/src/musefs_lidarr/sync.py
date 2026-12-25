@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from musefs_common import (
@@ -333,10 +333,10 @@ def prune_superseded(
     for track_file in track_files:
         key = realpath_key(track_file["path"])
         keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
-    # A row alone does not replace anything: the download behind it may be gone.
-    on_disk = {
-        key for keys in keys_by_album.values() for key in keys.values() if os.path.exists(key)
-    }
+    # A row alone does not replace anything: the download behind it may be gone, or two of
+    # Lidarr's files may share it, and then it was not written.
+    files = Counter(key for keys in keys_by_album.values() for key in keys.values())
+    on_disk = {key for key, count in files.items() if count == 1 and os.path.exists(key)}
     mbids_by_file = defaultdict(set)
     for track in tracks:
         mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {

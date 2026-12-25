@@ -300,7 +300,8 @@ binary are importable/on `PATH`.
   added.
 - **A path that two of Lidarr's track files share** is skipped, and both are named,
   since there is no telling whose tags it should have. This happens with symlinks if
-  one download was imported twice.
+  one download was imported twice. If the two are of different artists, `--all` leaves
+  it to the first, and names the other.
 - **Deleting a finished download** tells the sync nothing. With hardlinks the
   mount goes on serving the library's copy. With symlinks the audio itself is
   gone, and `musefs revalidate --prune` drops its track, with `--recursive` if the
