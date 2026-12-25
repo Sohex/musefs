@@ -143,7 +143,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
 
-    const SOON: Duration = Duration::from_secs(10);
+    const SOON: Duration = Duration::from_secs(5);
     const NOT_NOW: Duration = Duration::from_millis(100);
 
     /// A job that says it has begun, and ends when it is told to.
@@ -226,6 +226,7 @@ mod tests {
             }
             assert_eq!(drain(&rx, workers - 1), vec!["stuck"; workers - 1]);
             assert!(rx.recv_timeout(NOT_NOW).is_err(), "all workers are taken");
+            assert_eq!(pool.active_count(), workers - 1);
             // The worker that had nothing it may do is there for a read.
             for _ in 0..3 {
                 let tx = tx.clone();

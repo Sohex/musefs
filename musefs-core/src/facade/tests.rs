@@ -2320,3 +2320,23 @@ fn an_old_tree_goes_when_nothing_uses_it() {
     drop(old);
     assert_eq!(fs.telemetry().trees, 1);
 }
+
+/// #867: one that is not in the tree has no place in the caches, since no refresh would
+/// take it out. It is served all the same: an open file can be hidden from the tree.
+#[test]
+fn a_track_that_is_not_in_the_tree_is_served_and_not_cached() {
+    let (dir, db, fs) = mount_with_comments(1, 10);
+    std::fs::write(dir.path().join("new.mp3"), [0xFF, 0xFB, 0x90, 0, 5, 6]).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    let id = db.list_tracks().unwrap().last().unwrap().id;
+    let inode = crate::tree::track_inode(id).unwrap();
+    let cached = || {
+        let now = fs.telemetry();
+        (now.cache_header_entries, now.cache_size_entries)
+    };
+    let size = fs.getattr(inode).unwrap().size;
+    assert_eq!(cached(), (0, 0));
+    assert!(fs.poll_refresh().unwrap());
+    assert_eq!(fs.getattr(inode).unwrap().size, size);
+    assert_eq!(cached(), (1, 1));
+}

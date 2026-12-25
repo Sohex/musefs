@@ -2903,7 +2903,10 @@ mod tests {
         pool.join();
         pool.execute(move || tx.send(std::thread::current().id()).unwrap());
         pool.join();
-        let (first, second) = (rx.recv().unwrap(), rx.recv().unwrap());
+        let (first, second) = (
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        );
         assert_ne!(first, second, "an unwinding task must retire its worker");
         assert_eq!(pool.panic_count(), 1);
     }
@@ -2922,7 +2925,10 @@ mod tests {
             tx.send(std::thread::current().id()).unwrap();
         });
         pool.join();
-        let (first, second) = (rx.recv().unwrap(), rx.recv().unwrap());
+        let (first, second) = (
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        );
         assert_eq!(first, second, "a caught panic must not retire the worker");
         assert_eq!(pool.panic_count(), 0);
     }
@@ -3090,9 +3096,13 @@ mod tests {
         let tx = ids_tx.clone();
         workers.submit("test", move || {
             tx.send(std::thread::current().id()).unwrap();
-            parked.recv().unwrap();
+            parked.recv_timeout(Duration::from_secs(5)).unwrap();
         });
-        assert_ne!(ids.recv().unwrap(), std::thread::current().id(), "queued");
+        assert_ne!(
+            ids.recv_timeout(Duration::from_secs(5)).unwrap(),
+            std::thread::current().id(),
+            "queued"
+        );
         assert_eq!(workers.admitted.load(Ordering::Relaxed), 1);
 
         let tx = ids_tx.clone();
@@ -3100,7 +3110,7 @@ mod tests {
             tx.send(std::thread::current().id()).unwrap();
         });
         assert_eq!(
-            ids.recv().unwrap(),
+            ids.recv_timeout(Duration::from_secs(5)).unwrap(),
             std::thread::current().id(),
             "at the cap, run on the caller"
         );
