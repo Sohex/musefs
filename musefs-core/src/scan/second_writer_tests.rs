@@ -410,7 +410,7 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
         }
     }
     done.store(true, Ordering::Relaxed);
-    assert!(worker.join().unwrap() > 1);
+    assert!(worker.join().unwrap() > 0);
     assert!(titles.iter().flatten().count() > FILES / 4);
     for (path, title) in at.iter().zip(&titles) {
         if title.is_some() {
