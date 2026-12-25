@@ -112,8 +112,7 @@ class MusefsPlugin(BeetsPlugin):
                 )
             targets = files if query else [os.fsdecode(lib.directory)]
             if revalidate:
-                for batch in self._batches(targets):
-                    self._run_scan(db_path, batch, revalidate=True, prune=True)
+                self._run_scan(db_path, targets, revalidate=True, prune=True)
             else:
                 self._refresh(db_path, targets)
             restored = self._reseed(db_path, files) if restore_backing else ()
@@ -218,10 +217,8 @@ class MusefsPlugin(BeetsPlugin):
         """Bring the store up to date with the files, and leave every tag in it: a scan
         adds the files it does not have, and a revalidate, which deletes nothing without
         ``prune``, takes in how the others have changed."""
-        for batch in self._batches(targets):
-            self._run_scan(db_path, batch)
-        for batch in self._batches(targets):
-            self._run_scan(db_path, batch, revalidate=True)
+        self._run_scan(db_path, targets)
+        self._run_scan(db_path, targets, revalidate=True)
 
     def _reseed(self, db_path, files):
         """Replace the tags and pictures of ``files`` with what is embedded in them, for a
@@ -229,22 +226,20 @@ class MusefsPlugin(BeetsPlugin):
 
         Returns those it was done for. A scan says how many files it could not read, and not
         in a form to go by which, so one with such a file is done again in halves."""
-        done = []
-        for batch in self._batches(files):
-            result = self._run_scan(db_path, batch, force=True)
-            again = [batch] if result is not None and result.partial else []
-            if not again:
-                done.extend(batch)
-            while again:
-                half = again.pop()
-                if len(half) == 1:
-                    continue
-                middle = len(half) // 2
-                for part in (half[:middle], half[middle:]):
-                    if self._run_scan(db_path, part, force=True, quiet=True).partial:
-                        again.append(part)
-                    else:
-                        done.extend(part)
+        result = self._run_scan(db_path, files, force=True)
+        if result is None or not result.partial:
+            return files
+        done, again = [], [files]
+        while again:
+            half = again.pop()
+            if len(half) == 1:
+                continue
+            middle = len(half) // 2
+            for part in (half[:middle], half[middle:]):
+                if self._run_scan(db_path, part, force=True, quiet=True).partial:
+                    again.append(part)
+                else:
+                    done.extend(part)
         return done
 
     @staticmethod
@@ -258,20 +253,6 @@ class MusefsPlugin(BeetsPlugin):
             ui.print_(f"musefs: {len(paths) - len(there)} file(s) are missing and were not read")
         return there
 
-    @staticmethod
-    def _batches(targets, limit=100_000):
-        """``targets`` in runs that fit on a command line, which macOS caps at 1 MiB."""
-        batch, size = [], 0
-        for target in targets:
-            length = len(os.fsencode(target)) + 9
-            if batch and size + length > limit:
-                yield batch
-                batch, size = [], 0
-            batch.append(target)
-            size += length
-        if batch:
-            yield batch
-
     def _run_scan(
         self, db_path, targets, *, revalidate=False, force=False, prune=False, quiet=False
     ):
@@ -284,6 +265,8 @@ class MusefsPlugin(BeetsPlugin):
         A partial scan (some file unparseable, the batch still committed) is not
         an error: it is reported and the sync goes on, so one bad file can't cost
         the whole library its tags (#647)."""
+        if not targets:
+            return None
         binary = self._bin()
         try:
             result = run_scan(
@@ -312,6 +295,8 @@ class MusefsPlugin(BeetsPlugin):
                 f"musefs: binary '{exc.binary}' not found; set `musefs.bin` to "
                 f"the musefs executable path"
             )
+        if exc.kind == "timeout":
+            return ui.UserError(f"musefs: {exc}; the disk may be stuck")
         return ui.UserError(
             f"musefs: `{exc.binary} scan` failed for {exc.target} "
             f"(exit {exc.returncode}):\n{exc.stderr}"

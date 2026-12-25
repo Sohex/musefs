@@ -120,7 +120,7 @@ def test_run_scan_passes_shared_timeout(monkeypatch):
     assert captured["revalidate"] is False  # reconcile/plain scan never revalidates
     assert captured["force"] is True
     assert captured["prune"] is False
-    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 120
+    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
 def test_run_scan_revalidate_passes_prune(monkeypatch):
@@ -144,7 +144,7 @@ def test_run_scan_revalidate_passes_prune(monkeypatch):
     assert captured["revalidate"] is True
     assert captured["force"] is False
     assert captured["prune"] is True
-    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 120
+    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
 def _partial_result():

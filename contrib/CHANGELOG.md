@@ -62,6 +62,20 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Changed
 
+- **`run_scan`'s `timeout` is for a scan that shows no sign of life** (musefs #868), not
+  for one that takes long, and `SCAN_TIMEOUT_SECONDS` is 600 instead of 120. A first scan
+  of a large library, or of one on a slow disk, was stopped after two minutes. `musefs`
+  now prints a line at least every ten seconds while it gets on.
+
+- **Lidarr: one sync at a time** (musefs #869). Each takes a lock on the store before it
+  asks Lidarr anything, and the others wait. It makes
+  [two small files beside the store](https://sohex.github.io/musefs/integrations/lidarr.html#one-sync-at-a-time).
+  `--all` works through one artist at a time, and lets waiting syncs go first in between.
+  An artist that fails no longer stops the rest: it is named, and the exit code is 1.
+
+- **Lidarr: a path that two of its track files share is skipped**, with a message. It
+  stopped the whole sync.
+
 - **beets: a sync keeps what other tools wrote** (musefs #844). It ran
   `musefs scan --force`, which replaces every tag and picture in the store with the
   file's own, for the whole music directory: other tools' tags went, and so did those of
@@ -177,6 +191,24 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **Lidarr: `--all` finishes on a large library** (musefs #868). It looked every file up
+  again for each of the others, which took about 2½ hours for 20,000 files, and then gave
+  all of them to `musefs` in one command line, which the system refuses at some tens of
+  thousands. The first is now done once for each file, and `run_scan` splits the second,
+  for beets and Picard as well.
+
+- **Lidarr: a slow sync no longer puts old tags on a file that has since been upgraded**
+  (musefs #869). It could ask Lidarr before the upgrade and write after it.
+
+- **Lidarr: a sync no longer stops at a file that is gone**, as after another upgrade
+  meanwhile. That one is named and the rest are synced. Whatever else goes wrong is one
+  line and exit code 1, not a traceback.
+
+- **Lidarr: `hardlink` mode refuses a symlink that is already there** (musefs #873). It
+  passed for a hard link, and the library's file was gone once the download was deleted.
+
+- **`run_scan` accepts `bytes` paths** (musefs #868). It turned one into a list of numbers.
 
 - **`run_scan` no longer passes on `MUSEFS_FORCE` and `MUSEFS_PRUNE`** (musefs #847). Set
   for the user's own runs, they made every plugin's scan replace the tags in the store, or

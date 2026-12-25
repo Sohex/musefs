@@ -2,19 +2,30 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 
-from .api import LidarrApiError, LidarrClient, LidarrConfig, run_preflight
+from musefs_common import ScanError, SchemaMismatch, SyncStats
+
+from .api import LidarrClient, LidarrConfig, run_preflight
 from .errors import ConfigError, MusefsLidarrError
 from .events import EventType, LidarrEvent, parse_event
+from .lock import store_lock
 from .sync import (
-    collect_all_payloads,
+    collect_artist_payloads,
     collect_event_payloads,
     config_from_env,
     managed_rows,
     prune_deleted,
     sync_event_with_payloads,
 )
+
+# What can go wrong with one sync and says so for itself.
+SYNC_ERRORS = (MusefsLidarrError, ScanError, SchemaMismatch, sqlite3.Error, OSError)
+
+# `--all` gives up after this many artists in a row that it could not sync: then it is
+# Lidarr, the store or `musefs` that does not work.
+MAX_FAILED_IN_A_ROW = 3
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -33,6 +44,62 @@ def _doctor(client) -> int:
     for error in result.errors:
         print(f"musefs-lidarr-sync: unsafe Lidarr setting: {error}", file=sys.stderr)
     return 1
+
+
+def _sync(sync_runner, config, rows_before, event, payloads) -> SyncStats:
+    return sync_runner(
+        config=config,
+        rows_before=rows_before,
+        event=event,
+        track_files=payloads.track_files,
+        tracks=payloads.tracks,
+        albums_by_id=payloads.albums_by_id,
+        artists_by_id=payloads.artists_by_id,
+        art_by_album_id=payloads.art_by_album_id,
+    )
+
+
+def _sync_all(client, config, sync_runner) -> int:
+    """Sync every artist, one at a time, and let other syncs in between; return the exit
+    code. An artist that fails is named and the others are still synced."""
+    total = SyncStats()
+    failed = in_a_row = 0
+    rows_before = managed_rows(config)
+    artists = [artist for artist in client.artists() if artist.get("id") is not None]
+    for count, artist in enumerate(artists, 1):
+        try:
+            with store_lock(config.db_path):
+                payloads = collect_artist_payloads(client=client, artist=artist)
+                event = LidarrEvent(
+                    event_type=EventType.ALBUM_DOWNLOAD,
+                    raw_type="ManualAll",
+                    paths=payloads.paths,
+                )
+                if event.paths:
+                    total.add(_sync(sync_runner, config, rows_before, event, payloads))
+            in_a_row = 0
+        except SYNC_ERRORS as exc:
+            failed += 1
+            in_a_row += 1
+            print(
+                f"musefs-lidarr-sync: artist {artist.get('id')} was not synced: {exc}",
+                file=sys.stderr,
+            )
+            if in_a_row == MAX_FAILED_IN_A_ROW:
+                print(
+                    f"musefs-lidarr-sync: gave up at artist {count} of {len(artists)}",
+                    file=sys.stderr,
+                )
+                break
+        if count % 25 == 0:
+            print(f"musefs-lidarr-sync: {count} of {len(artists)} artists", flush=True)
+    print(f"musefs-lidarr-sync: {total.summary()}")
+    if failed:
+        print(
+            f"musefs-lidarr-sync: {failed} artist(s) failed; run --all again once that is seen to",
+            file=sys.stderr,
+        )
+    return 1 if failed else 0
 
 
 def run(
@@ -71,25 +138,7 @@ def run(
                 doctor_rc = _doctor(client)
                 if doctor_rc != 0:
                     return doctor_rc
-            rows_before = managed_rows(sync_config)
-            payloads = collect_all_payloads(client=client)
-            event = LidarrEvent(
-                event_type=EventType.ALBUM_DOWNLOAD,
-                raw_type="ManualAll",
-                paths=payloads.paths,
-            )
-            stats = sync_runner(
-                config=sync_config,
-                rows_before=rows_before,
-                event=event,
-                track_files=payloads.track_files,
-                tracks=payloads.tracks,
-                albums_by_id=payloads.albums_by_id,
-                artists_by_id=payloads.artists_by_id,
-                art_by_album_id=payloads.art_by_album_id,
-            )
-            print(f"musefs-lidarr-sync: {stats.summary()}")
-            return 0
+            return _sync_all(client, sync_config, sync_runner)
 
         event = parse_event(env)
         if event.event_type is EventType.TEST:
@@ -119,7 +168,8 @@ def run(
                 )
                 return 0
             sync_config = config_from_env(env)
-            pruned = prune_deleted(config=sync_config, event=event)
+            with store_lock(sync_config.db_path):
+                pruned = prune_deleted(config=sync_config, event=event)
             print(f"musefs-lidarr-sync: pruned {pruned} rows")
             return 0
 
@@ -135,21 +185,13 @@ def run(
             if doctor_rc != 0:
                 return doctor_rc
 
-        rows_before = managed_rows(sync_config)
-        payloads = collect_event_payloads(client=client, event=event)
-        stats = sync_runner(
-            config=sync_config,
-            rows_before=rows_before,
-            event=event,
-            track_files=payloads.track_files,
-            tracks=payloads.tracks,
-            albums_by_id=payloads.albums_by_id,
-            artists_by_id=payloads.artists_by_id,
-            art_by_album_id=payloads.art_by_album_id,
-        )
+        with store_lock(sync_config.db_path):
+            rows_before = managed_rows(sync_config)
+            payloads = collect_event_payloads(client=client, event=event)
+            stats = _sync(sync_runner, sync_config, rows_before, event, payloads)
         print(f"musefs-lidarr-sync: {stats.summary()}")
         return 0
-    except (MusefsLidarrError, LidarrApiError) as exc:
+    except SYNC_ERRORS as exc:
         print(f"musefs-lidarr-sync: {exc}", file=sys.stderr)
         return 1
 

@@ -2,13 +2,13 @@ import pytest
 from musefs_common import ArtImage, realpath_key
 from musefs_common.contract import normalize_rows
 
-from musefs_lidarr.errors import MappingError
+from musefs_lidarr import mapping
 from musefs_lidarr.mapping import (
     SkippedPath,
     _album_cover_url,
     build_pairs,
-    match_track_file,
     records_for_paths,
+    track_files_by_key,
 )
 
 
@@ -34,24 +34,47 @@ def test_build_pairs_maps_core_tags(sample_artist, sample_album, sample_track):
     }
 
 
-def test_match_track_file_by_realpath(sample_track_file):
+def test_track_files_by_the_path_the_store_has(sample_track_file, tmp_path):
+    link = tmp_path / "link.flac"
+    link.symlink_to(sample_track_file["path"])
+    other = {"id": 31, "path": str(link)}
     key = realpath_key(sample_track_file["path"])
-
-    assert match_track_file(key, [sample_track_file]) == sample_track_file
-
-
-def test_match_track_file_zero_match_returns_none(sample_track_file, tmp_path):
-    key = realpath_key(tmp_path / "other.flac")
-
-    assert match_track_file(key, [sample_track_file]) is None
+    assert track_files_by_key([sample_track_file, other]) == {key: [sample_track_file, other]}
 
 
-def test_match_track_file_multiple_matches_fails(sample_track_file):
-    key = realpath_key(sample_track_file["path"])
-    duplicate = dict(sample_track_file, id=31)
+def test_a_path_of_two_track_files_is_skipped_and_the_rest_are_not(
+    sample_track_file, sample_track, sample_album, sample_artist, tmp_path
+):
+    double = [dict(sample_track_file, id=n, path=str(tmp_path / "double.flac")) for n in (31, 32)]
+    records, skipped = records_for_paths(
+        paths=[double[0]["path"], sample_track_file["path"]],
+        track_files=[sample_track_file, *double],
+        tracks=[sample_track],
+        albums_by_id={20: sample_album},
+        artists_by_id={10: sample_artist},
+    )
+    assert [record.key for record in records] == [realpath_key(sample_track_file["path"])]
+    assert [(s.path, s.reason) for s in skipped] == [
+        (double[0]["path"], "multiple Lidarr track files match: 31, 32")
+    ]
 
-    with pytest.raises(MappingError, match="multiple Lidarr track files"):
-        match_track_file(key, [sample_track_file, duplicate])
+
+def test_each_path_is_resolved_once(
+    monkeypatch, sample_track_file, sample_track, sample_album, sample_artist
+):
+    """With 1,000 files it was a million times, 22 s on a local disk (#868)."""
+    files = [dict(sample_track_file, id=n, path=f"/m/{n}.flac") for n in range(1000)]
+    resolved = []
+    monkeypatch.setattr(mapping, "realpath_key", lambda path: resolved.append(path) or path)
+    records, _ = records_for_paths(
+        paths=[file["path"] for file in files],
+        track_files=files,
+        tracks=[dict(sample_track, trackFileId=n) for n in range(1000)],
+        albums_by_id={20: sample_album},
+        artists_by_id={10: sample_artist},
+    )
+    assert len(records) == 1000
+    assert len(resolved) == 2000  # once for each path, and once for each track file
 
 
 def test_records_for_paths_builds_record(

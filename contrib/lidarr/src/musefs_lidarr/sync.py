@@ -89,11 +89,17 @@ def scan_if_enabled(
     """
     if not config.autoscan or not paths:
         return
+    present = [path for path in paths if os.path.exists(path)]
+    for path in sorted(set(paths) - set(present)):
+        # `musefs` stops at one, and would leave the rest undone.
+        warning_printer(f"musefs-lidarr-sync: not scanned, not there: {path!a}", file=sys.stderr)
+    if not present:
+        return
     for revalidate in (False, True):
         result = runner(
             config.musefs_bin,
             config.db_path,
-            paths,
+            present,
             revalidate=revalidate,
             timeout=SCAN_TIMEOUT_SECONDS,
         )
@@ -256,9 +262,9 @@ def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
     return count > 0 and any(len(ids) == count and present.issuperset(ids) for ids in lists)
 
 
-def managed_rows(config: SyncConfig) -> dict[int, bytes]:
-    """The rows this plugin has written, each with its path, for a sync to take
-    before it asks Lidarr anything; see ``prune_superseded``."""
+def managed_rows(config: SyncConfig) -> dict[str, dict[int, bytes]]:
+    """The rows this plugin has written, by the id of the album each is of, with the path
+    of each, for a sync to take before it asks Lidarr anything; see ``prune_superseded``."""
     if not os.path.exists(config.db_path):
         return {}  # the first scan creates it
     conn = connect(config.db_path)
@@ -266,21 +272,37 @@ def managed_rows(config: SyncConfig) -> dict[int, bytes]:
         if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
             return {}  # nor has one made a store of it yet
         check_schema_version(conn)
-        return dict(
-            conn.execute(
-                "SELECT id, backing_path FROM tracks JOIN tags ON track_id = id "
-                "WHERE key = ? AND value = ? AND value_blob IS NULL",
-                (MANAGED_KEY, MANAGED_VALUE),
-            )
-        )
+        rows = defaultdict(dict)
+        for mbid, track_id, path in conn.execute(
+            "SELECT album.value, id, backing_path FROM tracks "
+            "JOIN tags AS album ON album.track_id = id "
+            "JOIN tags AS marker ON marker.track_id = id "
+            "WHERE marker.key = ? AND marker.value = ? AND marker.value_blob IS NULL "
+            "AND album.key IN (?, ?) AND album.value_blob IS NULL",
+            (MANAGED_KEY, MANAGED_VALUE, *ALBUM_KEYS),
+        ):
+            rows[mbid][track_id] = path
+        return dict(rows)
     finally:
         conn.close()
+
+
+def _still_written_for(conn, track_id: int, path: bytes, mbid: str) -> bool:
+    """Whether the row is as ``managed_rows`` found it: at ``path``, for the album
+    ``mbid``, and this plugin's."""
+    row = conn.execute("SELECT backing_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    tags = {(tag.key, tag.value) for tag in tags_for_track(conn, track_id)}
+    return (
+        row == (path,)
+        and (MANAGED_KEY, MANAGED_VALUE) in tags
+        and any((key, mbid) in tags for key in ALBUM_KEYS)
+    )
 
 
 def prune_superseded(
     *,
     config: SyncConfig,
-    rows_before: dict[int, bytes],
+    rows_before: dict[str, dict[int, bytes]],
     track_files: list[dict],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
@@ -302,8 +324,10 @@ def prune_superseded(
     with no row, which stands in for nothing. Files are never touched.
 
     Only rows in ``rows_before`` go: those ``managed_rows`` found before the
-    payloads were fetched. Another sync may be running, and a row it writes after
-    that is for a file these payloads are too old to list.
+    payloads were fetched. Another sync may have run since, as ``--all`` lets them do
+    between two artists, and a row it wrote can be for a file these are too old to list.
+    Each is looked up again here. The store as a whole is not, or ``--all`` would go
+    through all of it for each artist.
     """
     keys_by_album = defaultdict(dict)
     for track_file in track_files:
@@ -326,18 +350,7 @@ def prune_superseded(
         # and must not do that between the read and the delete.
         conn.execute("BEGIN IMMEDIATE")
         check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
-        managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
-        paths = dict(conn.execute("SELECT id, backing_path FROM tracks"))
-        # Grouped up front: `--all` passes every album Lidarr has, and `tags` has no
-        # index to look one album up by.
-        rows_by_album = defaultdict(list)
-        for track_id, mbid in conn.execute(
-            "SELECT track_id, value FROM tags WHERE key IN (?, ?) AND value_blob IS NULL",
-            ALBUM_KEYS,
-        ):
-            if track_id in managed and rows_before.get(track_id) == paths[track_id]:
-                rows_by_album[mbid].append(track_id)
-        superseded = set()  # one row can be found under two albums, or two ids
+        superseded = {}  # one row can be found under two albums, or two ids
         for album_id, album in albums_by_id.items():
             keys = keys_by_album[album_id]
             rows = track_ids_for_paths(conn, list(keys.values()))
@@ -346,15 +359,20 @@ def prune_superseded(
             for file_id, key in keys.items():
                 if key in rows and key in on_disk:
                     present |= mbids_by_file[file_id]
-            for track_id in rows_by_album[album.get("foreignAlbumId")]:
-                if track_id not in current and _all_replaced(conn, track_id, present):
-                    superseded.add(track_id)
-        deleted = delete_tracks(conn, superseded)
+            mbid = album.get("foreignAlbumId")
+            for track_id, path in rows_before.get(mbid, {}).items():
+                if (
+                    track_id not in current
+                    and _still_written_for(conn, track_id, path, mbid)
+                    and _all_replaced(conn, track_id, present)
+                ):
+                    superseded[track_id] = path
+        deleted = delete_tracks(conn, sorted(superseded))
         conn.commit()
         for track_id in sorted(superseded):
             # stderr, which escapes a path that is not valid UTF-8; stdout raises.
             warning_printer(
-                f"musefs-lidarr-sync: removed store row for {path_value(paths[track_id])}: "
+                f"musefs-lidarr-sync: removed store row for {path_value(superseded[track_id])}: "
                 "Lidarr has another file for it now",
                 file=sys.stderr,
             )
@@ -492,32 +510,17 @@ def collect_event_payloads(*, client, event: LidarrEvent) -> EventPayloads:
     raise ConfigError("Lidarr event must include Lidarr_Artist_Id or Lidarr_Album_Id")
 
 
-def collect_all_payloads(*, client) -> EventPayloads:
-    """Fetch every artist's track/album data for a full ``--all`` backfill."""
-    artists = client.artists()
-    track_files = []
-    tracks = []
-    albums_by_id: dict[int, dict] = {}
-    artists_by_id: dict[int, dict] = {}
-
-    for artist in artists:
-        artist_id = _int_or_none(artist.get("id"))
-        if artist_id is None:
-            continue
-        artists_by_id[artist_id] = artist
-        artist_track_files = client.track_files(artist_id=artist_id)
-        artist_tracks = client.tracks(artist_id=artist_id)
-        track_files.extend(artist_track_files)
-        tracks.extend(artist_tracks)
-        for album_id in _album_ids(artist_track_files):
-            albums_by_id.setdefault(album_id, client.album(album_id))
-
+def collect_artist_payloads(*, client, artist: dict) -> EventPayloads:
+    """Fetch the track/album data of one artist, for its turn in ``--all``."""
+    artist_id = int(artist["id"])
+    track_files = client.track_files(artist_id=artist_id)
+    albums_by_id = {album_id: client.album(album_id) for album_id in _album_ids(track_files)}
     return EventPayloads(
         paths=[track_file["path"] for track_file in track_files],
         track_files=track_files,
-        tracks=tracks,
+        tracks=client.tracks(artist_id=artist_id),
         albums_by_id=albums_by_id,
-        artists_by_id=artists_by_id,
+        artists_by_id={artist_id: artist},
         art_by_album_id=_collect_album_art(client, albums_by_id),
     )
 
@@ -525,7 +528,7 @@ def collect_all_payloads(*, client) -> EventPayloads:
 def sync_event_with_payloads(
     *,
     config: SyncConfig,
-    rows_before: dict[int, bytes],
+    rows_before: dict[str, dict[int, bytes]],
     event: LidarrEvent,
     track_files: list[dict],
     tracks: list[dict],

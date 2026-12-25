@@ -16,7 +16,7 @@ from musefs_common import (
     track_id_for_path,
 )
 from musefs_common.contract import normalize_rows
-from musefs_common.store import replace_tags, track_ids_by_tag
+from musefs_common.store import replace_tags, tags_for_track, track_ids_by_tag
 
 from musefs_lidarr.errors import LidarrApiError
 from musefs_lidarr.events import EventType, LidarrEvent
@@ -25,7 +25,7 @@ from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE
 from musefs_lidarr.sync import (
     SyncConfig,
     _collect_album_art,
-    collect_all_payloads,
+    collect_artist_payloads,
     collect_event_payloads,
     config_from_env,
     managed_rows,
@@ -110,7 +110,14 @@ def test_scan_if_enabled_skips_when_disabled(tmp_path):
     assert calls == []
 
 
-def test_scan_if_enabled_calls_runner(tmp_path):
+@pytest.fixture
+def a_file(tmp_path):
+    path = tmp_path / "a.flac"
+    path.touch()
+    return path
+
+
+def test_scan_if_enabled_calls_runner(tmp_path, a_file):
     calls = []
     config = SyncConfig(
         db_path=str(tmp_path / "m.db"),
@@ -121,7 +128,7 @@ def test_scan_if_enabled_calls_runner(tmp_path):
 
     scan_if_enabled(
         config=config,
-        paths=["/music/a.flac"],
+        paths=[str(a_file)],
         runner=lambda binary, db_path, targets, *, revalidate, timeout=None: calls.append(
             (binary, db_path, targets, revalidate)
         ),
@@ -131,12 +138,12 @@ def test_scan_if_enabled_calls_runner(tmp_path):
     # a file an upgrade replaced.
     db = str(tmp_path / "m.db")
     assert calls == [
-        ("musefs-dev", db, ["/music/a.flac"], False),
-        ("musefs-dev", db, ["/music/a.flac"], True),
+        ("musefs-dev", db, [str(a_file)], False),
+        ("musefs-dev", db, [str(a_file)], True),
     ]
 
 
-def test_scan_if_enabled_passes_shared_timeout(tmp_path):
+def test_scan_if_enabled_passes_shared_timeout(tmp_path, a_file):
     timeouts = []
     config = SyncConfig(
         db_path=str(tmp_path / "m.db"),
@@ -147,12 +154,12 @@ def test_scan_if_enabled_passes_shared_timeout(tmp_path):
     def fake_runner(binary, db_path, targets, *, revalidate, timeout=None):
         timeouts.append(timeout)
 
-    scan_if_enabled(config=config, paths=["/music/a.flac"], runner=fake_runner)
+    scan_if_enabled(config=config, paths=[str(a_file)], runner=fake_runner)
 
-    assert timeouts == [SCAN_TIMEOUT_SECONDS] * 2 == [120, 120]
+    assert timeouts == [SCAN_TIMEOUT_SECONDS] * 2 == [600, 600]
 
 
-def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
+def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path, a_file):
     """Exit 2 is a partial success: the batch committed, some file didn't parse.
     It must not abort the sync (#647)."""
     warnings = []
@@ -163,7 +170,7 @@ def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
     )
     partial = ScanResult(
         binary="musefs",
-        target="/music/a.flac",
+        target=str(a_file),
         returncode=2,
         partial=True,
         stderr="skipping /music/a.flac: no parseable audio metadata",
@@ -171,7 +178,7 @@ def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
 
     scan_if_enabled(
         config=config,
-        paths=["/music/a.flac"],
+        paths=[str(a_file)],
         runner=lambda *a, revalidate, **kw: None if revalidate else partial,
         warning_printer=lambda message, **kw: warnings.append(message),
     )
@@ -181,7 +188,7 @@ def test_scan_if_enabled_warns_and_continues_on_partial_scan(tmp_path):
     assert "no parseable audio metadata" in warnings[0]
 
 
-def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path):
+def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path, a_file):
     warnings = []
     config = SyncConfig(
         db_path=str(tmp_path / "m.db"),
@@ -190,7 +197,7 @@ def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path):
     )
     partial = ScanResult(
         binary="musefs",
-        target="/music/a.flac",
+        target=str(a_file),
         verb="revalidate",
         returncode=2,
         partial=True,
@@ -199,7 +206,7 @@ def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path):
 
     scan_if_enabled(
         config=config,
-        paths=["/music/a.flac"],
+        paths=[str(a_file)],
         runner=lambda *a, revalidate, **kw: partial if revalidate else None,
         warning_printer=lambda message, **kw: warnings.append(message),
     )
@@ -208,23 +215,38 @@ def test_scan_if_enabled_warns_and_continues_on_partial_revalidate(tmp_path):
     assert "musefs revalidate" in warnings[0]
 
 
-def test_scan_if_enabled_is_quiet_on_a_clean_scan(tmp_path):
+def test_scan_if_enabled_is_quiet_on_a_clean_scan(tmp_path, a_file):
     warnings = []
     config = SyncConfig(
         db_path=str(tmp_path / "m.db"),
         link_mode=LinkMode.SYMLINK,
         autoscan=True,
     )
-    clean = ScanResult(binary="musefs", target="/music/a.flac")
+    clean = ScanResult(binary="musefs", target=str(a_file))
 
     scan_if_enabled(
         config=config,
-        paths=["/music/a.flac"],
+        paths=[str(a_file)],
         runner=lambda *a, **kw: clean,
         warning_printer=lambda message, **kw: warnings.append(message),
     )
 
     assert warnings == []
+
+
+def test_scan_if_enabled_scans_the_files_that_are_there(tmp_path, a_file, capsys):
+    """``musefs`` stops at one that is not, and the rest would have no row."""
+    config = SyncConfig(db_path=str(tmp_path / "m.db"), link_mode=LinkMode.SYMLINK)
+    gone, scanned = str(tmp_path / "gone.flac"), []
+
+    def runner(binary, db_path, targets, **kwargs):
+        scanned.append(targets)
+
+    scan_if_enabled(config=config, paths=[gone, str(a_file)], runner=runner)
+    assert scanned == [[str(a_file)]] * 2
+    assert f"not scanned, not there: '{gone}'" in capsys.readouterr().err
+    scan_if_enabled(config=config, paths=[gone], runner=runner)
+    assert len(scanned) == 2
 
 
 def test_sync_records_writes_tags(
@@ -548,7 +570,7 @@ def test_collect_event_payloads_fetches_all_albums_for_artist_rename(
     assert payloads.artists_by_id == {10: sample_artist}
 
 
-def test_collect_all_payloads_queries_each_artist(
+def test_collect_artist_payloads_asks_for_one_artist(
     sample_track_file, sample_track, sample_album, sample_artist
 ):
     client = FakeClient(
@@ -558,13 +580,15 @@ def test_collect_all_payloads_queries_each_artist(
         artists=[sample_artist],
     )
 
-    payloads = collect_all_payloads(client=client)
+    payloads = collect_artist_payloads(client=client, artist=sample_artist)
 
     assert client.track_file_calls == [{"artist_id": 10}]
     assert client.track_calls == [{"artist_id": 10}]
     assert payloads.track_files == [sample_track_file]
     assert payloads.tracks == [sample_track]
     assert payloads.paths == [sample_track_file["path"]]
+    assert payloads.albums_by_id == {20: sample_album}
+    assert payloads.artists_by_id == {10: sample_artist}
 
 
 def test_sync_records_writes_album_art(
@@ -1103,8 +1127,10 @@ def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatc
     upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
     blocked = []
 
+    read = {"upgrade": tags_for_track, "album delete": track_ids_by_tag}[delete]
+
     def read_then_retag(conn, *args):
-        ids = track_ids_by_tag(conn, *args)
+        found = read(conn, *args)
         other = connect(upgrade.config.db_path)
         try:
             other.execute("PRAGMA busy_timeout = 0")
@@ -1114,9 +1140,9 @@ def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatc
             blocked.append(str(err))
         finally:
             other.close()
-        return ids
+        return found
 
-    monkeypatch.setattr("musefs_lidarr.sync.track_ids_by_tag", read_then_retag)
+    monkeypatch.setattr(f"musefs_lidarr.sync.{read.__name__}", read_then_retag)
     if delete == "upgrade":
         assert upgrade.prune() == 1
     else:
@@ -1160,6 +1186,22 @@ def test_a_row_pointed_at_another_file_since_is_kept(upgrade):
     finally:
         conn.close()
     assert upgrade.prune(rows_before=rows_before) == 0
+
+
+@pytest.mark.parametrize("gone", ["marker", "album"])
+def test_a_row_that_something_else_has_tagged_since_is_kept(upgrade, gone):
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    rows_before = managed_rows(upgrade.config)
+    if gone == "marker":
+        upgrade.tag("old.flac", OLD_TAGS)
+    else:
+        kept = [tag for tag in OLD_TAGS if tag[1] != "release-group-mbid"]
+        assert len(kept) < len(OLD_TAGS)
+        upgrade.tag("old.flac", [*kept, MANAGED])
+    assert upgrade.prune(rows_before=rows_before) == 0
+    assert upgrade.names() == ["new.flac", "old.flac"]
 
 
 @pytest.mark.parametrize("made", ["absent", "empty"])

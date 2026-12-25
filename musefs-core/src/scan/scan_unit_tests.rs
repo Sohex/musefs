@@ -463,6 +463,7 @@ fn scan_emits_discovered_walked_ingested_events() {
     let recorder = Arc::clone(&events);
     let sink = ProgressSink::new(move |ev| {
         let line = match ev {
+            ScanProgress::Looked => "looked".to_owned(),
             ScanProgress::Discovered { found } => format!("disc:{found}"),
             ScanProgress::Walked { total } => format!("walk:{total}"),
             ScanProgress::Ingested { done, total, .. } => format!("ing:{done}/{total}"),
@@ -482,6 +483,7 @@ fn scan_emits_discovered_walked_ingested_events() {
     assert_eq!(stats.scanned, 5);
 
     let ev = events.lock().unwrap();
+    assert_eq!(ev[0], "looked", "before the first folder is listed");
     // Discovery climbs to the full count.
     assert!(ev.iter().any(|e| e == "disc:5"), "events: {ev:?}");
     // Walk reports the total to ingest.
@@ -491,6 +493,53 @@ fn scan_emits_discovered_walked_ingested_events() {
     assert_eq!(
         ing,
         vec!["ing:1/5", "ing:2/5", "ing:3/5", "ing:4/5", "ing:5/5"],
+    );
+}
+
+/// A revalidate can go through a whole library and find nothing to do. It shows that it is
+/// alive for every track it looks at, and a prune for each again.
+#[test]
+fn a_revalidate_that_changes_nothing_still_reports() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        let mut bytes = b"fLaC\x80\0\0\x22".to_vec();
+        bytes.extend_from_slice(&[0; 34]);
+        bytes.extend_from_slice(format!("AUDIO-{name}").as_bytes());
+        std::fs::write(dir.path().join(format!("{name}.flac")), &bytes).unwrap();
+    }
+    let db = Db::open_in_memory().unwrap();
+    scan_directory(&db, dir.path()).unwrap();
+    let looked = |prune| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let sink = {
+            let count = Arc::clone(&count);
+            ProgressSink::new(move |ev| {
+                if matches!(ev, ScanProgress::Looked) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        let opts = ScanOptions {
+            prune,
+            progress: Some(sink),
+            ..Default::default()
+        };
+        assert_eq!(
+            revalidate_with(&db, dir.path(), &opts).unwrap().unchanged,
+            3
+        );
+        count.load(Ordering::Relaxed)
+    };
+    // The folder and the three files, and the three tracks.
+    assert_eq!((looked(false), looked(true)), (4, 7));
+    std::fs::remove_file(dir.path().join("a.flac")).unwrap();
+    std::fs::remove_file(dir.path().join("b.flac")).unwrap();
+    let opts = ScanOptions::default();
+    assert_eq!(
+        revalidate_with(&db, dir.path(), &opts).unwrap().unchanged,
+        1
     );
 }
 

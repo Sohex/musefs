@@ -64,7 +64,9 @@ class ScanError(Exception):  # noqa: N818
         if self.kind == "not_found":
             return f"musefs binary '{self.binary}' not found"
         if self.kind == "timeout":
-            return f"`{self.binary} scan` for {self.target} timed out after {self.timeout}s"
+            return (
+                f"`{self.binary} scan` for {self.target} gave no sign of life for {self.timeout}s"
+            )
         return (
             f"`{self.binary} scan` failed for {self.target} (exit {self.returncode}): {self.stderr}"
         )

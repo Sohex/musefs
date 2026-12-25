@@ -29,7 +29,8 @@ under the path it resolves to.
 `scan` (with or without `--force`) shows a live progress indicator: on an
 interactive terminal, a discovery spinner followed by a determinate bar
 (position, percent, ETA, current file); on a non-interactive stderr (piped or
-logged), throttled `processed N/M (P%)` lines. `--quiet` (`-q`) suppresses the
+logged), throttled `processed N/M (P%)` lines, and if none has come for ten seconds
+one that says it is still working. `--quiet` (`-q`) suppresses the
 progress indicator and the per-target summary, for scripting; scan failures
 still surface on stderr (raise detail with `-v`/`-vv`, or `RUST_LOG=info`).
 Anything logged during the scan (skip warnings, per-file

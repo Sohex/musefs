@@ -16,6 +16,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A scan that is not on a terminal shows that it is getting on**
+  ([#868](https://github.com/Sohex/musefs/issues/868)): a line at least every ten seconds,
+  also while it lists folders and looks at files that have not changed. The plugins stop a
+  scan that shows none for ten minutes, where they used to stop one that took two.
+
 - **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
   each track, with the reason: its file is gone, or is in a form musefs does not
   serve. It writes nothing to the store. A prune printed only a total, and deletes the

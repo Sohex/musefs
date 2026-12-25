@@ -155,6 +155,9 @@ fn set_checksum_fault(path: Option<PathBuf>) {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum ScanProgress<'a> {
+    /// A folder is being listed, or the file of a stored track was looked at. There is
+    /// nothing to count yet, only that the run goes on.
+    Looked,
     /// A supported-audio file was found during the walk; `found` is the running
     /// count of collected files.
     Discovered { found: u64 },
@@ -692,6 +695,9 @@ fn collect_audio_inner(
     tally: &mut WalkTally<'_>,
     progress: Option<&ProgressSink>,
 ) -> std::io::Result<()> {
+    if let Some(p) = progress {
+        p.emit(ScanProgress::Looked);
+    }
     // A single unreadable subtree or vanished entry must drop only that entry,
     // not abort the whole ingest — matching the log-and-continue resilience of
     // the symlink arm below and `probe_file` (#534). The top-level root is
@@ -3712,7 +3718,13 @@ fn revalidate_pass<M>(
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
     let mut changed: Vec<PathBuf> = Vec::new();
+    let looked = || {
+        if let Some(p) = &opts.progress {
+            p.emit(ScanProgress::Looked);
+        }
+    };
     for path in files {
+        looked();
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) => {
@@ -3800,6 +3812,7 @@ fn revalidate_pass<M>(
                 continue;
             }
             stored += 1;
+            looked();
             if is_gone(&track.backing_path) {
                 gone.push(track);
             }
@@ -3819,6 +3832,7 @@ fn revalidate_pass<M>(
         // that comes or goes meanwhile then shows in one or the other.
         let mut has_entries = HashMap::new();
         gone.retain(|track| {
+            looked();
             if let Some((folder, needs)) =
                 vanished_folder(&track.backing_path, root, &mut has_entries)
                 && !needs.met_by(opts)
@@ -3885,6 +3899,7 @@ fn revalidate_pass<M>(
         #[cfg(test)]
         fire_hook(&BEFORE_DELETE_HOOK);
         for track in gone {
+            looked();
             prune(track, PruneReason::Gone, &is_gone)?;
         }
         if let Some(writer) = writer {

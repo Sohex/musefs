@@ -427,6 +427,11 @@ upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
 
+That run now finishes on a large library, where it could take hours or be cut off. The
+plugin also makes two small lock files beside the store, so that
+[one sync runs at a time](integrations/lidarr.md#one-sync-at-a-time): the user that Lidarr
+runs as has to be able to create files in that folder.
+
 The beets plugin no longer replaces what other tools wrote to the store. It
 used to run `musefs scan --force` before each sync. A tag that beets does not
 manage, and that you change in a file, now stays as it was in the store until you

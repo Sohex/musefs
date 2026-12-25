@@ -245,6 +245,34 @@ in one that beets tagged itself.
 - `contrib/beets/tests/test_read_back.py::test_a_served_file_reads_as_beets_would_have_written_it`:
   `mediafile`, which beets uses, reads both files.
 
+### Once Lidarr's syncs are done, its tracks are as Lidarr has them
+
+Each file that Lidarr has is in the store with the tags of its own release, and no track
+that the plugin wrote is left of a file that Lidarr has replaced or whose album it has
+deleted. That holds however the syncs overlap, `--all` among them, and `--all` goes through
+a library in a time proportional to its size.
+
+**Limits**
+
+- It holds for syncs that succeed. One that fails says so and exits with 1, and
+  `musefs-lidarr-sync --all` makes up for it. That does not cover a delete: a track that a
+  failed delete left stays until its file is gone and the store is pruned.
+- What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
+  store with the next sync of that album.
+- The syncs have to run on one machine
+  ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
+
+**Tests**
+
+- `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
+  Lidarr that upgrades, renames and deletes without waiting for its syncs, with the real
+  `musefs`.
+- `contrib/lidarr/tests/test_lock.py::test_whoever_waits_goes_before_the_one_that_comes_back`
+- `contrib/lidarr/tests/test_cli.py::test_another_sync_gets_in_between_two_artists_of_all`
+- `contrib/lidarr/tests/test_mapping.py::test_each_path_is_resolved_once`
+- `contrib/python-musefs/tests/test_scan.py::test_more_paths_than_fit_on_a_command_line`
+- `contrib/python-musefs/tests/test_scan.py::test_a_scan_that_shows_progress_is_not_stuck`
+
 ## Not written up yet
 
 These are promised too, and move up as their tests are written

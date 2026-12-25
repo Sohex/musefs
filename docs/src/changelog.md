@@ -16,6 +16,11 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **A scan that is not on a terminal shows that it is getting on**
+  ([#868](https://github.com/Sohex/musefs/issues/868)): a line at least every ten seconds,
+  also while it lists folders and looks at files that have not changed. The plugins stop a
+  scan that shows none for ten minutes, where they used to stop one that took two.
+
 - **A page of guarantees**, [what musefs promises](contributing/guarantees.md) with the
   tests that show it, checked in CI by `scripts/check_guarantees.py`
   ([#861](https://github.com/Sohex/musefs/issues/861)). A weekly job runs the cache

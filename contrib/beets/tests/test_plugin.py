@@ -263,15 +263,6 @@ def _keys(conn, tid):
     return {key for (key,) in conn.execute("SELECT key FROM tags WHERE track_id = ?", (tid,))}
 
 
-def test_a_long_list_of_files_is_split():
-    paths = [f"/music/{n:05}-" + "x" * 200 for n in range(1500)]
-    batches = list(MusefsPlugin._batches(paths))
-    assert [path for batch in batches for path in batch] == paths
-    assert len(batches) == 4
-    assert list(MusefsPlugin._batches([])) == []
-    assert list(MusefsPlugin._batches(["x" * 200_000, "y"])) == [["x" * 200_000], ["y"]]
-
-
 def test_command_dry_run_skips_autoscan(db_path, fake_item, monkeypatch):
     """Verify dry-run does not trigger autoscan."""
     plugin, calls = _autoscan_plugin(db_path, monkeypatch)

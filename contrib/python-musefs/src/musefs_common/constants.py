@@ -29,6 +29,7 @@ MAX_TAG_VALUE_LEN = _MAX_TAG_VALUE_LEN
 
 MAX_ART_BYTES = 16 * 1024 * 1024 - 64 * 1024
 
-# Wall-clock cap (seconds) for a single `musefs scan` shell-out; a wedged scan
-# (stuck disk, DB lock) raises ScanError(kind="timeout") rather than hanging.
-SCAN_TIMEOUT_SECONDS = 120
+# How long (seconds) a `musefs scan` shell-out may go without a sign of life. A wedged scan
+# (a stuck disk) then raises ScanError(kind="timeout") rather than hanging, and one of a
+# large library takes as long as it takes. A file being hashed whole gives no sign.
+SCAN_TIMEOUT_SECONDS = 600

@@ -59,3 +59,41 @@ jobs:
           echo "== from seed $seed"
           MUSEFS_MIGRATE_SEED="$seed" MUSEFS_MIGRATE_STORES=10000 \
             cargo test --release -p musefs-cli --test migrate_safety
+
+  plugins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MUSEFS_REQUIRE_BIN: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.x'
+      - name: Build
+        run: cargo build
+      - name: Install the plugins
+        run: |
+          pip install -r tests/contract/requirements.txt pytest
+          pip install -e contrib/python-musefs
+          pip install -e "contrib/beets[test]"
+          pip install -e "contrib/lidarr[test]"
+      - name: 200 random runs of overlapping Lidarr syncs
+        run: |
+          MUSEFS_OVERLAP_SEED="$(od -An -v -w4 -N800 -tu4 /dev/urandom | tr -s ' \n' ' ')"
+          export MUSEFS_OVERLAP_SEED
+          python -m pytest contrib/lidarr/tests/test_overlap.py
+      - name: 50 random runs of beets beside other writers
+        run: |
+          failed=0
+          for _ in $(seq 50); do
+            seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+            echo "== seed $seed"
+            MUSEFS_FOREIGN_SEED="$seed" \
+              python -m pytest -q contrib/beets/tests/test_foreign_tags.py || failed=1
+          done
+          exit "$failed"

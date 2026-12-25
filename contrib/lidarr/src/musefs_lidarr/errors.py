@@ -14,5 +14,5 @@ class LidarrApiError(MusefsLidarrError):
     """Lidarr API failure."""
 
 
-class MappingError(MusefsLidarrError):
-    """Ambiguous or unsupported Lidarr metadata mapping."""
+class LockError(MusefsLidarrError):
+    """Another sync has the store, or it cannot be locked."""

@@ -2,12 +2,16 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use musefs_core::{ProgressSink, ScanProgress};
 
 const STEP: u64 = 5;
+
+/// How long a run that is not on a terminal goes without a line while it is getting on. The
+/// plugins stop a run that has been silent for much longer (`musefs_common.run_scan`).
+const ALIVE: Duration = Duration::from_secs(10);
 
 /// The process-wide stderr draw target.
 ///
@@ -59,9 +63,24 @@ enum Mode {
 struct Renderer {
     mode: Mode,
     prev_done: AtomicU64,
+    started: Instant,
+    /// When the last line was printed, in milliseconds since `started`.
+    last_line: AtomicU64,
 }
 
 impl Renderer {
+    /// Whether [`ALIVE`] has passed since the last line, at `now` since the start. If so,
+    /// or if `printing` a line anyway, it counts from here again.
+    fn is_due(&self, now: Duration, printing: bool) -> bool {
+        let now = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        let since = now.saturating_sub(self.last_line.load(Ordering::Relaxed));
+        let due = printing || u128::from(since) >= ALIVE.as_millis();
+        if due {
+            self.last_line.store(now, Ordering::Relaxed);
+        }
+        due
+    }
+
     fn handle(&self, ev: ScanProgress<'_>) {
         match (&self.mode, ev) {
             (Mode::Tty(bar), ScanProgress::Discovered { found }) => {
@@ -107,7 +126,15 @@ impl Renderer {
                     // inaccuracy for a worse one.
                     eprintln!("processed {done}/{total} ({pct}%)");
                     self.prev_done.store(done, Ordering::Relaxed);
+                    self.is_due(self.started.elapsed(), true);
+                } else if self.is_due(self.started.elapsed(), false) {
+                    eprintln!("processed {done}/{total} ({}%)", done * 100 / total.max(1));
                 }
+            }
+            (Mode::Plain, ScanProgress::Discovered { .. } | ScanProgress::Looked)
+                if self.is_due(self.started.elapsed(), false) =>
+            {
+                eprintln!("still working");
             }
             _ => {}
         }
@@ -144,6 +171,8 @@ impl ScanReporter {
             inner: Arc::new(Renderer {
                 mode,
                 prev_done: AtomicU64::new(0),
+                started: Instant::now(),
+                last_line: AtomicU64::new(0),
             }),
         }
     }
@@ -176,7 +205,25 @@ impl ScanReporter {
 
 #[cfg(test)]
 mod milestone_tests {
-    use super::next_milestone;
+    use super::*;
+
+    #[test]
+    fn a_line_is_due_ten_seconds_after_the_last() {
+        let renderer = Renderer {
+            mode: Mode::Plain,
+            prev_done: AtomicU64::new(0),
+            started: Instant::now(),
+            last_line: AtomicU64::new(0),
+        };
+        let due = |ms, printing| renderer.is_due(Duration::from_millis(ms), printing);
+        assert!(!due(9_999, false));
+        assert!(due(10_000, false));
+        assert!(!due(19_999, false), "counted from the last line");
+        assert!(due(20_001, false));
+        assert!(due(25_000, true));
+        assert!(!due(34_999, false), "from any line");
+        assert!(due(35_000, false));
+    }
 
     #[test]
     fn zero_total_is_none() {

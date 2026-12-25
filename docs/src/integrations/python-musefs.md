@@ -79,8 +79,13 @@ other has run.
 
 A user can set `MUSEFS_FORCE` or `MUSEFS_PRUNE` for their own runs. `run_scan` does not
 pass those two on: only its arguments decide whether a scan overwrites or deletes.
-Every other `MUSEFS_*` variable is passed on. Give it a list of files in parts if there
-are many, since an operating system limits the length of a command line.
+Nor does it pass on `MUSEFS_QUIET`, since it goes by what `musefs` prints. Every other
+`MUSEFS_*` variable is passed on.
+
+You can give `run_scan` any number of files. More than fit on one command line go to
+several, one after the other, and the result is of them all. `timeout` is not how long the
+scan may take, but how long it may show no sign of life: `musefs` prints a line at least
+every ten seconds while it gets on, so a large library is not cut off.
 
 Pruning is not part of a sync. Deleting the rows of files that are gone takes
 their tags and art along, and storage that is briefly missing looks the same, so
@@ -100,7 +105,7 @@ committed, but at least one file could not be ingested (see
 non-fatal message an adapter should surface before going on to sync the files
 that *did* land. Any other exit code is a hard failure and raises `ScanError`
 (`kind` ∈ `{"not_found", "timeout", "failed"}`), as do a missing binary and a
-timeout; a host adapter formats its own user-facing message from the
+scan that seems stuck; a host adapter formats its own user-facing message from the
 `ScanError` attributes (see the beets plugin's `_scan_user_error`).
 `check_schema_version` raises `SchemaMismatch`, whose message already names
 which side is behind and the fix, so the beets and Picard adapters surface it
@@ -340,7 +345,7 @@ for a custom write loop)
   counts `length(CAST(value AS BLOB))`), generated from the Rust constant into
   the schema mirror. Check a value against it rather than taking an
   `IntegrityError` from the `CHECK`.
-- `SCAN_TIMEOUT_SECONDS` — default wall-clock cap for one `run_scan`.
+- `SCAN_TIMEOUT_SECONDS` — how long (600 s) our plugins let a scan show no sign of life.
 
 **Exceptions**
 

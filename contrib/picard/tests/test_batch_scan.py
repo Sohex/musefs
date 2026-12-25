@@ -31,7 +31,7 @@ def test_autoscan_batches_into_one_scan_and_one_revalidate(monkeypatch, db_path)
     assert [revalidate for _, revalidate, _ in calls] == [False, True]
     for targets, _, timeout in calls:
         assert sorted(targets) == ["/music/a.flac", "/music/b.flac"]
-        assert timeout == plugin_mod.SCAN_TIMEOUT_SECONDS == 120
+        assert timeout == plugin_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
 def test_a_failed_revalidate_names_the_command(monkeypatch, db_path):

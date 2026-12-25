@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import threading
+from functools import partial
 from urllib.error import HTTPError
 
 import pytest
+from musefs_common import ScanError, SyncStats
 
 from musefs_lidarr.api import LidarrClient
 from musefs_lidarr.cli_import import run as run_import
 from musefs_lidarr.cli_sync import run as run_sync
+from musefs_lidarr.errors import LidarrApiError
+from musefs_lidarr.events import LidarrEvent
+from musefs_lidarr.lock import store_lock
+
+ENV = {"MUSEFS_LIDARR_URL": "http://lidarr.local", "MUSEFS_LIDARR_API_KEY": "secret"}
 
 
 class FakeStats:
@@ -230,7 +238,7 @@ def test_sync_cli_all_runs_manual_backfill(
 
     def fake_sync(**kwargs):
         calls.append(kwargs)
-        return FakeStats()
+        return SyncStats(synced=1)
 
     rc = run_sync(
         ["--all"],
@@ -340,17 +348,13 @@ def test_the_rows_a_sync_may_delete_are_read_before_lidarr_is_asked(
         def artist(self, artist_id):
             return sample_artist
 
-    class Stats:
-        def summary(self):
-            return ""
-
     def rows(config):
         order.append("rows")
         return {7: b"/m/a.flac"}
 
     def sync(**kwargs):
         order.append(kwargs["rows_before"])
-        return Stats()
+        return SyncStats()
 
     monkeypatch.setattr("musefs_lidarr.cli_sync.managed_rows", rows)
     env = {
@@ -364,3 +368,111 @@ def test_the_rows_a_sync_may_delete_are_read_before_lidarr_is_asked(
     argv = ["--skip-lidarr-preflight", *(["--all"] if how == "--all" else [])]
     assert run_sync(argv, env, client_factory=lambda config: Client(), sync_runner=sync) == 0
     assert order == ["rows", "lidarr", {7: b"/m/a.flac"}]
+
+
+class Artists:
+    """A Lidarr with ``count`` artists of one file each. ``broken`` are those it fails for."""
+
+    def __init__(self, count, broken=()):
+        self.ids, self.broken = range(1, count + 1), broken
+        self.asked = []
+
+    def artists(self):
+        return [{"id": n} for n in self.ids]
+
+    def track_files(self, *, artist_id):
+        self.asked.append(artist_id)
+        if artist_id in self.broken:
+            raise LidarrApiError("Lidarr API request failed with HTTP 500")
+        return [{"id": artist_id, "albumId": artist_id, "path": f"/m/{artist_id}.flac"}]
+
+    def tracks(self, *, artist_id):
+        return []
+
+    def album(self, album_id):
+        return {"id": album_id}
+
+
+def sync_all(client, tmp_path, runner):
+    env = {**ENV, "MUSEFS_DB": str(tmp_path / "s.db")}
+    argv = ["--all", "--skip-lidarr-preflight"]
+    return run_sync(argv, env, client_factory=lambda _: client, sync_runner=runner)
+
+
+def test_all_goes_on_after_an_artist_that_fails(tmp_path, capsys):
+    """One can have been deleted since the list was made, or have a file that cannot be read."""
+    client = Artists(9, broken=(2, 3, 5))
+    synced = []
+
+    def runner(*, event, **_kwargs):
+        if event.paths == ["/m/7.flac"]:
+            raise ScanError("failed", binary="musefs", target="/m/7.flac", returncode=1)
+        synced.extend(event.paths)
+        return SyncStats(synced=1)
+
+    assert sync_all(client, tmp_path, runner) == 1
+    assert synced == [f"/m/{n}.flac" for n in (1, 4, 6, 8, 9)]
+    out, err = capsys.readouterr()
+    assert "synced=5" in out
+    assert "artist 2 was not synced: Lidarr API request failed with HTTP 500" in err
+    assert "artist 7 was not synced" in err
+    assert "4 artist(s) failed" in err
+
+
+def test_all_gives_up_when_nothing_works(tmp_path, capsys):
+    client = Artists(50, broken=range(3, 51))
+    assert sync_all(client, tmp_path, lambda **_: SyncStats(synced=1)) == 1
+    assert client.asked == [1, 2, 3, 4, 5]
+    out, err = capsys.readouterr()
+    assert "synced=2" in out
+    assert "gave up at artist 5 of 50" in err
+
+
+def test_another_sync_gets_in_between_two_artists_of_all(tmp_path):
+    """And is not held up until the last (#869)."""
+    order, waits = [], threading.Event()
+    threads = []
+
+    def other():
+        with store_lock(str(tmp_path / "s.db"), printer=lambda _: waits.set()):
+            order.append("event")
+
+    def runner(*, event: LidarrEvent, **_kwargs):
+        order.append(event.paths[0])
+        if len(order) == 2:
+            threads.append(threading.Thread(target=other))
+            threads[0].start()
+            assert waits.wait(10)
+        return SyncStats()
+
+    assert sync_all(Artists(4), tmp_path, runner) == 0
+    threads[0].join()
+    assert order == ["/m/1.flac", "/m/2.flac", "event", "/m/3.flac", "/m/4.flac"]
+
+
+@pytest.mark.parametrize("event", ["AlbumDownload", "AlbumDeleted"])
+def test_an_event_asks_nothing_until_it_has_the_store(event, tmp_path, monkeypatch, capsys):
+    db = str(tmp_path / "s.db")
+    lock = partial(store_lock, timeout=0.1)
+    monkeypatch.setattr("musefs_lidarr.cli_sync.store_lock", lock)
+    env = {**ENV, "MUSEFS_DB": db, "Lidarr_EventType": event, "Lidarr_Album_Id": "20"}
+    env["Lidarr_Album_MBId"] = "rg-1"
+    with store_lock(db):  # a client with nothing to ask
+        rc = run_sync(["--skip-lidarr-preflight"], env, client_factory=lambda _: object())
+    assert rc == 1
+    assert "another sync has held" in capsys.readouterr().err
+
+
+def test_what_goes_wrong_is_a_message(tmp_path, capsys):
+    def runner(**_kwargs):
+        raise ScanError("timeout", binary="musefs", target="/m", timeout=600)
+
+    env = {**ENV, "MUSEFS_DB": str(tmp_path / "s.db"), "Lidarr_EventType": "AlbumDownload"}
+    client = Artists(1)
+    client.album = lambda album_id: {"id": 1}
+    client.track_files = lambda **_: []
+    client.tracks = lambda **_: []
+    env["Lidarr_Album_Id"] = "1"
+    argv = ["--skip-lidarr-preflight"]
+    assert run_sync(argv, env, client_factory=lambda _: client, sync_runner=runner) == 1
+    assert "gave no sign of life for 600s" in capsys.readouterr().err

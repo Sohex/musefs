@@ -96,6 +96,11 @@ Import script:
 MUSEFS_LIDARR_LINK_MODE=symlink   # default; use hardlink only if symlinks are unsuitable
 ```
 
+In `hardlink` mode the import fails if the destination is already a symlink to the
+download, as after a change from `symlink`: the library's file would be gone once the
+download is deleted. Delete the symlink, which leaves the download as it is, and import
+again.
+
 Sync script:
 
 ```bash
@@ -118,8 +123,35 @@ musefs-lidarr-sync --all
 
 Manual backfill requires `MUSEFS_LIDARR_URL` and `MUSEFS_LIDARR_API_KEY`. It
 runs the doctor preflight first (skip with `--skip-lidarr-preflight`), then
-queries all Lidarr artists and syncs their known track files into the musefs
-DB.
+syncs one artist after another, and says every 25 artists how far it is. On a
+local disk 10,000 files took 23 seconds, besides the time Lidarr takes to answer.
+On a network disk, reading each file for the first time takes most of it.
+
+If an artist fails, it is named, the others are still synced, and the exit code
+is 1. After three in a row it gives up, since then it is Lidarr, the store or
+`musefs` that does not work. What was synced stays, and you can run it again.
+
+Imports can go on meanwhile. Their syncs get their turn after the artist that is
+being synced; see [One sync at a time](#one-sync-at-a-time).
+
+## One sync at a time
+
+A sync asks Lidarr for its data and then writes it. Were two to overlap, the one
+that asked first could write last, and put the tags from before an upgrade on the
+new file. So each takes a lock on the store before it asks Lidarr anything, and
+the next waits until it is done. While it waits it says so.
+
+- A sync that waits for 30 minutes gives up, with a message and exit code 1. Run
+  `musefs-lidarr-sync --all` to make up for it.
+- The lock is on two small files beside the store, `musefs.db.lidarr-lock` and
+  `musefs.db.lidarr-queue`. They stay there. That is no sign of a sync that hangs:
+  the lock itself goes with the process, however that ends. Do not delete them
+  while a sync runs.
+- The user that runs the sync has to be able to create them in the store's folder,
+  or to read them once they are there.
+- The lock holds between processes on one machine, containers included. Do not run
+  syncs of one store from two machines. SQLite does not support that for the store
+  either.
 
 ## Tags it writes
 
@@ -266,6 +298,9 @@ binary are importable/on `PATH`.
   store. If you need two to share one,
   [open an issue](https://github.com/Sohex/musefs/issues) and support for it can be
   added.
+- **A path that two of Lidarr's track files share** is skipped, and both are named,
+  since there is no telling whose tags it should have. This happens with symlinks if
+  one download was imported twice.
 - **Deleting a finished download** tells the sync nothing. With hardlinks the
   mount goes on serving the library's copy. With symlinks the audio itself is
   gone, and `musefs revalidate --prune` drops its track, with `--recursive` if the
