@@ -44,8 +44,9 @@ use musefs_fuse::FuseConfig;
 mod common;
 use common::{config, make_flac};
 
-/// Seeds every run goes through. One that has found a bug stays here.
-const SEEDS: &[u64] = &[1, 2, 3];
+/// Seeds every run goes through, and for how many steps. One that has found a bug stays
+/// here, with enough steps to get to it.
+const SEEDS: &[(u64, usize)] = &[(1, STEPS), (2, STEPS), (3, STEPS)];
 const STEPS: usize = 20;
 
 /// Tracks with enough audio to leave pages, and read-ahead, on either side of a read.
@@ -828,14 +829,14 @@ fn tag_fillers(db: &Db, fillers: &[i64], mark: usize) {
 }
 
 fn run(setup: Setup) {
-    let steps = std::env::var("MUSEFS_COHERENCE_STEPS").map_or(STEPS, |s| {
-        s.parse().expect("MUSEFS_COHERENCE_STEPS: a number")
-    });
+    let steps = std::env::var("MUSEFS_COHERENCE_STEPS")
+        .map(|s| s.parse().expect("MUSEFS_COHERENCE_STEPS: a number"));
     let chosen = std::env::var("MUSEFS_COHERENCE_SEED")
         .map(|s| s.parse().expect("MUSEFS_COHERENCE_SEED: a number"));
-    let seeds = chosen.map_or_else(|_| SEEDS.to_vec(), |seed| vec![seed]);
+    let seeds = chosen.map_or_else(|_| SEEDS.to_vec(), |seed| vec![(seed, STEPS)]);
     let mut failures = Vec::new();
-    for seed in seeds {
+    for (seed, its_steps) in seeds {
+        let steps = steps.clone().unwrap_or(its_steps);
         let mut world = World::new(setup, seed);
         world.check().expect("the mount as it starts out");
         for step in 0..steps {
@@ -857,8 +858,9 @@ fn run(setup: Setup) {
     assert!(failures.is_empty(), "{setup:?}\n\n{}", failures.join("\n"));
 }
 
+/// `--keep-cache` as it is by default, since on FreeBSD the promise does not hold with it.
 const SETUP: Setup = Setup {
-    keep_cache: true,
+    keep_cache: musefs_fuse::KEEP_CACHE_DEFAULT,
     case_insensitive: false,
     lose_the_log: false,
     hide: false,

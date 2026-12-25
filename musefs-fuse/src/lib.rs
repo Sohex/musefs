@@ -60,8 +60,9 @@ pub struct FuseConfig {
     /// bounded separately by `MAX_INFLIGHT_READS` (#308), not by this.
     pub max_background: u16,
     /// Keep the kernel page cache across opens (`FOPEN_KEEP_CACHE`). On by
-    /// default (#432): the one measured storage win (~3× faster repeat-open on
-    /// HDD/NFS). It decides only what a new open starts out with. Either way a
+    /// default (#432), except on FreeBSD ([`KEEP_CACHE_DEFAULT`]), where the kernel caches
+    /// no file contents without it. It is the one measured storage win (~3× faster
+    /// repeat-open on HDD/NFS). It decides only what a new open starts out with. Either way a
     /// refresh has the kernel drop the pages of every track the store changed, open
     /// files included (#839). A backing file rewritten in place changes nothing in the
     /// store until it is revalidated, so pages cached before the rewrite stay readable
@@ -121,7 +122,7 @@ impl Default for FuseConfig {
             ttl: Duration::from_secs(1),
             max_readahead: 512 * 1024,
             max_background: 64,
-            keep_cache: true,
+            keep_cache: KEEP_CACHE_DEFAULT,
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
             file_mode: 0o444,
@@ -141,12 +142,64 @@ impl Default for FuseConfig {
     }
 }
 
+/// Whether a mount keeps the kernel's page cache across opens unless told otherwise.
+///
+/// Not on FreeBSD. Its kernel looks a file up by inode to drop its pages, and takes it for
+/// gone once the lifetime of the entry has passed (`fuse_internal_get_cached_vnode`). The
+/// notification then succeeds and does nothing, and the pages stay.
+pub const KEEP_CACHE_DEFAULT: bool = !FORGETS_BY_ENTRY;
+
+/// The kernel only drops what it has cached of an inode while the entry it was last
+/// looked up by is alive: see [`KEEP_CACHE_DEFAULT`].
+const FORGETS_BY_ENTRY: bool = cfg!(target_os = "freebsd");
+
 /// `FOPEN_*` flags for an `open` reply, derived from the cache policy.
-fn open_flags(keep_cache: bool) -> FopenFlags {
+fn open_flags(keep_cache: bool, forgets_by_entry: bool) -> FopenFlags {
     if keep_cache {
         FopenFlags::FOPEN_KEEP_CACHE
+    } else if forgets_by_entry {
+        // A file that stays open must not have pages either, since they may be there for
+        // good. So its reads all come here.
+        FopenFlags::FOPEN_DIRECT_IO
     } else {
         FopenFlags::empty()
+    }
+}
+
+/// How long the kernel may keep what a `lookup` answers.
+///
+/// On a mount that folds case, a name in another spelling than the listed one is not
+/// kept, because a refresh names only the listed one when it has the kernel drop an entry.
+/// Where the kernel forgets by entry, a lifetime of nothing on one spelling makes it deaf
+/// to all that a refresh says of the file or folder. There nothing is kept on such a mount,
+/// unless the pages are (`--keep-cache`): then every spelling lives its time, so that the
+/// pages can be dropped at least until that is over.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "each is a fact of its own about the mount or the name"
+)]
+fn entry_ttl(
+    ttl: Duration,
+    as_listed: bool,
+    folds_case: bool,
+    keep_cache: bool,
+    forgets_by_entry: bool,
+) -> Duration {
+    let keep = if forgets_by_entry {
+        keep_cache || !folds_case
+    } else {
+        as_listed
+    };
+    if keep { ttl } else { Duration::ZERO }
+}
+
+/// How long the kernel may keep what a `getattr` answers. Where it forgets by entry, that
+/// must not outlive the entry, whose lifetime only a `lookup` renews.
+fn attr_ttl(ttl: Duration, keep_cache: bool, forgets_by_entry: bool) -> Duration {
+    if forgets_by_entry && !keep_cache {
+        Duration::ZERO
+    } else {
+        ttl
     }
 }
 
@@ -1932,13 +1985,13 @@ impl Filesystem for MusefsFs {
             self.config.file_mode,
             self.config.dir_mode,
             self.mount_time,
-            // Another spelling, on a case-insensitive mount, is never cached: a refresh
-            // names only the listed one when it has the kernel drop an entry.
-            if as_listed {
-                self.config.ttl
-            } else {
-                Duration::ZERO
-            },
+            entry_ttl(
+                self.config.ttl,
+                as_listed,
+                self.core.folds_case(),
+                self.config.keep_cache,
+                FORGETS_BY_ENTRY,
+            ),
         );
         // `reply` stays outside the panic boundary so a residual synthesis panic
         // is answered (EIO) instead of unwinding the worker and hanging the
@@ -1986,7 +2039,7 @@ impl Filesystem for MusefsFs {
             self.config.file_mode,
             self.config.dir_mode,
             self.mount_time,
-            self.config.ttl,
+            attr_ttl(self.config.ttl, self.config.keep_cache, FORGETS_BY_ENTRY),
         );
         // `reply` stays outside the panic boundary so a residual synthesis panic
         // is answered (EIO) instead of unwinding the worker and hanging the
@@ -2039,7 +2092,7 @@ impl Filesystem for MusefsFs {
         if platform::spotlight::is_marker(ino.0) {
             // Stateless empty file: fh 0 means `release` skips it (its
             // NonZeroU64 guard) and `read` short-circuits on `is_marker`.
-            return reply.opened(FileHandle(0), open_flags(false));
+            return reply.opened(FileHandle(0), open_flags(false, false));
         }
         if self.config.expose_metrics && ino.0 == metrics_dir::METRICS_FILE_INO {
             let body = Arc::new(self.render_metrics());
@@ -2064,7 +2117,7 @@ impl Filesystem for MusefsFs {
             return reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
         }
         let core = Arc::clone(&self.core);
-        let flags = open_flags(self.config.keep_cache);
+        let flags = open_flags(self.config.keep_cache, FORGETS_BY_ENTRY);
         let passthrough = self.passthrough.clone();
         self.pool.submit("open", move || {
             // `open_handle` runs the same layout synthesis as `read`; guard it so a
@@ -2093,6 +2146,13 @@ impl Filesystem for MusefsFs {
         if self.config.expose_metrics && ino.0 == metrics_dir::METRICS_DIR_INO {
             // Stateless: readdir(METRICS_DIR_INO) serves an inline listing and
             // never consults dir_handles, so this fh burns no MAX_DIR_HANDLES slot.
+            return reply.opened(FileHandle(DIR_FH_STATELESS), FopenFlags::empty());
+        }
+        if cfg!(target_os = "freebsd") {
+            // The kernel does not ask again when a process opens a folder that it has
+            // open already: the second open gets the handle of the first, and with it
+            // the listing from back then. Without a handle, a listing that starts at the
+            // beginning is a new one, and the rest of it follows by its cookies.
             return reply.opened(FileHandle(DIR_FH_STATELESS), FopenFlags::empty());
         }
         let core = Arc::clone(&self.core);
@@ -2825,7 +2885,7 @@ mod tests {
         assert_eq!(c.max_readahead, 512 * 1024);
         assert_eq!(c.max_background, 64);
         // #432: keep-cache is the one measured storage win and is now on by default.
-        assert!(c.keep_cache);
+        assert_eq!(c.keep_cache, !cfg!(target_os = "freebsd"));
         assert_eq!(c.file_mode, 0o444);
         assert_eq!(c.dir_mode, 0o555);
         assert_eq!(c.uid, rustix::process::getuid().as_raw());
@@ -2834,8 +2894,32 @@ mod tests {
 
     #[test]
     fn open_flags_sets_keep_cache_bit_only_when_enabled() {
-        assert_eq!(open_flags(false), FopenFlags::empty());
-        assert_eq!(open_flags(true), FopenFlags::FOPEN_KEEP_CACHE);
+        assert_eq!(open_flags(false, false), FopenFlags::empty());
+        assert_eq!(open_flags(true, false), FopenFlags::FOPEN_KEEP_CACHE);
+        assert_eq!(open_flags(false, true), FopenFlags::FOPEN_DIRECT_IO);
+        assert_eq!(open_flags(true, true), FopenFlags::FOPEN_KEEP_CACHE);
+    }
+
+    /// On FreeBSD, where the kernel forgets by entry, nothing is kept that it might not
+    /// drop, unless `--keep-cache` asks for that.
+    #[test]
+    fn what_the_kernel_may_keep_depends_on_how_it_forgets() {
+        let ttl = Duration::from_secs(1);
+        let entry = |as_listed, folds, keep_cache, forgets_by_entry| {
+            !entry_ttl(ttl, as_listed, folds, keep_cache, forgets_by_entry).is_zero()
+        };
+        for keep_cache in [false, true] {
+            assert!(entry(true, false, keep_cache, false));
+            assert!(entry(true, true, keep_cache, false));
+            assert!(!entry(false, true, keep_cache, false));
+            assert!(entry(true, false, keep_cache, true));
+            for as_listed in [false, true] {
+                assert_eq!(entry(as_listed, true, keep_cache, true), keep_cache);
+            }
+            assert_eq!(attr_ttl(ttl, keep_cache, false), ttl);
+        }
+        assert_eq!(attr_ttl(ttl, true, true), ttl);
+        assert_eq!(attr_ttl(ttl, false, true), Duration::ZERO);
     }
 
     #[test]

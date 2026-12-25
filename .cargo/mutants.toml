@@ -441,6 +441,11 @@ exclude_re = [
     # stay with their track by a_file_inode_stays_with_its_track.
     'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::file -> u64 with [01]',
     'musefs-core/src/tree\.rs:\d+:\d+: replace track_inode -> Option<u64> with Some\([01]\)',
+    # So do the ones of its arithmetic, `2 * id + 1`: each gives two files one inode, or a
+    # file the root's or a folder's. They fail the test of the numbers too, but not before
+    # another has taken all the memory there is, which stopped a CI runner.
+    'musefs-core/src/tree\.rs:\d+:\d+: replace \* with [+/] in track_inode',
+    'musefs-core/src/tree\.rs:\d+:\d+: replace \+ with [-*] in track_inode',
 
     # Db::with_raw_conn is #[cfg(feature = "fuzzing")] — a test/fuzz-only raw
     # rusqlite-connection escape hatch enabled solely by the out-of-workspace fuzz

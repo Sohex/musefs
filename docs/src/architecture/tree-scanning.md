@@ -195,6 +195,13 @@ is passed on to the kernel, which drops the cached attributes and pages of a fil
 pages whatever that flag says. So a re-tagged file, or a name another track has taken,
 never serves the previous bytes or size, and a name that is gone does not linger.
 
+FreeBSD's kernel finds the inode of an `inval_inode` through its entry, and ignores the
+notification once the lifetime of that has passed. So there, unless `--keep-cache` is
+given, files are opened with `FOPEN_DIRECT_IO`, a `getattr` reply has no lifetime, and on a
+mount that folds case neither has an entry. It also gives a process that opens a folder
+twice the same handle both times, so a folder is listed there without one, by cookies that
+carry the tree's generation.
+
 Two kinds of entry get no lifetime in the kernel at all, because no notification would
 name them. One is a name looked up in another case than it is listed in, on a
 case-insensitive mount. The other comes from a folder that was opened before a refresh

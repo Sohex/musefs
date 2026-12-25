@@ -69,7 +69,11 @@ it. Raising verbosity during an interactive scan is safe.
   metadata: …`, and the count of such files at the end. The file is served; see
   [Scanning](scanning.md#scan).
 - Degraded-but-correct fallbacks: `incremental tree mutation failed …; falling
-  back to full rebuild`, `poll_refresh failed`, `the kernel would not drop …`.
+  back to full rebuild`, `poll_refresh failed`.
+- `the kernel would not drop …`: a refresh told the kernel that something it has cached
+  is out of date, and the kernel refused. It is not asked again, so the file or name in
+  the message can be the old one until its cache time ends, and the bytes of a file under
+  `--keep-cache` for longer. Mount again to be rid of it, and please report it.
 - Tag keys dropped during Vorbis synthesis (`track N: dropping tag key … (not a
   valid field name)`). Like the serve-path failures above, these go through the
   [warn limiter](#the-serve-path-warn-limiter).

@@ -180,6 +180,13 @@ def test_only_a_job_that_can_fail_a_pull_request_counts(repo, top, more, counts)
     assert bool(g.workflow_commands(root)) == counts
 
 
+def test_a_step_that_only_mentions_a_command_runs_nothing(repo):
+    root, write = repo
+    text = job("true") + "      - name: Mounted (cargo test -p crate-a -- --ignored)\n"
+    write(".github/workflows/ci.yml", text + "        if: pytest contrib/x\n")
+    assert g.workflow_commands(root) == []
+
+
 def test_a_job_that_may_fail_takes_no_other_with_it(repo):
     root, write = repo
     text = job("cargo test -p one", more="    continue-on-error: true\n")

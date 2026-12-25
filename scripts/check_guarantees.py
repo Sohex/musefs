@@ -154,7 +154,10 @@ def workflow_commands(root: Path) -> list[list[str]]:
     for source in sources:
         for line in re.sub(r"\\\n\s*", " ", source).splitlines():
             line = re.sub(r"^\s*(- )?(run: )?", "", line)
-            if line.startswith("#") or not re.search(r"\b(cargo test|pytest)\b", line):
+            # Any other key, such as a step's name, can mention a command and runs none.
+            if re.match(r"#|[\w-]+:(\s|$)", line) or not re.search(
+                r"\b(cargo test|pytest)\b", line
+            ):
                 continue
             try:
                 commands += split_commands(line)

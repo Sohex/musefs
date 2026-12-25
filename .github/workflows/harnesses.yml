@@ -2,7 +2,7 @@ name: Harnesses
 
 # Pull requests run the harnesses on fixed seeds, in ci.yml's e2e job. This runs them on
 # random ones. A seed that fails here is printed with what led up to it: add it to the
-# harness's SEEDS along with the fix.
+# harness's SEEDS along with the fix, with enough steps to get to the one that failed.
 on:
   schedule:
     - cron: '0 3 * * 1'  # Mondays 03:00 UTC

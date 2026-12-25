@@ -94,7 +94,7 @@ MUSEFS_COHERENCE_SEED=7 MUSEFS_COHERENCE_STEPS=200 cargo test -p musefs-fuse --t
 
 Pull requests run the fixed seeds, in the `e2e` job. `harnesses.yml` runs random ones for
 half an hour every week. A failure prints its seed and what led up to it. Add the seed to
-`SEEDS` along with the fix.
+`SEEDS` along with the fix, with enough steps to get to the one that failed.
 
 Anything that changes what the mount caches, or what a refresh reports, belongs in this
 harness. If you extend it, mind what it touches while it waits. A listing renews what the

@@ -61,6 +61,9 @@ store upgrade is one-way without the snapshot `migrate` takes.
     opened as, even if two tracks trade names, and what the kernel had cached of the old
     version is dropped with and without `--keep-cache` ([#778], [#836], [#838], [#839],
     [#866]);
+  - on FreeBSD, `--keep-cache` is off by default, because the kernel there can go on
+    serving a changed file's old bytes. That makes repeated and small reads slower
+    ([FreeBSD](guide/installation.md#freebsd));
   - a scan that finds changed bytes always makes the mount drop the old ones ([#837]);
   - an inode is recorded only where the filesystem keeps its numbers across a
     remount, so a library on an SMB share or a FUSE mount does not go dark

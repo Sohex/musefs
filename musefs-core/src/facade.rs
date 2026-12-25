@@ -623,6 +623,11 @@ impl Musefs {
             .store(Arc::new(PublishedTree { generation, tree }));
     }
 
+    /// Does this mount fold case ([`MountConfig::case_insensitive`])?
+    pub fn folds_case(&self) -> bool {
+        self.config.case_insensitive
+    }
+
     /// The attributes of a folder or a file. A file that `skip_on_missing` has hidden
     /// still has some: one that is open is still read, and the kernel asks for its size
     /// first, by inode alone.

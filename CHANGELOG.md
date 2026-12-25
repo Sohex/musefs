@@ -546,6 +546,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Listing a folder that was opened before a refresh could bring back a name that was
     gone or had passed to another track
     ([#866](https://github.com/Sohex/musefs/issues/866)).
+  - On FreeBSD, `--keep-cache` is now off by default, because its kernel can go on serving
+    a changed file's old bytes. Reads there all reach musefs, which is slower for repeated
+    and small ones. A folder that a program had open already is no longer listed as it was
+    ([details](docs/src/guide/installation.md#freebsd)).
   - A name that is gone disappears with the refresh, not when its cache time runs out.
   - A file that is open when `--skip-on-missing` hides its track can be read to its end,
     and no longer fails with "No such file".

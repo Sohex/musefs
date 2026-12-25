@@ -1070,6 +1070,11 @@ see the [Release notes](release-notes.md).
     ([#866](https://github.com/Sohex/musefs/issues/866)). `readdirplus` over a listing
     from before a refresh sent its entries with the full lifetime. An entry that the
     current tree does not have is now sent with none.
+  - **On FreeBSD, `--keep-cache` is off by default**, and the kernel then caches no file
+    contents. It ignores `inval_inode` once the entry's lifetime has passed, a second by
+    default, so a retag of the same length could go on being served with the old header.
+    Folders are listed without a handle there, because a process that has a folder open got
+    its old listing when it opened it again.
   - A name that is gone is dropped by the refresh, and no longer lingers until its lifetime
     ends. On a case-insensitive mount, a name looked up in another case than the listed one
     is never cached, because no notification would name it.
