@@ -193,7 +193,7 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 ### Fixed
 
 - **Lidarr: `--all` finishes on a large library** (musefs #868). It looked every file up
-  again for each of the others, which took about 2½ hours for 20,000 files, and then gave
+  again for each of the others, which comes to about 2½ hours for 20,000 files, and then gave
   all of them to `musefs` in one command line, which the system refuses at some tens of
   thousands. The first is now done once for each file, and `run_scan` splits the second,
   for beets and Picard as well.
