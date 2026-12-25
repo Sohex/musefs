@@ -1378,6 +1378,13 @@ mod tests {
             let mut tree = VirtualTree::build_with_ci(&[], &mut InodeAllocator::new(fold), fold);
             let mut alloc = InodeAllocator::new(fold);
             let mut taken = std::collections::HashSet::new();
+            let key = |name: &str| {
+                if fold {
+                    super::fold(name)
+                } else {
+                    name.to_owned()
+                }
+            };
             let mut id = 0;
             let mut put = |tree: &mut VirtualTree,
                            taken: &mut std::collections::HashSet<String>,
@@ -1387,17 +1394,10 @@ mod tests {
                 let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
                 let ranks = (2..).map(|k| suffix_candidate(name, k));
                 let mut wanted = std::iter::once(name.to_owned()).chain(ranks);
-                let key = |name: &str| {
-                    if fold {
-                        super::fold(name)
-                    } else {
-                        name.to_owned()
-                    }
-                };
                 let wanted = wanted.find(|name| !taken.contains(&key(name))).unwrap();
                 assert_eq!(*node.name, *wanted);
                 taken.insert(key(&wanted));
-                (id, wanted, key)
+                (id, wanted)
             };
             for round in 0..20 {
                 put(&mut tree, &mut taken, "a.flac");
@@ -1406,7 +1406,7 @@ mod tests {
                 put(&mut tree, &mut taken, "\u{3b1}\u{3c3}.flac");
                 put(&mut tree, &mut taken, &format!("a ({}).flac", 3 * round));
             }
-            let (last, name, key) = put(&mut tree, &mut taken, "a.flac");
+            let (last, name) = put(&mut tree, &mut taken, "a.flac");
             taken.remove(&key(&name));
             tree.remove_track(last, &mut InodeAllocator::new(fold));
             assert_eq!(put(&mut tree, &mut taken, "a.flac").1, name);

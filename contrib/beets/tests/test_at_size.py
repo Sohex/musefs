@@ -11,7 +11,11 @@ pytest.importorskip("beets")
 from beets import config  # noqa: E402
 from beets.library import Item, Library  # noqa: E402
 from musefs_common import connect  # noqa: E402
-from test_path_gate import MINIMAL_FLAC, MUSEFS_BIN  # noqa: E402
+from test_path_gate import (  # noqa: E402, F401 (used by itself)
+    MINIMAL_FLAC,
+    MUSEFS_BIN,
+    require_binary,
+)
 
 from beetsplug.musefs import MusefsPlugin  # noqa: E402
 

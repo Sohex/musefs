@@ -4,7 +4,11 @@ With the real ``musefs``, and without Picard: what a sync runs is all in ``_comm
 import time
 
 import pytest
-from test_path_gate import MINIMAL_FLAC, MUSEFS_BIN
+from test_path_gate import (  # noqa: F401 (used by itself)
+    MINIMAL_FLAC,
+    MUSEFS_BIN,
+    require_binary,
+)
 
 from musefs._common import Record, connect, realpath_key, run_scan, sync_files
 
