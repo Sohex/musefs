@@ -675,9 +675,22 @@ impl World {
             for name in names {
                 let at = self.mount.join(&name);
                 let meta = std::fs::metadata(&at).map_err(|e| format!("{name}: {e}"))?;
-                let got = File::open(&at)
-                    .and_then(|f| read_all(&f))
-                    .map_err(|e| format!("{name}: {e}"))?;
+                let read = || File::open(&at).and_then(|f| read_all(&f));
+                let mut got = read();
+                // On FreeBSD a process that has the file open gets that same handle
+                // again, which must fail if the backing file was replaced. It has to be
+                // over once the old handle is closed.
+                if cfg!(target_os = "freebsd") && got.is_err() {
+                    let of_it = |held: &HeldFile| {
+                        held.may_fail
+                            && truth.core.lookup_track_inode_for_test(held.id) == Some(ino)
+                    };
+                    if self.held.iter().any(of_it) {
+                        self.held.retain(|held| !of_it(held));
+                        got = read();
+                    }
+                }
+                let got = got.map_err(|e| format!("{name}: {e}"))?;
                 if got != want {
                     return Err(format!("{name}: {}", difference(&got, &want)));
                 }

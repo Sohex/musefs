@@ -49,8 +49,9 @@ cached too, with `--keep-cache` and without.
 - The order of events that this rests on is that of the Linux kernel. The tests run on
   FreeBSD too. On macOS nothing tests it on a real mount.
 - On FreeBSD it does not hold with `--keep-cache`, which is off by default there, nor for a
-  file that is mapped into memory. A name or a size can be late by the cache time
-  ([why](../guide/installation.md#freebsd)).
+  file that is mapped into memory. A name or a size can be late by the cache time. A
+  program that has a file open while its original is replaced gets an I/O error when it
+  opens it again, until it has closed it ([why](../guide/installation.md#freebsd)).
 
 **Tests**
 

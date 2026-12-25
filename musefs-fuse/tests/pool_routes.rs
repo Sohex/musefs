@@ -126,7 +126,14 @@ fn every_op_takes_its_route_through_the_worker_pool() {
         let (root, session, trace) = mount(backing.path(), "musefs-routes-queued", None, None);
         drive(root.path());
         let seen = routes(&trace);
-        for op in ["lookup", "getattr", "open", "opendir"] {
+        // FreeBSD's opendir hands out no handle, so it has no listing to build, and each
+        // readdir builds its own.
+        let listing = if cfg!(target_os = "freebsd") {
+            "readdir"
+        } else {
+            "opendir"
+        };
+        for op in ["lookup", "getattr", "open", listing] {
             assert_eq!(
                 seen.get(op),
                 Some(&BTreeSet::from([PoolRoute::Queued])),
@@ -140,10 +147,16 @@ fn every_op_takes_its_route_through_the_worker_pool() {
                 "readdirplus_attr must queue on the pool under the cap: {seen:?}"
             );
         } else {
-            for op in ["readdirplus", "readdirplus_attr", "readdir"] {
+            let handle_op = if cfg!(target_os = "freebsd") {
+                "opendir"
+            } else {
+                "readdir"
+            };
+            for op in ["readdirplus", "readdirplus_attr", handle_op] {
                 assert!(
                     !seen.contains_key(op),
                     "without readdirplus, a held handle's readdir needs no pool job, \
+                     and an opendir without a handle none either, \
                      so {op} must not appear: {seen:?}"
                 );
             }
@@ -188,7 +201,11 @@ fn every_op_takes_its_route_through_the_worker_pool() {
         } else {
             "readdir"
         };
-        for op in ["lookup", "getattr", "open", "opendir", listing] {
+        let opendir = (!cfg!(target_os = "freebsd")).then_some("opendir");
+        for op in ["lookup", "getattr", "open", listing]
+            .into_iter()
+            .chain(opendir)
+        {
             assert_eq!(
                 seen.get(op),
                 Some(&BTreeSet::from([PoolRoute::InPlace])),

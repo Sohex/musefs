@@ -131,6 +131,11 @@ Two things can be late on FreeBSD whatever the setting. A name or a size can be 
 from before a refresh for up to `--attr-ttl-ms`, and a file that a program has mapped into
 memory (`mmap`) keeps the pages it has.
 
+A program that opens a file it has open already gets the same handle again. If the
+original was replaced by another file in the meantime, that handle fails with an I/O error,
+as it does everywhere, and on FreeBSD so does opening the file again, until the program
+has closed it. Other programs are not affected.
+
 ### Case-folding
 
 Filename **case-folding** is platform-aware: `--case-insensitive <true|false>`
