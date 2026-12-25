@@ -286,3 +286,29 @@ def test_request_exhausts_retries_raising_api_error_not_assertion():
         client.get_json("/api/v1/album/1")
     assert len(calls) == 3
     assert "503" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("mbid", "found", "expected"),
+    [
+        (
+            {"album_mbid": "rg-1"},
+            [{"id": 5}],
+            ["album?foreignAlbumId=rg-1", "trackfile?albumId=5"],
+        ),
+        ({"artist_mbid": "a-1"}, [{"id": 7}], ["artist?mbId=a-1", "trackfile?artistId=7"]),
+        ({"album_mbid": "rg-1"}, [], ["album?foreignAlbumId=rg-1"]),
+    ],
+)
+def test_files_now_goes_by_the_musicbrainz_id(mbid, found, expected):
+    asked = []
+
+    def opener(request, timeout):
+        asked.append(request.full_url.removeprefix("http://lidarr.local/api/v1/"))
+        return FakeResponse(
+            [{"id": 1, "path": "/m/a.flac"}] if "trackfile" in asked[-1] else found
+        )
+
+    client = LidarrClient(LidarrConfig(url="http://lidarr.local", api_key="secret"), opener=opener)
+    assert [file["path"] for file in client.files_now(**mbid)] == ["/m/a.flac"] * len(found)
+    assert asked == expected

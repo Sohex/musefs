@@ -427,6 +427,13 @@ upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
 
+A sync now leaves a track alone once another tool has changed its tags, and tracks written
+by an earlier version give no sign of that. So this first run writes only to those that have
+what Lidarr had written, and says how many it left. If no other tool edits them, run it as
+`MUSEFS_LIDARR_TAGS=replace musefs-lidarr-sync --all` to correct them all. And if you delete
+an album in Lidarr but keep its files, its tracks now stay in the mount
+([details](integrations/lidarr.md#together-with-beets-or-another-tool)).
+
 That run now finishes on a large library, where it could take hours or be cut off. The
 plugin also makes two small lock files beside the store, so that
 [one sync runs at a time](integrations/lidarr.md#one-sync-at-a-time): the user that Lidarr

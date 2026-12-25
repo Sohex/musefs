@@ -992,6 +992,9 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **An M4A whose last `moov` box, or an `ftyp` at the end of the file, leaves its size open is
+  served whole.** Such a box runs to the end, and took in what musefs writes after it.
+
 - **`scan` refuses a file that the mount could not open**
   ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
   tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,

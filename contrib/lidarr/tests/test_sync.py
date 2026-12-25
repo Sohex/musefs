@@ -2,6 +2,7 @@ import io
 import os
 import sqlite3
 import sys
+from dataclasses import replace
 
 import pytest
 from musefs_common import (
@@ -17,13 +18,23 @@ from musefs_common import (
     track_id_for_path,
 )
 from musefs_common.contract import normalize_rows
-from musefs_common.store import replace_tags, tags_for_track, track_ids_by_tag
+from musefs_common.errors import SchemaMismatch
+from musefs_common.schema import SCHEMA_SQL
+from musefs_common.store import (
+    merge_tags,
+    replace_tags,
+    replace_track_art,
+    track_ids_by_tag,
+    upsert_art,
+)
 
-from musefs_lidarr.errors import LidarrApiError
+from musefs_lidarr.errors import ConfigError, LidarrApiError
 from musefs_lidarr.events import EventType, LidarrEvent
 from musefs_lidarr.import_link import LinkMode
-from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE
+from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE, records_for_paths, written_value
+from musefs_lidarr.ownership import TagMode, as_before_2_0_0, note_written, read_track
 from musefs_lidarr.sync import (
+    LidarrStats,
     SyncConfig,
     _collect_album_art,
     collect_artist_payloads,
@@ -327,6 +338,7 @@ def test_sync_records_writes_tags(
 
     stats = sync_records(
         config=config,
+        last_id=0,
         event=event,
         track_files=[sample_track_file],
         tracks=[sample_track],
@@ -338,8 +350,11 @@ def test_sync_records_writes_tags(
     conn = connect(db_path)
     try:
         rows = conn.execute("SELECT key, value FROM tags ORDER BY key, ordinal").fetchall()
+        track = read_track(conn, track_id_for_path(conn, key))
     finally:
         conn.close()
+    written = written_value(1, track.digest())
+    assert track.as_written
     # The whole row set: a dropped artist or MBID row, a missing ownership
     # marker, or an album-level tag repeated per track (#539) all fail this.
     assert normalize_rows(rows) == {
@@ -356,7 +371,7 @@ def test_sync_records_writes_tags(
         "musicbrainz_albumid": ["release-mbid"],
         "musicbrainz_releasegroupid": ["release-group-mbid"],
         "genre": ["Electronic", "IDM"],
-        MANAGED_KEY: [MANAGED_VALUE],
+        MANAGED_KEY: [MANAGED_VALUE, written],
     }
 
 
@@ -374,6 +389,7 @@ def test_sync_records_counts_and_logs_missing_row_as_skipped(
 
     stats = sync_records(
         config=config,
+        last_id=0,
         event=event,
         track_files=[sample_track_file],
         tracks=[sample_track],
@@ -401,6 +417,7 @@ def test_sync_records_logs_mapping_skipped_path(db_path, sample_track_file, caps
 
     stats = sync_records(
         config=config,
+        last_id=0,
         event=event,
         track_files=[],
         tracks=[],
@@ -435,6 +452,7 @@ def test_sync_records_logs_invalid_record(
 
     stats = sync_records(
         config=config,
+        last_id=0,
         event=event,
         track_files=[sample_track_file],
         tracks=[bad_track],
@@ -447,75 +465,6 @@ def test_sync_records_logs_invalid_record(
     captured = capsys.readouterr()
     assert key in captured.err
     assert "invalid" in captured.err.lower()
-
-
-def test_symlink_rename_does_not_prune_previous_placeholder(
-    db_path, make_track, sample_track_file, tmp_path
-):
-    key = realpath_key(sample_track_file["path"])
-    tid = make_track(key)
-    old_placeholder = tmp_path / "old.flac"
-    config = SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, autoscan=False)
-
-    pruned = sync_rename_prune(config=config, previous_paths=[str(old_placeholder)])
-
-    assert pruned == 0
-    conn = connect(db_path)
-    try:
-        assert track_id_for_path(conn, key) == tid
-    finally:
-        conn.close()
-
-
-def test_hardlink_rename_prunes_previous_missing_path(db_path, make_track, tmp_path):
-    old_path = tmp_path / "old.flac"
-    make_track(realpath_key(old_path))
-    config = SyncConfig(db_path=db_path, link_mode=LinkMode.HARDLINK, autoscan=False)
-
-    pruned = sync_rename_prune(config=config, previous_paths=[str(old_path)])
-
-    assert pruned == 1
-    conn = connect(db_path)
-    try:
-        assert track_id_for_path(conn, realpath_key(old_path)) is None
-    finally:
-        conn.close()
-
-
-def test_hardlink_rename_keeps_a_previous_path_it_cannot_stat(
-    db_path, make_track, tmp_path, monkeypatch
-):
-    """A stat failure on the old path is not a rename: the row survives and the
-    operator is told why nothing was pruned (#692)."""
-    old_path = tmp_path / "old.flac"
-    key = realpath_key(old_path)
-    make_track(key)
-    real_stat = os.stat
-
-    def fake_stat(path, *args, **kwargs):
-        if str(path) == key:
-            raise PermissionError(13, "Permission denied")
-        return real_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", fake_stat)
-    config = SyncConfig(db_path=db_path, link_mode=LinkMode.HARDLINK, autoscan=False)
-    warnings = []
-
-    pruned = sync_rename_prune(
-        config=config,
-        previous_paths=[str(old_path)],
-        warning_printer=lambda message, **kwargs: warnings.append(message),
-    )
-
-    assert pruned == 0
-    conn = connect(db_path)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 1
-    finally:
-        conn.close()
-    assert len(warnings) == 1
-    assert key in warnings[0]
-    assert "cannot stat" in warnings[0]
 
 
 def test_sync_event_with_payloads_scans_then_syncs(
@@ -536,14 +485,15 @@ def test_sync_event_with_payloads_scans_then_syncs(
         link_mode=LinkMode.SYMLINK,
         autoscan=True,
         musefs_bin="musefs-dev",
+        tags=TagMode.REPLACE,  # the row was there before, and this scan tells nothing of it
     )
     calls = []
 
     def fake_scan(binary, db_path_arg, targets, *, revalidate, timeout=None):
         calls.append(("revalidate" if revalidate else "scan", binary, db_path_arg, targets))
 
-    def fake_prune(*, config, previous_paths):
-        calls.append(("prune", config, previous_paths))
+    def fake_prune(*, config, event, **_payloads):
+        calls.append(("prune", config, event.previous_paths))
         return 0
 
     monkeypatch.setattr("musefs_lidarr.sync.sync_rename_prune", fake_prune)
@@ -670,6 +620,7 @@ def test_sync_records_writes_album_art(
 
     stats = sync_records(
         config=config,
+        last_id=0,
         event=event,
         track_files=[sample_track_file],
         tracks=[sample_track],
@@ -796,7 +747,7 @@ def test_prune_deleted_album_removes_matching_rows(db_path, tmp_path, album_key)
     event = LidarrEvent(
         event_type=EventType.ALBUM_DELETED, raw_type="AlbumDeleted", album_mbid="rg-1"
     )
-    pruned = prune_deleted(config=config, event=event)
+    pruned = prune_deleted(config=config, event=event, files_now=[])
 
     assert pruned == 1
     assert backing.exists()  # invariant: backing bytes untouched
@@ -836,7 +787,7 @@ def test_prune_deleted_artist_removes_all_artist_rows(db_path):
     event = LidarrEvent(
         event_type=EventType.ARTIST_DELETED, raw_type="ArtistDeleted", artist_mbid="art-1"
     )
-    assert prune_deleted(config=config, event=event) == 2
+    assert prune_deleted(config=config, event=event, files_now=[]) == 2
     conn = connect(db_path)
     try:
         survivors = {row[0] for row in conn.execute("SELECT id FROM tracks")}
@@ -882,7 +833,7 @@ def test_prune_deleted_spares_unmanaged_scanner_seeded_mbid(db_path):
         event_type=EventType.ALBUM_DELETED, raw_type="AlbumDeleted", album_mbid="rg-1"
     )
 
-    assert prune_deleted(config=config, event=event) == 1
+    assert prune_deleted(config=config, event=event, files_now=[]) == 1
     conn = connect(db_path)
     try:
         ids = {row[0] for row in conn.execute("SELECT id FROM tracks")}
@@ -922,35 +873,7 @@ def test_prune_deleted_refuses_on_schema_mismatch(db_path):
         event_type=EventType.ALBUM_DELETED, raw_type="AlbumDeleted", album_mbid="rg-1"
     )
     with pytest.raises(SchemaMismatch):
-        prune_deleted(config=config, event=event)
-
-    conn = connect(db_path)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_sync_rename_prune_refuses_on_schema_mismatch(db_path, make_track, tmp_path):
-    import pytest
-    from musefs_common import connect
-    from musefs_common.errors import SchemaMismatch
-
-    from musefs_lidarr.import_link import LinkMode
-    from musefs_lidarr.sync import SyncConfig, sync_rename_prune
-
-    old_path = tmp_path / "old.flac"  # never created == missing == would prune
-    make_track(str(old_path))
-    conn = connect(db_path)
-    try:
-        conn.execute("PRAGMA user_version = 99999")
-        conn.commit()
-    finally:
-        conn.close()
-
-    config = SyncConfig(db_path=db_path, link_mode=LinkMode.HARDLINK)
-    with pytest.raises(SchemaMismatch):
-        sync_rename_prune(config=config, previous_paths=[str(old_path)])
+        prune_deleted(config=config, event=event, files_now=[])
 
     conn = connect(db_path)
     try:
@@ -975,34 +898,53 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
     }
 
     class Upgrade:
-        config = SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, autoscan=False)
+        config = SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK)
 
         def __init__(self):
             self.link = link
             self.tracks = [track]
             self.albums = {20: sample_album}
+            self.artists = {10: sample_artist}
 
         def add_row(self, name):
             path = tmp_path / name
             path.write_bytes(os.fsencode(name))
-            conn = connect(db_path)
+            self.scan(None, db_path, [path])
+            return path
+
+        def scan(self, _binary, db, targets, *, revalidate=False, timeout=None):
+            """As ``musefs`` does. It tells nothing of a row that was there before."""
+            if db != db_path:
+                return
+            conn = connect(db)
             try:
-                conn.execute(
-                    "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
-                    "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
-                    (path_param(str(path)),),
-                )
+                for target in targets:
+                    path, now = os.path.realpath(target), os.stat(target)
+                    row = (now.st_size, now.st_mtime_ns, now.st_ctime_ns, path_param(path))
+                    if track_id_for_path(conn, path) is None:
+                        conn.execute(
+                            "INSERT INTO tracks (format, audio_offset, audio_length, updated_at, "
+                            "backing_size, backing_mtime_ns, backing_ctime_ns, backing_path) "
+                            "VALUES ('flac', 0, 0, 0, ?, ?, ?, ?)",
+                            row,
+                        )
+                    elif revalidate:
+                        conn.execute(
+                            "UPDATE tracks SET backing_size = ?, backing_mtime_ns = ?, "
+                            "backing_ctime_ns = ? WHERE backing_path = ?",
+                            row,
+                        )
                 conn.commit()
             finally:
                 conn.close()
-            return path
 
         def files(self):
             return [{"id": 30, "albumId": 20, "artistId": 10, "path": str(link)}]
 
         def sync(self, name):
             rows_before = managed_rows(self.config)
-            path = self.add_row(name)
+            path = tmp_path / name
+            path.write_bytes(os.fsencode(name))
             link.unlink(missing_ok=True)
             link.symlink_to(path)
             files = self.files()
@@ -1017,16 +959,40 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
                 track_files=files,
                 tracks=self.tracks,
                 albums_by_id=self.albums,
-                artists_by_id={10: sample_artist},
+                artists_by_id=self.artists,
+                scanner=self.scan,
             )
             return path
 
-        def tag(self, name, pairs):
+        def tag(self, name, pairs, tracks=None):
+            """With ``MANAGED`` among them it is as a sync leaves it, and not else."""
             conn = connect(db_path)
             try:
                 track_id = track_id_for_path(conn, str(tmp_path / name))
                 replace_tags(conn, track_id, pairs)
+                if MANAGED in pairs and tracks != "not known":
+                    count = tracks or read_track(conn, track_id).count
+                    record = (MANAGED_KEY, written_value(count))
+                    replace_tags(conn, track_id, [*pairs, record])
+                    note_written(conn, track_id)
                 conn.commit()
+            finally:
+                conn.close()
+
+        def edit(self, name, pairs, delete=()):
+            """As beets does, which leaves the marker."""
+            conn = connect(db_path)
+            try:
+                merge_tags(conn, track_id_for_path(conn, str(tmp_path / name)), pairs, delete)
+                conn.commit()
+            finally:
+                conn.close()
+
+        def tags(self, name):
+            conn = connect(db_path)
+            try:
+                track = read_track(conn, track_id_for_path(conn, str(tmp_path / name)))
+                return dict(track.tags)
             finally:
                 conn.close()
 
@@ -1034,9 +1000,11 @@ def upgrade(db_path, tmp_path, sample_album, sample_artist):
             args = {
                 "config": self.config,
                 "rows_before": managed_rows(self.config),
+                "stats": LidarrStats(),
                 "track_files": self.files(),
                 "tracks": self.tracks,
                 "albums_by_id": self.albums,
+                "artists_by_id": self.artists,
             }
             return prune_superseded(**{**args, **kw})
 
@@ -1202,7 +1170,7 @@ def test_a_file_whose_row_is_of_something_else_replaces_nothing(upgrade, tags):
     upgrade.tag("new.flac", tags)
     assert upgrade.prune() == 0
     assert upgrade.names() == ["new.flac", "old.flac"]
-    upgrade.tag("new.flac", [*OLD_TAGS, MANAGED])
+    upgrade.tag("new.flac", [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-mbid"), MANAGED])
     assert upgrade.prune() == 1
 
 
@@ -1221,7 +1189,7 @@ def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatc
     upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
     blocked = []
 
-    read = {"upgrade": tags_for_track, "album delete": track_ids_by_tag}[delete]
+    read = {"upgrade": read_track, "album delete": track_ids_by_tag}[delete]
 
     def read_then_retag(conn, *args):
         found = read(conn, *args)
@@ -1245,7 +1213,7 @@ def test_a_row_cannot_change_hands_while_it_is_being_deleted(upgrade, monkeypatc
             raw_type="AlbumDeleted",
             album_mbid="release-group-mbid",
         )
-        assert prune_deleted(config=upgrade.config, event=event) == 2
+        assert prune_deleted(config=upgrade.config, event=event, files_now=[]) == 2
     assert blocked
     assert set(blocked) == {"database is locked"}
 
@@ -1306,3 +1274,351 @@ def test_managed_rows_before_the_first_scan(tmp_path, made):
     config = SyncConfig(db_path=str(path), link_mode=LinkMode.SYMLINK)
     assert managed_rows(config) == {}
     assert path.exists() == (made == "empty")
+
+
+def lidarr_pairs(upgrade):
+    """The tags of the one track, as Lidarr has them now."""
+    records, _ = records_for_paths(
+        paths=[file["path"] for file in upgrade.files()],
+        track_files=upgrade.files(),
+        tracks=upgrade.tracks,
+        albums_by_id=upgrade.albums,
+        artists_by_id=upgrade.artists,
+    )
+    return [pair for pair in records[0].pairs if pair[0] != MANAGED_KEY]
+
+
+def test_two_tracks_of_one_recording_need_two_replacements(upgrade):
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, OLD_TAGS[1], MANAGED])
+    assert upgrade.prune() == 0
+
+
+@pytest.mark.parametrize("known", ["by its record", "by its titles"])
+def test_a_track_that_lidarr_has_no_id_for_counts(upgrade, known):
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    if known == "by its record":
+        upgrade.tag("old.flac", [*OLD_TAGS, MANAGED], tracks=2)
+    else:
+        titles = [("title", "One"), ("title", "Two")]
+        upgrade.tag("old.flac", [*OLD_TAGS, *titles, MANAGED], tracks="not known")
+    config = replace(upgrade.config, tags=TagMode.REPLACE)
+    assert upgrade.prune(config=config) == 0
+
+
+@pytest.mark.parametrize("what", ["changed since", "a folder"])
+def test_a_replacement_that_the_mount_cannot_open_replaces_nothing(upgrade, what):
+    new = upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    if what == "changed since":
+        new.write_bytes(b"not what was scanned")
+    else:
+        new.unlink()
+        new.mkdir()
+    assert upgrade.prune() == 0
+
+
+def test_a_replacement_whose_tags_were_refused_replaces_nothing(upgrade, capsys):
+    upgrade.sync("old.flac")
+    upgrade.tracks = [{**upgrade.tracks[0], "title": "x" * (MAX_TAG_VALUE_LEN + 1)}]
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    assert "invalid record" in capsys.readouterr().err
+
+
+def test_a_binary_tag_is_no_id(upgrade):
+    """It kept the row for good."""
+    upgrade.sync("old.flac")
+    conn = connect(upgrade.config.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO tags (track_id, key, value, value_blob, ordinal) "
+            "SELECT id, 'musicbrainz_trackid', '', x'00', 9 FROM tracks"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac"]
+
+
+def test_what_another_tool_changed_moves_to_the_upgrade(upgrade, capsys):
+    upgrade.sync("old.flac")
+    upgrade.edit("old.flac", [("title", "Mine"), ("mood", "calm")], delete=["date"])
+    mine = upgrade.tags("old.flac")
+    for name in ("new.flac", "newer.flac"):
+        upgrade.sync(name)
+        assert upgrade.names() == [name]
+        assert upgrade.tags(name) == mine
+        assert f"{name} has the tags of" in capsys.readouterr().err
+    upgrade.sync("newer.flac")
+    assert upgrade.tags("newer.flac") == mine
+    assert "left the tags of" in capsys.readouterr().err
+
+
+def test_the_pictures_of_another_tool_move_too(upgrade):
+    upgrade.sync("old.flac")
+    conn = connect(upgrade.config.db_path)
+    try:
+        art = upsert_art(conn, b"cover")
+        track_id = conn.execute("SELECT id FROM tracks").fetchone()[0]
+        replace_track_art(conn, track_id, [(art, 4, "back", "image/png", 3, 2)])
+        conn.commit()
+    finally:
+        conn.close()
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac"]
+    conn = connect(upgrade.config.db_path)
+    try:
+        row = conn.execute("SELECT picture_type, description, mime, width, height FROM track_art")
+        assert row.fetchall() == [(4, "back", "image/png", 3, 2)]
+    finally:
+        conn.close()
+
+
+def test_with_replace_lidarrs_tags_are_written_again(upgrade):
+    upgrade.sync("old.flac")
+    lidarrs = upgrade.tags("old.flac")
+    upgrade.config = replace(upgrade.config, tags=TagMode.REPLACE)
+    upgrade.edit("old.flac", [("title", "Mine"), ("mood", "calm")])
+    upgrade.sync("old.flac")
+    assert upgrade.tags("old.flac") == lidarrs
+    upgrade.edit("old.flac", [("title", "Mine"), ("mood", "calm")])
+    upgrade.sync("new.flac")
+    assert (upgrade.names(), upgrade.tags("new.flac")) == (["new.flac"], lidarrs)
+
+
+def test_a_changed_row_that_no_one_file_replaces_is_kept(upgrade, capsys):
+    """One file for two tracks, and now each has its own."""
+    first = upgrade.tracks[0]
+    second = {**first, "id": 41, "foreignTrackId": "t2", "foreignRecordingId": "r2"}
+    upgrade.tracks = [first, second]
+    upgrade.sync("both.flac")
+    upgrade.edit("both.flac", [("mood", "calm")])
+    upgrade.sync("one.flac")
+    two = upgrade.add_row("two.flac")
+    upgrade.tracks = [first, {**second, "trackFileId": 31}]
+    files = [*upgrade.files(), {"id": 31, "albumId": 20, "artistId": 10, "path": str(two)}]
+    upgrade.tag("one.flac", [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-mbid"), MANAGED])
+    ids = [("musicbrainz_trackid", "r2"), ("musicbrainz_releasetrackid", "t2")]
+    upgrade.tag("two.flac", [OLD_TAGS[0], *ids, MANAGED])
+    upgrade.edit("one.flac", [("mood", "calm")])
+    capsys.readouterr()
+
+    upgrade.add_row("old.flac")
+    pairs = [*OLD_TAGS, ("musicbrainz_releasetrackid", "track-mbid"), *ids, MANAGED]
+    upgrade.tag("old.flac", pairs)
+    upgrade.edit("old.flac", [("mood", "calm")])
+    assert upgrade.prune(track_files=files) == 0
+    err = capsys.readouterr().err
+    assert "no one track of Lidarr's to give them to" in err
+    assert "MUSEFS_LIDARR_TAGS=replace" in err
+    replaced = replace(upgrade.config, tags=TagMode.REPLACE)
+    assert upgrade.prune(track_files=files, config=replaced) >= 1
+    assert "old.flac" not in upgrade.names()
+
+
+def test_tags_that_the_store_refuses_there_stay_where_they_are(upgrade, monkeypatch, capsys):
+    upgrade.sync("old.flac")
+    upgrade.edit("old.flac", [("mood", "calm")])
+
+    def refused(conn, old, new_id):
+        conn.execute("DELETE FROM tags WHERE track_id = ?", (new_id,))
+        raise sqlite3.IntegrityError("too large")
+
+    monkeypatch.setattr("musefs_lidarr.sync.carry_over", refused)
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    assert upgrade.tags("new.flac")["title"] == "Wildlife Analysis"
+    assert "the store does not take them" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("layout", [list, as_before_2_0_0], ids=["now", "before 2.0.0"])
+def test_a_row_of_an_older_version_is_taken_if_nobody_changed_it(upgrade, layout, capsys):
+    upgrade.sync("old.flac")
+    now = upgrade.tags("old.flac")
+    was = [*layout(lidarr_pairs(upgrade)), MANAGED]
+    upgrade.tag("old.flac", was, tracks="not known")
+    upgrade.sync("old.flac")
+    assert upgrade.tags("old.flac") == now
+
+    # The same for one that an upgrade has left behind.
+    upgrade.tag("old.flac", was, tracks="not known")
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac"]
+    assert "another tool" not in capsys.readouterr().err
+
+
+def test_a_row_of_an_older_version_that_may_have_been_changed_is_left(upgrade, capsys):
+    upgrade.sync("old.flac")
+    was = [*as_before_2_0_0(lidarr_pairs(upgrade)), ("mood", "calm"), MANAGED]
+    upgrade.tag("old.flac", was, tracks="not known")
+    before = upgrade.tags("old.flac")
+    upgrade.sync("old.flac")
+    assert upgrade.tags("old.flac") == before
+    assert "another tool may have changed them" in capsys.readouterr().err
+    upgrade.sync("new.flac")
+    assert upgrade.names() == ["new.flac", "old.flac"]
+    assert "kept store row for" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("scanned", ["the same", "other tags", "nothing"])
+def test_a_row_the_plugin_never_wrote_is_compared_with_a_scan(upgrade, scanned, capsys):
+    """Picard's sync drops the marker, and a row from before the plugin has none."""
+    path = upgrade.add_row("own.flac")
+    upgrade.tag("own.flac", [("title", "Mine")])
+    scan = upgrade.scan
+
+    def runner(binary, db, targets, **kwargs):
+        if db == upgrade.config.db_path:
+            return scan(binary, db, targets, **kwargs)
+        assert targets == [str(path)]
+        if scanned == "nothing":
+            raise ScanError("not_found", binary=binary, target=str(path))
+        conn = sqlite3.connect(db)
+        conn.executescript(SCHEMA_SQL)
+        track_id = conn.execute(
+            "INSERT INTO tracks (backing_path, format, audio_offset, audio_length, "
+            "backing_size, backing_mtime_ns, updated_at) VALUES (?, 'flac', 0, 0, 0, 0, 0)",
+            (path_param(str(path)),),
+        ).lastrowid
+        replace_tags(conn, track_id, [("title", "Mine" if scanned == "the same" else "Else")])
+        conn.commit()
+        conn.close()
+
+    upgrade.scan = runner
+    upgrade.sync("own.flac")
+    err = capsys.readouterr().err
+    if scanned == "the same":
+        assert upgrade.tags("own.flac")["title"] == "Wildlife Analysis"
+        assert "left the tags" not in err
+    else:
+        assert upgrade.tags("own.flac") == {"title": "Mine"}
+        why = "has changed" if scanned == "other tags" else "may have changed"
+        assert f"another tool {why} them" in err
+
+
+@pytest.fixture
+def rename(upgrade):
+    """The one track, in hardlink mode, with a row for its old name and one for the new, as
+    when the scan did not see that they are one file."""
+
+    class Rename:
+        def __init__(self):
+            upgrade.config = replace(upgrade.config, link_mode=LinkMode.HARDLINK)
+            self.old = upgrade.sync("old.flac")
+            self.new = upgrade.sync("new.flac")
+            assert upgrade.names() == ["new.flac"]
+            self.old = upgrade.add_row("old.flac")
+            upgrade.tag("old.flac", [*lidarr_pairs(upgrade), MANAGED])
+            self.old.unlink()
+            self.said = []
+
+        def prune(self, *, previous=None, config=None):
+            files = [{**upgrade.files()[0], "path": str(self.new)}]
+            return sync_rename_prune(
+                config=config or upgrade.config,
+                event=LidarrEvent(
+                    event_type=EventType.RENAME,
+                    raw_type="Rename",
+                    paths=[str(self.new)],
+                    previous_paths=[str(self.old)] if previous is None else previous,
+                ),
+                stats=LidarrStats(),
+                track_files=files,
+                tracks=upgrade.tracks,
+                albums_by_id=upgrade.albums,
+                artists_by_id=upgrade.artists,
+                warning_printer=lambda message, **_: self.said.append(message),
+            )
+
+    return Rename()
+
+
+def test_a_rename_removes_the_row_of_the_old_path(rename, upgrade):
+    assert rename.prune() == 1
+    assert upgrade.names() == ["new.flac"]
+    assert rename.said == []
+
+
+def test_a_rename_takes_the_tags_of_another_tool_along(rename, upgrade):
+    upgrade.edit("old.flac", [("title", "Mine")])
+    assert rename.prune() == 1
+    assert upgrade.names() == ["new.flac"]
+    assert upgrade.tags("new.flac")["title"] == "Mine"
+
+
+@pytest.mark.parametrize(
+    "why", ["not ours", "no new row", "new row is stale", "old file there", "symlinks", "uneven"]
+)
+def test_a_rename_keeps_the_row_of_the_old_path(rename, upgrade, why):
+    kwargs = {}
+    if why == "not ours":  # it was deleted, and another tool's tags with it (#845)
+        upgrade.tag("old.flac", [("title", "Mine")])
+    elif why == "no new row":
+        conn = connect(upgrade.config.db_path)
+        conn.execute("DELETE FROM tracks WHERE backing_path = ?", (path_param(str(rename.new)),))
+        conn.commit()
+        conn.close()
+    elif why == "new row is stale":
+        rename.new.write_bytes(b"not what was scanned")
+    elif why == "old file there":
+        rename.old.touch()
+    elif why == "symlinks":
+        kwargs["config"] = replace(upgrade.config, link_mode=LinkMode.SYMLINK)
+    else:
+        kwargs["previous"] = [str(rename.old), "/another"]
+    assert rename.prune(**kwargs) == 0
+    assert "old.flac" in upgrade.names()
+    assert len(rename.said) == (why == "uneven")
+
+
+def test_a_rename_keeps_a_row_whose_path_it_cannot_stat(rename, upgrade, monkeypatch):
+    """A stat failure on the old path is not a rename: the row survives and the
+    operator is told why nothing was pruned (#692)."""
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if path == str(rename.old):
+            raise PermissionError(13, "Permission denied")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    assert rename.prune() == 0
+    assert "old.flac" in upgrade.names()
+    assert len(rename.said) == 1
+    assert "cannot stat" in rename.said[0]
+
+
+def test_a_rename_leaves_a_store_of_another_schema_alone(rename, upgrade):
+    conn = connect(upgrade.config.db_path)
+    conn.execute("PRAGMA user_version = 99999")
+    conn.commit()
+    conn.close()
+    with pytest.raises(SchemaMismatch):
+        rename.prune()
+
+
+def test_a_delete_spares_what_lidarr_has_again(upgrade):
+    """Added again while the delete's sync waited for its turn."""
+    upgrade.sync("new.flac")
+    upgrade.add_row("old.flac")
+    upgrade.tag("old.flac", [*OLD_TAGS, MANAGED])
+    event = LidarrEvent(
+        event_type=EventType.ALBUM_DELETED,
+        raw_type="AlbumDeleted",
+        album_mbid="release-group-mbid",
+    )
+    assert prune_deleted(config=upgrade.config, event=event, files_now=upgrade.files()) == 1
+    assert upgrade.names() == ["new.flac"]
+
+
+def test_the_tag_setting_has_two_values():
+    env = {"MUSEFS_DB": "/s.db"}
+    assert config_from_env(env).tags is TagMode.KEEP
+    assert config_from_env({**env, "MUSEFS_LIDARR_TAGS": " Replace "}).tags is TagMode.REPLACE
+    with pytest.raises(ConfigError, match="must be 'keep' or 'replace', got 'merge'"):
+        config_from_env({**env, "MUSEFS_LIDARR_TAGS": "merge"})

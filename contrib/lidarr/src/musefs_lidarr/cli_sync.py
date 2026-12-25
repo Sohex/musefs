@@ -5,13 +5,14 @@ import os
 import sqlite3
 import sys
 
-from musefs_common import ScanError, SchemaMismatch, SyncStats, realpath_key
+from musefs_common import ScanError, SchemaMismatch, realpath_key
 
 from .api import LidarrClient, LidarrConfig, run_preflight
 from .errors import ConfigError, LidarrApiError, MusefsLidarrError
 from .events import EventType, LidarrEvent, parse_event
 from .lock import store_lock
 from .sync import (
+    LidarrStats,
     collect_artist_payloads,
     collect_event_payloads,
     config_from_env,
@@ -46,7 +47,7 @@ def _doctor(client) -> int:
     return 1
 
 
-def _sync(sync_runner, config, rows_before, event, payloads) -> SyncStats:
+def _sync(sync_runner, config, rows_before, event, payloads) -> LidarrStats:
     return sync_runner(
         config=config,
         rows_before=rows_before,
@@ -81,7 +82,7 @@ def _sync_all(client, config, sync_runner) -> int:
 
     The list is only for who there is. What Lidarr says of an artist is asked for in the
     artist's turn: another sync can have written something newer by then."""
-    total = SyncStats()
+    total = LidarrStats()
     failed = in_a_row = 0
     claimed: dict[str, int] = {}  # which artist each path was synced for
     rows_before = managed_rows(config)
@@ -182,6 +183,12 @@ def run(
             return 0
 
         if event.event_type in (EventType.ALBUM_DELETED, EventType.ARTIST_DELETED):
+            if not event.deleted_files:
+                print(
+                    "musefs-lidarr-sync: Lidarr did not delete the files, so their tracks stay "
+                    "in the store"
+                )
+                return 0
             mbid = (
                 event.album_mbid
                 if event.event_type is EventType.ALBUM_DELETED
@@ -195,8 +202,19 @@ def run(
                 )
                 return 0
             sync_config = config_from_env(env)
+            config = LidarrConfig.from_env(env)
             with store_lock(sync_config.db_path):
-                pruned = prune_deleted(config=sync_config, event=event)
+                files_now = []
+                if config.enabled:
+                    client = client_factory(config)
+                    files_now = client.files_now(
+                        **(
+                            {"album_mbid": mbid}
+                            if event.event_type is EventType.ALBUM_DELETED
+                            else {"artist_mbid": mbid}
+                        )
+                    )
+                pruned = prune_deleted(config=sync_config, event=event, files_now=files_now)
             print(f"musefs-lidarr-sync: pruned {pruned} rows")
             return 0
 

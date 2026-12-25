@@ -204,6 +204,15 @@ class LidarrClient:
         """Return a single album by id."""
         return self.get_json(f"/api/v1/album/{album_id}")
 
+    def files_now(self, *, album_mbid: str | None = None, artist_mbid: str | None = None):
+        """The track files of the album or the artist with this MusicBrainz id. There are
+        none if Lidarr does not have it."""
+        if album_mbid is not None:
+            albums = self.get_json("/api/v1/album", {"foreignAlbumId": album_mbid})
+            return [file for album in albums for file in self.track_files(album_id=album["id"])]
+        artists = self.get_json("/api/v1/artist", {"mbId": artist_mbid})
+        return [file for artist in artists for file in self.track_files(artist_id=artist["id"])]
+
     def artists(self):
         """Return all artists in the Lidarr library."""
         return self.get_json("/api/v1/artist")

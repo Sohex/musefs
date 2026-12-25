@@ -24,6 +24,13 @@ MANAGED_KEY = "musefs_lidarr_managed"
 MANAGED_VALUE = "1"
 
 
+def written_value(tracks: int, digest: str = "0" * 64) -> str:
+    """The marker's second value, from 2.0.0 on: how many of Lidarr's tracks the file has,
+    and a digest of the tags and pictures that the sync left on it. ``ownership`` puts the
+    digest in once they are written."""
+    return f"{tracks} {digest}"
+
+
 def _text(value) -> str | None:
     """Stringify and strip ``value``; return None if empty."""
     if value is None:
@@ -148,8 +155,8 @@ def records_for_paths(
 ) -> tuple[list[Record], list[SkippedPath]]:
     """Build a store ``Record`` per path; return (records, skipped).
 
-    A path is skipped when no track file matches it, or more than one does, or its track/album/artist
-    metadata is unavailable. When ``art_by_album_id`` maps the file's album id to
+    A path is skipped when no track file matches it, or more than one does, or its
+    track/album/artist metadata is unavailable. When ``art_by_album_id`` maps the file's album id to
     an ``ArtImage``, that cover is attached to the record.
     """
     art_by_album_id = art_by_album_id or {}
@@ -179,6 +186,7 @@ def records_for_paths(
         # tags repeat per linked track (a single-file/cue-style release) (#539).
         pairs = _album_artist_pairs(album, artist)
         pairs.append((MANAGED_KEY, MANAGED_VALUE))  # ownership marker (#546)
+        pairs.append((MANAGED_KEY, written_value(len(linked))))
         for track in linked:
             pairs.extend(_track_pairs(track))
         art = art_by_album_id.get(int(track_file["albumId"]))

@@ -247,7 +247,8 @@ in one that beets tagged itself.
 
 ### Once Lidarr's syncs are done, its tracks are as Lidarr has them
 
-Each file that Lidarr has is in the store with the tags of its own release, and no track
+Each file that Lidarr has is in the store with the tags of its own release, or those that
+[another tool](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote) has given it since, and no track
 that the plugin wrote is left of a file that Lidarr has replaced or whose album it has
 deleted. That holds however the syncs overlap, `--all` among them, and `--all` goes through
 a library in a time proportional to its size.
@@ -270,8 +271,8 @@ a library in a time proportional to its size.
 **Tests**
 
 - `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
-  Lidarr that upgrades, renames and deletes, and changes the names of artists, without
-  waiting for its syncs, with the real `musefs`.
+  Lidarr that upgrades, renames, deletes and adds again, and changes the names of artists,
+  without waiting for its syncs, with the real `musefs`.
 - `contrib/lidarr/tests/test_cli.py::test_all_deletes_nothing_for_a_file_that_another_artist_has`
 - `contrib/lidarr/tests/test_sync.py::test_a_file_whose_row_is_of_something_else_replaces_nothing`
 - `contrib/lidarr/tests/test_lock.py::test_whoever_waits_goes_before_the_one_that_comes_back`
@@ -281,13 +282,38 @@ a library in a time proportional to its size.
 - `contrib/python-musefs/tests/test_scan.py::test_a_scan_that_shows_progress_is_not_stuck`
 - `musefs-cli/src/progress.rs::every_event_shows_that_the_run_goes_on`
 
+### The Lidarr plugin removes only what it wrote, and keeps what others wrote
+
+A sync deletes no track that the plugin did not write. A tag or picture that another tool
+has put on one of its tracks is still there after any sync: on the track, or after an
+upgrade or a rename on the one that takes its place. The old file's track goes only once the
+mount can open the new one.
+
+**Limits**
+
+- Deleting an album or artist in Lidarr with its files deletes the tracks that the plugin
+  wrote for it, with whatever other tools have changed on them.
+- With `MUSEFS_LIDARR_TAGS=replace`, Lidarr's tags and pictures take the place of all others.
+- A change that leaves the text tags as they are, and the pictures with their types and
+  descriptions, is not noticed. That is one of a binary tag, which no sync writes, or of a
+  picture's MIME type or dimensions.
+
+**Tests**
+
+- `contrib/lidarr/tests/test_ownership.py::test_what_another_tool_wrote_is_kept`: a simulated
+  Lidarr that upgrades, also to files that musefs refuses, renames, deletes and adds again,
+  with another tool that edits in between, and the real `musefs`.
+- `contrib/lidarr/tests/test_sync.py::test_a_replacement_that_the_mount_cannot_open_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_rename_keeps_the_row_of_the_old_path`
+- `contrib/lidarr/tests/test_sync.py::test_a_row_the_plugin_never_wrote_is_compared_with_a_scan`
+- `contrib/lidarr/tests/test_cli.py::test_a_delete_that_keeps_the_files_keeps_their_tracks`
+
 ## Not written up yet
 
 These are promised too, and move up as their tests are written
 ([#874](https://github.com/Sohex/musefs/issues/874)):
 
 - The audio served is the source's, or the file is refused.
-- The Lidarr plugin removes only what it wrote.
 - One slow file or disk does not hold up the rest of the mount.
 - Memory stays within a stated limit, however long the mount runs.
 - A command that we tell people to run finishes on a large library, in a time that we

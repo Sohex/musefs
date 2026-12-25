@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 from musefs_common import (
     SCAN_TIMEOUT_SECONDS,
@@ -14,12 +16,10 @@ from musefs_common import (
     connect,
     delete_tracks,
     path_value,
-    prune_missing,
     realpath_key,
     run_scan,
     sniff_mime,
     sync_files,
-    tags_for_track,
     track_id_for_path,
     track_ids_by_tag,
     track_ids_for_paths,
@@ -29,6 +29,19 @@ from .errors import ConfigError, LidarrApiError
 from .events import EventType, LidarrEvent
 from .import_link import LinkMode, parse_link_mode
 from .mapping import MANAGED_KEY, MANAGED_VALUE, _album_cover_url, records_for_paths
+from .ownership import (
+    TagMode,
+    as_scanned,
+    carry_over,
+    ids_in,
+    lidarrs,
+    matches_file,
+    note_written,
+    parse_tag_mode,
+    read_track,
+    sum_ids,
+    why_kept,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +52,17 @@ class SyncConfig:
     link_mode: LinkMode
     autoscan: bool = True
     musefs_bin: str = "musefs"
+    tags: TagMode = TagMode.KEEP
+
+
+@dataclass
+class LidarrStats(SyncStats):
+    """``kept`` has the path of each track that was left as another tool has it, and why."""
+
+    kept: list[tuple[str, str]] = field(default_factory=list)
+
+    def summary(self) -> str:
+        return f"{super().summary()} kept={len(self.kept)}"
 
 
 @dataclass(frozen=True)
@@ -73,7 +97,25 @@ def config_from_env(environ: dict[str, str] | None = None) -> SyncConfig:
         link_mode=parse_link_mode(env),
         autoscan=_env_bool(env.get("MUSEFS_LIDARR_AUTOSCAN"), default=True),
         musefs_bin=env.get("MUSEFS_BIN") or "musefs",
+        tags=parse_tag_mode(env),
     )
+
+
+@contextmanager
+def _writing(config: SyncConfig):
+    """A connection with the write lock held from before the first read: another tool must
+    not change a row between what is read of it and what is done with it."""
+    conn = connect(config.db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        check_schema_version(conn)  # never write to a store schema we don't understand (#545)
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def scan_if_enabled(
@@ -128,7 +170,10 @@ def _has_store(config: SyncConfig) -> bool:
         return False
     conn = connect(config.db_path)
     try:
-        return conn.execute("PRAGMA user_version").fetchone()[0] != 0
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            return False
+        check_schema_version(conn)
+        return True
     finally:
         conn.close()
 
@@ -173,21 +218,51 @@ def _collect_album_art(client, albums_by_id, *, warning_printer=print) -> dict[i
     return art_by_album_id
 
 
+def _log_kept(kept, *, warning_printer) -> None:
+    by_reason = defaultdict(list)
+    for path, why in kept:
+        by_reason[why].append(path)
+    for why, paths in by_reason.items():
+        more = f" and {len(paths) - 1} more" if len(paths) > 1 else ""
+        warning_printer(
+            f"musefs-lidarr-sync: left the tags of {paths[0]}{more} as they are, since {why} "
+            "them. With MUSEFS_LIDARR_TAGS=replace a sync writes Lidarr's",
+            file=sys.stderr,
+        )
+
+
+def last_track_id(config: SyncConfig) -> int:
+    """The highest id of a row in the store, so that rows a scan adds next are known by
+    a higher one."""
+    if not _has_store(config):
+        return 0
+    conn = connect(config.db_path)
+    try:
+        return conn.execute("SELECT max(id) FROM tracks").fetchone()[0] or 0
+    finally:
+        conn.close()
+
+
 def sync_records(
     *,
     config: SyncConfig,
+    last_id: int,
     event: LidarrEvent,
     track_files: list[dict],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
+    scanner=run_scan,
     warning_printer=print,
-) -> SyncStats:
+) -> LidarrStats:
     """Map the event's paths to records and write their tags into the store.
 
     Paths with no matching track row (e.g. unscanned) are skipped and counted;
     the write runs in a single transaction that rolls back on error.
+
+    A track that another tool has changed is left as it is, unless ``config.tags`` says to
+    replace its tags. One with an id above ``last_id`` is new, and nobody can have.
     """
     records, skipped_paths = records_for_paths(
         paths=event.paths,
@@ -198,14 +273,15 @@ def sync_records(
         art_by_album_id=art_by_album_id,
     )
     _log_skipped(skipped_paths, warning_printer=warning_printer)
+    keep = config.tags is TagMode.KEEP
+    scanned = _as_scanned(config, records, last_id, scanner) if keep else {}
 
-    stats = SyncStats(skipped=len(skipped_paths))
-    conn = connect(config.db_path)
-    try:
-        check_schema_version(conn)
-        present_records = []
+    stats = LidarrStats(skipped=len(skipped_paths))
+    with _writing(config) as conn:
+        to_write = []
         for record in records:
-            if track_id_for_path(conn, record.key) is None:
+            track_id = track_id_for_path(conn, record.key)
+            if track_id is None:
                 stats.skipped += 1
                 warning_printer(
                     (
@@ -215,130 +291,191 @@ def sync_records(
                     file=sys.stderr,
                 )
                 continue
-            present_records.append(record)
+            if keep and track_id <= last_id:
+                why = why_kept(read_track(conn, track_id), record.pairs, scanned)
+                if why is not None:
+                    stats.kept.append((record.key, why))
+                    continue
+            to_write.append(record)
 
-        sync_files(conn, present_records, stats=stats)
-        _log_invalid(stats.invalid, warning_printer=warning_printer)
-        conn.commit()
-        return stats
-    except Exception:
-        conn.rollback()
-        raise
+        sync_files(conn, to_write, stats=stats)
+        refused = {key for key, _ in stats.invalid}
+        for record in to_write:
+            if record.key not in refused:
+                note_written(conn, track_id_for_path(conn, record.key))
+    _log_invalid(stats.invalid, warning_printer=warning_printer)
+    _log_kept(stats.kept, warning_printer=warning_printer)
+    return stats
+
+
+def _as_scanned(config: SyncConfig, records, last_id: int, scanner):
+    """What a scan puts on those files whose rows this plugin has not written."""
+    conn = connect(config.db_path)
+    try:
+        check_schema_version(conn)
+        ids = track_ids_for_paths(conn, [record.key for record in records])
+        old = {key: track_id for key, track_id in ids.items() if track_id <= last_id}
+        paths = [key for key, track_id in old.items() if not read_track(conn, track_id).marked]
     finally:
         conn.close()
+    return as_scanned(config.musefs_bin, paths, timeout=SCAN_TIMEOUT_SECONDS, runner=scanner)
 
 
-def _log_unreadable(unreadable, *, warning_printer) -> None:
-    for _track_id, path, message in unreadable:
+def _is_gone(path: str, *, warning_printer) -> bool:
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
         warning_printer(
-            f"musefs-lidarr-sync: kept store row for {path}: cannot stat it ({message})",
+            f"musefs-lidarr-sync: kept store row for {path}: cannot stat it ({exc})",
             file=sys.stderr,
         )
+    return False
+
+
+def _hand_over(conn, old, heir_id: int | None, *, warning_printer) -> bool:
+    """Give the tags of the row ``old``, which another tool has changed, to the row that
+    takes its place. Without one that this plugin wrote and nobody has changed, or if the
+    store refuses them there, the old row has to stay."""
+    path = path_value(old.path)
+    heir = None if heir_id is None else read_track(conn, heir_id)
+    if heir is not None and heir.as_written:
+        conn.execute("SAVEPOINT hand_over")
+        try:
+            carry_over(conn, old, heir.id)
+        except sqlite3.IntegrityError as exc:
+            conn.execute("ROLLBACK TO hand_over")
+            why = f"the store does not take them for {path_value(heir.path)}: {exc}"
+        else:
+            warning_printer(
+                f"musefs-lidarr-sync: {path_value(heir.path)} has the tags of {path} now, "
+                "which another tool had changed",
+                file=sys.stderr,
+            )
+            return True
+        finally:
+            conn.execute("RELEASE hand_over")
+    else:
+        why = "there is no one track of Lidarr's to give them to"
+    warning_printer(
+        f"musefs-lidarr-sync: kept store row for {path}, though Lidarr has another file for "
+        f"it now. Another tool may have changed its tags, and {why}. With "
+        "MUSEFS_LIDARR_TAGS=replace a sync removes it",
+        file=sys.stderr,
+    )
+    return False
 
 
 def sync_rename_prune(
-    *, config: SyncConfig, previous_paths: list[str], warning_printer=print
+    *,
+    config: SyncConfig,
+    event: LidarrEvent,
+    stats: LidarrStats,
+    track_files: list[dict],
+    tracks: list[dict],
+    albums_by_id: dict[int, dict],
+    artists_by_id: dict[int, dict],
+    warning_printer=print,
 ) -> int:
-    """Prune store rows for a rename's old paths; return the count pruned.
+    """Delete the rows of a rename's old paths; return how many.
+
+    A row goes when this plugin wrote it, its file is gone, and the file's new path has a
+    row that the mount can open. If another tool has changed its tags, that row gets them.
+    A scan that recognised the file has moved the row itself, and there is nothing to do.
 
     No-op in symlink mode (the backing path is the unchanged real file). A path
     that cannot be stat'd keeps its row and is logged, so a rename that pruned
     nothing because the mount was unreachable is not silent (#692).
     """
-    if config.link_mode is LinkMode.SYMLINK or not previous_paths:
+    if config.link_mode is LinkMode.SYMLINK or not event.previous_paths:
         return 0
-
-    previous_keys = [realpath_key(path) for path in previous_paths]
-    conn = connect(config.db_path)
-    try:
-        check_schema_version(conn)  # never prune a store schema we don't understand (#545)
-        ids = track_ids_for_paths(conn, previous_keys)
-        unreadable = []
-        pruned = prune_missing(conn, list(ids.values()), unreadable=unreadable)
-        conn.commit()
-        _log_unreadable(unreadable, warning_printer=warning_printer)
-        return pruned
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if len(event.previous_paths) != len(event.paths):
+        warning_printer(
+            "musefs-lidarr-sync: the rename has a different number of old and new paths, so "
+            "the rows of the old ones are kept",
+            file=sys.stderr,
+        )
+        return 0
+    records, _ = records_for_paths(
+        paths=event.paths,
+        track_files=track_files,
+        tracks=tracks,
+        albums_by_id=albums_by_id,
+        artists_by_id=artists_by_id,
+    )
+    pairs = {record.key: record.pairs for record in records}
+    refused = {key for key, _ in stats.invalid}
+    superseded = []
+    with _writing(config) as conn:
+        for before, after in zip(event.previous_paths, event.paths):
+            old_id = track_id_for_path(conn, realpath_key(before))
+            key = realpath_key(after)
+            new_id = track_id_for_path(conn, key)
+            if old_id is None or old_id == new_id:
+                continue
+            old = read_track(conn, old_id)
+            if not old.marked or not _is_gone(
+                path_value(old.path), warning_printer=warning_printer
+            ):
+                continue
+            if new_id is None or key in refused or not matches_file(conn, new_id):
+                continue
+            if (
+                config.tags is TagMode.REPLACE
+                or old.as_written
+                or (old.written is None and lidarrs(old, pairs.get(key, [])))
+                or _hand_over(conn, old, new_id, warning_printer=warning_printer)
+            ):
+                superseded.append(old_id)
+        return delete_tracks(conn, superseded)
 
 
 # Where a row has the release group Lidarr calls an album. Versions before 2.0.0
 # wrote it as the release's id. MBIDs are unique, so looking in both is safe.
 ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
-# And where it has the ids of its tracks.
-TRACK_KEYS = ("musicbrainz_trackid", "musicbrainz_releasetrackid")
 
 
-def _all_replaced(conn, track_id: int, present: set[str]) -> bool:
-    """Whether every track on the row is among the ``present`` ids.
-
-    By its recordings or by its release tracks, whichever answers: another release
-    of an album shares only the recordings. A sync writes each id once per track, so
-    the longer list counts the tracks, and a shorter one leaves some of them out
-    (Lidarr has no recording id for every track) and proves nothing. Versions before
-    2.0.0 wrote the two under each other's names, so neither is preferred.
-    """
-    tags = tags_for_track(conn, track_id)
-    lists = [[tag.value for tag in tags if tag.key == key] for key in TRACK_KEYS]
-    count = max(map(len, lists))
-    return count > 0 and any(len(ids) == count and present.issuperset(ids) for ids in lists)
-
-
-def managed_rows(config: SyncConfig) -> dict[str, dict[int, bytes]]:
+def managed_rows(config: SyncConfig) -> dict[str, dict[int, tuple[bytes, int]]]:
     """The rows this plugin has written, by the id of the album each is of, with the path
-    of each, for a sync to take before it asks Lidarr anything; see ``prune_superseded``."""
+    and the version of each, for a sync to take before it asks Lidarr anything; see
+    ``prune_superseded``."""
     if not _has_store(config):
         return {}
     conn = connect(config.db_path)
     try:
-        check_schema_version(conn)
         rows = defaultdict(dict)
-        for mbid, track_id, path in conn.execute(
-            "SELECT album.value, id, backing_path FROM tracks "
+        for mbid, track_id, path, version in conn.execute(
+            "SELECT album.value, id, backing_path, content_version FROM tracks "
             "JOIN tags AS album ON album.track_id = id "
             "JOIN tags AS marker ON marker.track_id = id "
             "WHERE marker.key = ? AND marker.value = ? AND marker.value_blob IS NULL "
             "AND album.key IN (?, ?) AND album.value_blob IS NULL",
             (MANAGED_KEY, MANAGED_VALUE, *ALBUM_KEYS),
         ):
-            rows[mbid][track_id] = path
+            rows[mbid][track_id] = path, version
         return dict(rows)
     finally:
         conn.close()
 
 
-def _tracks_written(conn, track_id: int, mbid: str) -> set[str]:
-    """The ids of the tracks that this plugin wrote to the row for the album ``mbid``."""
-    tags = {(tag.key, tag.value) for tag in tags_for_track(conn, track_id)}
-    if (MANAGED_KEY, MANAGED_VALUE) not in tags or not any(
-        (key, mbid) in tags for key in ALBUM_KEYS
-    ):
-        return set()
-    return {value for key, value in tags if key in TRACK_KEYS}
-
-
-def _still_written_for(conn, track_id: int, path: bytes, mbid: str) -> bool:
-    """Whether the row is as ``managed_rows`` found it: at ``path``, for the album
-    ``mbid``, and this plugin's."""
-    row = conn.execute("SELECT backing_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    tags = {(tag.key, tag.value) for tag in tags_for_track(conn, track_id)}
-    return (
-        row == (path,)
-        and (MANAGED_KEY, MANAGED_VALUE) in tags
-        and any((key, mbid) in tags for key in ALBUM_KEYS)
-    )
+def _is_as_before(conn, track_id: int, path: bytes, version: int) -> bool:
+    """Whether the row is as ``managed_rows`` found it."""
+    row = conn.execute(
+        "SELECT backing_path, content_version FROM tracks WHERE id = ?", (track_id,)
+    ).fetchone()
+    return row == (path, version)
 
 
 def prune_superseded(
     *,
     config: SyncConfig,
-    rows_before: dict[str, dict[int, bytes]],
+    rows_before: dict[str, dict[int, tuple[bytes, int]]],
+    stats: LidarrStats,
     track_files: list[dict],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
+    artists_by_id: dict[int, dict],
     warning_printer=print,
 ) -> int:
     """Delete the rows an upgrade left behind; return how many (#829).
@@ -350,80 +487,109 @@ def prune_superseded(
 
     - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
     - its path is not one of the files Lidarr has for that album;
-    - every track on it is on one of those files, which is there and whose row has the
-      track too, for that album. What Lidarr says is not enough: another artist can have
-      the file as well, and its row then has the tags of that one.
+    - every track on it is on one of those files, whose rows have Lidarr's tags, or those
+      of another tool, and which the mount can open.
 
     The last part is what keeps a library tree that is not there from looking like
-    an upgrade of everything: a link that cannot be followed resolves to a path
-    with no row, which stands in for nothing. Files are never touched.
+    an upgrade of everything, and a download that musefs refuses from replacing one it
+    serves (#846). Files are never touched.
+
+    If another tool has changed the tags of the row, they go to the one that takes its
+    place, and if that is not one single row, it stays (#856).
 
     Only rows in ``rows_before`` go: those ``managed_rows`` found before the
-    payloads were fetched. Another sync may have run since, as ``--all`` lets them do
-    between two artists, and a row it wrote can be for a file these are too old to list.
-    Each is looked up again here. The store as a whole is not, or ``--all`` would go
+    payloads were fetched, as they were then. Another sync may have run since, as ``--all``
+    lets them do between two artists, and a row it wrote can be for a file these are too old
+    to list. Each is looked up again here. The store as a whole is not, or ``--all`` would go
     through all of it for each artist.
     """
-    keys_by_album = defaultdict(dict)
+    files_by_album = defaultdict(list)
     for track_file in track_files:
-        key = realpath_key(track_file["path"])
-        keys_by_album[_int_or_none(track_file.get("albumId"))][int(track_file["id"])] = key
-    # A row alone does not replace anything: the download behind it may be gone, or two of
-    # Lidarr's files may share it, and then it was not written.
-    files = Counter(key for keys in keys_by_album.values() for key in keys.values())
-    on_disk = {key for key, count in files.items() if count == 1 and os.path.exists(key)}
-    mbids_by_file = defaultdict(set)
-    for track in tracks:
-        mbids_by_file[_int_or_none(track.get("trackFileId"))] |= {
-            track.get("foreignRecordingId"),
-            track.get("foreignTrackId"),
-        }
+        files_by_album[_int_or_none(track_file.get("albumId"))].append(track_file)
 
-    conn = connect(config.db_path)
-    try:
-        # Held from the first read: a tagger that takes a row over drops its marker,
-        # and must not do that between the read and the delete.
-        conn.execute("BEGIN IMMEDIATE")
-        check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
-        superseded = {}  # one row can be found under two albums, or two ids
+    superseded = {}  # one row can be found under two albums, or two ids
+    with _writing(config) as conn:
         for album_id, album in albums_by_id.items():
-            keys = keys_by_album[album_id]
-            rows = track_ids_for_paths(conn, list(keys.values()))
-            current = set(rows.values())
-            present = set()
-            mbid = album.get("foreignAlbumId")
-            for file_id, key in keys.items():
-                if key in rows and key in on_disk:
-                    present |= mbids_by_file[file_id] & _tracks_written(conn, rows[key], mbid)
-            for track_id, path in rows_before.get(mbid, {}).items():
-                if (
-                    track_id not in current
-                    and _still_written_for(conn, track_id, path, mbid)
-                    and _all_replaced(conn, track_id, present)
-                ):
-                    superseded[track_id] = path
-        deleted = delete_tracks(conn, sorted(superseded))
-        conn.commit()
-        for track_id in sorted(superseded):
-            # stderr, which escapes a path that is not valid UTF-8; stdout raises.
-            warning_printer(
-                f"musefs-lidarr-sync: removed store row for {path_value(superseded[track_id])}: "
-                "Lidarr has another file for it now",
-                file=sys.stderr,
+            files = files_by_album[album_id]
+            keys = [realpath_key(track_file["path"]) for track_file in files]
+            current = set(track_ids_for_paths(conn, keys).values())
+            left_behind = [
+                track_id
+                for track_id, seen in rows_before.get(album.get("foreignAlbumId"), {}).items()
+                if track_id not in current and _is_as_before(conn, track_id, *seen)
+            ]
+            if not left_behind:
+                continue
+            records, _ = records_for_paths(
+                paths=[track_file["path"] for track_file in files],
+                track_files=files,
+                tracks=tracks,
+                albums_by_id=albums_by_id,
+                artists_by_id=artists_by_id,
             )
-        return deleted
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+            usable = _usable(conn, records, stats)
+            present = sum((sum_ids(record.pairs) for record in usable.values()), Counter())
+            for track_id in left_behind:
+                old = read_track(conn, track_id)
+                if track_id in superseded or all(ids - present for ids in old.id_lists()):
+                    continue
+                if (
+                    config.tags is TagMode.REPLACE
+                    or old.as_written
+                    or (
+                        old.written is None and any(lidarrs(old, r.pairs) for r in usable.values())
+                    )
+                    or _hand_over(conn, old, _heir(old, usable), warning_printer=warning_printer)
+                ):
+                    superseded[track_id] = old.path
+        deleted = delete_tracks(conn, sorted(superseded))
+    for track_id in sorted(superseded):
+        # stderr, which escapes a path that is not valid UTF-8; stdout raises.
+        warning_printer(
+            f"musefs-lidarr-sync: removed store row for {path_value(superseded[track_id])}: "
+            "Lidarr has another file for it now",
+            file=sys.stderr,
+        )
+    return deleted
 
 
-def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
+def _usable(conn, records, stats: LidarrStats) -> dict:
+    """The records whose files the mount serves with the tags they are to have, by the id of
+    their row. A row alone does not show that: the file can be damaged since, or its tags
+    have been refused."""
+    refused = {key for key, _ in stats.invalid}
+    kept = {path for path, _ in stats.kept}
+    usable = {}
+    for record in records:
+        track_id = track_id_for_path(conn, record.key)
+        if track_id is None or record.key in refused or not matches_file(conn, track_id):
+            continue
+        row = read_track(conn, track_id)
+        # Marked as this file, that is, and not as another artist's that shares it.
+        if record.key in kept or (row.marked and sum_ids(row.tags) == sum_ids(record.pairs)):
+            usable[track_id] = record
+    return usable
+
+
+def _heir(old, usable) -> int | None:
+    """The one row whose file has the very tracks that ``old`` stands for. A row from before
+    2.0.0 has none: nothing shows that its tags were changed, only that they may have been,
+    and what it has as ids would come with them under the wrong names."""
+    if old.written is None:
+        return None
+    heirs = [
+        track_id
+        for track_id, record in usable.items()
+        if any(ids in ids_in(record.pairs) for ids in old.id_lists())
+    ]
+    return heirs[0] if len(heirs) == 1 else None
+
+
+def prune_deleted(*, config: SyncConfig, event: LidarrEvent, files_now: list[dict]) -> int:
     """Delete store rows for a Lidarr album/artist deletion, mapped by MusicBrainz id.
 
-    Lidarr never touches the backing files (it only unlinks its own symlink
-    tree), so this is intent-based, not existence-based: rows are removed by
+    Lidarr has deleted its files, which in symlink mode are only links, so this is
+    intent-based, not existence-based: rows are removed by
     matching the stored ``musicbrainz_releasegroupid`` / ``musicbrainz_artistid`` tag
     against the id Lidarr reports in the delete event. Returns the count deleted.
 
@@ -432,6 +598,9 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
     *scanner* seeded from a file's own native tags is an indistinguishable text
     tag, and an unrelated Lidarr delete must not cascade away an unmanaged
     track's metadata.
+
+    ``files_now`` are the files that Lidarr has for that album or artist by now: it can have
+    been added again while this waited for its turn, and those rows stay.
 
     The caller guarantees the relevant MBID is present (see ``cli_sync``); an
     album event matches ``ALBUM_KEYS``, an artist event
@@ -444,22 +613,12 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent) -> int:
     else:
         keys, value = ("musicbrainz_artistid",), event.artist_mbid
 
-    conn = connect(config.db_path)
-    try:
-        # Held from the first read: a tagger that takes a row over drops its marker,
-        # and must not do that between the read and the delete.
-        conn.execute("BEGIN IMMEDIATE")
-        check_schema_version(conn)  # never delete from a store schema we don't understand (#545)
+    with _writing(config) as conn:
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
         matched = {tid for key in keys for tid in track_ids_by_tag(conn, key, value)}
-        deleted = delete_tracks(conn, sorted(matched & managed))
-        conn.commit()
-        return deleted
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+        paths = [realpath_key(track_file["path"]) for track_file in files_now]
+        now = set(track_ids_for_paths(conn, paths).values())
+        return delete_tracks(conn, sorted(matched & managed - now))
 
 
 def _int_or_none(value) -> int | None:
@@ -584,7 +743,7 @@ def collect_artist_payloads(*, client, artist_id: int) -> EventPayloads:
 def sync_event_with_payloads(
     *,
     config: SyncConfig,
-    rows_before: dict[str, dict[int, bytes]],
+    rows_before: dict[str, dict[int, tuple[bytes, int]]],
     event: LidarrEvent,
     track_files: list[dict],
     tracks: list[dict],
@@ -592,32 +751,32 @@ def sync_event_with_payloads(
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
     scanner=run_scan,
-) -> SyncStats:
+) -> LidarrStats:
     """Scan, write tags, then prune what a rename or an upgrade left behind, for one
     event; return its stats."""
+    last_id = last_track_id(config)
     scan_if_enabled(config=config, paths=event.paths, runner=scanner)
     if not _has_store(config):
         if config.autoscan:  # none of the files is there, which the scan has said
-            return SyncStats(skipped=len(event.paths))
+            return LidarrStats(skipped=len(event.paths))
         raise ConfigError(
             f"there is no store at {config.db_path!a}; run `musefs scan` first, or leave "
             "MUSEFS_LIDARR_AUTOSCAN on"
         )
+    payloads = {
+        "track_files": track_files,
+        "tracks": tracks,
+        "albums_by_id": albums_by_id,
+        "artists_by_id": artists_by_id,
+    }
     stats = sync_records(
         config=config,
+        last_id=last_id,
         event=event,
-        track_files=track_files,
-        tracks=tracks,
-        albums_by_id=albums_by_id,
-        artists_by_id=artists_by_id,
         art_by_album_id=art_by_album_id,
+        scanner=scanner,
+        **payloads,
     )
-    sync_rename_prune(config=config, previous_paths=event.previous_paths)
-    prune_superseded(
-        config=config,
-        rows_before=rows_before,
-        track_files=track_files,
-        tracks=tracks,
-        albums_by_id=albums_by_id,
-    )
+    sync_rename_prune(config=config, event=event, stats=stats, **payloads)
+    prune_superseded(config=config, rows_before=rows_before, stats=stats, **payloads)
     return stats
