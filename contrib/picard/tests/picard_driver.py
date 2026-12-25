@@ -20,8 +20,8 @@ STEP_MS = 100
 LIMIT_MS = 30_000
 
 # That limit needs a Picard that still handles its events. One that does not says where it is
-# stuck, and exits.
-faulthandler.dump_traceback_later(60, exit=True)
+# stuck, and test_e2e.py ends it.
+faulthandler.dump_traceback_later(60)
 
 # Picard reads its own command line from here.
 sys.argv = ["picard", "--debug", "--stand-alone-instance", "--no-restore", "--no-player"]

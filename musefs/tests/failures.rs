@@ -179,7 +179,19 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
                 bad += 1;
                 last = Some(out);
             }
-            assert!(!db.exists() || sound(&db), "{what}: the store is damaged");
+            if from.is_some() || db.exists() {
+                assert!(db.exists(), "{what}: the store is gone");
+                assert!(sound(&db), "{what}: the store is damaged");
+            }
+            if from.is_some() {
+                // A prune can have got to some of those whose files are gone, and no others.
+                let (kept, of) = if what.starts_with("prune") {
+                    ("SELECT count(*) FROM tracks WHERE id <= 30", 30)
+                } else {
+                    (tracks, all)
+                };
+                assert_eq!(number(&db, kept), of, "{what}: tracks are gone");
+            }
             if good == 3 {
                 break;
             }
