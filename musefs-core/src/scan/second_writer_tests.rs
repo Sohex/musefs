@@ -401,10 +401,18 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
             }
             // As a plugin does it: a scan of the one file, and then its tags.
             _ => {
-                scan_directory(&db, &at[n]).unwrap();
                 let title = format!("title {edit}");
-                // The file is there, so nothing may take its track away between the two.
-                retitle(&db, &at[n], &title);
+                let set = || {
+                    scan_directory(&db, &at[n]).unwrap();
+                    let track = db.get_track_by_path(&at[n]).unwrap()?;
+                    db.replace_tags(track.id, &[Tag::new("title", &title, 0)])
+                        .ok()
+                };
+                // A prune that saw the file away can be deleting the track just as this
+                // scan reads it. The file is back, so that can happen only once.
+                if set().is_none() {
+                    set().expect("a second scan brings the track back");
+                }
                 titles[n] = Some(title);
             }
         }

@@ -120,7 +120,8 @@ files move or drives come back.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
   to `--prune --recursive` ([what a prune keeps](../guide/maintenance.md#what-a-prune-keeps)).
 - The last look at a file comes just before its track is deleted or moved. A file that
-  comes back in the instant between the two is missed.
+  comes back in the instant between the two is missed. A scan of it in that instant finds
+  the track still there; the next one adds it again.
 - Programs that write to the store without `musefs_common` have only the
   [store contract](../architecture/store.md#the-external-writer-contract) to hold them to
   this.
