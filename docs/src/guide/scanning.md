@@ -123,7 +123,11 @@ Its log line says which of these it is:
 - **WAV**: RF64 and BW64, a waveform stored as `LIST('wavl')`, and a `fmt ` chunk after
   `data` ([WAV](../formats/wav.md#supported-surface)).
 
-If an earlier version stored a row for one, no scan can refresh it, and every
+A file that contradicts itself about where its audio is counts as `unparseable`, and its log
+line says `damaged file` and what is wrong with it. Players differ in what they make of one, or read
+bytes that the served file has elsewhere.
+
+If an earlier version stored a row for an `unsupported` file, no scan can refresh it, and every
 `revalidate` counts it as failed until `musefs revalidate --prune` removes it, along
 with any tags you had put on it.
 

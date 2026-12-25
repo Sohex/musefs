@@ -511,6 +511,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
+  ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether an audio frame runs through it.
+
+- **`scan` refuses files whose audio it could not place, instead of serving part of it.**
+  These are an M4A whose sample tables point outside its `mdat` box ([#859](https://github.com/Sohex/musefs/issues/859)),
+  an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
+  `data` chunks or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
+  as `unparseable`, and the log says `damaged file` and why.
+
+- **Tags behind the audio of a WAV over 64 MiB are read.** A scan now seeks past the audio
+  of a WAV of any size. Before, it read up to 64 MiB of each.
+
 - **`scan` refuses a file that the mount could not open**
   ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
   tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,

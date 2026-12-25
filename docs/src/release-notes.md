@@ -304,6 +304,20 @@ A few files need more than that:
   `revalidate` until one with `--prune` removes them. Until then the AAC files still
   play from the mount, and the others fail to open. A prune deletes the tags you
   edited along with the track: `--prune --dry-run` lists what would go, and why.
+- **Damaged files that 1.3.0 stored and 2.0.0 refuses**: an M4A whose sample tables point
+  outside its `mdat` box ([#859](https://github.com/Sohex/musefs/issues/859)), an Ogg FLAC with
+  a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV
+  with two `data` chunks, or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)).
+  1.3.0 served them with audio missing. They count as `unparseable` in every
+  `revalidate`, with `damaged file` in the log, and no prune removes them while they are
+  there, since a file that is still being written can look the same. Until then the WAVs
+  play as they did, and the others fail to open. Replace such a file, or delete it and run
+  `musefs revalidate --prune`.
+- **MP3s and FLACs that lost the end of their last frame** ([#857](https://github.com/Sohex/musefs/issues/857)).
+  Where the audio happened to spell an ID3v1 tag, 1.3.0 left out the last 128 bytes. The
+  revalidate puts them back.
+- **WAVs over 64 MiB with tags behind the audio.** 1.3.0 did not read those. They reach a
+  file already in the store only through `musefs scan --force <file>`.
 - **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
   so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
   and `revalidate` exits `2` while any remain. Until they are removed, the mount

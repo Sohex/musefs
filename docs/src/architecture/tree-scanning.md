@@ -280,7 +280,8 @@ pipeline feeding a single DB writer, committing in batches. Probing reads
 are bounded — the scanner never slurps whole files. A probe reads a 64 KiB
 window from the front of the file and, while the format needs more, widens it
 to what the format asks for but at least double, up to a 64 MiB ceiling; each
-widening reads only the bytes the window lacks. Where the audio ends always
+widening reads only the bytes the window lacks. An M4A and a WAV are read by their box and
+chunk headers instead, seeking past the audio, since their tags may follow it. Where the audio ends always
 comes from the file's real length and its real last bytes, never from how much
 of the file the probe read. A probe that needed many widening steps, such as a
 FLAC with several large cover scans, used to fall back to parsing its 64 MiB

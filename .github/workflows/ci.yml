@@ -175,6 +175,10 @@ jobs:
           python-version: '3.x'
       - name: Install mutagen + pytest
         run: pip install -r tests/interop/requirements.txt pytest
+      - name: Install decoders
+        run: ./scripts/apt-install.sh ffmpeg lame flac mpg123 sox libsox-fmt-all faad opus-tools
+      - name: Decoders play served files as they play the source
+        run: cargo test -p musefs-core --test decoders -- --ignored
       - name: Emit synthesized fixtures
         run: |
           export MUSEFS_INTEROP_DIR="$RUNNER_TEMP/interop"

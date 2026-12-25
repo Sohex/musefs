@@ -99,10 +99,13 @@ pub fn locate_audio_bounded(
     let mut id3v2_tags = front.id3v2_tags;
     let prepended = id3v2_tags.len();
     let mut audio_end = file_len;
+    // Audio of a single frame, which the trailer had nothing to hold against. Three bytes
+    // prove less than its header does, unlike the two that an ID3v2 tag has.
+    let first = frame::parse(header).map(|first| audio_offset + first.frame_len);
     for tag in trailer
         .tags
         .iter()
-        .take_while(|t| t.start >= audio_offset + 2)
+        .take_while(|t| t.start >= audio_offset + 2 && (t.id3v2 || first != Some(t.end)))
     {
         audio_end = tag.start;
         if tag.id3v2 {

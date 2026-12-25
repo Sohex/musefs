@@ -971,16 +971,17 @@ fn before_audio(prefix: &[u8], audio_offset: u64) -> &[u8] {
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
-/// from `prefix`. Shared by the bounded, full-buffer, and ceiling probe paths.
+/// from `metadata`: the file, or what [`wav::read_without_audio`] made of it. `front` is
+/// all that comes before the audio.
 ///
 /// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
 /// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
-fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    let own = wav::read_metadata(prefix);
+fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed {
+    let own = wav::read_metadata(metadata);
     let (mut tags, mut pictures) = (own.tags, own.pictures);
     let (mut binary_tags, mut skipped) = (own.binary_tags, own.skipped);
-    if id3v2::starts_with_tag(prefix) {
-        let id3 = mp3::read_leading(prefix);
+    if id3v2::starts_with_tag(front) {
+        let id3 = mp3::read_leading(front);
         fill_absent_keys(&mut tags, id3.tags);
         if pictures.is_empty() {
             pictures = id3.pictures;
@@ -999,7 +1000,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
         binary_tags,
         structural_blocks: Vec::new(),
         skipped,
-        own_header: Some(own_header(&[before_audio(prefix, bounds.audio_offset)])),
+        own_header: Some(own_header(&[front])),
     }
 }
 
@@ -1172,7 +1173,8 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
         ))
     } else if has_ext(path, "wav") {
         let bounds = wav::locate_audio(bytes).ok()?;
-        Some(wav_probed(bytes, &bounds))
+        let front = before_audio(bytes, bounds.audio_offset);
+        Some(wav_probed(bytes, front, &bounds))
     } else {
         None
     }
@@ -1266,9 +1268,10 @@ fn read_tail_128(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<
 /// footer of a tag appended in front of it.
 const MP3_TAIL_WINDOW: u64 = 138;
 
-/// Most reads [`read_mp3_tail`] makes: the first window, one per appended tag the
-/// format layer walks (it stops at 64), and one spare.
-const MAX_MP3_TAIL_READS: usize = 66;
+/// Most reads [`read_mp3_tail`] makes: the first window, two per appended tag the
+/// format layer walks (it stops at 64), of which one is to see whether an audio frame
+/// runs through it, one for the ID3v1 trailer, and one spare.
+const MAX_MP3_TAIL_READS: usize = 131;
 
 /// An MP3's trailing tags, and the window on the end of the file that holds them.
 struct Mp3Tail {
@@ -1488,7 +1491,7 @@ pub(crate) fn same_content(
 
 /// The per-format metadata dispatch for one already-opened backing file, over
 /// its first `file_len` bytes. Split out of `probe_file` so the fstat-sandwich
-/// wrapper stays legible. Never reads the audio payload (M4A uses the seek
+/// wrapper stays legible. Never reads the audio payload (M4A and WAV use a seek
 /// reader; front-anchored formats read only the metadata extent).
 /// `ProbeBody::Failed` is an unsupported/unparseable/oversize file — a verdict
 /// for the caller to tally and log, distinct from the outer `Err`, which is an
@@ -1504,16 +1507,17 @@ fn probe_body(
         let mut f = file;
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
+            // An `UnexpectedEof` is the file's own fault, which ends too soon.
+            Err(mp4::Mp4ScanError::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(e);
+            }
             Err(e) => {
                 return Ok(ProbeBody::Failed(match e {
                     // 1.3.0 stored these, and no open of one can succeed.
                     mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
                         Failure::unsupported(path, e.to_string())
                     }
-                    _ => Failure::new(
-                        SkipReason::Unparseable,
-                        format!("skipping {}: {e}", path.display()),
-                    ),
+                    _ => skipped(path, &e.to_string()),
                 }));
             }
         };
@@ -1544,6 +1548,26 @@ fn probe_body(
         }));
     }
 
+    // WAV: seeks from chunk to chunk, past the audio, since tags may follow it.
+    if has_ext(path, "wav") {
+        let mut f = file;
+        let failure = match wav::read_without_audio(&mut f, file_len, MAX_PROBE_BYTES) {
+            Ok(wav) => {
+                crate::metrics::on_scan_read(wav.metadata.len() as u64);
+                let probed = wav_probed(&wav.metadata, &wav.front, &wav.bounds);
+                return Ok(ProbeBody::Parsed(probed));
+            }
+            Err(wav::WavReadError::Io(e)) => return Err(e),
+            Err(wav::WavReadError::Format(e)) => match refused(&e) {
+                Probe::Unsupported(why) => Failure::unsupported(path, why),
+                Probe::Skip(why) => skipped(path, &why),
+                Probe::Done(_) | Probe::NeedMore(_) => unreachable!("a refusal"),
+            },
+            Err(e) => skipped(path, &e.to_string()),
+        };
+        return Ok(ProbeBody::Failed(failure));
+    }
+
     // Front-anchored formats: read a window, widen on NeedMore.
     // Never read past the probe ceiling, however large the file or whatever a
     // (possibly corrupt) header asks for via `NeedMore`.
@@ -1554,7 +1578,7 @@ fn probe_body(
     // Only the FLAC arm of probe_prefix consumes the 128-byte ID3v1 tail, for the
     // rare file that puts an ID3v2 tag in front of the `fLaC` marker (#602) — a
     // stock .flac still pays no tail read (#67). An Ogg file finds its own in the
-    // tail read for the chain check below, and a .wav never looks for one. The
+    // tail read for the chain check below. The
     // `ID3` magic sits in the first 3 bytes, so this verdict does not change as
     // the window widens below.
     let tail = if has_ext(path, "flac") && flac::has_leading_id3(&prefix) {
@@ -1586,10 +1610,7 @@ fn probe_body(
         ) {
             Probe::Done(p) => return Ok(ProbeBody::Parsed(p)),
             Probe::Skip(why) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unparseable,
-                    format!("skipping {}: {why}", path.display()),
-                )));
+                return Ok(ProbeBody::Failed(skipped(path, &why)));
             }
             Probe::Unsupported(why) => {
                 return Ok(ProbeBody::Failed(Failure::unsupported(path, why)));
@@ -1610,23 +1631,13 @@ fn probe_body(
     // of the same prefix could only agree with it — or, for a file longer than
     // the ceiling, mistake the prefix's end for the file's, which stored the
     // audio region cut short and ran the Ogg chain check mid-file.
-    // A WAV whose `data` payload runs past the probe ceiling fails the strict
-    // full-buffer parse (the payload isn't present to bound), yet its `fmt `/`data`
-    // headers sit at the front: trust the declared bounds and serve the audio,
-    // accepting the loss of any tag chunks trailing the payload.
-    // A `LIST('wavl')` waveform is refused here by name too, as the bounded path
-    // refuses it for a file under the ceiling (#769).
-    if has_ext(path, "wav") && file_len > MAX_PROBE_BYTES {
-        match wav::locate_audio_at_ceiling(&prefix, file_len) {
-            Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
-            Err(e) if e.is_unsupported() => {
-                let refusal = Failure::unsupported(path, e.to_string());
-                return Ok(ProbeBody::Failed(refusal));
-            }
-            Err(_) => {}
-        }
-    }
     Ok(ProbeBody::Failed(unparseable(path, file_len)))
+}
+
+/// The verdict on a file that musefs cannot make out, and `why`.
+fn skipped(path: &Path, why: &str) -> Failure {
+    let message = format!("skipping {}: {why}", path.display());
+    Failure::new(SkipReason::Unparseable, message)
 }
 
 /// The "nothing parsed" verdict for one file, naming the probe ceiling when the
@@ -1649,7 +1660,7 @@ enum Probe {
     NeedMore(u64),
     /// The file is not servable, for the reason named — which reaches the user as
     /// `skipping <path>: <reason>`.
-    Skip(&'static str),
+    Skip(String),
     /// The file parsed, but is in a shape musefs refuses to serve. Reported the
     /// same way as [`Probe::Skip`], under its own reason (#747).
     Unsupported(String),
@@ -1659,12 +1670,14 @@ enum Probe {
 const UNPARSEABLE: &str = "no parseable audio metadata";
 
 /// The verdict on a file whose format-layer probe failed: one musefs knows and does
-/// not serve is refused by name.
+/// not serve is refused by name, and one that contradicts itself with what is wrong.
 fn refused(e: &FormatError) -> Probe {
     if e.is_unsupported() {
         Probe::Unsupported(e.to_string())
+    } else if matches!(e, FormatError::Damaged(_)) {
+        Probe::Skip(e.to_string())
     } else {
-        Probe::Skip(UNPARSEABLE)
+        Probe::Skip(UNPARSEABLE.into())
     }
 }
 
@@ -1711,7 +1724,7 @@ fn probe_prefix(
     } else if has_ext(path, "mp3") {
         // No tail: its trailing tags reach past the probe ceiling, or do not walk.
         let Some(mp3_tail) = mp3_tail else {
-            return Probe::Skip(UNPARSEABLE);
+            return Probe::Skip(UNPARSEABLE.into());
         };
         match mp3::locate_audio_bounded(prefix, file_len, &mp3_tail.trailer) {
             Ok(Extent::Complete(b)) => {
@@ -1728,7 +1741,7 @@ fn probe_prefix(
                         ogg::classify_end(prefix, &t.bytes, t.start, header.serial)
                     });
                 let Some(audio_length) = audio_end.checked_sub(header.audio_offset) else {
-                    return Probe::Skip(UNPARSEABLE);
+                    return Probe::Skip(UNPARSEABLE.into());
                 };
                 // The header region only proves the file is not multiplexed. A
                 // chain's second bitstream begins after the first one's audio, so
@@ -1755,14 +1768,8 @@ fn probe_prefix(
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
             Err(e) => refused(&e),
         }
-    } else if has_ext(path, "wav") {
-        match wav::locate_audio_bounded(prefix, file_len) {
-            Ok(Extent::Complete(b)) => Probe::Done(wav_probed(prefix, &b)),
-            Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(e) => refused(&e),
-        }
     } else {
-        Probe::Skip(UNPARSEABLE)
+        Probe::Skip(UNPARSEABLE.into())
     }
 }
 

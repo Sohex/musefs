@@ -19,6 +19,9 @@ const ILOC: FormatError =
 const EXTERNAL: FormatError =
     FormatError::Mp4Unsupported("a track's audio is not in the file's `mdat` box");
 
+const SAMPLES: FormatError = FormatError::Damaged("its sample tables point outside the `mdat` box");
+const SAMPLE_TABLES: FormatError = FormatError::Damaged("its sample tables cannot be read");
+
 /// Refuse a `moov` that names places synthesis cannot keep right, given the file range
 /// of the audio payload.
 pub(super) fn validate(moov: &[u8], mdat: Range<u64>) -> Result<()> {
@@ -40,6 +43,11 @@ pub(super) fn validate(moov: &[u8], mdat: Range<u64>) -> Result<()> {
         holders.extend(child_payloads(trak, b"mdia"));
         if is_external(trak) {
             return Err(EXTERNAL);
+        }
+        if let Some((start, len)) = find_path(trak, &[b"mdia", b"minf", b"stbl"])?
+            && !samples_within(&trak[start..start + len], &mdat).ok_or(SAMPLE_TABLES)?
+        {
+            return Err(SAMPLES);
         }
     }
     let metas = holders.into_iter().flat_map(|h| child_payloads(h, b"meta"));
@@ -79,6 +87,122 @@ pub(super) fn saio_tables(moov: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
         }
     }
     Ok(tables)
+}
+
+/// Are all samples of a track inside `mdat` (#859)? `None` where its tables cannot be read.
+///
+/// Its samples lie in chunks. Each chunk starts at an offset (`stco`, `co64`), holds as
+/// many samples as `stsc` says, and these follow each other at the sizes in `stsz` or
+/// `stz2`. A track without sizes has no samples.
+///
+/// QuickTime gives uncompressed audio a size of 1 for each sample, whatever it takes, so
+/// of such a track only the least it can take is checked.
+fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
+    let table = |kind| child_payloads(stbl, kind).first().copied();
+    let sizes = match (table(b"stsz"), table(b"stz2")) {
+        (Some(stsz), _) => Sizes::of_stsz(stsz)?,
+        (None, Some(stz2)) => Sizes::of_stz2(stz2)?,
+        (None, None) => return Some(true),
+    };
+    let (offsets, width) = match (table(b"stco"), table(b"co64")) {
+        (Some(stco), _) => (stco, 4),
+        (None, Some(co64)) => (co64, 8),
+        (None, None) => return Some(sizes.count == 0),
+    };
+    let chunks = entries(offsets, width)?
+        .chunks_exact(width)
+        .map(be_unsigned);
+    let runs = entries(table(b"stsc")?, 12)?;
+    let mut runs = runs.as_chunks::<12>().0.iter().map(|run| {
+        let [first, samples] = [&run[..4], &run[4..8]].map(be_unsigned);
+        (first, samples)
+    });
+    let mut next_run = runs.next();
+    let mut per_chunk = 0;
+    let mut sample = 0;
+    for (number, start) in (1..).zip(chunks) {
+        while let Some((_, samples)) = next_run.filter(|&(first, _)| first <= number) {
+            per_chunk = samples;
+            next_run = runs.next();
+        }
+        let samples = per_chunk.min(sizes.count - sample);
+        if samples == 0 {
+            continue;
+        }
+        let end = start.checked_add(sizes.of(sample, samples)?);
+        if start < mdat.start || end.is_none_or(|end| end > mdat.end) {
+            return Some(false);
+        }
+        sample += samples;
+    }
+    // More samples than the chunks hold are nowhere, for a player as well.
+    Some(true)
+}
+
+/// The entries of a table after its version, flags and count, `width` bytes each.
+fn entries(table: &[u8], width: usize) -> Option<&[u8]> {
+    let count = read_u32_be(table, 4).ok()? as usize;
+    table.get(8..)?.get(..count.checked_mul(width)?)
+}
+
+/// The sizes of a track's samples.
+struct Sizes<'a> {
+    count: u64,
+    each: Each<'a>,
+}
+
+enum Each<'a> {
+    Alike(u64),
+    /// So many bits for each.
+    Listed(&'a [u8], u64),
+}
+
+impl<'a> Sizes<'a> {
+    fn of_stsz(stsz: &'a [u8]) -> Option<Self> {
+        let size = read_u32_be(stsz, 4).ok()?;
+        let count = u64::from(read_u32_be(stsz, 8).ok()?);
+        if size > 0 {
+            let each = Each::Alike(size.into());
+            return Some(Sizes { count, each });
+        }
+        Self::listed(count, stsz, 32)
+    }
+
+    fn of_stz2(stz2: &'a [u8]) -> Option<Self> {
+        let bits = u64::from(*stz2.get(7)?);
+        if ![4, 8, 16].contains(&bits) {
+            return None;
+        }
+        Self::listed(read_u32_be(stz2, 8).ok()?.into(), stz2, bits)
+    }
+
+    fn listed(count: u64, table: &'a [u8], bits: u64) -> Option<Self> {
+        let list = table.get(12..)?;
+        (list.len() as u64 * 8 >= count * bits).then_some(Sizes {
+            count,
+            each: Each::Listed(list, bits),
+        })
+    }
+
+    /// What `samples` samples from number `first` on take. `None` if it overflows.
+    fn of(&self, first: u64, samples: u64) -> Option<u64> {
+        match self.each {
+            Each::Alike(size) => size.checked_mul(samples),
+            Each::Listed(list, 4) => Some(
+                (first..first + samples)
+                    .map(|n| {
+                        let pair = list[usize_from(n / 2)];
+                        u64::from(if n % 2 == 0 { pair >> 4 } else { pair & 0xF })
+                    })
+                    .sum(),
+            ),
+            Each::Listed(list, bits) => {
+                let width = usize_from(bits / 8);
+                let list = &list[usize_from(first) * width..usize_from(first + samples) * width];
+                Some(list.chunks_exact(width).map(be_unsigned).sum())
+            }
+        }
+    }
 }
 
 /// Does a sample description of `trak` say that its samples are somewhere other than

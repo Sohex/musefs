@@ -173,11 +173,9 @@ fn an_oversize_wavl_waveform_is_refused_by_name_too() {
     }
 }
 
-/// Tags in front of the audio are read however large the file; tags behind audio
-/// that runs past the probe ceiling are not. That loss is documented and accepted
-/// (`docs/src/formats/wav.md`), not a regression to chase (#777).
+/// Tags on both sides of the audio are read however large the file, and the audio is not.
 #[test]
-fn tags_behind_audio_past_the_probe_ceiling_are_not_read() {
+fn tags_behind_audio_past_the_probe_ceiling_are_read() {
     let info = |id: &[u8; 4], value: &[u8; 4]| {
         let mut list = b"LIST\x10\0\0\0INFO".to_vec();
         list.extend_from_slice(id);
@@ -216,14 +214,11 @@ fn tags_behind_audio_past_the_probe_ceiling_are_not_read() {
     };
     assert_eq!(scan(1 << 20), ["Tail", "Head"], "within the ceiling");
     let past = u32::try_from(MAX_PROBE_BYTES + (1 << 20)).unwrap();
-    assert_eq!(scan(past), ["Head"], "past it");
+    assert_eq!(scan(past), ["Tail", "Head"], "past it");
 }
 
-/// The past-the-ceiling WAV fallback is for `.wav` files alone. An oversize file
-/// under another supported extension can reach that fallback too: the Ogg arm
-/// widens on any parse error until the probe cap, so a mislabelled `.ogg` holding
-/// RIFF/WAVE bytes gets there. It must stay unparseable, not be ingested as a WAV
-/// on the strength of a front it was never named for.
+/// A mislabelled `.ogg` holding RIFF/WAVE bytes stays unparseable, however long the Ogg arm
+/// widens its window over it.
 #[test]
 fn an_oversize_non_wav_holding_riff_bytes_is_not_taken_for_a_wav() {
     use std::io::Write;

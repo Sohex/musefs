@@ -14,6 +14,8 @@ use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::probe::Extent;
 
+use super::frame;
+
 /// One tag trailing an MP3's audio: its extent in the file, and whether it is an
 /// ID3v2 tag, whose contents are ingested, or an ID3v1 trailer, which is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,10 @@ pub struct Mp3Trailer {
 /// `tail` is the file's last `tail.len()` bytes, and `file_len` its size. The
 /// walk does not know where the audio begins, so it reports every tag it can
 /// see; [`super::locate_audio_bounded`] keeps only those after the frame sync.
+///
+/// Audio may hold the very bytes a tag opens with. So where a frame ends just where the
+/// tag would, having begun before it, there is no tag (#857).
+///
 /// `NeedMore { up_to }` counts back from the end of the file: retry with the
 /// file's last `up_to` bytes, which is always more than `tail` holds. More than
 /// `id3v2::MAX_APPENDED_TAGS` appended tags, or a `tail` longer than the file,
@@ -56,6 +62,11 @@ pub fn locate_trailer(tail: &[u8], file_len: u64) -> Result<Extent<Mp3Trailer>> 
         match id3v2::appended_tag_start(tail, tail_start, end) {
             Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
             Extent::Complete(Some(start)) => {
+                match is_audio(tail, file_len, start, end) {
+                    Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
+                    Extent::Complete(true) => break,
+                    Extent::Complete(false) => {}
+                }
                 if appended == id3v2::MAX_APPENDED_TAGS {
                     return Err(FormatError::Malformed);
                 }
@@ -83,6 +94,11 @@ pub fn locate_trailer(tail: &[u8], file_len: u64) -> Result<Extent<Mp3Trailer>> 
         if !tail[usize_from(offset)..].starts_with(b"TAG") {
             break;
         }
+        match is_audio(tail, file_len, start, end) {
+            Extent::NeedMore { up_to } => return Ok(Extent::NeedMore { up_to }),
+            Extent::Complete(true) => break,
+            Extent::Complete(false) => {}
+        }
         id3v1_seen = true;
         tags.push(Trailing {
             start,
@@ -92,6 +108,25 @@ pub fn locate_trailer(tail: &[u8], file_len: u64) -> Result<Extent<Mp3Trailer>> 
         end = start;
     }
     Ok(Extent::Complete(Mp3Trailer { tags }))
+}
+
+/// Are the bytes from `start` to `end`, which look like a tag, the end of an audio frame?
+/// The answer goes by the same bytes however much of the file `tail` holds, or asks for
+/// them: `up_to` counts back from the end of the file.
+fn is_audio(tail: &[u8], file_len: u64, start: u64, end: u64) -> Extent<bool> {
+    let from = end.saturating_sub(frame::SEARCH_LEN);
+    // One that no frame could span.
+    if start <= from {
+        return Extent::Complete(false);
+    }
+    let tail_start = file_len - tail.len() as u64;
+    let Some(skip) = from.checked_sub(tail_start) else {
+        return Extent::NeedMore {
+            up_to: file_len - from,
+        };
+    };
+    let audio = &tail[usize_from(skip)..usize_from(end - tail_start)];
+    Extent::Complete(frame::runs_through(audio, usize_from(start - from)))
 }
 
 #[cfg(test)]
@@ -188,13 +223,78 @@ mod tests {
         assert_eq!(locate_trailer(&[0; 11], 10), Err(FormatError::Malformed));
     }
 
+    /// A frame of `len` bytes whose last ones are `tail`.
+    fn mpeg(header: [u8; 4], len: usize, tail: &[u8]) -> Vec<u8> {
+        let mut frame = header.to_vec();
+        frame.resize(len - tail.len(), 0xAA);
+        frame.extend(tail);
+        frame
+    }
+
+    /// #857: what a tag would begin with, inside a frame that ends where it would.
+    #[test]
+    fn a_tag_that_a_frame_runs_through_is_audio() {
+        let v1 = id3v1_trailer();
+        let v2 = appended("Back");
+        for (header, len, what) in [
+            ([0xFF, 0xFB, 0x90, 0], 417, "128k"),
+            ([0xFF, 0xFB, 0x92, 0], 418, "128k, padded"),
+            ([0xFF, 0xF5, 0xE8, 0], 1440, "MPEG-2 layer II, 160k, 16 kHz"),
+            ([0xFF, 0xFB, 0x00, 0], 626, "free format"),
+            ([0xFF, 0xFB, 0x02, 0], 627, "free format, padded"),
+            (
+                [0xFF, 0xE3, 0x08, 0],
+                5760,
+                "free format, as long as they come",
+            ),
+        ] {
+            // Before it one without padding, which a real stream alternates.
+            let mut unpadded = header;
+            unpadded[2] &= !2;
+            let before = len - usize::from(header[2] >> 1 & 1);
+            for tag in [&v1, &v2] {
+                let frame = mpeg(header, len, tag);
+                let chain = [mpeg(unpadded, before, &[]), frame.clone()].concat();
+                assert_eq!(whole(&chain).unwrap(), vec![], "{what}");
+                // Followed by a tag of its own, that is the only one.
+                let tagged = [&chain[..], &v1].concat();
+                assert_eq!(whole(&tagged).unwrap(), vec![id3v1(chain.len())], "{what}");
+                // However much of the file is in front, the same is read of it.
+                let long = [vec![0; 40_000], chain.clone()].concat();
+                assert_eq!(whole(&long).unwrap(), vec![], "{what}");
+                let mut have = 138;
+                while let Extent::NeedMore { up_to } =
+                    locate_trailer(&long[long.len() - have..], long.len() as u64).unwrap()
+                {
+                    assert!(up_to > have as u64 && up_to <= frame::SEARCH_LEN);
+                    have = usize_from(up_to);
+                }
+
+                // Not if the frame ends anywhere else, or nothing leads up to it.
+                for cut in [1, 4] {
+                    let mut short = chain.clone();
+                    short.drain(before + 4..before + 4 + cut);
+                    // Free format has no length of its own to be wrong about, only the
+                    // one before it.
+                    assert_eq!(whole(&short).unwrap().len(), 1, "{what} less {cut}");
+                }
+                let alone = [&[0xAA; 3000][..], &frame].concat();
+                assert_eq!(whole(&alone).unwrap().len(), 1, "{what} alone");
+                let mut other = chain.clone();
+                other[2] ^= 0x04;
+                assert_eq!(whole(&other).unwrap().len(), 1, "{what}, another rate");
+            }
+        }
+    }
+
     /// Each `NeedMore` names exactly how far back from the end the next thing
     /// the walk must see begins: the tag's header, then the footer in front of
     /// it, then where an ID3v1 trailer in front of that would start.
     #[test]
     fn a_short_tail_asks_for_exactly_the_bytes_the_walk_needs_next() {
         let mut body = id3v24_text_tag(&[("title", "Wide")]);
-        body.extend(std::iter::repeat_n(0u8, 300));
+        // Too long for a frame to run through, which would have it ask for more.
+        body.extend(std::iter::repeat_n(0u8, 20_000));
         let n = u32::try_from(body.len() - 10).unwrap();
         body[6..10].copy_from_slice(&[
             ((n >> 21) & 0x7F) as u8,

@@ -3960,3 +3960,112 @@ fn boxes_are_found_only_inside_their_parents() {
     let found = find_path(&buf, &[b"trak", b"mdia", b"stco"]).unwrap();
     assert_eq!(found, Some((24, 8)));
 }
+
+/// A full box: version and flags of zero, and `body`.
+fn full(kind: &[u8; 4], body: &[u32]) -> Vec<u8> {
+    let body: Vec<u8> = body.iter().flat_map(|n| n.to_be_bytes()).collect();
+    bx(kind, &[&[0; 4][..], &body].concat())
+}
+
+const OUTSIDE: FormatError = FormatError::Damaged("its sample tables point outside the `mdat` box");
+const UNREADABLE: FormatError = FormatError::Damaged("its sample tables cannot be read");
+
+/// What becomes of a file with one chunk at the start of 8 bytes of audio, and `tables`.
+fn with_tables(tables: &[Vec<u8>]) -> Option<FormatError> {
+    let tables = tables.concat();
+    refusal(&mp4_with_tables(
+        |_| vec![],
+        |_| tables.clone(),
+        &[],
+        b"8 bytes!",
+    ))
+}
+
+/// #859: every sample is where synthesis takes it from.
+#[test]
+fn samples_outside_mdat_are_refused() {
+    // One run of chunks, of `n` samples each.
+    let stsc = |n| full(b"stsc", &[1, 1, n, 1]);
+    let listed = |sizes: &[u32]| {
+        let count = u32::try_from(sizes.len()).unwrap();
+        full(b"stsz", &[&[0, count], sizes].concat())
+    };
+    let packed = |bits, count, sizes: &[u8]| {
+        let head = [0, 0, 0, 0, 0, 0, 0, bits, 0, 0, 0, count];
+        bx(b"stz2", &[&head[..], sizes].concat())
+    };
+    for (sizes, per_chunk, fits) in [
+        (listed(&[3, 5]), 2, true),
+        (listed(&[3, 6]), 2, false),
+        // The chunk ends before the second, or holds more than there are.
+        (listed(&[3, 6]), 1, true),
+        (listed(&[3, 5]), 9, true),
+        (listed(&[]), 1, true),
+        (full(b"stsz", &[4, 2]), 2, true),
+        (full(b"stsz", &[4, 3]), 3, false),
+        (full(b"stsz", &[4, 3]), 2, true),
+        (full(b"stsz", &[u32::MAX, u32::MAX]), u32::MAX, false),
+        (packed(4, 3, &[0x35, 0x0F]), 3, true),
+        (packed(4, 3, &[0x35, 0x10]), 3, false),
+        (packed(4, 2, &[0x36]), 2, false),
+        (packed(8, 2, &[3, 5]), 2, true),
+        (packed(8, 2, &[3, 6]), 2, false),
+        (packed(16, 2, &[0, 3, 0, 5]), 2, true),
+        (packed(16, 2, &[0, 3, 1, 5]), 2, false),
+    ] {
+        let expected = (!fits).then_some(OUTSIDE);
+        let what = format!("{sizes:02x?} with {per_chunk}");
+        assert_eq!(with_tables(&[stsc(per_chunk), sizes]), expected, "{what}");
+    }
+    // Sizes no table is allowed, tables cut short, and none that says what a chunk holds.
+    for tables in [
+        vec![stsc(1), packed(5, 1, &[1])],
+        vec![stsc(1), packed(16, 2, &[0, 3, 0])],
+        vec![stsc(1), full(b"stsz", &[0, 2, 1])],
+        vec![stsc(1), full(b"stsz", &[0])],
+        vec![full(b"stsc", &[2, 1, 1, 1]), listed(&[1])],
+        vec![listed(&[1])],
+    ] {
+        assert_eq!(with_tables(&tables), Some(UNREADABLE), "{tables:02x?}");
+    }
+}
+
+/// Each run of `stsc` counts from its first chunk on, and each chunk from its own offset.
+#[test]
+fn every_chunk_of_every_track_is_looked_at() {
+    // 30 bytes: chunks of 2, 2 and 3 samples of 4 bytes.
+    let audio = b"012345678901234567890123456789";
+    let with = |offsets: [u32; 3], wide: bool| {
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let places = offsets.map(|o| at.wrapping_add(o));
+            let chunks = if wide {
+                let pairs: Vec<u32> = places.iter().flat_map(|&p| [0, p]).collect();
+                full(b"co64", &[&[3], &pairs[..]].concat())
+            } else {
+                full(b"stco", &[&[3], &places[..]].concat())
+            };
+            let stsc = full(b"stsc", &[2, 1, 2, 1, 3, 3, 1]);
+            let stbl = [chunks, stsc, full(b"stsz", &[4, 7])].concat();
+            let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &bx(b"stbl", &stbl))].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &bx(b"mdia", &mdia))].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", audio),
+            ];
+            boxes.concat()
+        };
+        let len = build(0).len();
+        refusal(&build(u32::try_from(len - audio.len()).unwrap()))
+    };
+    for wide in [false, true] {
+        assert_eq!(with([0, 8, 18], wide), None);
+        // In any order, and with gaps.
+        assert_eq!(with([22, 0, 9], wide), None);
+        for offsets in [[23, 8, 16], [0, 23, 16], [0, 8, 19]] {
+            assert_eq!(with(offsets, wide), Some(OUTSIDE), "{offsets:?}");
+        }
+        assert_eq!(with([0, u32::MAX, 16], wide), Some(OUTSIDE));
+    }
+}

@@ -119,6 +119,24 @@ MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test composition -- --igno
 MUSEFS_INTEROP_DIR=/tmp/i python -m pytest tests/interop
 ```
 
+### Independent decoders
+
+`musefs-core/tests/decoders.rs` takes files from real encoders, damages them or makes them
+ambiguous, and has decoders that know nothing of musefs play the source and the served
+file. What one plays of the source it has to play of the served file, unless the scan has
+refused it. A comparison of bytes cannot find that musefs is wrong about where the audio is.
+
+```bash
+# needs ffmpeg, lame, flac, mpg123, sox, faad and opusdec
+cargo test -p musefs-core --test decoders -- --ignored
+MUSEFS_DECODERS_SEED="7 8" MUSEFS_DECODERS_KEEP=/tmp/kept \
+  cargo test -p musefs-core --test decoders -- --ignored
+```
+
+CI runs it on fixed seeds, and weekly on random ones. Before you take a failure for a fault
+of musefs, look at the kept files with a second decoder: some have quirks of their own,
+which the test lists. A new format or shape of file belongs in `SOURCES` or `DAMAGES`.
+
 ### Composition of metadata representations
 
 `musefs-core/tests/composition.rs` covers files that hold their metadata in

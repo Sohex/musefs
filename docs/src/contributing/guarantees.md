@@ -319,12 +319,37 @@ mount can open the new one.
 - `contrib/lidarr/tests/test_sync.py::test_a_row_the_plugin_never_wrote_is_compared_with_a_scan`
 - `contrib/lidarr/tests/test_cli.py::test_a_delete_that_keeps_the_files_keeps_their_tracks`
 
+## The files it takes
+
+### The audio served is the source's, or the file is refused
+
+A player that plays the original gets the same sound from the served file. If the original
+leaves open which of its bytes are the audio, or points at bytes that the served file does
+not have, the scan refuses it, and says why.
+
+**Limits**
+
+- It goes by what players make of a file, and they differ on damaged ones. The test asks
+  FFmpeg, and one or two other decoders for most formats.
+- A FLAC with an ID3v2 tag in front keeps an ID3v1 tag at its end, by chance, in one file of
+  65,536. An MP3 whose last frame is cut short can keep one too. It is served where the
+  original has it.
+- An M4A that stores uncompressed samples, as QuickTime can, has only the start of each
+  chunk checked, and the least that its samples can take.
+- FFmpeg plays big-endian WAVs (RIFX) byte-swapped, the original as well as the served one.
+
+**Tests**
+
+- `musefs-core/tests/decoders.rs::every_decoder_plays_the_served_file_as_it_plays_the_source`:
+  files from real encoders, damaged or made ambiguous in 13 ways, played by FFmpeg,
+  `mpg123`, `flac`, `sox`, `faad` and `opusdec`.
+- `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
+
 ## Not written up yet
 
 These are promised too, and move up as their tests are written
 ([#874](https://github.com/Sohex/musefs/issues/874)):
 
-- The audio served is the source's, or the file is refused.
 - One slow file or disk does not hold up the rest of the mount.
 - Memory stays within a stated limit, however long the mount runs.
 - A command that we tell people to run finishes on a large library, in a time that we

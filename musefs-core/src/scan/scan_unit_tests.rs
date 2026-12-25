@@ -144,11 +144,11 @@ fn read_mp3_tail_reads_one_window_when_no_footer_asks_for_more() {
 
 #[test]
 fn read_mp3_tail_widens_to_the_declared_tag_and_one_window_more() {
-    let (header, footer) = header_and_footer(2020);
+    let (header, footer) = header_and_footer(20_020);
     let mut bytes = vec![0xFF, 0xFB];
     bytes.resize(8192, 0);
     bytes.extend_from_slice(&header);
-    bytes.resize(bytes.len() + 2000, 0);
+    bytes.resize(bytes.len() + 20_000, 0);
     bytes.extend_from_slice(&footer);
     let len = bytes.len() as u64;
     let (_dir, file) = write_temp("appended.mp3", &bytes);
@@ -156,7 +156,7 @@ fn read_mp3_tail_widens_to_the_declared_tag_and_one_window_more() {
     let tail = read_mp3_tail(&file, len).unwrap().expect("a tail");
     assert_eq!(
         tail.bytes,
-        bytes[bytes.len() - 2020 - 138..],
+        bytes[bytes.len() - 20_020 - 138..],
         "the tag, and room for a footer or an ID3v1 trailer in front of it"
     );
     let bounds = match mp3::locate_audio_bounded(&bytes, len, &tail.trailer).unwrap() {

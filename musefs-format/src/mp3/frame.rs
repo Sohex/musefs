@@ -53,6 +53,53 @@ pub(super) fn may_open(bytes: &[u8]) -> bool {
             .is_none_or(|b2| b2 >> 4 != 0xF && b2 >> 2 & 3 != 3)
 }
 
+/// The longest frame looked for: 5,760 bytes is one at 640 kbit/s and 8 kHz, the most
+/// that LAME makes in free format. With a stated length 2,881 are the most.
+const LONGEST: usize = 6 * 1024;
+
+/// How far back from its end [`runs_through`] looks at the audio: two frames.
+pub(super) const SEARCH_LEN: u64 = 2 * LONGEST as u64;
+
+/// Does a frame that starts before `before` end exactly where `audio` does, and follow
+/// another of its stream?
+///
+/// The second frame is what tells a header from bytes that look like one: in a file
+/// that ends in a tag, some 1 in 700 last frames hold four bytes that would do.
+pub(super) fn runs_through(audio: &[u8], before: usize) -> bool {
+    let end = audio.len();
+    let starts = |end: usize| end.saturating_sub(LONGEST)..end.saturating_sub(HEADER_LEN);
+    let stated = |at: usize, end: usize| {
+        parse(&audio[at..]).filter(|header| header.frame_len == (end - at) as u64)
+    };
+    starts(end).filter(|&at| at < before).any(|last| {
+        if let Some(header) = stated(last, end) {
+            return starts(last)
+                .any(|at| stated(at, last).is_some_and(|other| other.stream == header.stream));
+        }
+        // Without a stated length, frames are all of one, but for their padding.
+        let Some((stream, padding)) = parse_free(&audio[last..]) else {
+            return false;
+        };
+        let unpadded = (end - last).saturating_sub(padding);
+        starts(last).any(|at| {
+            parse_free(&audio[at..])
+                .is_some_and(|(other, padding)| other == stream && last - at == unpadded + padding)
+        })
+    })
+}
+
+/// What a free-format header, one that states no bitrate, has of [`Header::stream`],
+/// and the length of its padding.
+fn parse_free(bytes: &[u8]) -> Option<([u8; 2], usize)> {
+    let &[_, b1, b2, _] = bytes.first_chunk::<HEADER_LEN>()?;
+    let slot = if b1 >> 1 & 3 == 3 { 4 } else { 1 };
+    (may_open(bytes) && b2 >> 4 == 0).then(|| (stream_of(b1, b2), slot * usize::from(b2 >> 1 & 1)))
+}
+
+fn stream_of(b1: u8, b2: u8) -> [u8; 2] {
+    [b1 & 0x1E, b2 & 0x0C]
+}
+
 /// Parse a frame header, or `None` where the bytes are not one that states its
 /// frame's length.
 pub(super) fn parse(bytes: &[u8]) -> Option<Header> {
@@ -86,7 +133,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Header> {
         samples_over_8 * bitrate / sample_rate + padding
     };
     Some(Header {
-        stream: [b1 & 0x1E, b2 & 0x0C],
+        stream: stream_of(b1, b2),
         frame_len,
     })
 }
