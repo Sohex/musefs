@@ -104,6 +104,12 @@ class MusefsPlugin(BeetsPlugin):
             # Full sync: one scan of the music dir. Query: scan only the matched
             # files.
             files = self._files(items) if query or restore_backing else []
+            if query and revalidate and len(files) < len(items):
+                # `musefs` prunes under a folder or a file, and these are neither now.
+                ui.print_(
+                    "musefs: the tracks of missing files are kept; to drop them, run "
+                    "`beet musefs --revalidate` without a query"
+                )
             targets = files if query else [os.fsdecode(lib.directory)]
             if revalidate:
                 for batch in self._batches(targets):

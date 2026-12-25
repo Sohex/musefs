@@ -75,11 +75,13 @@ pub enum CoreError {
         cap: usize,
     },
     #[error(
-        "{path}: its {format} tag block would be {len} bytes, over the {cap}-byte \
-         {format} metadata limit — musefs could not serve this file"
+        "{path}: {what} {len} bytes, which does not fit the {cap}-byte {format} metadata \
+         limit — musefs could not serve this file"
     )]
     TrackMetadataTooLarge {
         path: std::path::PathBuf,
+        /// What has `len` bytes, with its verb.
+        what: &'static str,
         format: &'static str,
         len: u64,
         cap: u64,
@@ -189,6 +191,7 @@ impl CoreError {
             },
             CoreError::TrackMetadataTooLarge {
                 path: "a.flac".into(),
+                what: "its tag block would be",
                 format: "FLAC",
                 len: 2,
                 cap: 1,

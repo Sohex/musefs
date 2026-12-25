@@ -1599,7 +1599,13 @@ fn check_storable_refuses_an_id3_tag_that_cannot_be_made() {
     let body = 16 * frame(MAX_ART_BYTES) + frame(low);
     assert_eq!(body as u64, musefs_format::mp3::MAX_TAG_BODY);
     let err = check(high, musefs_db::Format::Wav).unwrap_err().to_string();
-    assert!(err.contains("ID3 metadata limit"), "{err}");
+    // The size it gives leaves the headers out, so it can be below the limit, and says so.
+    let len = 16 * MAX_ART_BYTES + high + 17 * picture_of_len(0).mime.len();
+    let size = format!("without the headers of their frames, are {len} bytes");
+    assert!(
+        err.contains(&size) && err.contains("ID3 metadata limit"),
+        "{err}"
+    );
     // An M4A has room for more.
     check(MAX_ART_BYTES, musefs_db::Format::M4a).unwrap();
 }

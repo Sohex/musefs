@@ -262,6 +262,23 @@ def test_command_revalidate_forwards_to_scan(db_path, fake_item, monkeypatch):
     assert calls == [(["/music"], True, False, True)]  # revalidate forwarded + prune
 
 
+def test_command_revalidate_with_a_query_says_what_it_keeps(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    """A prune goes by what is under its target, and a file that is gone is not one."""
+    real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
+    plugin, calls = _autoscan_plugin(db_path, monkeypatch)
+    said = []
+    monkeypatch.setattr("beetsplug.musefs.ui.print_", said.append)
+    cmd, opts, args = _musefs_cmd(plugin, ["--revalidate", "title:Song"])
+    cmd.func(FakeLib([item]), opts, args)
+    assert not [line for line in said if "missing" in line]
+    cmd.func(FakeLib([item, fake_item(b"/gone/b.flac")]), opts, args)
+    assert calls == [([real], True, False, True)] * 2
+    assert "musefs: 1 file(s) are missing and were not read" in said
+    assert [line for line in said if "without a query" in line]
+
+
 def test_command_revalidate_dry_run_skips_scan(db_path, fake_item, monkeypatch):
     """--revalidate is destructive (it prunes via the scanner), so dry-run must
     not run the scan at all."""

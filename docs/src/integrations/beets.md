@@ -138,7 +138,8 @@ A few plugins ignore that gate or are redundant in this mode:
 - **Your own `MUSEFS_FORCE` and `MUSEFS_PRUNE`** do not reach the scans that the plugin
   runs. Other `MUSEFS_*` variables do.
 - **Missing files:** a file that beets knows and that is not there is left out of the
-  scan, and the plugin says how many there were. Its row in the store stays.
+  scan, and the plugin says how many there were. Its row in the store stays, with
+  `--revalidate` and a query too; `beet musefs --revalidate` without one prunes it.
 - **Too much for one file:** a sync that would leave a track with more tags or pictures
   than the mount can serve is refused for that track, and counted as invalid
   ([the limits](../architecture/store.md#what-one-track-can-hold)).

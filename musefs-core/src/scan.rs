@@ -2104,6 +2104,7 @@ fn check_metadata_fits_format(abs_path: &Path, probed: &Probed) -> Result<()> {
     if len > cap {
         return Err(crate::error::CoreError::TrackMetadataTooLarge {
             path: abs_path.to_path_buf(),
+            what: "its tag block would be",
             format: format_name,
             len,
             cap,
@@ -2166,6 +2167,7 @@ fn check_id3_tag_fits(abs_path: &Path, probed: &Probed) -> Result<()> {
         Err(musefs_format::FormatError::TooLarge) => {
             Err(crate::error::CoreError::TrackMetadataTooLarge {
                 path: abs_path.to_path_buf(),
+                what: "its tags and pictures, without the headers of their frames, are",
                 format: "ID3",
                 len,
                 cap,
