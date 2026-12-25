@@ -261,6 +261,9 @@ a library in a time proportional to its size.
 - A file that musefs cannot read, or whose tags the store refuses, is named and skipped,
   and the sync still succeeds. `--all` cannot make up for that until the file or its tags
   are changed.
+- The track of a replaced file stays if the mount cannot open the new file, or if another
+  tool has changed it, or may have, and no single new file can take its tags
+  ([below](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote)).
 - What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
   store with the next sync of that album.
 - A path that two of Lidarr's track files share is not synced, since there is no telling
