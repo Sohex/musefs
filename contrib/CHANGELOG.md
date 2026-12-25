@@ -65,7 +65,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **Lidarr: a sync leaves a track alone once another tool has changed it** (musefs #856),
   and says how many it left. An upgrade or a rename takes the changed tags and pictures
   along. Before, every sync wrote Lidarr's tags over them, and
-  `MUSEFS_LIDARR_TAGS=replace` still does
+  `MUSEFS_LIDARR_TAGS=replace` still does. To tell, each file that is new to the plugin is
+  scanned a second time, so a first `--all` takes about half as long again
   ([details](https://sohex.github.io/musefs/integrations/lidarr.html#together-with-beets-or-another-tool)).
 
 - **Lidarr: deleting an album or artist but keeping its files keeps the tracks** (musefs
@@ -217,12 +218,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 ### Fixed
 
 - **Lidarr: a rename no longer deletes a track that the plugin did not write** (musefs
-  #845), or one whose file has no track under its new name yet.
+  #845), or one whose file has no track under its new name yet, or has another one there.
 
 - **Lidarr: an upgrade removes the old file's track only once the new one can take its
   place** (musefs #846). It went also if musefs refuses the new file, if that was damaged
   after it was scanned, if the store had refused its tags, or if only one of two tracks was
-  replaced.
+  replaced, also where both have the same recording.
 
 - **Lidarr: a delete that waits for its turn spares what was added again meanwhile.**
 

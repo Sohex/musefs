@@ -8,9 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from musefs_common import (
-    SCAN_TIMEOUT_SECONDS,
     ArtImage,
-    ScanError,
     SyncStats,
     check_schema_version,
     connect,
@@ -32,6 +30,7 @@ from .mapping import (
     MANAGED_KEY,
     MANAGED_VALUE,
     _album_cover_url,
+    _track_pairs,
     records_for_paths,
     written_value,
 )
@@ -40,14 +39,15 @@ from .ownership import (
     as_scanned,
     carry_over,
     ids_in,
-    lidarrs,
     matches_file,
     note_written,
     parse_tag_mode,
     read_track,
     sum_ids,
+    untouched,
     why_kept,
 )
+from .scanning import scan_present
 
 
 @dataclass(frozen=True)
@@ -139,32 +139,24 @@ def scan_if_enabled(
     if not config.autoscan or not paths:
         return
 
-    def there(paths):
-        present = [path for path in paths if os.path.exists(path)]
-        for path in sorted(set(paths) - set(present)):
-            # `musefs` stops at one, and would leave the rest undone.
+    named = set()
+
+    def missing(path):
+        if path not in named:
+            named.add(path)
             warning_printer(
                 f"musefs-lidarr-sync: not scanned, not there: {path!a}", file=sys.stderr
             )
-        return present
 
-    present = there(paths)
     for revalidate in (False, True):
-        result = None
-        while present:
-            try:
-                result = runner(
-                    config.musefs_bin,
-                    config.db_path,
-                    present,
-                    revalidate=revalidate,
-                    timeout=SCAN_TIMEOUT_SECONDS,
-                )
-                break
-            except ScanError as exc:
-                before, present = present, there(present)
-                if exc.kind != "failed" or len(present) == len(before):
-                    raise  # not for one that went since it was looked for
+        result = scan_present(
+            runner,
+            config.musefs_bin,
+            config.db_path,
+            paths,
+            revalidate=revalidate,
+            on_missing=missing,
+        )
         if result is not None and result.partial:
             warning_printer(f"musefs-lidarr-sync: {result.warning()}", file=sys.stderr)
 
@@ -237,22 +229,9 @@ def _log_kept(kept, *, warning_printer) -> None:
         )
 
 
-def last_track_id(config: SyncConfig) -> int:
-    """The highest id of a row in the store, so that rows a scan adds next are known by
-    a higher one."""
-    if not _has_store(config):
-        return 0
-    conn = connect(config.db_path)
-    try:
-        return conn.execute("SELECT max(id) FROM tracks").fetchone()[0] or 0
-    finally:
-        conn.close()
-
-
 def sync_records(
     *,
     config: SyncConfig,
-    last_id: int,
     event: LidarrEvent,
     track_files: list[dict],
     tracks: list[dict],
@@ -268,7 +247,7 @@ def sync_records(
     the write runs in a single transaction that rolls back on error.
 
     A track that another tool has changed is left as it is, unless ``config.tags`` says to
-    replace its tags. One with an id above ``last_id`` is new, and nobody can have.
+    replace its tags.
     """
     records, skipped_paths = records_for_paths(
         paths=event.paths,
@@ -280,7 +259,7 @@ def sync_records(
     )
     _log_skipped(skipped_paths, warning_printer=warning_printer)
     keep = config.tags is TagMode.KEEP
-    scanned = _as_scanned(config, records, last_id, scanner) if keep else {}
+    scanned = _as_scanned(config, records, scanner)
 
     stats = LidarrStats(skipped=len(skipped_paths))
     with _writing(config) as conn:
@@ -297,8 +276,8 @@ def sync_records(
                     file=sys.stderr,
                 )
                 continue
-            if keep and track_id <= last_id:
-                why = why_kept(read_track(conn, track_id), record.pairs, scanned)
+            if keep:
+                why = why_kept(read_track(conn, track_id), record, scanned.get(record.key))
                 if why is not None:
                     stats.kept.append((record.key, why))
                     continue
@@ -314,17 +293,26 @@ def sync_records(
     return stats
 
 
-def _as_scanned(config: SyncConfig, records, last_id: int, scanner):
-    """What a scan puts on those files whose rows this plugin has not written."""
+def _as_scanned(config: SyncConfig, records, scanner) -> dict:
+    """What a scan puts on those files whose rows have no digest, and are not already as
+    Lidarr would have them. A new row is among them: another tool can have changed it
+    between the scan that made it and now."""
+    if config.tags is TagMode.REPLACE:
+        return {}
+    unclear = []
     conn = connect(config.db_path)
     try:
         check_schema_version(conn)
         ids = track_ids_for_paths(conn, [record.key for record in records])
-        old = {key: track_id for key, track_id in ids.items() if track_id <= last_id}
-        paths = [key for key, track_id in old.items() if not read_track(conn, track_id).marked]
+        for record in records:
+            if record.key not in ids:
+                continue
+            track = read_track(conn, ids[record.key])
+            if track is not None and not track.has_digest and not untouched(track, record, None):
+                unclear.append(record.key)
     finally:
         conn.close()
-    return as_scanned(config.musefs_bin, paths, timeout=SCAN_TIMEOUT_SECONDS, runner=scanner)
+    return as_scanned(config.musefs_bin, unclear, runner=scanner)
 
 
 def _is_gone(path: str, *, warning_printer) -> bool:
@@ -338,6 +326,47 @@ def _is_gone(path: str, *, warning_printer) -> bool:
             file=sys.stderr,
         )
     return False
+
+
+def _tracks_of(album_id: int | None, tracks: list[dict]) -> list[dict]:
+    """Lidarr's tracks of the album, those without a file among them."""
+    return [track for track in tracks if _int_or_none(track.get("albumId")) in (None, album_id)]
+
+
+def _ids_to_go_by(old, tracks: list[dict]) -> tuple[bool, list[Counter]]:
+    """The ids to find the tracks of ``old`` by among Lidarr's ``tracks``, and whether they
+    are exact. That is the track on its release, as long as Lidarr has the album as that
+    release. If not, it is the recording, which one album can have on several tracks."""
+    lists = old.id_lists()
+    on_release = {track.get("foreignTrackId") for track in tracks}
+    exact = [ids for ids in lists if on_release & set(ids)]
+    return bool(exact), exact or lists
+
+
+def _ids_of(tracks: list[dict]) -> Counter:
+    return sum((sum_ids(_track_pairs(track)) for track in tracks), Counter())
+
+
+def _is_replaced(old, usable, tracks: list[dict]) -> bool:
+    """Whether every track of ``old`` is on one of the ``usable`` files. Lidarr's tracks with
+    the same recording all have to be, or the one that is not may be the one."""
+    there = sum((sum_ids(record.pairs) for record in usable.values()), Counter())
+    every = _ids_of(tracks)
+    return any(
+        all(there[ident] >= max(count, every[ident]) for ident, count in ids.items())
+        for ids in _ids_to_go_by(old, tracks)[1]
+    )
+
+
+def _has_same_tracks(old, record, tracks: list[dict]) -> bool:
+    """Whether the file of ``record`` has the very tracks that ``old`` stands for, and none
+    besides, for which Lidarr may have no id."""
+    exact, lists = _ids_to_go_by(old, tracks)
+    every = _ids_of(tracks)
+    return (MANAGED_KEY, written_value(old.count)) in record.pairs and any(
+        ids in ids_in(record.pairs) and (exact or all(every[i] <= n for i, n in ids.items()))
+        for ids in lists
+    )
 
 
 def _hand_over(conn, old, heir_id: int | None, *, warning_printer) -> bool:
@@ -382,12 +411,15 @@ def sync_rename_prune(
     tracks: list[dict],
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
+    art_by_album_id: dict[int, ArtImage] | None = None,
+    scanner=run_scan,
     warning_printer=print,
 ) -> int:
     """Delete the rows of a rename's old paths; return how many.
 
     A row goes when this plugin wrote it, its file is gone, and the file's new path has a
-    row that the mount can open. If another tool has changed its tags, that row gets them.
+    row of the same track that the mount can open. If another tool has changed its tags,
+    that row gets them.
     A scan that recognised the file has moved the row itself, and there is nothing to do.
 
     No-op in symlink mode (the backing path is the unchanged real file). A path
@@ -409,15 +441,22 @@ def sync_rename_prune(
         tracks=tracks,
         albums_by_id=albums_by_id,
         artists_by_id=artists_by_id,
+        art_by_album_id=art_by_album_id,
     )
-    pairs = {record.key: record.pairs for record in records}
-    refused = {key for key, _ in stats.invalid}
+    by_key = {record.key: record for record in records}
+    album_of = _album_of_each(track_files)
+    moves = [(realpath_key(b), realpath_key(a)) for b, a in zip(event.previous_paths, event.paths)]
+    # The file is the same under both names, so a scan of the new one tells what the old
+    # row had from it.
+    scanned = _scan_unclear(
+        config, [(before, after) for before, after in moves if after in by_key], scanner
+    )
     superseded = []
     with _writing(config) as conn:
-        for before, after in zip(event.previous_paths, event.paths):
-            old_id = track_id_for_path(conn, realpath_key(before))
-            key = realpath_key(after)
-            new_id = track_id_for_path(conn, key)
+        usable = _usable(conn, records, stats)
+        for before, after in moves:
+            old_id = track_id_for_path(conn, before)
+            new_id = track_id_for_path(conn, after)
             if old_id is None or old_id == new_id:
                 continue
             old = read_track(conn, old_id)
@@ -425,16 +464,58 @@ def sync_rename_prune(
                 path_value(old.path), warning_printer=warning_printer
             ):
                 continue
-            if new_id is None or key in refused or not matches_file(conn, new_id):
+            if new_id not in usable:
+                continue
+            record = by_key[after]
+            as_lidarr_has_it = not old.has_digest and untouched(old, record, scanned.get(before))
+            same = as_lidarr_has_it or _has_same_tracks(
+                old, record, _tracks_of(album_of[after], tracks)
+            )
+            if not same:
+                # Another file can have come to the path while this waited for its turn.
+                warning_printer(
+                    f"musefs-lidarr-sync: kept store row for {path_value(old.path)}: nothing "
+                    f"shows that {after} is the same track",
+                    file=sys.stderr,
+                )
                 continue
             if (
                 config.tags is TagMode.REPLACE
                 or old.as_written
-                or (old.written is None and lidarrs(old, pairs.get(key, [])))
-                or _hand_over(conn, old, new_id, warning_printer=warning_printer)
+                or as_lidarr_has_it
+                or _hand_over(
+                    conn, old, new_id if old.has_digest else None, warning_printer=warning_printer
+                )
             ):
                 superseded.append(old_id)
         return delete_tracks(conn, superseded)
+
+
+def _album_of_each(track_files: list[dict]) -> dict[str, int | None]:
+    """The album of each file, by its real path."""
+    return {
+        realpath_key(track_file["path"]): _int_or_none(track_file.get("albumId"))
+        for track_file in track_files
+    }
+
+
+def _scan_unclear(config: SyncConfig, paths, scanner) -> dict:
+    """For each pair of a row's path and a path that its file is at: what a scan puts on the
+    file, by the first, if this plugin wrote the row without a digest."""
+    if config.tags is TagMode.REPLACE or not paths:
+        return {}
+    unclear = {}
+    conn = connect(config.db_path)
+    try:
+        for row_path, file_path in paths:
+            track_id = track_id_for_path(conn, row_path)
+            track = None if track_id is None else read_track(conn, track_id)
+            if track is not None and track.marked and not track.has_digest:
+                unclear[row_path] = file_path
+    finally:
+        conn.close()
+    found = as_scanned(config.musefs_bin, sorted(set(unclear.values())), runner=scanner)
+    return {row: found[file] for row, file in unclear.items() if file in found}
 
 
 # Where a row has the release group Lidarr calls an album. Versions before 2.0.0
@@ -482,6 +563,8 @@ def prune_superseded(
     tracks: list[dict],
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
+    art_by_album_id: dict[int, ArtImage] | None = None,
+    scanner=run_scan,
     warning_printer=print,
 ) -> int:
     """Delete the rows an upgrade left behind; return how many (#829).
@@ -492,7 +575,7 @@ def prune_superseded(
     each album here, so a row goes when all of this holds:
 
     - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
-    - its path is not one of the files Lidarr has for that album;
+    - its path is not one of the files Lidarr has, for any of them;
     - every track on it is on one of those files, whose rows have Lidarr's tags, or those
       of another tool, and which the mount can open.
 
@@ -509,45 +592,57 @@ def prune_superseded(
     to list. Each is looked up again here. The store as a whole is not, or ``--all`` would go
     through all of it for each artist.
     """
-    files_by_album = defaultdict(list)
-    for track_file in track_files:
-        files_by_album[_int_or_none(track_file.get("albumId"))].append(track_file)
+    album_of = _album_of_each(track_files)
+    before = {
+        album_id: rows_before.get(album.get("foreignAlbumId"), {})
+        for album_id, album in albums_by_id.items()
+    }
+    paths = {path_value(path) for rows in before.values() for path, _ in rows.values()}
+    paths -= set(album_of)
+    if not paths:
+        return 0  # as nearly always, and what follows looks at every file
+    # From all the files at once: two albums can share one, and then it is of neither.
+    records, _ = records_for_paths(
+        paths=[track_file["path"] for track_file in track_files],
+        track_files=track_files,
+        tracks=tracks,
+        albums_by_id=albums_by_id,
+        artists_by_id=artists_by_id,
+        art_by_album_id=art_by_album_id,
+    )
+    scanned = _scan_unclear(config, [(path, path) for path in sorted(paths)], scanner)
 
     superseded = {}  # one row can be found under two albums, or two ids
     with _writing(config) as conn:
-        for album_id, album in albums_by_id.items():
-            files = files_by_album[album_id]
-            keys = [realpath_key(track_file["path"]) for track_file in files]
-            current = set(track_ids_for_paths(conn, keys).values())
+        current = set(track_ids_for_paths(conn, list(album_of)).values())
+        all_usable = _usable(conn, records, stats)
+        for album_id, rows in before.items():
             left_behind = [
-                track_id
-                for track_id, seen in rows_before.get(album.get("foreignAlbumId"), {}).items()
+                read_track(conn, track_id)
+                for track_id, seen in rows.items()
                 if track_id not in current and _is_as_before(conn, track_id, *seen)
             ]
-            if not left_behind:
-                continue
-            records, _ = records_for_paths(
-                paths=[track_file["path"] for track_file in files],
-                track_files=files,
-                tracks=tracks,
-                albums_by_id=albums_by_id,
-                artists_by_id=artists_by_id,
-            )
-            usable = _usable(conn, records, stats)
-            present = sum((sum_ids(record.pairs) for record in usable.values()), Counter())
-            for track_id in left_behind:
-                old = read_track(conn, track_id)
-                if track_id in superseded or all(ids - present for ids in old.id_lists()):
+            usable = {i: r for i, r in all_usable.items() if album_of[r.key] == album_id}
+            its_tracks = _tracks_of(album_id, tracks)
+            for old in left_behind:
+                if old.id in superseded or not _is_replaced(old, usable, its_tracks):
                     continue
+                fresh = scanned.get(path_value(old.path))
                 if (
                     config.tags is TagMode.REPLACE
                     or old.as_written
                     or (
-                        old.written is None and any(lidarrs(old, r.pairs) for r in usable.values())
+                        not old.has_digest
+                        and any(untouched(old, record, fresh) for record in usable.values())
                     )
-                    or _hand_over(conn, old, _heir(old, usable), warning_printer=warning_printer)
+                    or _hand_over(
+                        conn,
+                        old,
+                        _heir(old, left_behind, usable, its_tracks),
+                        warning_printer=warning_printer,
+                    )
                 ):
-                    superseded[track_id] = old.path
+                    superseded[old.id] = old.path
         deleted = delete_tracks(conn, sorted(superseded))
     for track_id in sorted(superseded):
         # stderr, which escapes a path that is not valid UTF-8; stdout raises.
@@ -571,25 +666,41 @@ def _usable(conn, records, stats: LidarrStats) -> dict:
         if track_id is None or record.key in refused or not matches_file(conn, track_id):
             continue
         row = read_track(conn, track_id)
-        # Marked as this file, that is, and not as another artist's that shares it.
-        if record.key in kept or (row.marked and sum_ids(row.tags) == sum_ids(record.pairs)):
+        # Marked as this file, that is, and not as another album's that shares it.
+        if record.key in kept:
+            groups = {value for key, value in row.tags if key == ALBUM_KEYS[0]}
+            of_this = not groups or bool(groups & _release_groups(record))
+        else:
+            groups = {value for key, value in row.tags if key in ALBUM_KEYS}
+            of_this = (
+                row.marked
+                and _release_groups(record) <= groups
+                and sum_ids(row.tags) == sum_ids(record.pairs)
+            )
+        if of_this:
             usable[track_id] = record
     return usable
 
 
-def _heir(old, usable) -> int | None:
+def _release_groups(record) -> set[str]:
+    return {value for key, value in record.pairs if key == ALBUM_KEYS[0]}
+
+
+def _heir(old, left_behind, usable, tracks: list[dict]) -> int | None:
     """The one row whose file has the very tracks that ``old`` stands for. A row from before
     2.0.0 has none: nothing shows that its tags were changed, only that they may have been,
-    and what it has as ids would come with them under the wrong names. Nor has one whose
-    file has tracks besides, for which Lidarr may have no id."""
-    if old.written is None:
+    and what it has as ids would come with them under the wrong names. Nor has one that has
+    only its recording to go by, if another of the rows left behind has that too."""
+    if not old.has_digest:
         return None
-    heirs = [
-        track_id
-        for track_id, record in usable.items()
-        if (MANAGED_KEY, written_value(old.count)) in record.pairs
-        and any(ids in ids_in(record.pairs) for ids in old.id_lists())
-    ]
+    exact, lists = _ids_to_go_by(old, tracks)
+    if not exact:
+        its_own = sum_ids(old.tags)
+        for other in left_behind:
+            theirs = sum_ids(other.tags)
+            if theirs != its_own and any(ids & theirs for ids in lists):
+                return None
+    heirs = [i for i, record in usable.items() if _has_same_tracks(old, record, tracks)]
     return heirs[0] if len(heirs) == 1 else None
 
 
@@ -762,7 +873,6 @@ def sync_event_with_payloads(
 ) -> LidarrStats:
     """Scan, write tags, then prune what a rename or an upgrade left behind, for one
     event; return its stats."""
-    last_id = last_track_id(config)
     scan_if_enabled(config=config, paths=event.paths, runner=scanner)
     if not _has_store(config):
         if config.autoscan:  # none of the files is there, which the scan has said
@@ -776,15 +886,16 @@ def sync_event_with_payloads(
         "tracks": tracks,
         "albums_by_id": albums_by_id,
         "artists_by_id": artists_by_id,
+        "art_by_album_id": art_by_album_id,
     }
     stats = sync_records(
         config=config,
-        last_id=last_id,
         event=event,
-        art_by_album_id=art_by_album_id,
         scanner=scanner,
         **payloads,
     )
-    sync_rename_prune(config=config, event=event, stats=stats, **payloads)
-    prune_superseded(config=config, rows_before=rows_before, stats=stats, **payloads)
+    sync_rename_prune(config=config, event=event, stats=stats, scanner=scanner, **payloads)
+    prune_superseded(
+        config=config, rows_before=rows_before, stats=stats, scanner=scanner, **payloads
+    )
     return stats

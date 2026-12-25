@@ -1,8 +1,9 @@
 """What another tool has written to a track is never lost to a sync (#845, #846, #856).
 
 A Lidarr that upgrades, renames, deletes and adds again, with another tool that edits the
-tracks in between, and one sync at a time. After each, every track in the store is known:
-which file it is of, and whose tags it has. In both link modes and with both settings of
+tracks in between, or within a sync, right after its scan, and one sync at a time. After
+each, every track in the store is known: which file it is of, and whose tags and pictures
+it has. In both link modes and with both settings of
 ``MUSEFS_LIDARR_TAGS``, with the real ``musefs``.
 ``MUSEFS_OWNERSHIP_SEED`` has the seeds to run, with spaces between."""
 
@@ -17,20 +18,23 @@ from musefs_common import (
     merge_tags,
     path_value,
     replace_tags,
+    replace_track_art,
     run_scan,
     tags_for_track,
     track_id_for_path,
+    upsert_art,
 )
 from test_overlap import FLAC, Client, Lidarr
 from test_path_gate import _musefs_bin
 
+from musefs_lidarr import sync as sync_module
 from musefs_lidarr.cli_sync import run
 from musefs_lidarr.mapping import MANAGED_KEY
 
 pytestmark = pytest.mark.musefs_bin
 
 SEEDS = [int(s) for s in os.environ.get("MUSEFS_OWNERSHIP_SEED", "0 1 2").split()]
-STEPS = 18
+STEPS = 22
 
 
 class World:
@@ -38,8 +42,8 @@ class World:
         self.lidarr = Lidarr(tmp_path, hardlink=hardlink)
         self.db, self.root = str(tmp_path / "musefs.db"), tmp_path
         self.hardlink, self.tags = hardlink, tags
-        # What the store is to have: the path of each row, and its text tags, or None
-        # where they are what Lidarr has for the file.
+        # What the store is to have: the path of each row, and its text tags and pictures,
+        # or None where they are what Lidarr has for the file.
         self.rows = {}
         self.unmarked = set()  # the paths of rows that the plugin no longer owns
         # The rows of the files before a damaged one, by album and track.
@@ -88,23 +92,49 @@ class World:
         ids = self.ids(album)
         self.sync(Lidarr_EventType="AlbumDownload", Lidarr_AddedTrackPaths=added, **ids)
 
-    def upgrade(self, album, damaged=False):
+    def upgrade(self, album, damaged=()):
+        """``damaged`` has which of the new files are."""
         if damaged and self.hardlink:
             return  # the row is of the path, and it is the damaged file that is there now
         olds = self.paths(album)
-        make = (lambda: b"RF64" + bytes(200)) if damaged else (lambda: FLAC + os.urandom(64))
+        numbers = iter(range(len(olds)))
+
+        def make():
+            return b"RF64" + bytes(200) if next(numbers) in damaged else FLAC + os.urandom(64)
+
         self.lidarr.upgrade(album, make)
         self.download(album)
-        if damaged:
-            # Nothing in the mount plays the new files, so the old rows stay.
-            for track, old in enumerate(olds):
-                self.left.setdefault((album, track), []).append(old)
-        else:
-            self.replaced(album, olds, self.paths(album))
+        for track in damaged:  # nothing in the mount plays the new file, so the old row stays
+            self.left.setdefault((album, track), []).append(olds[track])
+        self.replaced(album, olds, self.paths(album), but=damaged)
 
-    def replaced(self, album, olds, news):
+    def upgrade_with_an_edit_in_it(self, album, monkeypatch):
+        """Another tool gets to a new row after the scan that made it, and before the sync."""
+        olds = self.paths(album)
+        if self.hardlink or any(
+            self.rows.get(old) is not None or (album, track) in self.left
+            for track, old in enumerate(olds)
+        ):
+            return  # there is no new row, or one that others wait to give their tags to
+        sync_records = sync_module.sync_records
+        mine = {}
+
+        def edit_first(**kwargs):
+            path = self.paths(album)[0]
+            self.edit(path, keeps_marker=True)
+            mine[path] = self.rows[path]
+            return sync_records(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sync_module, "sync_records", edit_first)
+            self.upgrade(album)
+        if self.tags == "keep":
+            self.rows.update(mine)
+            self.unmarked.update(mine)
+
+    def replaced(self, album, olds, news, but=()):
         for track, (old, new) in enumerate(zip(olds, news)):
-            if old == new:
+            if old == new or track in but:
                 continue
             tags = None
             for path in [*self.left.pop((album, track), []), old]:
@@ -160,6 +190,26 @@ class World:
         self.check()
         self.deleted(event, True)
 
+    def edit_picture(self, path):
+        """Only that, in a row that loses the marker, and still has all of Lidarr's tags."""
+        self.count += 1
+        conn = connect(self.db)
+        try:
+            track_id = track_id_for_path(conn, path)
+            conn.execute(
+                "DELETE FROM tags WHERE track_id = ? AND key = ?", (track_id, MANAGED_KEY)
+            )
+            self._picture(conn, track_id)
+            conn.commit()
+            self.unmarked.add(path)
+            self.rows[path] = self._tags(conn, track_id)
+        finally:
+            conn.close()
+
+    def _picture(self, conn, track_id):
+        art = upsert_art(conn, f"picked by hand {self.count}".encode())
+        replace_track_art(conn, track_id, [(art, 3, "", "image/png")])
+
     def edit(self, path, *, keeps_marker):
         self.count += 1
         conn = connect(self.db)
@@ -173,6 +223,8 @@ class World:
             else:
                 replace_tags(conn, track_id, pairs)
                 self.unmarked.add(path)
+            if self.count % 2:
+                self._picture(conn, track_id)
             conn.commit()
             self.rows[path] = self._tags(conn, track_id)
         finally:
@@ -180,11 +232,16 @@ class World:
 
     @staticmethod
     def _tags(conn, track_id):
-        return sorted(
+        tags = sorted(
             (tag.key, tag.value)
             for tag in tags_for_track(conn, track_id)
             if tag.value_blob is None and tag.key != MANAGED_KEY
         )
+        pictures = conn.execute(
+            "SELECT data FROM track_art JOIN art ON art.id = art_id WHERE track_id = ?",
+            (track_id,),
+        )
+        return tags, [bytes(row[0]) for row in pictures]
 
     def check(self):
         conn = connect(self.db)
@@ -196,9 +253,12 @@ class World:
         finally:
             conn.close()
         now = self.lidarr.expected()
-        for path, tags in list(stored.items()):
+        for path, (tags, pictures) in list(stored.items()):
             if path in self.rows and self.rows[path] is None:
                 tags = dict(tags)
+                group = tags["musicbrainz_releasegroupid"].rpartition("-")[2]
+                if pictures != [f"the picture at /cover/{group}".encode()]:
+                    continue
                 have = (tags["artist"], tags["title"], tags["musicbrainz_albumid"])
                 if path not in now or now[path] == have:
                     stored[path] = None
@@ -208,14 +268,14 @@ class World:
 @pytest.mark.parametrize("tags", ["keep", "replace"])
 @pytest.mark.parametrize("hardlink", [False, True], ids=["symlink", "hardlink"])
 @pytest.mark.parametrize("seed", SEEDS)
-def test_what_another_tool_wrote_is_kept(seed, hardlink, tags, tmp_path):
+def test_what_another_tool_wrote_is_kept(seed, hardlink, tags, tmp_path, monkeypatch):
     rng = random.Random(seed)
     world = World(tmp_path, hardlink, tags)
     # A file of an album that Lidarr has too, which the plugin never wrote.
     own = tmp_path / "own.flac"
     own.write_bytes(FLAC + os.urandom(64))
     run_scan(str(_musefs_bin()), world.db, own)
-    world.rows[str(own)] = []
+    world.rows[str(own)] = [], []
     world.edit(str(own), keeps_marker=False)
     for album in world.lidarr.albums:
         world.rows.update(dict.fromkeys(world.paths(album)))
@@ -223,11 +283,26 @@ def test_what_another_tool_wrote_is_kept(seed, hardlink, tags, tmp_path):
     world.check()
     done = []
     for _ in range(STEPS):
-        what = rng.choice(["edit"] * 4 + ["upgrade"] * 3 + ["rename", "all", "damaged", "delete"])
+        what = rng.choice(
+            ["edit"] * 4
+            + ["upgrade"] * 3
+            + ["damaged"] * 2
+            + ["edit in a sync", "picture", "rename", "all", "delete"]
+        )
         album = rng.choice(sorted(world.lidarr.albums))
         done.append((what, album))
-        if what in ("upgrade", "damaged"):
-            world.upgrade(album, damaged=what == "damaged")
+        if what == "upgrade":
+            world.upgrade(album)
+        elif what == "damaged":
+            damaged = rng.choice([(0,), (1,), (0, 1)])
+            done.append(damaged)
+            world.upgrade(album, damaged)
+        elif what == "edit in a sync":
+            world.upgrade_with_an_edit_in_it(album, monkeypatch)
+        elif what == "picture":
+            paths = [p for p in world.paths(album) if world.rows.get(p, 0) is None]
+            if paths:
+                world.edit_picture(paths[0])
         elif what == "rename":
             world.rename(album)
         elif what == "all":

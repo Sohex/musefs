@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from enum import Enum
 
 from musefs_common import (
+    MAX_ART_BYTES,
     ScanError,
     connect,
-    path_value,
     replace_tags,
     replace_track_art,
     run_scan,
@@ -26,6 +26,7 @@ from musefs_common import (
 
 from .errors import ConfigError
 from .mapping import MANAGED_KEY, MANAGED_VALUE, written_value
+from .scanning import scan_present
 
 
 class TagMode(Enum):
@@ -95,9 +96,14 @@ class Track:
         return hashlib.sha256(json.dumps([self.tags, self.pictures]).encode()).hexdigest()
 
     @property
+    def has_digest(self) -> bool:
+        """Whether a sync has noted how it left the row, which none did before 2.0.0."""
+        return self.marked and self.written is not None
+
+    @property
     def as_written(self) -> bool:
         """Whether it is known to be as the last sync left it."""
-        return self.marked and self.written is not None and self.written[1] == self.digest()
+        return self.has_digest and self.written[1] == self.digest()
 
     @property
     def count(self) -> int:
@@ -160,28 +166,38 @@ def sum_ids(pairs) -> Counter:
     return sum(ids_in(pairs), Counter())
 
 
-def lidarrs(track: Track, pairs) -> bool:
-    """Whether the row has the tags that Lidarr would have it have, now or before 2.0.0."""
-    return track.tags in (canonical(pairs), as_before_2_0_0(pairs))
+def pictures_of(record) -> list[tuple[str, int, str]]:
+    """The pictures that a sync writes for the record, as :class:`Track` has them."""
+    return [
+        (hashlib.sha256(image.data).hexdigest(), image.picture_type, image.description)
+        for image in record.art or []
+        if len(image.data) <= MAX_ART_BYTES
+    ]
 
 
-def why_kept(track: Track, pairs, scanned: dict[str, Track]) -> str | None:
-    """Why a sync leaves the row alone, or None if it may write ``pairs`` to it: nobody has
+def untouched(track: Track, record, fresh: Track | None) -> bool:
+    """Whether a row without a digest is as a scan of its file leaves it, or as this plugin
+    did: its text and its pictures are each those of ``fresh``, which is what a scan makes
+    of the file, or those that Lidarr has, now or in the layout from before 2.0.0."""
+    texts = [canonical(record.pairs), as_before_2_0_0(record.pairs)]
+    pictures = [pictures_of(record)] if pictures_of(record) else []
+    if fresh is not None:
+        texts.append(fresh.tags)
+        pictures.append(fresh.pictures)
+    return track.tags in texts and track.pictures in pictures
+
+
+def why_kept(track: Track, record, fresh: Track | None) -> str | None:
+    """Why a sync leaves the row alone, or None if it may write ``record`` to it: nobody has
     changed what this plugin or the scan put there."""
-    if track.marked:
-        if track.as_written:
-            return None
-        if track.written is not None:
-            return CHANGED
-        return None if lidarrs(track, pairs) else MAYBE_CHANGED
-    fresh = scanned.get(path_value(track.path))
-    if fresh is None:
-        return MAYBE_CHANGED
-    same = (track.tags, track.pictures) == (fresh.tags, fresh.pictures)
-    return None if same or lidarrs(track, pairs) else CHANGED
+    if track.has_digest:
+        return None if track.as_written else CHANGED
+    if untouched(track, record, fresh):
+        return None
+    return MAYBE_CHANGED if track.marked or fresh is None else CHANGED
 
 
-def as_scanned(binary: str, paths: list[str], *, timeout, runner=run_scan) -> dict[str, Track]:
+def as_scanned(binary: str, paths: list[str], *, runner=run_scan) -> dict[str, Track]:
     """What a scan puts on each of the files, from a store that is made for it and thrown
     away. A file that it cannot tell of is left out."""
     found: dict[str, Track] = {}
@@ -190,7 +206,7 @@ def as_scanned(binary: str, paths: list[str], *, timeout, runner=run_scan) -> di
     with tempfile.TemporaryDirectory(prefix="musefs-lidarr-") as folder:
         db_path = os.path.join(folder, "scan.db")
         with contextlib.suppress(ScanError):
-            runner(binary, db_path, paths, timeout=timeout)
+            scan_present(runner, binary, db_path, paths)
         if not os.path.exists(db_path):
             return found
         with contextlib.closing(connect(db_path)) as conn:
@@ -202,9 +218,10 @@ def as_scanned(binary: str, paths: list[str], *, timeout, runner=run_scan) -> di
 
 
 def matches_file(conn, track_id: int) -> bool:
-    """Whether the row is of the file that is at its path now, so that the mount opens it."""
-    path, *known = conn.execute(
-        "SELECT backing_path, backing_size, backing_mtime_ns, backing_ctime_ns "
+    """Whether the row is of the file that is at its path now, so that the mount opens it.
+    The rule is that of ``BackingStamp::matches_live`` in musefs-core."""
+    path, inode, *known = conn.execute(
+        "SELECT backing_path, backing_ino, backing_size, backing_mtime_ns, backing_ctime_ns "
         "FROM tracks WHERE id = ?",
         (track_id,),
     ).fetchone()
@@ -212,7 +229,13 @@ def matches_file(conn, track_id: int) -> bool:
         now = os.stat(path)
     except OSError:
         return False
-    return stat.S_ISREG(now.st_mode) and known == [now.st_size, now.st_mtime_ns, now.st_ctime_ns]
+    # The store has the 64 bits of an inode as a signed number, and 0 for one not recorded.
+    signed = now.st_ino - (1 << 64) if now.st_ino >> 63 else now.st_ino
+    return (
+        stat.S_ISREG(now.st_mode)
+        and known == [now.st_size, now.st_mtime_ns, now.st_ctime_ns]
+        and inode in (0, signed)
+    )
 
 
 def carry_over(conn, old: Track, new_id: int) -> None:

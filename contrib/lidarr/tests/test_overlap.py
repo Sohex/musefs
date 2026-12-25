@@ -52,6 +52,7 @@ class Lidarr:
                 "artistId": 1 + album % 3,
                 "title": f"Album {album}",
                 "foreignAlbumId": f"group-{album}",
+                "images": [{"coverType": "cover", "url": f"/cover/{album}"}],
             }
             self.links[album] = [
                 tmp_path / "library" / f"{album}" / f"{track}.flac" for track in range(TRACKS)
@@ -180,14 +181,26 @@ class Client:
     def track_files(self, *, artist_id=None, album_id=None):
         return self._answer(lambda: self._files(artist_id, album_id))
 
+    def media_cover(self, url):
+        return f"the picture at {url}".encode()
+
+    def _ids(self, file):
+        """Every other album stays the same release for good, and has one recording on all
+        its tracks. The others are another release after each upgrade."""
+        mbid, track = self._mbid(file), file["track"]
+        if int(mbid.rpartition("-")[2]) % 2:
+            return f"recording-{mbid}-{track}", f"track-{file['release']}-{track}"
+        return f"recording-{mbid}", f"track-{mbid}-{track}"
+
     def tracks(self, *, artist_id=None, album_id=None):
         return self._answer(
             lambda: [
                 {
                     "trackFileId": file["id"],
                     "title": f"{file['albumId']}/{file['track']} of {file['release']}",
-                    "foreignRecordingId": f"recording-{self._mbid(file)}-{file['track']}",
-                    "foreignTrackId": f"track-{file['release']}-{file['track']}",
+                    "albumId": file["albumId"],
+                    "foreignRecordingId": self._ids(file)[0],
+                    "foreignTrackId": self._ids(file)[1],
                 }
                 for file in self._files(artist_id, album_id)
             ]

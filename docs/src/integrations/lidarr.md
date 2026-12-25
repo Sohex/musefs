@@ -170,12 +170,16 @@ last wrote.
   for a whole album becomes a file for each track, the old track stays in the store
   beside the new ones, and the sync names it. ReplayGain values come along too, though
   they were measured on the old file: have your tool measure again.
-- **A track the plugin has not written yet** is compared with a fresh scan of its file. If
-  they are alike, nobody has changed it, and it gets Lidarr's tags. That needs the
-  `musefs` binary, also with `MUSEFS_LIDARR_AUTOSCAN=0`. Without it, tracks that were in the
-  store before are left alone.
-- **A track that a plugin before 2.0.0 wrote** has no such note. It gets Lidarr's tags if it
-  has what Lidarr had written, and is left alone if not.
+  The same track is the one with the same id on its release. If Lidarr has another release
+  of the album by then, it is the one with the same recording. Where an album has a
+  recording more than once, that does not tell them apart, and the old track stays.
+- **A track the plugin has not written yet**, a new one included, is compared with a fresh
+  scan of its file. If its tags and pictures are those of the file, or Lidarr's, nobody has
+  changed it, and it gets Lidarr's. That needs the `musefs` binary, also with
+  `MUSEFS_LIDARR_AUTOSCAN=0`. Without it, such tracks are left alone.
+- **A track that a plugin before 2.0.0 wrote** has no such note. It gets Lidarr's tags if its
+  tags are what Lidarr had written, and its picture is Lidarr's cover or the file's own. If
+  not, it is left alone.
 
 To have Lidarr's tags win always, set `MUSEFS_LIDARR_TAGS=replace`. To do so once, for
 everything:
@@ -238,8 +242,8 @@ plugin:
 musefs-lidarr-sync --all
 ```
 
-A track whose tags are not as the plugin wrote them, or as Lidarr has them by now, is
-left as it is, and the sync says how many there are. If no other tool edits these tracks,
+A track whose tags are not as the plugin wrote them, or as Lidarr has them by now, or that
+has a picture that is neither Lidarr's cover nor the file's own, is left as it is, and the sync says how many there are. If no other tool edits these tracks,
 run it with `MUSEFS_LIDARR_TAGS=replace` to correct those too.
 
 If your mount's `--template`, or anything that reads the served files, uses one of
@@ -334,11 +338,12 @@ binary are importable/on `PATH`.
 - **Renames prune the old path, in hardlink mode only.** The destination entry is
   then the path the store holds. The scan usually recognises the file and moves its row
   along. If it did not, the sync removes the row of the old path, if the plugin wrote it,
-  its file is gone, and the new path has a row that the mount can open. With symlinks the
+  its file is gone, and the new path has a row of the same track that the mount can open. If
+  the path has another track by then, the old row stays, and the sync names it. With symlinks the
   stored path is the downloaded file, which a rename does not move.
 - **An upgrade replaces the old track.** With symlinks the upgrade is a new
   download with a track of its own, so the sync removes the old download's: a row
-  this plugin wrote, for the same album, that is not a file Lidarr has now, and
+  this plugin wrote, for the same album, that is not a file Lidarr has now for any album, and
   whose tracks are all on files it does have. The mount has to be able to open those
   files, and their rows in the store have to be of those tracks: an upgrade to one that
   musefs refuses leaves the old track. The download itself is not touched, but a later

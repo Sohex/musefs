@@ -278,6 +278,8 @@ a library in a time proportional to its size.
   without waiting for its syncs, with the real `musefs`.
 - `contrib/lidarr/tests/test_cli.py::test_all_deletes_nothing_for_a_file_that_another_artist_has`
 - `contrib/lidarr/tests/test_sync.py::test_a_file_whose_row_is_of_something_else_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_that_two_albums_share_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_that_another_album_has_now_keeps_its_row`
 - `contrib/lidarr/tests/test_lock.py::test_whoever_waits_goes_before_the_one_that_comes_back`
 - `contrib/lidarr/tests/test_cli.py::test_another_sync_gets_in_between_two_artists_of_all`
 - `contrib/lidarr/tests/test_mapping.py::test_each_path_is_resolved_once`
@@ -305,7 +307,13 @@ mount can open the new one.
 
 - `contrib/lidarr/tests/test_ownership.py::test_what_another_tool_wrote_is_kept`: a simulated
   Lidarr that upgrades, also to files that musefs refuses, renames, deletes and adds again,
-  with another tool that edits in between, and the real `musefs`.
+  with another tool that edits tags and pictures in between and within a sync, albums that
+  have one recording on all their tracks, and the real `musefs`.
+- `contrib/lidarr/tests/test_sync.py::test_a_change_right_after_the_scan_is_kept`
+- `contrib/lidarr/tests/test_sync.py::test_a_track_is_not_taken_for_another_of_the_same_recording`
+- `contrib/lidarr/tests/test_sync.py::test_a_rename_leaves_a_path_that_has_another_track_by_now`
+- `contrib/lidarr/tests/test_sync.py::test_a_picture_shows_that_a_row_was_changed`
+- `contrib/lidarr/tests/test_sync.py::test_a_row_of_another_inode_is_not_of_the_file`
 - `contrib/lidarr/tests/test_sync.py::test_a_replacement_that_the_mount_cannot_open_replaces_nothing`
 - `contrib/lidarr/tests/test_sync.py::test_a_rename_keeps_the_row_of_the_old_path`
 - `contrib/lidarr/tests/test_sync.py::test_a_row_the_plugin_never_wrote_is_compared_with_a_scan`
