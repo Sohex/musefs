@@ -1112,6 +1112,22 @@ fn a_handle_is_ahead_of_the_notifications_of_a_full_rebuild() {
     a_handle_is_ahead_of_the_notifications(|_, db_path| force_full_rebuild_refresh(db_path));
 }
 
+/// The coherence harness waits for this before it looks at the mount.
+#[test]
+fn a_refresh_is_in_progress_until_its_last_notification() {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    assert!(!fs.refresh_in_progress_for_test());
+    retitle_alice(&musefs_db::Db::open(&db_path).unwrap(), ids[0], "Y");
+    let mut notified = 0;
+    fs.poll_refresh_notify(|_| {
+        notified += 1;
+        assert!(fs.refresh_in_progress_for_test());
+    })
+    .unwrap();
+    assert!(notified > 0);
+    assert!(!fs.refresh_in_progress_for_test());
+}
+
 /// A track that a missing tag hides is out of the tree and still open wherever it was
 /// open, so what changes about it is reported while it is hidden.
 fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
