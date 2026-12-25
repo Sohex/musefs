@@ -1001,7 +1001,6 @@ fn migrate_with(conn: &mut Connection, plan: Option<&Findings>, rehearsal: bool)
             before: plan.as_ref().map(|(before, _)| before as schema::Work<'_>),
             after: plan.as_ref().map(|(_, after)| after as schema::Work<'_>),
             rehearsal,
-            ..schema::Around::default()
         },
     )
 }
