@@ -1979,11 +1979,30 @@ fn check_storable(abs_path: &Path, probed: &Probed) -> Result<()> {
         }
     };
 
-    for (key, value) in &probed.tags {
-        // Skipped keys are not stored, so they cannot violate anything.
-        let Some(key) = storable_key(key) else {
-            continue;
-        };
+    // What the mount reads of one track. More rows than that are no error to the store.
+    let (tags_cap, art_cap_rows) = (
+        musefs_db::limits::MAX_TAGS_PER_TRACK,
+        musefs_db::limits::MAX_ART_ROWS_PER_TRACK,
+    );
+    let binary_tags = (probed.binary_tags.iter())
+        .filter(|b| !b.payload.is_empty() && storable_key(&b.key).is_some())
+        .count();
+    for (what, count, cap) in [
+        ("tags", stored_text(probed).count(), tags_cap),
+        ("binary tags", binary_tags, tags_cap),
+        ("pictures", probed.pictures.len(), art_cap_rows),
+    ] {
+        if count > cap {
+            return Err(crate::error::CoreError::TrackHasTooMany {
+                path: abs_path.to_path_buf(),
+                what,
+                count,
+                cap,
+            });
+        }
+    }
+
+    for (key, value) in stored_text(probed) {
         let key_chars = key.chars().count();
         if i64::try_from(key_chars).unwrap_or(i64::MAX) > MAX_TAG_KEY_LEN {
             return Err(too_large(
@@ -2064,52 +2083,105 @@ fn check_storable(abs_path: &Path, probed: &Probed) -> Result<()> {
 /// exists to prevent, so the arithmetic runs here, where it can still name the
 /// file.
 ///
-/// Conservative by construction: this is the *lower bound* on the synthesized
-/// body (real synthesis maps and may add comments, never shrinks below the raw
-/// pairs), so a file over the ceiling here provably cannot be served. Under it,
-/// nothing is claimed.
+/// The length is the one the comment block will have.
+///
+/// An MP3 or a WAV gets an ID3v2 tag, whose length is 28 bits. A file with two tags near
+/// that can hold more than fits in one. Where it comes anywhere near, the tag is made as
+/// for serving, without the payloads.
 ///
 /// The remaining formats need no equivalent. Ogg Opus/Vorbis comment packets
-/// carry 32-bit lengths and span pages, so they have no ceiling worth checking;
-/// MP4 and WAV use 32-bit box/chunk lengths; and MP3 synthesizes back into the
-/// same 256 MiB ID3v2 container it was read from.
+/// carry 32-bit lengths and span pages, and MP4 uses 32-bit box lengths.
 fn check_metadata_fits_format(abs_path: &Path, probed: &Probed) -> Result<()> {
-    let (format_name, cap) = match probed.format {
-        Format::Flac => ("FLAC", musefs_format::flac::MAX_BLOCK_BODY),
-        Format::OggFlac => ("Ogg FLAC", musefs_format::flac::MAX_BLOCK_BODY),
+    let format_name = match probed.format {
+        Format::Flac => "FLAC",
+        Format::OggFlac => "Ogg FLAC",
+        Format::Mp3 | Format::Wav => return check_id3_tag_fits(abs_path, probed),
         _ => return Ok(()),
     };
-    // VORBIS_COMMENT body: 4-byte vendor length + vendor string + 4-byte comment
-    // count + per comment (4-byte length + "KEY=VALUE"). The vendor string is
-    // synthesis's own and unknown here; omitting it only makes the bound more
-    // conservative, which is the safe direction.
-    let mut total: u64 = 8;
-    for (key, value) in &probed.tags {
-        let Some(key) = storable_key(key) else {
-            continue;
-        };
-        total = total.saturating_add(4 + key.len() as u64 + 1 + value.len() as u64);
-    }
-    if total > cap {
+    let cap = musefs_format::flac::MAX_BLOCK_BODY;
+    let keys: Vec<_> = stored_text(probed).collect();
+    let len = musefs_format::flac::comment_block_len(keys.iter().map(|(k, v)| (&**k, *v)));
+    if len > cap {
         return Err(crate::error::CoreError::TrackMetadataTooLarge {
             path: abs_path.to_path_buf(),
             format: format_name,
-            len: total,
+            len,
             cap,
         });
     }
     Ok(())
 }
 
+/// The text tags that are stored of `probed`.
+fn stored_text(probed: &Probed) -> impl Iterator<Item = (Cow<'_, str>, &str)> {
+    (probed.tags.iter())
+        .filter_map(|(key, value)| Some((storable_key(key)?, value.as_str())))
+        .filter(|(key, _)| !key.eq_ignore_ascii_case(LIDARR_MARKER))
+}
+
+fn check_id3_tag_fits(abs_path: &Path, probed: &Probed) -> Result<()> {
+    use musefs_format::{ArtInput, BinaryTagInput, BlobLen, TagInput, mp3};
+
+    let cap = mp3::MAX_TAG_BODY;
+    let text: usize = probed.tags.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let binary: usize = probed.binary_tags.iter().map(|b| b.payload.len()).sum();
+    let pictures = (probed.pictures.iter())
+        .map(|p| p.data.len() + p.mime.len() + p.description.len())
+        .sum::<usize>();
+    let len = (text + binary + pictures) as u64;
+    // What a frame needs besides comes to a few MiB at most, with as many as there can be.
+    if len <= cap / 2 {
+        return Ok(());
+    }
+    let tags: Vec<TagInput> = stored_text(probed)
+        .map(|(key, value)| TagInput::new(&key, value))
+        .collect();
+    let length = |bytes: &[u8]| BlobLen::new(bytes.len() as u64);
+    let binary: Vec<BinaryTagInput> = (probed.binary_tags.iter())
+        .filter(|b| storable_key(&b.key).is_some())
+        .filter_map(|b| {
+            Some(BinaryTagInput {
+                key: b.key.clone(),
+                payload_id: 0,
+                len: length(&b.payload)?,
+            })
+        })
+        .collect();
+    let arts: Vec<ArtInput> = (probed.pictures.iter())
+        .filter_map(|p| {
+            Some(ArtInput {
+                art_id: 0,
+                mime: p.mime.clone(),
+                description: p.description.clone(),
+                picture_type: p.picture_type,
+                width: p.width,
+                height: p.height,
+                depth: p.depth,
+                colors: p.colors,
+                data_len: length(&p.data)?,
+            })
+        })
+        .collect();
+    match mp3::synthesize_layout(0, 1, &tags, &binary, &arts) {
+        Err(musefs_format::FormatError::TooLarge) => {
+            Err(crate::error::CoreError::TrackMetadataTooLarge {
+                path: abs_path.to_path_buf(),
+                format: "ID3",
+                len,
+                cap,
+            })
+        }
+        // Any other error is not about the size, and is not this check's to report.
+        _ => Ok(()),
+    }
+}
+
 /// Hand out the next `ordinal` for `key` from the shared per-key counter in
 /// `ordinals`, starting at 0.
 ///
-/// One counter serves a track's text *and* binary tag rows because
-/// `tags`' primary key is `(track_id, key, ordinal)` — it does not
-/// discriminate on `value_blob`, so the two row classes share one ordinal
-/// space per key. Numbering them independently let a key carried by both (a
-/// FLAC `CUESHEET` comment beside a CUESHEET block, an ID3 `TXXX:PRIV`
-/// description beside a `PRIV` frame) produce two rows at ordinal 0 (#659).
+/// One counter serves a track's text *and* binary tag rows. The store numbers the two
+/// apart, so either way is valid to it, and with one counter a key that both have (a FLAC
+/// `CUESHEET` comment beside a CUESHEET block) never has a number twice.
 fn next_ordinal(ordinals: &mut HashMap<String, u64>, key: &str) -> u64 {
     let ord = ordinals.entry(key.to_string()).or_insert(0);
     let assigned = *ord;

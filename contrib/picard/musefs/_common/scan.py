@@ -7,6 +7,10 @@ from dataclasses import dataclass
 
 from .errors import ScanError
 
+# What a user sets for their own `musefs` runs, and would have these delete or overwrite
+# what the caller did not ask for (#847). Only the arguments of `run_scan` do that.
+_NOT_INHERITED = ("MUSEFS_FORCE", "MUSEFS_PRUNE")
+
 # `musefs scan` / `musefs revalidate` exit 2 when the batch itself completed and
 # committed but at least one file could not be ingested — the documented
 # partial-success signal (docs/src/guide/scanning.md), and the only
@@ -53,7 +57,8 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
 
     All targets precede the ``--db`` flag and are scanned under one process
     (one DB open). Creates the DB if absent and fills the structural columns a
-    plugin can't compute.
+    plugin can't compute. ``MUSEFS_FORCE`` and ``MUSEFS_PRUNE`` in the environment are not
+    passed on; every other ``MUSEFS_*`` variable is.
 
     Exit codes are three-state: ``0`` success, ``PARTIAL_EXIT_CODE`` (2) partial
     success, anything else a hard failure. Returns a ``ScanResult`` for the first
@@ -80,7 +85,8 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
     if force:
         argv.append("--force")
     try:
-        result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        env = {name: value for name, value in os.environ.items() if name not in _NOT_INHERITED}
+        result = subprocess.run(argv, capture_output=True, timeout=timeout, env=env)
     except FileNotFoundError as exc:
         raise ScanError("not_found", binary=binary, target=display) from exc
     except subprocess.TimeoutExpired as exc:

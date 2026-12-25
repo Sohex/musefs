@@ -1,4 +1,5 @@
 import stat
+import subprocess
 
 import pytest
 
@@ -225,3 +226,21 @@ def test_run_scan_other_nonzero_is_still_a_hard_failure(monkeypatch):
         run_scan("musefs", "/db.sqlite", "/a.flac")
     assert ei.value.kind == "failed"
     assert ei.value.returncode == 1
+
+
+def test_what_would_delete_or_overwrite_is_not_inherited(monkeypatch):
+    """The user set these for their own runs (#847). The rest of theirs is passed on."""
+    seen = {}
+
+    def fake_run(argv, env=None, **kwargs):
+        seen.update(env)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    for name in ("MUSEFS_FORCE", "MUSEFS_PRUNE", "MUSEFS_JOBS"):
+        monkeypatch.setenv(name, "from the user")
+    run_scan("musefs", "/db", "/music", revalidate=True)
+    assert "PATH" in seen
+    assert [
+        name for name in seen if name.startswith("MUSEFS_") and seen[name] == "from the user"
+    ] == ["MUSEFS_JOBS"]

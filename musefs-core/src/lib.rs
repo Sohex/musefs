@@ -56,6 +56,19 @@ mod cross_layer_caps {
         );
     }
 
+    /// `python-musefs` gets these from the store's crate, which cannot see the formats.
+    #[test]
+    fn whole_tag_caps_match_the_formats() {
+        assert_eq!(
+            u64::try_from(musefs_db::limits::MAX_FLAC_COMMENT_BYTES).unwrap(),
+            musefs_format::flac::MAX_BLOCK_BODY,
+        );
+        assert_eq!(
+            u64::try_from(musefs_db::limits::MAX_ID3_TAG_BYTES).unwrap(),
+            musefs_format::mp3::MAX_TAG_BODY,
+        );
+    }
+
     /// The scanner fails a file whose art or binary tag is over these caps, so that
     /// the store's `CHECK` never has to refuse the row. Each layer writes its own.
     #[test]

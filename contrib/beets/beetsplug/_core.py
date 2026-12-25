@@ -5,6 +5,7 @@ The shared store/scan/sync contract lives in the ``musefs_common`` package
 album cover art into ``Record``s. ``musefs.py`` holds the BeetsPlugin adapter.
 """
 
+import json
 import os
 
 from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_mime
@@ -12,17 +13,41 @@ from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_m
 MANAGED_FLEXATTR = "musefs_managed"
 
 
-def read_managed(item):
-    """Parse the per-item ``musefs_managed`` flexattr into a list of keys."""
+def _fold(key):
+    """``key`` as the store compares it: without regard to the case of ASCII letters."""
+    return key.encode("utf-8", "surrogateescape").lower()
+
+
+def read_managed(item, extra_fields=None):
+    """The keys that the per-item ``musefs_managed`` flexattr holds.
+
+    Before 2.0.0 they were joined by commas, which a key can have in it. What is read of
+    such a list is taken only if the plugin has a field of that name (#848): a sync
+    deletes by it, and part of a key can be the name of a tag that something else wrote."""
     raw = getattr(item, MANAGED_FLEXATTR, None)
     if not raw:
         return []
-    return [k for k in str(raw).split(",") if k]
+    try:
+        keys = json.loads(str(raw))
+    except ValueError:
+        keys = None
+    if isinstance(keys, list):
+        return [key for key in keys if isinstance(key, str) and key]
+    known = _own_keys(item) | set((extra_fields or {}).values())
+    return [key for key in str(raw).split(",") if key in known]
+
+
+def _own_keys(item):
+    """Every key the plugin can have written for a beets field, now or before 2.0.0, when
+    a list without a singular of its own went under its own name."""
+    fields = set(getattr(item, "_media_tag_fields", ())) | set(FALLBACK_TAG_FIELDS)
+    fields |= set(TWINS) | set(RENAME)
+    return {_output_key(f) for f in fields} | {f.lower() for f in TWINS} | {"date", "beets_path"}
 
 
 def format_managed(keys):
-    """Serialize a managed key set: sorted, de-duplicated, comma-joined."""
-    return ",".join(sorted(set(keys)))
+    """Serialize a managed key set: JSON, sorted, without duplicates."""
+    return json.dumps(sorted(set(keys)), ensure_ascii=False)
 
 
 def persist_managed(writes):
@@ -70,6 +95,9 @@ TWINS = {
     "albumartists_sort": "albumartist_sort",
     "artists_credit": "artist_credit",
     "albumartists_credit": "albumartist_credit",
+    "mb_artistids": "mb_artistid",
+    "mb_albumartistids": "mb_albumartistid",
+    "albumtypes": "albumtype",
 }
 
 # Assembled into `date`; never emitted under their own names.
@@ -189,7 +217,8 @@ def map_fields(item, extra_fields=None):
     """Map a beets item to a list of (musefs_key, value) pairs covering every tag
     beets writes to a file (``item._media_tag_fields``), renamed to canonical
     keys, multi-values expanded, file facts excluded automatically. ``extra_fields``
-    (the ``fields:`` config) is a final ``beets_field -> store_key`` override layer."""
+    (the ``fields:`` config) is a final ``beets_field -> store_key`` override layer. It
+    wins over a key that differs only in letter case, since a file would have both."""
     field_names = list(getattr(item, "_media_tag_fields", FALLBACK_TAG_FIELDS))
     # Process plural twins before singulars so the plural list wins its key.
     ordered = sorted(field_names, key=lambda f: (f not in TWINS, f))
@@ -230,6 +259,8 @@ def map_fields(item, extra_fields=None):
                     continue
                 values.append(_stringify(raw, store_key))
             if values:
+                for key in [k for k in emitted if _fold(k) == _fold(store_key)]:
+                    del emitted[key]
                 emitted[store_key] = values  # override (last wins)
 
     return [(key, value) for key, values in emitted.items() for value in values]
@@ -330,15 +361,17 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
         pairs = map_fields(item, fields)
         if write_path:
             path = _computed_path_or_skip(item, log)
-            if path:
+            # A field mapped to this key wins, as over any other.
+            if path and all(_fold(key) != _fold("beets_path") for key, _ in pairs):
                 pairs.append(("beets_path", path))
         keys_now = {key for key, _ in pairs}
-        prev = set(read_managed(item))
+        prev = set(read_managed(item, fields))
         if restore_backing:
             delete_keys = []
             managed = sorted(keys_now)
         else:
-            delete_keys = sorted(prev - keys_now)
+            written = {_fold(key) for key in keys_now}
+            delete_keys = sorted(key for key in prev if _fold(key) not in written)
             managed = sorted(prev | keys_now)
         records.append(
             Record(

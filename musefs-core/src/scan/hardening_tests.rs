@@ -1567,6 +1567,54 @@ fn check_storable_accepts_binary_tag_at_cap_and_rejects_one_over() {
     assert!(check_storable(Path::new("/x.mp3"), &mk(MAX_BINARY_TAG_BYTES + 1)).is_err());
 }
 
+/// An ID3 tag has room for 256 MiB, and a file with two of them can hold more. What the
+/// frames need besides their contents counts too, to the byte.
+#[test]
+fn check_storable_refuses_an_id3_tag_that_cannot_be_made() {
+    let mk = |last: usize, format| {
+        let mut pictures: Vec<_> = (0..16).map(|_| picture_of_len(MAX_ART_BYTES)).collect();
+        pictures.push(picture_of_len(last));
+        let mut p = probed_with_pictures(pictures);
+        p.format = format;
+        p
+    };
+    let check = |last, format| check_storable(Path::new("/x"), &mk(last, format));
+    let fits = |last| check(last, musefs_db::Format::Mp3).is_ok();
+    // The largest that fits, by halving.
+    let (mut low, mut high) = (1, MAX_ART_BYTES);
+    assert!(fits(low) && !fits(high));
+    while high - low > 1 {
+        let middle = usize::midpoint(low, high);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let frame = |len: usize| {
+        let picture = picture_of_len(len);
+        // Header, encoding, type name and its end, picture type, end of the description.
+        10 + 1 + picture.mime.len() + 1 + 1 + picture.description.len() + 1 + len
+    };
+    let body = 16 * frame(MAX_ART_BYTES) + frame(low);
+    assert_eq!(body as u64, musefs_format::mp3::MAX_TAG_BODY);
+    let err = check(high, musefs_db::Format::Wav).unwrap_err().to_string();
+    assert!(err.contains("ID3 metadata limit"), "{err}");
+    // An M4A has room for more.
+    check(MAX_ART_BYTES, musefs_db::Format::M4a).unwrap();
+}
+
+/// The marker is not stored, so it does not count.
+#[test]
+fn check_storable_counts_only_what_is_stored() {
+    let mut pairs = vec![("K", "v"); 4096];
+    pairs.extend([(LIDARR_MARKER, "1"), ("\u{1}", "no name")]);
+    check_storable(Path::new("/x"), &probed_with_text_tags(&pairs)).unwrap();
+    pairs.push(("K", "v"));
+    let err = check_storable(Path::new("/x"), &probed_with_text_tags(&pairs)).unwrap_err();
+    assert!(err.to_string().contains("it has 4097 tags"), "{err}");
+}
+
 #[test]
 fn check_storable_accepts_tag_value_at_cap_and_rejects_one_over() {
     let cap = usize::try_from(musefs_db::limits::MAX_TAG_VALUE_LEN).unwrap();
@@ -1634,13 +1682,14 @@ fn check_storable_accepts_art_mime_at_cap_and_rejects_one_over() {
 /// the block ceiling, and the same tag one byte longer.
 ///
 /// The pair pins the whole size computation, not just its verdict: the framing
-/// is `4-byte comment length + KEY + '=' + VALUE` on top of an 8-byte header,
+/// is `4-byte comment length + KEY + '=' + VALUE` after the vendor and the count,
 /// so getting any of those terms wrong shifts the total off the boundary and
 /// flips one of these two assertions. A test using values far over the ceiling
 /// (as the FLAC case below does) cannot see that — it is over either way.
 fn probed_with_comment_block_total(format: musefs_db::Format, total: usize) -> Probed {
-    // total = 8 (vendor len + comment count) + 4 (comment len) + "A" + '=' + value
-    let value = "v".repeat(total - 14);
+    // total = 4 (vendor len) + 6 ("musefs") + 4 (comment count)
+    //       + 4 (comment len) + "A" + '=' + value
+    let value = "v".repeat(total - 20);
     let mut p = probed_with_text_tags(&[("A", &value)]);
     p.format = format;
     p

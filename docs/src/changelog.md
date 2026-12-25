@@ -981,6 +981,13 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **`scan` refuses a file that the mount could not open**
+  ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
+  tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,
+  with more than fits in one ID3 tag. It was stored without a word, and every open of it
+  failed. The limits are
+  [listed](architecture/store.md#what-one-track-can-hold).
+
 - **A file whose other hard link is removed keeps serving**
   ([#830](https://github.com/Sohex/musefs/issues/830)). ctime is part of the
   freshness stamp, and removing a link or a `chmod` moves it without touching the

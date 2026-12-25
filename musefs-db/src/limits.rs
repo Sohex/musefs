@@ -71,6 +71,12 @@ pub const MAX_TAGS_PER_TRACK: usize = 4096;
 /// reader-guard role (a per-track row COUNT cannot be a column CHECK, so there is
 /// no write-time enforcement to lean on).
 pub const MAX_ART_ROWS_PER_TRACK: usize = 4096;
+/// The most a FLAC, native or in Ogg, can hold of a track's text tags together: the body
+/// of its one comment block (`musefs_format::flac::MAX_BLOCK_BODY`).
+pub const MAX_FLAC_COMMENT_BYTES: i64 = 0x00FF_FFFF;
+/// The most an MP3 or a WAV can hold of a track's tags and pictures together: the body of
+/// an ID3v2 tag (`musefs_format::mp3::MAX_TAG_BODY`).
+pub const MAX_ID3_TAG_BYTES: i64 = 0x0FFF_FFFF;
 /// Valid `structural_blocks.kind` values. Single source for the V4 `CHECK`
 /// (asserted by a drift test) and the `get_structural_blocks` guard.
 pub const STRUCTURAL_KINDS: [&str; 2] = ["STREAMINFO", "SEEKTABLE"];

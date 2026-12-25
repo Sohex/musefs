@@ -9,10 +9,12 @@ a re-tagged view of your library without rewriting any audio.
 - The plugin owns the **tags** (and **cover art**, when beets has it) of each
   track, keyed by the file's canonical real path.
 - The structural columns (audio offsets, size, mtime) can only come from musefs
-  probing the file, so the plugin runs `musefs scan --force` for you (via the
-  `bin` config) before syncing — it never tries to compute those itself. That
-  re-seeds each file's row from its embedded metadata, so tags or art another
-  tool wrote to the store for those files are replaced.
+  probing the file, so the plugin runs `musefs scan` and then `musefs revalidate`
+  for you (via the `bin` config) before syncing — it never tries to compute those
+  itself. The first adds the files the store does not have, and the second takes in
+  how the others have changed. Neither touches a tag or picture that is in the store
+  already, so what another tool wrote there stays, unless it is of a field that beets
+  manages.
 - `beet musefs` scans the library and then syncs; the import/write hooks scan
   just the touched file and then sync. musefs's auto-refresh shows changes live —
   no remount, and **no separate scan step**.
@@ -127,7 +129,19 @@ A few plugins ignore that gate or are redundant in this mode:
   multi-valued artists, and any custom field — under canonical musefs keys.
   Read-only file facts (bitrate, length, …) are never written as tags.
 - **Merge, not replace:** beets' values win for the fields it manages; any other
-  tag already embedded in the file is preserved in the view.
+  tag in the store is preserved in the view. Those come from the file when it is first
+  scanned, or from another tool.
+- **A tag changed in the file later** is not read again, if it is one that beets does
+  not manage: the store's stays. To take in the files' own, run `musefs scan --force`
+  over them, or sync with `--restore-backing`. Both replace every tag and picture that
+  the store has for those files, another tool's too.
+- **Your own `MUSEFS_FORCE` and `MUSEFS_PRUNE`** do not reach the scans that the plugin
+  runs. Other `MUSEFS_*` variables do.
+- **Missing files:** a file that beets knows and that is not there is left out of the
+  scan, and the plugin says how many there were. Its row in the store stays.
+- **Too much for one file:** a sync that would leave a track with more tags or pictures
+  than the mount can serve is refused for that track, and counted as invalid
+  ([the limits](../architecture/store.md#what-one-track-can-hold)).
 - **Deletions stick:** the plugin records the keys it manages per track in a
   `musefs_managed` beets flexattr (stored in the beets DB only — never in your
   audio files or the musefs store). Remove a tag in beets and the next sync
@@ -135,10 +149,10 @@ A few plugins ignore that gate or are redundant in this mode:
   file was re-scanned.
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in
   beets, let the file's original embedded value reappear instead of disappearing.
-  It relies on `autoscan: yes` (the default), which reads the file's embedded
-  tags back in before the sync. With `autoscan: no`, or together with
-  `--revalidate`, which leaves the tags in the store as they are, run
-  `musefs scan --force` over the files first.
+  It runs `musefs scan --force` over the files being synced, and no others, before the
+  sync. That replaces every tag and picture the store has for them, so what another tool
+  wrote there is lost. With `autoscan: no` it does so only together with `--revalidate`;
+  otherwise run that scan yourself first.
 - **Cover art:** taken from the album's `artpath` (beets' external cover file).
   beets art wins when present; otherwise any art `musefs scan` ingested from
   embedded pictures is preserved.

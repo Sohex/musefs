@@ -14,6 +14,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Added
 
+- **`TrackTooLarge`** (musefs #870), a `sqlite3.IntegrityError`: `replace_tags`,
+  `merge_tags` and `replace_track_art` raise it, and write nothing, for a track that would
+  then hold more than the mount can open. `sync_files` skips such a record and counts it
+  in `skipped_invalid`. The limits are in `musefs_common.constants`, and
+  [listed](https://sohex.github.io/musefs/architecture/store.html#what-one-track-can-hold).
+
 - **Picard 3 is supported** (musefs #833), by the same plugin folder as Picard 2. It
   goes in another place, `plugins3`:
   [where](https://sohex.github.io/musefs/integrations/picard.html#install).
@@ -55,6 +61,20 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   Picard 3.
 
 ### Changed
+
+- **beets: a sync keeps what other tools wrote** (musefs #844). It ran
+  `musefs scan --force`, which replaces every tag and picture in the store with the
+  file's own, for the whole music directory: other tools' tags went, and so did those of
+  files that beets does not know. It now runs `musefs scan` and `musefs revalidate`. A tag
+  that beets does not manage, and that is changed in a file later, therefore no longer
+  gets to the store by itself: use `musefs scan --force`, or `--restore-backing`, which
+  forces the scan for the files being synced and no others. `--restore-backing` now works
+  together with `--revalidate` too.
+
+- **beets: every artist id and album type** (musefs #871). `mb_artistids`,
+  `mb_albumartistids` and `albumtypes` went under those names, which nothing reads, and
+  `musicbrainz_artistid`, `musicbrainz_albumartistid` and `albumtype` had only the first
+  value. These now have every value, and the next sync removes the other three.
 
 - **`prune_missing` keeps what an unmounted drive would have taken.** A pass over the
   whole store deleted the row of every file it did not find. It now keeps a track
@@ -155,6 +175,23 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **`run_scan` no longer passes on `MUSEFS_FORCE` and `MUSEFS_PRUNE`** (musefs #847). Set
+  for the user's own runs, they made every plugin's scan replace the tags in the store, or
+  delete tracks. Every other variable is still passed on.
+
+- **beets: a key with a comma in it no longer takes another tag with it** (musefs #848).
+  The list of keys that the plugin wrote was joined by commas, so a field mapped to
+  `x,manual` made a later sync delete the tag `manual`. It is now JSON. From an old list,
+  only names that the plugin uses are taken; a tag under another name, of a mapping that
+  is no longer in the config, stays in the store.
+
+- **beets: a field mapped to a key in other letter case replaces it.** `Title` was written
+  beside `title`, and a sync after the case of a mapping changed deleted the tag that it
+  was to write. A field mapped to `beets_path` wins over the computed one.
+
+- **beets: a missing file no longer stops the scan of the rest**, and a long list of files
+  no longer fails with "Argument list too long".
 
 - **Lidarr: the two MusicBrainz track ids are no longer swapped.** The recording id
   was written as `musicbrainz_releasetrackid` and the release track's id as

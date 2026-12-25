@@ -66,6 +66,14 @@ pub enum CoreError {
         /// quotes the wrong unit sends the user measuring the wrong thing.
         unit: &'static str,
     },
+    #[error("{path}: it has {count} {what}, over the {cap} that musefs serves of one file")]
+    TrackHasTooMany {
+        path: std::path::PathBuf,
+        /// `tags`, `binary tags` or `pictures`.
+        what: &'static str,
+        count: usize,
+        cap: usize,
+    },
     #[error(
         "{path}: its {format} tag block would be {len} bytes, over the {cap}-byte \
          {format} metadata limit — musefs could not serve this file"
@@ -173,6 +181,12 @@ impl CoreError {
                 cap: 1,
                 unit: "bytes",
             },
+            CoreError::TrackHasTooMany {
+                path: "a.flac".into(),
+                what: "tags",
+                count: 2,
+                cap: 1,
+            },
             CoreError::TrackMetadataTooLarge {
                 path: "a.flac".into(),
                 format: "FLAC",
@@ -212,7 +226,7 @@ mod variant_sample_tests {
     use super::CoreError;
 
     /// How many variants `CoreError` has.
-    const VARIANTS: usize = 21;
+    const VARIANTS: usize = 22;
 
     /// A variant's place in declaration order. Exhaustive, with no wildcard,
     /// so a new variant does not compile until it is given a place here; giving
@@ -241,6 +255,7 @@ mod variant_sample_tests {
             CoreError::IsDir(_) => 18,
             CoreError::NotADir(_) => 19,
             CoreError::HandleTableFull => 20,
+            CoreError::TrackHasTooMany { .. } => 21,
         }
     }
 

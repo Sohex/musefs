@@ -70,11 +70,17 @@ def sync(db_path, files, *, musefs_bin="musefs"):
 ```
 
 The scan adds rows for files the store does not have and leaves the others alone.
-Pass `force=True` to re-seed them from the files first, as the beets plugin does,
-which replaces every tag and picture the store holds for them. To keep those and
-only re-probe the files that changed on disk, follow the scan with a second call
-passing `revalidate=True`, as the Picard and Lidarr integrations do. The mount
-refuses a changed file until one or the other has run.
+To re-probe the files that changed on disk, follow the scan with a second call
+passing `revalidate=True`, as our own integrations do. It keeps every tag and picture
+in the store. `force=True` re-seeds the files instead, which replaces all of those,
+other tools' too: pass it only when the user asked for the files' own tags, and only
+for the files they asked about. The mount refuses a changed file until one or the
+other has run.
+
+A user can set `MUSEFS_FORCE` or `MUSEFS_PRUNE` for their own runs. `run_scan` does not
+pass those two on: only its arguments decide whether a scan overwrites or deletes.
+Every other `MUSEFS_*` variable is passed on. Give it a list of files in parts if there
+are many, since an operating system limits the length of a command line.
 
 Pruning is not part of a sync. Deleting the rows of files that are gone takes
 their tags and art along, and storage that is briefly missing looks the same, so
@@ -119,6 +125,17 @@ If every record lands in `skipped`, the `key`s and the scan target disagree —
 both must canonicalize the same way, so scan the *real* files (not a symlink
 farm) and build keys with `realpath_key`.
 
+### What the mount could not open
+
+`sync_files` skips a record that the store refuses, and one that would leave its track
+with more than the mount can open: too many tags or pictures, or more than its format has
+room for ([the limits](../architecture/store.md#what-one-track-can-hold)). Both are
+counted in `SyncStats.skipped_invalid`, and the track stays as it was. What counts is all
+that the track would hold, with the tags that a merge leaves in place.
+
+`replace_tags`, `merge_tags` and `replace_track_art` raise `TrackTooLarge` for it, which
+is a `sqlite3.IntegrityError`, and write nothing.
+
 ### Merge vs. replace, and sticky deletes
 
 `sync_files(..., merge=False)` (the default) **replaces** every plugin-owned
@@ -145,6 +162,10 @@ managed-key set** (the `musefs_managed` pattern), worth copying:
   flexattr; any per-file host metadata works).
 - On each sync, `delete_keys = previous_managed − keys_written_now`, and the new
   persisted set is `previous_managed ∪ keys_written_now`.
+- Store the set in a form that any key can be in, such as JSON. A key can have a comma or
+  a space in it, and half of one can be the name of a tag that is not yours.
+- Compare the two without regard to letter case, as the store does, or a key that only
+  changed its case is deleted.
 - A key you stop writing becomes a tombstone: it keeps getting deleted on every
   sync until you write it again. Persist the managed set **only after** the store
   commit succeeds, so a failed sync doesn't lose the record of what you owe.

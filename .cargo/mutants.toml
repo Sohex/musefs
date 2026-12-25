@@ -137,7 +137,7 @@ exclude_re = [
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3012:46:',
+'musefs-core/src/scan\.rs:3084:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -162,30 +162,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3150:22:',
+'musefs-core/src/scan\.rs:3222:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3261:33:',
+'musefs-core/src/scan\.rs:3333:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3261:48:',
+'musefs-core/src/scan\.rs:3333:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3261:63:',
+'musefs-core/src/scan\.rs:3333:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3275:37:',
+'musefs-core/src/scan\.rs:3347:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3277:41:',
+'musefs-core/src/scan\.rs:3349:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3277:56:',
+'musefs-core/src/scan\.rs:3349:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3277:71:',
+'musefs-core/src/scan\.rs:3349:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3262:21:',
+'musefs-core/src/scan\.rs:3334:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3278:29:',
+'musefs-core/src/scan\.rs:3350:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -207,9 +207,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:3655:29:',
+'musefs-core/src/scan\.rs:3727:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:3842:29: replace \+ with -',
+'musefs-core/src/scan\.rs:3914:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -627,9 +627,9 @@ exclude_re = [
     # IS behavioral (a picture whose data fills the body exactly is valid) and stays
     # IN scope, so these two are pinned by line:col.
     # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:594:17: replace > with >= in parse_picture_block',
+    'musefs-format/src/flac\.rs:607:17: replace > with >= in parse_picture_block',
     # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:602:17: replace > with >= in parse_picture_block',
+    'musefs-format/src/flac\.rs:615:17: replace > with >= in parse_picture_block',
     # lace_chunks_to_segments `header_len = 27 + seg_count`, `+`->`*`: header_len
     # only sizes a `Vec::with_capacity` hint; the header is built by `extend`, so
     # any capacity is behavior-identical (the CACHE_ESTIMATED_ITEMS precedent). The

@@ -99,17 +99,19 @@ class MusefsPlugin(BeetsPlugin):
         # revalidation is the pruning maintenance pass (`musefs revalidate
         # --prune`). The plugin never prunes on its own; this is the only path
         # that removes rows.
+        restore_backing = bool(opts.restore_backing) or self._restore_backing()
         if (self._autoscan() or revalidate) and not opts.dry_run:
             # Full sync: one scan of the music dir. Query: scan only the matched
-            # files, so non-matched rows aren't re-seeded from their files.
-            targets = (
-                [os.fsdecode(i.path) for i in items] if query else [os.fsdecode(lib.directory)]
-            )
+            # files.
+            files = self._files(items) if query or restore_backing else []
+            targets = files if query else [os.fsdecode(lib.directory)]
             if revalidate:
-                self._run_scan(db_path, targets, revalidate=True, prune=True)
+                for batch in self._batches(targets):
+                    self._run_scan(db_path, batch, revalidate=True, prune=True)
             else:
-                self._run_scan(db_path, targets, force=True)
-        restore_backing = bool(opts.restore_backing) or self._restore_backing()
+                self._refresh(db_path, targets)
+            if restore_backing:
+                self._reseed(db_path, files)
         stats = self._sync(db_path, items, dry_run=opts.dry_run, restore_backing=restore_backing)
         # ui.print_ (not self._log) so the summary always shows, not only at -v.
         ui.print_(f"musefs: {stats.summary()}")
@@ -146,7 +148,10 @@ class MusefsPlugin(BeetsPlugin):
             return
         try:
             if self._autoscan():
-                self._run_scan(db_path, [os.fsdecode(i.path) for i in items], force=True)
+                files = self._files(items)
+                self._refresh(db_path, files)
+                if self._restore_backing():
+                    self._reseed(db_path, files)
             self._sync(db_path, items, restore_backing=self._restore_backing())
         except (ui.UserError, sqlite3.Error, OSError, subprocess.SubprocessError) as exc:
             # A passive cli_exit hook must never abort the beets operation for an
@@ -200,11 +205,50 @@ class MusefsPlugin(BeetsPlugin):
     def _bin(self):
         return self.config["bin"].get(str) or "musefs"
 
+    def _refresh(self, db_path, targets):
+        """Bring the store up to date with the files, and leave every tag in it: a scan
+        adds the files it does not have, and a revalidate, which deletes nothing without
+        ``prune``, takes in how the others have changed."""
+        for batch in self._batches(targets):
+            self._run_scan(db_path, batch)
+        for batch in self._batches(targets):
+            self._run_scan(db_path, batch, revalidate=True)
+
+    def _reseed(self, db_path, files):
+        """Replace the tags and pictures of ``files`` with what is embedded in them, for a
+        sync that is to bring those back. No other track is touched (#844)."""
+        for batch in self._batches(files):
+            self._run_scan(db_path, batch, force=True)
+
+    @staticmethod
+    def _files(items):
+        """The files of ``items`` that are there. ``musefs`` stops at one that is not, and
+        would leave the rest undone."""
+        paths = [os.fsdecode(item.path) for item in items]
+        there = [path for path in paths if os.path.exists(path)]
+        if len(there) < len(paths):
+            ui.print_(f"musefs: {len(paths) - len(there)} file(s) are missing and were not read")
+        return there
+
+    @staticmethod
+    def _batches(targets, limit=100_000):
+        """``targets`` in runs that fit on a command line, which macOS caps at 1 MiB."""
+        batch, size = [], 0
+        for target in targets:
+            length = len(os.fsencode(target)) + 9
+            if batch and size + length > limit:
+                yield batch
+                batch, size = [], 0
+            batch.append(target)
+            size += length
+        if batch:
+            yield batch
+
     def _run_scan(self, db_path, targets, *, revalidate=False, force=False, prune=False):
-        """Run musefs once for the whole batch.
+        """Run musefs once for ``targets``.
 
         ``force`` re-seeds existing tracks from their backing files. ``revalidate``
-        forwards to the new subcommand; ``prune`` deletes gone rows and GCs
+        forwards to that subcommand; ``prune`` deletes gone rows and GCs
         orphaned art.
 
         A partial scan (some file unparseable, the batch still committed) is not

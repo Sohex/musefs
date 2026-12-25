@@ -59,7 +59,7 @@ The reasons are:
 | ------ | ------- |
 | `unparseable` | The contents did not parse as the format the extension names. |
 | `unsupported` | A kind of file musefs knows and does not serve ([below](#files-musefs-does-not-serve)). |
-| `oversize` | A tag, picture or binary tag is over a [store limit](../architecture/store.md#the-external-writer-contract). |
+| `oversize` | A tag, picture or binary tag is over a [store limit](../architecture/store.md#the-external-writer-contract), or the file has [more of them than can be served](../architecture/store.md#what-one-track-can-hold). |
 | `rejected` | The store refused the file's rows on a constraint. |
 | `io` | The file could not be opened or read. |
 | `checksum-failed` | The full-file hash `--checksum=full` asks for could not be computed. |

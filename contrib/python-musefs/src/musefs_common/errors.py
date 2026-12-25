@@ -87,3 +87,12 @@ class ArtDigestMismatch(sqlite3.IntegrityError):  # noqa: N818
             f"art {art_id} is stored under sha256 {sha256} but holds different bytes "
             f"(crafted or corrupt DB)"
         )
+
+
+class TrackTooLarge(sqlite3.IntegrityError):  # noqa: N818
+    """A track would hold more than the mount serves of one file, so every open of it
+    would fail: too many tags or pictures, or more than its format has room for.
+
+    No ``CHECK`` can see a whole track, so the functions that write one look. It is a
+    ``sqlite3.IntegrityError``, as for a value that a ``CHECK`` refuses, and
+    ``sync_one`` skips the record in the same way."""

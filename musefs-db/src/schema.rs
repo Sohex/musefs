@@ -3916,10 +3916,21 @@ mod schema_py_tests {
              # Byte cap on `tags.value`, mirrored so an external writer can check a\n\
              # value before the `CHECK` does. Generated from the Rust constant: it\n\
              # moved once already (#644) and a hand-kept copy would silently rot.\n\
-             MAX_TAG_VALUE_LEN = {max_tag_value_len}\n",
+             MAX_TAG_VALUE_LEN = {max_tag_value_len}\n\
+             \n\
+             # What one track may hold for the mount to open it. No `CHECK` can see a\n\
+             # whole track, so a writer has to.\n\
+             MAX_TAGS_PER_TRACK = {max_tags}  # text rows, and binary ones apart from them\n\
+             MAX_ART_ROWS_PER_TRACK = {max_art}\n\
+             MAX_FLAC_COMMENT_BYTES = {max_flac}  # every text tag together, in a FLAC\n\
+             MAX_ID3_TAG_BYTES = {max_id3}  # tags and pictures together, in an MP3 or WAV\n",
             sql = render_schema_sql(),
             version = MIGRATIONS.len(),
-            max_tag_value_len = crate::limits::MAX_TAG_VALUE_LEN
+            max_tag_value_len = crate::limits::MAX_TAG_VALUE_LEN,
+            max_tags = crate::limits::MAX_TAGS_PER_TRACK,
+            max_art = crate::limits::MAX_ART_ROWS_PER_TRACK,
+            max_flac = crate::limits::MAX_FLAC_COMMENT_BYTES,
+            max_id3 = crate::limits::MAX_ID3_TAG_BYTES,
         )
     }
 

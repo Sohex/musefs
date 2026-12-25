@@ -427,6 +427,17 @@ upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
 
+The beets plugin no longer replaces what other tools wrote to the store. It
+used to run `musefs scan --force` before each sync. A tag that beets does not
+manage, and that you change in a file, now stays as it was in the store until you
+run that yourself, or `beet musefs --restore-backing`
+([details](integrations/beets.md#notes)). Run `beet musefs` once after the upgrade:
+a file with several artist ids or album types then has all of them.
+
+A sync now skips a track that would hold more tags or pictures than musefs can
+serve, and `musefs scan` refuses such a file. A track like that in your store
+already failed to open ([the limits](architecture/store.md#what-one-track-can-hold)).
+
 If you installed the Picard plugin, delete its old folder and
 [install it again](integrations/picard.md#install). The old one never loaded. On
 Picard 3 the folder goes in a different place.

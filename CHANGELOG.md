@@ -500,6 +500,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`scan` refuses a file that the mount could not open**
+  ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
+  tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,
+  with more than fits in one ID3 tag. It was stored without a word, and every open of it
+  failed. The limits are
+  [listed](https://sohex.github.io/musefs/architecture/store.html#what-one-track-can-hold).
+
 - **A file whose other hard link is removed keeps serving** (#830). That moves the
   file's ctime, and the mount refused it until a `revalidate`. When ctime is all
   that changed, the mount now checks the file's fingerprint and serves it if it

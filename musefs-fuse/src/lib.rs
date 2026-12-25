@@ -305,6 +305,7 @@ fn placed_errno(err: &CoreError) -> Option<fuser::Errno> {
         // scanner's validation is ever reused on a serve path.
         | CoreError::TrackFieldTooLarge { .. }
         | CoreError::TrackMetadataTooLarge { .. }
+        | CoreError::TrackHasTooMany { .. }
         | CoreError::Format(_)
         // A prune's refusal, which no mount makes.
         | CoreError::LibraryMissing { .. }
@@ -4213,6 +4214,7 @@ mod errno_tests {
                 | CoreError::HeaderTooLarge { .. }
                 | CoreError::TrackFieldTooLarge { .. }
                 | CoreError::TrackMetadataTooLarge { .. }
+                | CoreError::TrackHasTooMany { .. }
                 | CoreError::Format(_)
                 | CoreError::LibraryMissing { .. }
                 | CoreError::InvalidTemplate(_) => libc::EIO,

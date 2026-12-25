@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -155,7 +156,8 @@ def test_command_autoscan_scans_matched_files(
     cmd, opts, args = _musefs_cmd(plugin, ["title:Song"])  # a query -> matched files
     cmd.func(FakeLib([item]), opts, args)
 
-    assert calls == [([real], False, True, False)]  # scanned the matched file, not the directory
+    # The matched file, not the directory; without --force, which wipes others' tags (#844).
+    assert calls == [([real], False, False, False), ([real], True, False, False)]
     conn = connect(db_path)
     try:
         assert conn.execute("SELECT value FROM tags WHERE key='title'").fetchone()[0] == "Song"
@@ -170,9 +172,33 @@ def test_command_full_sync_scans_directory(db_path, fake_item, monkeypatch):
     lib = FakeLib([fake_item(os.fsencode("/music/a.flac"))], directory=b"/music")
     cmd.func(lib, opts, args)
 
-    assert calls == [
-        (["/music"], False, True, False)
-    ]  # one force-scan of the whole music directory
+    assert calls == [(["/music"], False, False, False), (["/music"], True, False, False)]
+
+
+def test_only_restore_backing_forces_and_only_the_files_it_syncs(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
+    gone = fake_item(b"/gone/b.flac")
+    plugin, calls = _autoscan_plugin(db_path, monkeypatch)
+    for argv, first in (([], ["/music"]), (["title:Song"], [real])):
+        calls.clear()
+        cmd, opts, args = _musefs_cmd(plugin, ["--restore-backing", *argv])
+        cmd.func(FakeLib([item, gone]), opts, args)
+        assert calls == [
+            (first, False, False, False),
+            (first, True, False, False),
+            ([real], False, True, False),
+        ]
+
+
+def test_a_long_list_of_files_is_split():
+    paths = [f"/music/{n:05}-" + "x" * 200 for n in range(1500)]
+    batches = list(MusefsPlugin._batches(paths))
+    assert [path for batch in batches for path in batch] == paths
+    assert len(batches) == 4
+    assert list(MusefsPlugin._batches([])) == []
+    assert list(MusefsPlugin._batches(["x" * 200_000, "y"])) == [["x" * 200_000], ["y"]]
 
 
 def test_command_dry_run_skips_autoscan(db_path, fake_item, monkeypatch):
@@ -259,7 +285,7 @@ def test_reconcile_at_cli_exit_syncs_recorded_items(
     plugin._record(item=item)  # an import/write hook fired during the command
     plugin._reconcile_pending()  # cli_exit
 
-    assert calls == [([real], False, True, False)]
+    assert calls == [([real], False, False, False), ([real], True, False, False)]
     conn = connect(db_path)
     try:
         assert (
@@ -433,7 +459,7 @@ def test_a_record_that_was_not_written_claims_no_keys(db_path, tmp_path, monkeyp
     item["composer"] = ""
     assert plugin._sync(db_path, [item]).synced == 1
     assert _text_tags(db_path, tid)["composer"] == "keep"
-    assert "composer" not in item.musefs_managed.split(",")
+    assert "composer" not in json.loads(item.musefs_managed)
 
 
 def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch):
@@ -461,9 +487,8 @@ def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch
     tags = _text_tags(db_path, tid)
     assert tags["artist"] == "New"  # M wins
     assert tags["comment"] == "keep"  # unmanaged B persists (merge, not replace)
-    # Managed set persisted via store(). Split, not a substring test: "artist"
-    # is a substring of "albumartist".
-    assert set(item.musefs_managed.split(",")) == {"artist"}
+    # Managed set persisted via store().
+    assert json.loads(item.musefs_managed) == ["artist"]
 
 
 def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch):
@@ -475,7 +500,10 @@ def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch
     tid = _seed_track_with_tag(db_path, real, "grouping", "old")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = "grouping,title"  # grouping managed before; now dropped
+    item["musefs_managed"] = json.dumps([
+        "grouping",
+        "title",
+    ])  # grouping managed before; now dropped
     plugin = MusefsPlugin()
     monkeypatch.setattr(
         plugin,
@@ -506,7 +534,7 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
     tid = _seed_track_with_tag(db_path, real, "grouping", "frombacking")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = "grouping,title"
+    item["musefs_managed"] = json.dumps(["grouping", "title"])
     plugin = MusefsPlugin()
     monkeypatch.setattr(
         plugin,
@@ -518,4 +546,4 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
 
     tags = _text_tags(db_path, tid)
     assert tags["grouping"] == "frombacking"  # backing value left in place
-    assert set(item.musefs_managed.split(",")) == {"title"}  # tombstones cleared
+    assert json.loads(item.musefs_managed) == ["title"]  # tombstones cleared

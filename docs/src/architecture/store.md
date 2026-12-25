@@ -454,6 +454,30 @@ predicate. A reader that wants *both* classes at once — `tags_for_track` in th
 a full table scan plus a sort. With `track_id` leading a single index, every
 read shape stays on it.
 
+#### What one track can hold
+
+A `CHECK` sees one row, so nothing in the store refuses these. A track over one of them is
+stored, and then every open of it fails. A writer has to check for itself; the scanner
+does, and refuses the file, and so do `musefs_common`'s functions.
+
+| Limit | Applies to |
+| ----- | ---------- |
+| 4,096 text tags (`MAX_TAGS_PER_TRACK`) | Every format |
+| 4,096 binary tags (`MAX_TAGS_PER_TRACK`) | Every format |
+| 4,096 pictures (`MAX_ART_ROWS_PER_TRACK`) | Every format |
+| 16 MiB − 1 bytes of text tags together (`MAX_FLAC_COMMENT_BYTES`) | FLAC, in Ogg too |
+| 256 MiB − 1 bytes of tags and pictures together (`MAX_ID3_TAG_BYTES`) | MP3, WAV |
+
+For FLAC, count 14 bytes, and 5 for each tag besides its key and value. Leave out a key
+that FLAC cannot have. For MP3 and WAV, leave room for the frames' headers:
+`musefs_common` allows 2 KiB for each tag and picture, so it can refuse a track that is
+just under the limit. The numbers are in `musefs_common.constants`, generated from the
+Rust ones.
+
+Two limits are checked only when the file is opened. A WAV can be 4 GiB as a whole, and so
+can the tags and pictures of an M4A. For an M4A that has the place of its audio in 32
+bits, as most do, the audio counts towards that too.
+
 **What musefs defends at serve time.** CHECKs cannot catch a scanner-owned
 field mutated to a *well-formed* value that no longer matches the real file
 on disk: `backing_size`, `backing_mtime_ns`/`backing_ctime_ns` or

@@ -162,6 +162,8 @@ fn syncsafe(n: u32) -> [u8; 4] {
 
 /// Inclusive maximum of a 28-bit ID3v2.4 syncsafe size field.
 const SYNCHSAFE_MAX: u32 = 0x0FFF_FFFF;
+/// Inclusive maximum body length of an ID3v2 tag: every frame of it together.
+pub const MAX_TAG_BODY: u64 = SYNCHSAFE_MAX as u64;
 
 fn push_frame_header(out: &mut Vec<u8>, id: &[u8; 4], data_len: usize) -> Result<()> {
     // ID3v2.4 frame sizes are a 28-bit syncsafe field; guard so an oversized frame

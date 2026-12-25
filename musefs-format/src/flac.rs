@@ -334,6 +334,19 @@ use crate::layout::{RegionLayout, Segment};
 /// Inclusive maximum body length of a FLAC metadata block (24-bit length field).
 pub const MAX_BLOCK_BODY: u64 = 0x00FF_FFFF;
 
+/// The body length of the comment block that synthesis makes of `tags`, given as key and
+/// value. A key no FLAC can have is left out, there and here.
+pub fn comment_block_len<'a>(tags: impl IntoIterator<Item = (&'a str, &'a str)>) -> u64 {
+    let front = 4 + crate::vorbiscomment::VENDOR.len() + 4;
+    (tags.into_iter())
+        .filter(|(key, _)| crate::vorbiscomment::is_valid_flac_key(key))
+        .map(|(key, value)| {
+            let key = crate::tagmap::key_to_vorbis(key).unwrap_or(key);
+            (4 + key.len() + 1 + value.len()) as u64
+        })
+        .fold(front as u64, u64::saturating_add)
+}
+
 /// FLAC mandates a single STREAMINFO metadata block, first in the sequence, with
 /// a fixed 34-byte body.
 const STREAMINFO_BODY_LEN: usize = 34;

@@ -178,14 +178,61 @@ or one of another version, is left as it was by every other command too.
 - `musefs-db/src/lib.rs::open_leaves_a_database_it_refuses_as_it_was`
 - `musefs-db/src/migrate.rs::pictures_with_each_others_digests_both_get_their_own`
 
+### What a writer accepts, the mount can open
+
+A file that a scan stores can be opened. So can a track that `musefs_common` has written
+to, as our plugins do. What would make it impossible is refused when it is written, with
+the reason, and the track stays as it was.
+
+**Limits**
+
+- An M4A or a WAV that tags and pictures bring to over 4 GiB is refused when it is opened.
+- A program that writes to the store without `musefs_common` has to keep to
+  [the limits](../architecture/store.md#what-one-track-can-hold) itself. The store refuses
+  what one row can show; the rest makes that track, and no other, fail to open.
+- A file that changes after it was scanned is refused until it is scanned again.
+
+**Tests**
+
+- `musefs-core/tests/writer_limits.rs::the_mount_opens_what_the_shared_table_says`:
+  `limit_cases.json`, a table of tracks just under and just over each limit.
+- `musefs-core/tests/writer_limits.rs::what_a_scan_stores_opens`: files of the same kind.
+- `contrib/python-musefs/tests/test_limit_cases.py::test_a_sync_accepts_what_the_shared_table_says_opens`:
+  the same table, for `musefs_common`.
+- `musefs-core/src/lib.rs::whole_tag_caps_match_the_formats`: the limits given to
+  writers are those of the formats.
+
+## The plugins
+
+### The beets plugin changes only the tags that it wrote
+
+A sync writes the fields that beets manages, and removes only tags that an earlier sync
+wrote. Every other tag and picture in the store stays, for the tracks being synced and for
+all others, whatever is set in the environment.
+
+**Limits**
+
+- `--restore-backing` replaces what the store has for the files being synced with what is
+  in them. That is what it is for.
+- `--revalidate` removes the tracks of files that are gone, as `musefs revalidate --prune`
+  does.
+- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it.
+- beets art replaces a track's pictures, when the album has any.
+
+**Tests**
+
+- `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
+  random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
+- `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`
+- `contrib/beets/tests/test_managed_state.py::test_read_managed_takes_from_an_old_list_only_what_is_the_plugins`
+
 ## Not written up yet
 
 These are promised too, and move up as their tests are written
 ([#874](https://github.com/Sohex/musefs/issues/874)):
 
 - The audio served is the source's, or the file is refused.
-- A plugin removes only what it wrote.
-- What a writer accepts, the mount can open.
+- The Lidarr plugin removes only what it wrote.
 - One slow file or disk does not hold up the rest of the mount.
 - Memory stays within a stated limit, however long the mount runs.
 - A command that we tell people to run finishes on a large library, in a time that we
