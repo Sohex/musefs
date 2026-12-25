@@ -1,5 +1,6 @@
 use imbl::{HashMap as ImHashMap, OrdMap};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Case-fold a name for case-insensitive comparison. Unicode-aware lowercasing;
@@ -236,6 +237,11 @@ pub struct VirtualTree {
     /// so fresh and re-rendered folded trees compare equal.
     folded_children: ImHashMap<u64, ImHashMap<Name, u64>>,
     track_to_inode: ImHashMap<i64, u64>,
+    /// `folder -> rendered name -> rank`: every rank below is known to be taken, so that
+    /// a name which thousands of tracks render to is not probed from the start for each.
+    /// Adding a name frees none, and removing one from a folder forgets the folder. Empty
+    /// but while tracks are put in.
+    ranks_taken: HashMap<u64, HashMap<Name, u32>>,
     /// When true, names are compared case-insensitively (dirs merge, files
     /// disambiguate). Defaults to false (exact matching, identical to Linux).
     case_insensitive: bool,
@@ -268,6 +274,7 @@ impl VirtualTree {
             rendered_children: ImHashMap::new(),
             folded_children: ImHashMap::new(),
             track_to_inode: ImHashMap::new(),
+            ranks_taken: HashMap::new(),
             case_insensitive,
         };
         tree.nodes.insert(
@@ -284,6 +291,7 @@ impl VirtualTree {
         for (track_id, path) in entries {
             tree.insert_file(*track_id, path, alloc);
         }
+        tree.ranks_taken = HashMap::new();
         tree
     }
 
@@ -513,7 +521,7 @@ impl VirtualTree {
     /// without collisions — both halves are the SAME allocation, and each map
     /// keyed on either name stores a clone of one of these two handles rather
     /// than its own copy of the bytes (#617).
-    fn intern_names(&self, dir: u64, rendered: &str) -> (Name, Name) {
+    fn intern_names(&mut self, dir: u64, rendered: &str) -> (Name, Name) {
         let unique = self.disambiguate(dir, rendered);
         if unique == rendered {
             let shared = Name::from(unique);
@@ -525,13 +533,16 @@ impl VirtualTree {
 
     /// Return `name` if free in `dir`, else append ` (k)` before the extension.
     /// Freeness is case-folded when the tree is case-insensitive.
-    fn disambiguate(&self, dir: u64, name: &str) -> String {
+    fn disambiguate(&mut self, dir: u64, name: &str) -> String {
         if !self.taken(dir, name) {
             return name.to_string();
         }
-        for k in 2u32.. {
+        let known = self.ranks_taken.get(&dir).and_then(|names| names.get(name));
+        for k in known.copied().unwrap_or(2).. {
             let candidate = suffix_candidate(name, k);
             if !self.taken(dir, &candidate) {
+                let names = self.ranks_taken.entry(dir).or_default();
+                names.insert(Name::from(name), k);
                 return candidate;
             }
         }
@@ -725,6 +736,7 @@ impl VirtualTree {
     }
 
     fn remove_rendered_child(&mut self, parent: u64, rendered: &str, name: &str) {
+        self.ranks_taken.remove(&parent);
         let rendered = self.rendered_key(rendered).into_owned();
         let rendered = rendered.as_str();
         let Some(by_rendered) = self.rendered_children.get_mut(&parent) else {
@@ -833,6 +845,7 @@ impl VirtualTree {
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
             self.insert_file(id, path, alloc);
         }
+        self.ranks_taken = HashMap::new();
         Ok(())
     }
 
@@ -862,11 +875,15 @@ impl VirtualTree {
     /// its own track id; the O(subtree) walk runs only at gated dir levels). A
     /// gated level where the min did NOT change ends the walk: `id` can't be
     /// the min of any ancestor either.
+    ///
+    /// `mins` has the folders' introducing ids that were worked out for this change set,
+    /// so that each is worked out once, not once for each track in the folder.
     fn dirty_removed_ancestors(
         &self,
         leaf: u64,
         id: i64,
         dirty: &mut std::collections::HashSet<u64>,
+        mins: &mut HashMap<u64, i64>,
     ) {
         let mut child = leaf;
         while child != Self::ROOT {
@@ -877,7 +894,10 @@ impl VirtualTree {
                 break;
             };
             if self.collision_gate(parent, &name, &rendered) {
-                if self.introducing_id(child) == id {
+                let min = *mins
+                    .entry(child)
+                    .or_insert_with(|| self.introducing_id(child));
+                if min == id {
                     dirty.insert(parent);
                 } else {
                     break;
@@ -895,6 +915,7 @@ impl VirtualTree {
         d: u64,
         id: i64,
         dirty: &mut std::collections::HashSet<u64>,
+        mins: &mut HashMap<u64, i64>,
     ) {
         let mut child = d;
         while child != Self::ROOT {
@@ -905,7 +926,10 @@ impl VirtualTree {
                 break;
             };
             if self.collision_gate(parent, &name, &rendered) {
-                if id < self.introducing_id(child) {
+                let min = *mins
+                    .entry(child)
+                    .or_insert_with(|| self.introducing_id(child));
+                if id < min {
                     dirty.insert(parent);
                 } else {
                     break;
@@ -940,6 +964,7 @@ impl VirtualTree {
     ) -> std::result::Result<usize, RebuildError> {
         use std::collections::HashSet;
         let mut dirty: HashSet<u64> = HashSet::new();
+        let mut mins = HashMap::new();
 
         // Partition `changed` into path-moved vs unchanged-path (using current tree).
         let mut moved_out: Vec<i64> = Vec::new(); // remove old position
@@ -969,7 +994,7 @@ impl VirtualTree {
             let Some(leaf) = self.inode_of_track(id) else {
                 continue;
             };
-            self.dirty_removed_ancestors(leaf, id, &mut dirty);
+            self.dirty_removed_ancestors(leaf, id, &mut dirty, &mut mins);
         }
         for &id in added.iter().chain(moved_in.iter()) {
             let rendered = new_paths
@@ -996,7 +1021,7 @@ impl VirtualTree {
             }) {
                 dirty.insert(d);
             }
-            self.dirty_min_flip_ancestors(d, id, &mut dirty);
+            self.dirty_min_flip_ancestors(d, id, &mut dirty, &mut mins);
         }
 
         // (2) Structural mutation. A pruned dir chain is rename-relevant for the
@@ -1021,6 +1046,8 @@ impl VirtualTree {
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
             self.insert_file(id, rendered, alloc);
         }
+
+        self.ranks_taken = HashMap::new();
 
         // (3) Keep only dirty dirs that still exist; (4) reduce to top-most and rebuild.
         let mut live_dirty: Vec<u64> = dirty
@@ -1341,6 +1368,49 @@ mod tests {
             "rendered outer key shares with the node that interned it"
         );
         assert!(Arc::ptr_eq(handles[2], &node.name), "rendered inner key");
+    }
+
+    /// Names that many tracks render to, among tracks whose own name looks like a rank.
+    /// Each gets the first rank that is free, also after one was taken out.
+    #[test]
+    fn a_name_gets_the_first_free_rank() {
+        for fold in [false, true] {
+            let mut tree = VirtualTree::build_with_ci(&[], &mut InodeAllocator::new(fold), fold);
+            let mut alloc = InodeAllocator::new(fold);
+            let mut taken = std::collections::HashSet::new();
+            let mut id = 0;
+            let mut put = |tree: &mut VirtualTree,
+                           taken: &mut std::collections::HashSet<String>,
+                           name: &str| {
+                id += 1;
+                tree.insert_file(id, &format!("D/{name}").into(), &mut alloc);
+                let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
+                let ranks = (2..).map(|k| suffix_candidate(name, k));
+                let mut wanted = std::iter::once(name.to_owned()).chain(ranks);
+                let key = |name: &str| {
+                    if fold {
+                        super::fold(name)
+                    } else {
+                        name.to_owned()
+                    }
+                };
+                let wanted = wanted.find(|name| !taken.contains(&key(name))).unwrap();
+                assert_eq!(*node.name, *wanted);
+                taken.insert(key(&wanted));
+                (id, wanted, key)
+            };
+            for round in 0..20 {
+                put(&mut tree, &mut taken, "a.flac");
+                put(&mut tree, &mut taken, "A.flac");
+                put(&mut tree, &mut taken, "\u{391}\u{3a3}.flac");
+                put(&mut tree, &mut taken, "\u{3b1}\u{3c3}.flac");
+                put(&mut tree, &mut taken, &format!("a ({}).flac", 3 * round));
+            }
+            let (last, name, key) = put(&mut tree, &mut taken, "a.flac");
+            taken.remove(&key(&name));
+            tree.remove_track(last, &mut InodeAllocator::new(fold));
+            assert_eq!(put(&mut tree, &mut taken, "a.flac").1, name);
+        }
     }
 
     /// #836: an open handle and the kernel's pages both go by the inode, so it has to
