@@ -1371,45 +1371,61 @@ mod tests {
     }
 
     /// Names that many tracks render to, among tracks whose own name looks like a rank.
-    /// Each gets the first rank that is free, also after one was taken out.
+    /// Each gets the first rank that is free, also after one was taken out. What they are to
+    /// get is written out, so that it owes nothing to how the tree works it out.
     #[test]
     fn a_name_gets_the_first_free_rank() {
+        // (the name, what it gets, what it gets where case is folded). The Greek ones are one
+        // name in two cases, whose last letter has a third form at the end of a word.
+        let table = [
+            ("a (3).flac", "a (3).flac", "a (3).flac"),
+            ("a.flac", "a.flac", "a.flac"),
+            ("A.flac", "A.flac", "A (2).flac"),
+            ("a.flac", "a (2).flac", "a (4).flac"),
+            ("a (5).flac", "a (5).flac", "a (5).flac"),
+            ("a.flac", "a (4).flac", "a (6).flac"),
+            ("A.flac", "A (2).flac", "A (7).flac"),
+            ("a (3).flac", "a (3) (2).flac", "a (3) (2).flac"),
+            ("a.flac", "a (6).flac", "a (8).flac"),
+            (
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3}.flac",
+            ),
+            (
+                "\u{3b1}\u{3c3}.flac",
+                "\u{3b1}\u{3c3}.flac",
+                "\u{3b1}\u{3c3} (2).flac",
+            ),
+            (
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3} (2).flac",
+                "\u{391}\u{3a3} (2).flac",
+            ),
+        ];
         for fold in [false, true] {
-            let mut tree = VirtualTree::build_with_ci(&[], &mut InodeAllocator::new(fold), fold);
             let mut alloc = InodeAllocator::new(fold);
-            let mut taken = std::collections::HashSet::new();
-            let key = |name: &str| {
-                if fold {
-                    super::fold(name)
-                } else {
-                    name.to_owned()
-                }
-            };
-            let mut id = 0;
-            let mut put = |tree: &mut VirtualTree,
-                           taken: &mut std::collections::HashSet<String>,
-                           name: &str| {
-                id += 1;
+            let mut tree = VirtualTree::build_with_ci(&[], &mut alloc, fold);
+            let mut put = |tree: &mut VirtualTree, id: i64, name: &str| {
                 tree.insert_file(id, &format!("D/{name}").into(), &mut alloc);
                 let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
-                let ranks = (2..).map(|k| suffix_candidate(name, k));
-                let mut wanted = std::iter::once(name.to_owned()).chain(ranks);
-                let wanted = wanted.find(|name| !taken.contains(&key(name))).unwrap();
-                assert_eq!(*node.name, *wanted);
-                taken.insert(key(&wanted));
-                (id, wanted)
+                node.name.to_string()
             };
-            for round in 0..20 {
-                put(&mut tree, &mut taken, "a.flac");
-                put(&mut tree, &mut taken, "A.flac");
-                put(&mut tree, &mut taken, "\u{391}\u{3a3}.flac");
-                put(&mut tree, &mut taken, "\u{3b1}\u{3c3}.flac");
-                put(&mut tree, &mut taken, &format!("a ({}).flac", 3 * round));
+            for (id, (name, exact, folded)) in (1..).zip(table) {
+                let wanted = if fold { folded } else { exact };
+                assert_eq!(put(&mut tree, id, name), wanted, "track {id}, fold: {fold}");
             }
-            let (last, name) = put(&mut tree, &mut taken, "a.flac");
-            taken.remove(&key(&name));
-            tree.remove_track(last, &mut InodeAllocator::new(fold));
-            assert_eq!(put(&mut tree, &mut taken, "a.flac").1, name);
+            for rank in 9..200 {
+                let rank = if fold { rank } else { rank - 2 };
+                assert_eq!(
+                    put(&mut tree, 100 + rank, "a.flac"),
+                    format!("a ({rank}).flac")
+                );
+            }
+            // The fourth has a rank in the middle, which is free after it.
+            let freed = if fold { "a (4).flac" } else { "a (2).flac" };
+            tree.remove_track(4, &mut InodeAllocator::new(fold));
+            assert_eq!(put(&mut tree, 1000, "a.flac"), freed);
         }
     }
 

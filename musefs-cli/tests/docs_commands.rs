@@ -55,21 +55,14 @@ fn every_command_in_the_docs_is_one_that_musefs_accepts() {
         let mut in_block = false;
         for line in text.lines().map(str::trim) {
             if line.starts_with("```") {
-                in_block = !in_block;
+                // The other blocks have output, or files.
+                in_block = line == "```bash";
             } else if in_block {
                 for words in commands(line) {
                     let is_set = |word: &&String| word.contains('=') || *word == "sudo";
                     let words: Vec<&String> = words.iter().skip_while(is_set).collect();
-                    let known = |sub: &&String| {
-                        let command = Cli::command();
-                        command
-                            .get_subcommands()
-                            .any(|s| s.get_name() == sub.as_str())
-                    };
-                    let musefs = words
-                        .first()
-                        .is_some_and(|w| w.rsplit('/').next() == Some("musefs"));
-                    if !musefs || !words.get(1).is_some_and(known) {
+                    let name = words.first().and_then(|word| word.rsplit('/').next());
+                    if name != Some("musefs") {
                         continue;
                     }
                     checked += 1;

@@ -129,7 +129,7 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
             "scan --force",
             Some(&whole),
             vec!["scan", "--force", library],
-            &|db| number(db, unscanned) == 0,
+            &|db| number(db, tracks) == all && number(db, unscanned) == 0,
         ),
         (
             "prune",
@@ -138,14 +138,15 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
             &|db| number(db, tracks) == 30,
         ),
         ("vacuum", Some(&edited), vec!["vacuum"], &|db| {
-            number(db, pages) == 0
+            number(db, tracks) == all && number(db, pages) == 0
         }),
         (
             "migrate",
             Some(&old),
             vec!["migrate", "--yes", "--vacuum=true", "--revalidate=true"],
             &|db| {
-                number(db, version) == musefs_db::LATEST_VERSION
+                number(db, tracks) == all
+                    && number(db, version) == musefs_db::LATEST_VERSION
                     && number(db, owed) == 0
                     && number(db, pages) == 0
             },
