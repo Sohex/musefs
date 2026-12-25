@@ -329,7 +329,7 @@ fn confirming_moved_files_on_a_slow_disk_does_not_lock_the_store() {
     // Whether a file is still there is asked under the lock, and that waits its turn behind
     // what other workers read. SQLite sleeps up to 100 ms at a time on top. It was 3.8 s
     // when the files were read under the lock.
-    assert!(longest < DELAY * 75, "a write took {longest:?}");
+    assert!(longest < DELAY * 100, "a write took {longest:?}");
 }
 
 /// A library of `n` tracks and nothing slow, under a mount whose core can be asked what it

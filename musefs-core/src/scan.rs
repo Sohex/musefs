@@ -2858,27 +2858,22 @@ fn ingest_unit(
     if existing.is_none()
         && let Some(fp) = unit.fingerprint.as_deref()
     {
-        // Other files were hashed since this one was, which takes time. One that is no longer
-        // what the probe saw is not to get another's track. On a busy disk this look can
-        // take a while itself, so it comes before the one for what is gone.
-        let hashed = match &unit.arrival {
-            Arrival::NotLookedAt => None,
-            Arrival::Hashed(hash) => Some(
-                hash.clone()
-                    .filter(|_| still_as_probed(&unit.abs_path, unit.stamp)),
-            ),
-        };
         let candidates = missing(w.tracks_by_fingerprint(fp)?);
+        #[cfg(test)]
+        fire_hook(&AFTER_MISSING_HOOK);
         if candidates.len() == 1 {
             let cand = &candidates[0];
             // Worked out before the batch took the store ([`hash_arrival`]), unless
             // something in it, or just before it, has made this a candidate since. A file
             // that cannot be hashed fails the confirm, and is inserted fresh.
-            let hash_now = hashed.is_none() && needs_hash(strictness, cand);
-            let new_hash = match hashed {
-                Some(hash) => hash,
-                None if hash_now => arrival_hash(&unit),
-                None => unit.content_hash.clone(),
+            let new_hash = match (&unit.arrival, needs_hash(strictness, cand)) {
+                // Other files were hashed since then, which takes time. One that is no
+                // longer what the probe saw is not to get this track's tags.
+                (Arrival::Hashed(hash), _) => hash
+                    .clone()
+                    .filter(|_| still_as_probed(&unit.abs_path, unit.stamp)),
+                (Arrival::NotLookedAt, true) => arrival_hash(&unit),
+                (Arrival::NotLookedAt, false) => unit.content_hash.clone(),
             };
             let confirmed = match strictness {
                 MatchStrictness::Fast => true,
@@ -2888,10 +2883,10 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // A hash takes a while, and a drive can have come back in it. A file that is
-            // there again keeps its track, and this one is a copy (#842). Without one, the
-            // look is a moment old.
-            let back = confirmed && hash_now && !is_gone(&cand.backing_path);
+            // All of that can have taken a while, the look at the other candidates too, and
+            // a drive can have come back in it. A file that is there again keeps its track,
+            // and this one is a copy (#842). So this is the last thing before the move.
+            let back = confirmed && !is_gone(&cand.backing_path);
             // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
             if confirmed && !back {
@@ -4237,6 +4232,8 @@ thread_local! {
     static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked at the row for a file, and is about to write it.
     static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked for tracks whose files are gone, and is about to choose one.
+    static AFTER_MISSING_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// A prune has looked at every file, and deleted nothing yet.
     static BEFORE_DELETE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }

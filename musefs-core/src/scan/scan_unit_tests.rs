@@ -1219,6 +1219,41 @@ fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
     }
 }
 
+/// Looking at all the candidates can take a while. What is true of the two files after that
+/// is what counts, whether or not there is a hash to compare.
+#[test]
+fn a_file_that_comes_back_while_others_are_looked_at_keeps_its_track() {
+    for strictness in [MatchStrictness::Auto, MatchStrictness::Fast] {
+        for what in ["nothing", "gone.flac", "new.flac"] {
+            for hashed in [false, true] {
+                // With no hash, nothing is known of a file but what the probe saw.
+                if what == "new.flac" && !hashed {
+                    continue;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let (db, id, mut unit) = moved_file(dir.path());
+                if hashed {
+                    unit.arrival = Arrival::Hashed(Some(DIGITS_HASH.to_owned()));
+                } else {
+                    let print = unit.fingerprint.clone().unwrap();
+                    db.set_track_checksums(id, ChecksumWrite::Set(&print), ChecksumWrite::Clear)
+                        .unwrap();
+                }
+                let (new, path) = (unit.abs_path.clone(), dir.path().join(what));
+                set_hook(&AFTER_MISSING_HOOK, move || {
+                    std::fs::write(&path, b"another song").unwrap();
+                });
+                ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+                let moved = db.get_track(id).unwrap().unwrap().backing_path == new;
+                // Fast takes the fingerprint's word for it, and compares no hash.
+                let fast = matches!(strictness, MatchStrictness::Fast);
+                let expected = what == "nothing" || (what == "new.flac" && fast);
+                assert_eq!(moved, expected, "{strictness:?}, {what}, hashed: {hashed}");
+            }
+        }
+    }
+}
+
 /// What was no candidate before the batch is hashed in it, if that is what it takes. If the
 /// file that was gone is back by then, it keeps its track.
 #[test]
