@@ -224,7 +224,26 @@ all others, whatever is set in the environment.
 - `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
   random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
 - `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`
-- `contrib/beets/tests/test_managed_state.py::test_read_managed_takes_from_an_old_list_only_what_is_the_plugins`
+- `contrib/beets/tests/test_managed_state.py::test_read_managed_reads_an_old_list_whole_or_not_at_all`
+- `contrib/beets/tests/test_plugin.py::test_a_folder_in_the_place_of_a_file_is_not_a_file`
+- `contrib/beets/tests/test_plugin.py::test_only_what_was_restored_forgets_what_is_to_be_deleted`
+
+### A player reads what beets would have written
+
+For a field that beets writes to files, a reader finds the same value in the served file as
+in one that beets tagged itself.
+
+**Limits**
+
+- Not yet for the fields in `UNREAD` in the test
+  ([#886](https://github.com/Sohex/musefs/issues/886)). They are in the served file under
+  another name.
+- Ogg FLAC is not checked, since beets does not read it.
+
+**Tests**
+
+- `contrib/beets/tests/test_read_back.py::test_a_served_file_reads_as_beets_would_have_written_it`:
+  `mediafile`, which beets uses, reads both files.
 
 ## Not written up yet
 

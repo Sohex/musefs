@@ -153,6 +153,8 @@ Merge-mode key matching is **case-insensitive** (`lower(key) = lower(?)`): Vorbi
 keys render case-insensitively, so a scan that seeds a tag in the file's native
 case (e.g. `LABEL`) is correctly replaced when your plugin canonicalizes to
 lowercase (`label`), rather than leaving the original row behind as a duplicate.
+`musicbrainz_albumartistid` and `releasetype` also replace the names that a scan before
+2.0.0 gave those fields of an MP3, a WAV or an M4A (`NATIVE_NAMES`).
 
 When the user removes a tag in the host, merge mode needs to delete the
 now-orphaned store row. The beets plugin solves this with an **accumulating

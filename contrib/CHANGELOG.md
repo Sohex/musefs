@@ -74,7 +74,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **beets: every artist id and album type** (musefs #871). `mb_artistids`,
   `mb_albumartistids` and `albumtypes` went under those names, which nothing reads, and
   `musicbrainz_artistid`, `musicbrainz_albumartistid` and `albumtype` had only the first
-  value. These now have every value, and the next sync removes the other three.
+  value. These now have every value, and the next sync removes the other three. The album
+  type goes under `releasetype` instead of `albumtype`, which beets itself did not find in the file. A template
+  that has `$albumtype` in it needs the new name.
 
 - **`prune_missing` keeps what an unmounted drive would have taken.** A pass over the
   whole store deleted the row of every file it did not find. It now keeps a track
@@ -182,9 +184,19 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 - **beets: a key with a comma in it no longer takes another tag with it** (musefs #848).
   The list of keys that the plugin wrote was joined by commas, so a field mapped to
-  `x,manual` made a later sync delete the tag `manual`. It is now JSON. From an old list,
-  only names that the plugin uses are taken; a tag under another name, of a mapping that
-  is no longer in the config, stays in the store.
+  `x,manual` made a later sync delete the tag `manual`. It is now JSON. An old list is read
+  if every name in it is one that the plugin wrote. If not, nothing is deleted by it: the
+  name can be of a mapping that is no longer in the config, and have been part of a key.
+
+- **beets: `--restore-backing` only touches the files being synced.** Where a folder had
+  taken the place of a file, it reset the tags of everything in that folder. And a track
+  whose file was missing, or could not be read, forgot which tags were still to be deleted
+  from it.
+
+- **`merge_tags` replaces what an older scan called the same field.** An MP3, a WAV or an
+  M4A scanned before 2.0.0 has `MusicBrainz Album Artist Id` and `MusicBrainz Album Type`
+  in the store, beside which `musicbrainz_albumartistid` and `releasetype` would have been
+  served as a second value (`NATIVE_NAMES`).
 
 - **beets: a field mapped to a key in other letter case replaces it.** `Title` was written
   beside `title`, and a sync after the case of a mapping changed deleted the tag that it

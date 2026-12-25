@@ -295,6 +295,12 @@ see the [Release notes](release-notes.md).
 
 ### Changed
 
+- **MP3, WAV and M4A: the album artist ids and the album type have a key of their own.**
+  `MusicBrainz Album Artist Id` and `MusicBrainz Album Type` are scanned as
+  `musicbrainz_albumartistid` and `releasetype`, as in a FLAC, and those keys are served
+  under the names that players look for. A store that already has the old names serves them
+  as before.
+
 - **The published crates no longer ship tests that cannot build outside the
   repository.** Cargo strips path-only dev-dependencies at publish, so the
   integration tests of `musefs-db`, `musefs-core`, `musefs-fuse` and

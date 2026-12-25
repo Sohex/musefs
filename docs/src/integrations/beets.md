@@ -126,7 +126,10 @@ A few plugins ignore that gate or are redundant in this mode:
 
 - **Field coverage:** every tag beets writes to a file (its `_media_tag_fields`)
   is synced — ReplayGain, MusicBrainz IDs, comment, lyrics, grouping, isrc,
-  multi-valued artists, and any custom field — under canonical musefs keys.
+  multi-valued artists, and any custom field — under canonical musefs keys. The album type
+  goes under `releasetype`, the name that Picard and other readers use. Some fields are
+  served under a name that players do not look for
+  ([#886](https://github.com/Sohex/musefs/issues/886)).
   Read-only file facts (bitrate, length, …) are never written as tags.
 - **Merge, not replace:** beets' values win for the fields it manages; any other
   tag in the store is preserved in the view. Those come from the file when it is first
@@ -137,8 +140,8 @@ A few plugins ignore that gate or are redundant in this mode:
   the store has for those files, another tool's too.
 - **Your own `MUSEFS_FORCE` and `MUSEFS_PRUNE`** do not reach the scans that the plugin
   runs. Other `MUSEFS_*` variables do.
-- **Missing files:** a file that beets knows and that is not there is left out of the
-  scan, and the plugin says how many there were. Its row in the store stays, with
+- **Missing files:** a file that beets knows and that is not there, or that a folder has
+  taken the place of, is left out of the scan, and the plugin says how many there were. Its row in the store stays, with
   `--revalidate` and a query too; `beet musefs --revalidate` without one prunes it.
 - **Too much for one file:** a sync that would leave a track with more tags or pictures
   than the mount can serve is refused for that track, and counted as invalid
@@ -147,12 +150,17 @@ A few plugins ignore that gate or are redundant in this mode:
   `musefs_managed` beets flexattr (stored in the beets DB only — never in your
   audio files or the musefs store). Remove a tag in beets and the next sync
   removes it from the view, and every later one keeps it out, whether or not the
-  file was re-scanned.
+  file was re-scanned. Before 2.0.0 that list could not show where one key ended and the
+  next began. If it has a name in it that is not the plugin's, such as that of a mapping
+  you have since removed, nothing is deleted by it, and a tag you removed in beets before
+  the upgrade can stay in the view. `beet musefs --restore-backing`
+  puts back what the file itself has.
 - **`--restore-backing`** (or `restore_backing: yes`): when you remove a tag in
   beets, let the file's original embedded value reappear instead of disappearing.
   It runs `musefs scan --force` over the files being synced, and no others, before the
   sync. That replaces every tag and picture the store has for them, so what another tool
-  wrote there is lost. With `autoscan: no` it does so only together with `--revalidate`;
+  wrote there is lost. A file that is missing, or that the scan could not read, is synced as
+  without the option. With `autoscan: no` it does so only together with `--revalidate`;
   otherwise run that scan yourself first.
 - **Cover art:** taken from the album's `artpath` (beets' external cover file).
   beets art wins when present; otherwise any art `musefs scan` ingested from

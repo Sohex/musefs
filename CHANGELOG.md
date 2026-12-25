@@ -152,6 +152,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **MP3, WAV and M4A: the album artist ids and the album type have a key of their own.**
+  `MusicBrainz Album Artist Id` and `MusicBrainz Album Type` are scanned as
+  `musicbrainz_albumartistid` and `releasetype`, as in a FLAC, and those keys are served
+  under the names that players look for. A store that already has the old names serves them
+  as before.
+
 - The published crates no longer include integration tests and benches that
   cannot build outside the repository: they reach sibling crates or a
   `test-support` feature through path-only dev-dependencies, which cargo strips

@@ -478,6 +478,14 @@ def _replace_tags(conn, track_id, pairs):
     )
 
 
+# Key -> what a scan by a release before 2.0.0 called the same field of an MP3, a WAV or an
+# M4A: its name in the file.
+NATIVE_NAMES = {
+    "musicbrainz_albumartistid": "MusicBrainz Album Artist Id",
+    "releasetype": "MusicBrainz Album Type",
+}
+
+
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
     """Per-key replace of the plugin-managed text tags, leaving unmanaged text
     rows (the scan-seeded baseline) intact. ``managed_pairs`` is an ordered list
@@ -504,7 +512,9 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # native case (e.g. Vorbis ``LABEL``) while the plugin canonicalises to
     # lowercase (``label``). Vorbis keys render case-insensitively, so an
     # exact-case delete would leave the scan row and render a duplicate (#407).
-    for key in set(by_key) | set(delete_keys or ()):
+    cleared = set(by_key) | set(delete_keys or ())
+    cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
+    for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",
             (track_id, key),

@@ -19,11 +19,13 @@ def _fold(key):
 
 
 def read_managed(item, extra_fields=None):
-    """The keys that the per-item ``musefs_managed`` flexattr holds.
+    """The keys that the per-item ``musefs_managed`` flexattr holds, or None if that does not
+    show for certain what they were.
 
-    Before 2.0.0 they were joined by commas, which a key can have in it. What is read of
-    such a list is taken only if the plugin has a field of that name (#848): a sync
-    deletes by it, and part of a key can be the name of a tag that something else wrote."""
+    Before 2.0.0 they were joined by commas, which a key can have in it (#848). A sync deletes
+    by them, and part of a key can be the name of a tag that something else wrote. So such a
+    list counts only if every name in it is one that the plugin wrote: where one is not, any
+    beside it can be the rest of the same key."""
     raw = getattr(item, MANAGED_FLEXATTR, None)
     if not raw:
         return []
@@ -33,16 +35,34 @@ def read_managed(item, extra_fields=None):
         keys = None
     if isinstance(keys, list):
         return [key for key in keys if isinstance(key, str) and key]
-    known = _own_keys(item) | set((extra_fields or {}).values())
-    return [key for key in str(raw).split(",") if key in known]
+    mapped = set((extra_fields or {}).values())
+    known = _old_keys(item) | mapped
+    names = [name for name in str(raw).split(",") if name]
+    keys = []
+    while names:
+        # The longest first: `x,year` that is mapped is one key, and not `x` and a tag `year`.
+        for n in range(len(names), 0, -1):
+            key = ",".join(names[:n])
+            if key in (mapped if n > 1 else known):
+                break
+        else:
+            return None
+        keys.append(key)
+        del names[:n]
+    return keys
 
 
-def _own_keys(item):
-    """Every key the plugin can have written for a beets field, now or before 2.0.0, when
-    a list without a singular of its own went under its own name."""
+def _old_keys(item):
+    """Every key that a release before 2.0.0 wrote for a beets field, and no other."""
     fields = set(getattr(item, "_media_tag_fields", ())) | set(FALLBACK_TAG_FIELDS)
-    fields |= set(TWINS) | set(RENAME)
-    return {_output_key(f) for f in fields} | {f.lower() for f in TWINS} | {"date", "beets_path"}
+    # Beets of that time had some that it now has only as a list, or not at all.
+    fields |= set(TWINS.values()) | set(RENAME)
+    fields -= set(_DATE_PARTS)
+    # A list went under the name of its singular, but for these three.
+    fields -= {field for field in TWINS if field not in _LISTS_BY_THEIR_OWN_NAME}
+    keys = {RENAME.get(field, field.lower()) for field in fields - {"albumtype"}}
+    # 1.0.0 did not rename the first three. `albumtype` got its name with 2.0.0.
+    return keys | {"artist_sort", "albumartist_sort", "comp", "albumtype", "date", "beets_path"}
 
 
 def format_managed(keys):
@@ -78,6 +98,7 @@ RENAME = {
     "artist_sort": "artistsort",
     "albumartist_sort": "albumartistsort",
     "comp": "compilation",
+    "albumtype": "releasetype",
 }
 
 # plural beets list field -> the singular beets field it collapses onto. The
@@ -99,6 +120,9 @@ TWINS = {
     "mb_albumartistids": "mb_albumartistid",
     "albumtypes": "albumtype",
 }
+
+# Those that the releases before 2.0.0 did not know as the plural of another.
+_LISTS_BY_THEIR_OWN_NAME = ("mb_artistids", "mb_albumartistids", "albumtypes")
 
 # Assembled into `date`; never emitted under their own names.
 _DATE_PARTS = ("year", "month", "day")
@@ -340,7 +364,7 @@ def _computed_path_or_skip(item, log):
         return ""
 
 
-def build_records(items, *, fields=None, stats, write_path=True, restore_backing=False, log=None):
+def build_records(items, *, fields=None, stats, write_path=True, restored=(), log=None):
     """Build ``Record``s for beets items and the parallel managed-key writes.
 
     Returns ``(records, managed_writes)`` where ``managed_writes`` is a list of
@@ -350,10 +374,11 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
     ``musefs_managed`` is an *accumulating* set (keys ever managed): each record's
     ``delete_keys`` is ``prev - keys(M)`` and the persisted set is the union
     ``prev | keys(M)``, so a key dropped from M stays a tombstone and keeps getting
-    re-deleted on every sync until it re-enters M or ``restore_backing`` clears it.
-    Under ``restore_backing`` no keys are deleted and the set is reset to ``keys(M)``
-    (tombstones forgotten), so restored backing values stay visible."""
+    re-deleted on every sync until it re-enters M. For an item whose path is in
+    ``restored``, whose own tags are back in the store, no keys are deleted and the set is
+    reset to ``keys(M)`` (tombstones forgotten), so that they stay visible."""
     records = []
+    unclear = 0
     managed_writes = []
     art_cache = {}
     for item in items:
@@ -365,8 +390,11 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
             if path and all(_fold(key) != _fold("beets_path") for key, _ in pairs):
                 pairs.append(("beets_path", path))
         keys_now = {key for key, _ in pairs}
-        prev = set(read_managed(item, fields))
-        if restore_backing:
+        prev = read_managed(item, fields)
+        if prev is None:
+            unclear += 1
+        prev = set(prev or ())
+        if os.fsdecode(item.path) in restored:
             delete_keys = []
             managed = sorted(keys_now)
         else:
@@ -382,4 +410,10 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
             )
         )
         managed_writes.append((item, managed))
+    if unclear and log is not None:
+        log.warning(
+            "musefs: {} track(s) have a list of tags from before 2.0.0 that has a name in it "
+            "which is not the plugin's, so nothing is deleted by it",
+            unclear,
+        )
     return records, managed_writes

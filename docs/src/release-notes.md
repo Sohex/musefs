@@ -432,7 +432,8 @@ used to run `musefs scan --force` before each sync. A tag that beets does not
 manage, and that you change in a file, now stays as it was in the store until you
 run that yourself, or `beet musefs --restore-backing`
 ([details](integrations/beets.md#notes)). Run `beet musefs` once after the upgrade:
-a file with several artist ids or album types then has all of them.
+a file with several artist ids or album types then has all of them. The album type is now
+in `releasetype`, where players look for it; change a template that uses `$albumtype`.
 
 A sync now skips a track that would hold more tags or pictures than musefs can
 serve, and `musefs scan` refuses such a file. A track like that in your store

@@ -13,8 +13,8 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `TPE2`, `TDRC`, `TRCK`, …) via the shared vocabulary
   (`musefs-format/src/tagmap.rs`). NUL-separated multi-value frames yield one
   tag row per value and are re-emitted NUL-separated in a single frame.
-- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz album/artist
-  ids) round-trip through `TXXX` frames with their fixed, exact-case
+- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz album, artist
+  and album artist ids, and `releasetype`, the album type) round-trip through `TXXX` frames with their fixed, exact-case
   descriptions (e.g. `MusicBrainz Album Id`).
 - **Unmapped standard text frames** round-trip keyed by their own frame id: a
   `TSSE` comes back as the same frame inside the synthesized tag.

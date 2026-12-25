@@ -198,8 +198,8 @@ def test_every_artist_id_goes_under_the_one_key():
     )
     it._media_tag_fields = [name for name in vars(it) if name.startswith(("mb_", "albumtype"))]
     assert map_fields(it) == [
-        ("albumtype", "ep"),
-        ("albumtype", "live"),
+        ("releasetype", "ep"),
+        ("releasetype", "live"),
         ("musicbrainz_albumartistid", "3"),
         ("musicbrainz_albumartistid", "4"),
         ("musicbrainz_artistid", "1"),

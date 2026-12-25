@@ -1,5 +1,7 @@
 import json
+from types import SimpleNamespace
 
+import pytest
 from conftest import FakeItem
 from musefs_common import SyncStats
 
@@ -17,16 +19,66 @@ def test_read_managed_empty_and_parsed():
     assert _core.read_managed(it) == ["artist", "x,manual"]
 
 
-def test_read_managed_takes_from_an_old_list_only_what_is_the_plugins():
+def test_read_managed_reads_an_old_list_whole_or_not_at_all():
     """`x,manual` was one key, and reads as two that something else may have written."""
     it = _item(_media_tag_fields={"grouping", "mb_artistids", "mb_trackid"})
-    it["musefs_managed"] = (
-        "artist,beets_path,date,grouping,mb_artistids,musicbrainz_trackid,moodkey,x,manual"
-    )
-    own = ["artist", "beets_path", "date", "grouping", "mb_artistids", "musicbrainz_trackid"]
-    assert _core.read_managed(it) == own
+    own = "artist,beets_path,date,grouping,mb_artistids,moodkey,musicbrainz_trackid"
+    it["musefs_managed"] = f"{own},x,manual"
     fields = {"mood": "moodkey", "mine": "x,manual"}
-    assert _core.read_managed(it, fields) == [*own, "moodkey"]
+    assert _core.read_managed(it, fields) == [*own.split(","), "x,manual"]
+    # Where a name is not one of the plugin's, any beside it can be the rest of the same key.
+    assert _core.read_managed(it, {"mood": "moodkey"}) is None
+    assert _core.read_managed(it) is None
+
+
+@pytest.mark.parametrize("name", ["year", "month", "day", "genres", "artists", "releasetype"])
+def test_an_old_list_has_no_name_that_the_plugin_never_wrote(name):
+    """A part of a key that was mapped once, and that beets has a field of the name of."""
+    it = _item(_media_tag_fields={"year", "genres", "artists", "albumtypes"})
+    it["musefs_managed"] = f"artist,title,{name}"
+    assert _core.read_managed(it) is None
+    assert _core.read_managed(it, {"mapped": f"title,{name}"}) == ["artist", f"title,{name}"]
+    assert _core.read_managed(it, {"mapped": name}) == ["artist", "title", name]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "albumtype albumtypes artist_sort artists artists_sort comp genre genres mb_albumartistids"
+        " mb_artistids mb_trackid rg_track_gain track year month day composer_sort",
+        # What later versions of beets do not have.
+        "arranger composer genre lyricist",
+    ],
+)
+def test_an_old_list_of_what_the_releases_wrote_is_read_whole(fields):
+    names = set(fields.split())
+    twins = {"artists": "artist", "genres": "genre", "artists_sort": "artist_sort"}
+    raw = {twins.get(name, name) for name in names - {"year", "month", "day"}}
+    rename = {"mb_trackid": "musicbrainz_trackid", "rg_track_gain": "replaygain_track_gain"}
+    rename["track"] = "tracknumber"
+    first = {rename.get(name, name) for name in raw} | {"date", "beets_path"}
+    # 1.0.0 did not rename these.
+    later = {"artist_sort": "artistsort", "comp": "compilation"}
+    it = _item(_media_tag_fields=names - {"arranger", "composer", "genre", "lyricist"})
+    for keys in (first, {later.get(key, key) for key in first}):
+        it["musefs_managed"] = ",".join(sorted(keys))
+        assert set(_core.read_managed(it)) == keys
+
+
+def test_an_old_list_that_is_not_clear_deletes_nothing_and_says_so():
+    log = []
+    it = _item(title="T")
+    it["musefs_managed"] = "comment,title,x,manual"
+    records, writes = _core.build_records(
+        [it],
+        fields={},
+        stats=SyncStats(),
+        write_path=False,
+        log=SimpleNamespace(warning=lambda message, *args: log.append(message.format(*args))),
+    )
+    assert records[0].delete_keys == []
+    assert writes[0][1] == ["title"]
+    assert len(log) == 1 and "1 track(s)" in log[0]
 
 
 def test_format_managed_sorts_and_dedupes():
@@ -47,9 +99,7 @@ def test_build_records_delete_keys_and_union_persist():
         "title",
         "grouping",
     ])  # grouping was managed before
-    records, writes = _core.build_records(
-        [it], fields={}, stats=SyncStats(), write_path=False, restore_backing=False
-    )
+    records, writes = _core.build_records([it], fields={}, stats=SyncStats(), write_path=False)
     rec = records[0]
     assert rec.delete_keys == ["grouping"]  # dropped from M -> delete
     assert ("title", "T") in rec.pairs and ("artist", "A") in rec.pairs
@@ -59,21 +109,24 @@ def test_build_records_delete_keys_and_union_persist():
     assert set(managed) == {"title", "artist", "grouping"}
 
 
-def test_build_records_restore_backing_clears_deletes_and_tombstones():
-    it = _item(title="T")
-    it["musefs_managed"] = "title,grouping"
+def test_build_records_clears_deletes_and_tombstones_of_what_was_restored():
+    there, gone = _item(title="T"), FakeItem(b"/m/gone.flac", title="T")
+    for it in (there, gone):
+        it["musefs_managed"] = "comment,title"
     records, writes = _core.build_records(
-        [it], fields={}, stats=SyncStats(), write_path=False, restore_backing=True
+        [there, gone],
+        fields={},
+        stats=SyncStats(),
+        write_path=False,
+        restored={"/m/a.flac"},
     )
-    assert records[0].delete_keys == []
-    assert set(writes[0][1]) == {"title"}
+    assert [record.delete_keys for record in records] == [[], ["comment"]]
+    assert [managed for _, managed in writes] == [["title"], ["comment", "title"]]
 
 
 def test_build_records_beets_path_is_managed():
     it = _item(title="T", destination=b"Artist/Album/01 T.flac")
-    records, writes = _core.build_records(
-        [it], fields={}, stats=SyncStats(), write_path=True, restore_backing=False
-    )
+    records, writes = _core.build_records([it], fields={}, stats=SyncStats(), write_path=True)
     assert "beets_path" in {k for k, _ in records[0].pairs}
     assert "beets_path" in writes[0][1]
 

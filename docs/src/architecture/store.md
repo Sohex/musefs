@@ -502,7 +502,8 @@ out of band (the beets plugin uses a beets flexattr; the store is not the
 place for plugin state). musefs renders tags outside its native VOCAB
 (`musefs-format/src/tagmap.rs`) by passthrough (Vorbis uppercased, mp3
 `TXXX`, mp4 freeform), so such tags appear but are not guaranteed
-byte-identical to a given tagger's own per-format encoding. A value a native
+byte-identical to a given tagger's own per-format encoding, and a player may not look for
+them under that name ([#886](https://github.com/Sohex/musefs/issues/886)). A value a native
 field cannot hold (a `rating` outside 0–255 on an MP3, a fractional `bpm` on an
 M4A) takes the same passthrough under its key instead of being dropped; the
 [MP3](../formats/mp3.md#what-round-trips) and
