@@ -253,21 +253,19 @@ pub fn read_without_audio<R: Read + Seek>(
 ) -> std::result::Result<WavFront, WavReadError> {
     // The form's header, and whatever tags are in front of it.
     let mut head = Vec::new();
-    let mut want = 12;
-    loop {
-        let have = head.len() as u64;
+    let mut want = 12u64;
+    while let Some(missing @ 1..) = want.checked_sub(head.len() as u64) {
         if want > file_len {
             return Err(FormatError::NotWav.into());
         }
         if want > cap {
             return Err(WavReadError::MetadataTooLarge { size: want, cap });
         }
-        append_region(r, have, want - have, &mut head)?;
+        append_region(r, want - missing, missing, &mut head)?;
         want = match id3v2::leading_tags_len(&head)? {
             // It asks for more each time, up to a limit on tags.
             Extent::NeedMore { up_to } => up_to,
-            Extent::Complete(tags) if tags + 12 > head.len() => tags as u64 + 12,
-            Extent::Complete(_) => break,
+            Extent::Complete(tags) => tags as u64 + 12,
         };
     }
     let (start, form_end, order) = riff_wave_start(&head)?;
@@ -277,7 +275,7 @@ pub fn read_without_audio<R: Read + Seek>(
     // One that begins in the form counts, though it may run past a size that is too small.
     let trailing: Vec<_> = chunks
         .iter()
-        .filter(|chunk| chunk.offset > bounds.audio_offset)
+        .skip_while(|chunk| &chunk.id != b"data")
         .filter(|chunk| chunk.offset + chunk.len <= file_len && has_tags(chunk))
         .collect();
     let size = bounds.audio_offset + trailing.iter().map(|chunk| chunk.len + 9).sum::<u64>();
@@ -1057,6 +1055,9 @@ mod tests {
             (b"data", vec![0x22; 6]),
         ]);
         assert_eq!(locate_audio(&both).unwrap().audio_length, 6);
+        // It is the type of a `LIST` that says so, whole, and not what another chunk holds.
+        let other = wav(&[(b"fmt ", fmt_pcm()), (b"junk", b"wavl".to_vec())]);
+        assert_eq!(locate_audio(&other), Err(FormatError::NotWav));
     }
 
     #[test]
@@ -1381,12 +1382,27 @@ mod tests {
                 ByteOrder::Little => wav(&chunks),
                 ByteOrder::Big => rifx(&chunks),
             };
+            let form_len = form.len() as u64;
             for file in [form.clone(), [front.clone(), form].concat()] {
                 let len = file.len() as u64;
                 let mut reader = long(&file, len);
                 let found = read_without_audio(&mut reader, len, 1 << 20).unwrap();
                 assert_eq!(found.bounds, locate_audio(&file).unwrap());
                 assert_eq!(found.front, file[..usize_from(found.bounds.audio_offset)]);
+                // A whole form of its own, as if the file had no more than that.
+                let kept: Vec<_> = (chunks.iter())
+                    .filter(|(id, _)| *id != b"junk")
+                    .map(|(id, body)| match *id {
+                        b"data" => (*id, vec![]),
+                        _ => (*id, body.clone()),
+                    })
+                    .collect();
+                let form = match order {
+                    ByteOrder::Little => wav(&kept),
+                    ByteOrder::Big => rifx(&kept),
+                };
+                let in_front = &file[..file.len() - usize_from(form_len)];
+                assert_eq!(found.metadata, [in_front, &form].concat());
                 let (kept, whole) = (read_metadata(&found.metadata), read_metadata(&file));
                 assert_eq!(kept.tags, whole.tags);
                 assert_eq!(
@@ -1437,6 +1453,53 @@ mod tests {
                 Err(WavReadError::MetadataTooLarge { size, cap: 900 }) if size > 900 && size < 1_100
             ));
             assert!(read(1_100).is_ok());
+        }
+    }
+
+    /// The size it names is that of all it would hold, and the cap may be reached.
+    #[test]
+    fn the_metadata_cap_is_exact() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        let form = wav(&[
+            (b"fmt ", fmt_pcm()),
+            (b"data", vec![0x5A; 500]),
+            (b"LIST", info_payload(&[(b"IART", "x")])),
+        ]);
+        let file = [&id3[..], &form].concat();
+        let read = |cap| {
+            let len = file.len() as u64;
+            match read_without_audio(&mut long(&file, len), len, cap) {
+                Ok(_) => None,
+                Err(WavReadError::MetadataTooLarge { size, cap: named }) => {
+                    assert_eq!(named, cap);
+                    Some(size)
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let front = id3.len() as u64 + 12;
+        // The rest of the header, `fmt ` and the header of `data`; then the `LIST` with
+        // its header, and a byte for padding it may need.
+        let all = front + 8 + 16 + 8 + (info_payload(&[(b"IART", "x")]).len() as u64 + 9);
+        assert_eq!(read(front - 1), Some(front));
+        for cap in [front, all - 1] {
+            assert_eq!(read(cap), Some(all));
+        }
+        assert_eq!(read(all), None);
+    }
+
+    #[test]
+    fn a_file_too_short_for_a_form_is_not_a_wav() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        let form = wav(&[]);
+        for file in [
+            &[][..],
+            &form[..11],
+            &form,
+            &id3,
+            &[&id3[..], &form[..11]].concat(),
+        ] {
+            assert_eq!(seek(file, file.len() as u64), Err(FormatError::NotWav));
         }
     }
 

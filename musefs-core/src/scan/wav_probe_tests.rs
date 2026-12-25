@@ -305,3 +305,43 @@ fn scan_single_wav_file_ingests_it() {
     assert_eq!(stats.scanned, 1);
     assert_eq!(stats.skipped, 0);
 }
+
+/// A disk that fails says nothing about the file, so that is an error and no verdict.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_read_is_no_verdict_on_the_file() {
+    // Nothing is mapped at its start, and reading there fails with EIO.
+    let failing = std::fs::File::open("/proc/self/mem").unwrap();
+    for name in ["x.wav", "x.m4a", "x.mp3", "x.flac", "x.ogg"] {
+        let err = probe_body(Path::new(name), &failing, 1 << 20, WINDOW).err();
+        assert_eq!(err.and_then(|e| e.raw_os_error()), Some(5), "{name}");
+    }
+}
+
+/// One that is cut short while it is read is read again, whatever the format. One that was
+/// too short all along has a verdict.
+#[test]
+fn a_file_cut_short_during_the_probe_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["x.wav", "x.m4a", "x.mp3", "x.flac", "x.ogg"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let cut = path.clone();
+        set_after_s1_hook(move || {
+            let file = std::fs::File::options().write(true).open(&cut).unwrap();
+            file.set_len(5).unwrap();
+        });
+        let inodes = InodeKeeping::default();
+        let raced = probe_file(&path, WINDOW, ChecksumTier::None, &inodes);
+        clear_after_s1_hook();
+        assert!(
+            matches!(raced, Ok(ProbeOutcome::Raced)),
+            "{name}: {raced:?}"
+        );
+        let settled = probe_file(&path, WINDOW, ChecksumTier::None, &inodes);
+        assert!(
+            matches!(settled, Ok(ProbeOutcome::Failed(_))),
+            "{name}: {settled:?}"
+        );
+    }
+}

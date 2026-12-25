@@ -111,11 +111,11 @@ exclude_re = [
     # shim, like the metrics counters above. (Was in `probe_body` before #651 moved
     # the message out of the log call and into this helper.)
     # guard: op=">" fn="unparseable" rows=3
-'musefs-core/src/scan\.rs:1646:31:',
+'musefs-core/src/scan\.rs:1650:31:',
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3093:46:',
+'musefs-core/src/scan\.rs:3097:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -127,7 +127,7 @@ exclude_re = [
     # (`scan_bytes_read`), which lives behind the `metrics` feature the in-diff
     # gate does not build — the same class as the batching-cadence entries below.
     # guard: op="&&" fn="probe_body" rows=1
-'musefs-core/src/scan\.rs:1584:41:',
+'musefs-core/src/scan\.rs:1588:41:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
@@ -140,30 +140,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3231:22:',
+'musefs-core/src/scan\.rs:3235:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3342:33:',
+'musefs-core/src/scan\.rs:3346:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3342:48:',
+'musefs-core/src/scan\.rs:3346:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3342:63:',
+'musefs-core/src/scan\.rs:3346:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3356:37:',
+'musefs-core/src/scan\.rs:3360:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3358:41:',
+'musefs-core/src/scan\.rs:3362:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3358:56:',
+'musefs-core/src/scan\.rs:3362:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3358:71:',
+'musefs-core/src/scan\.rs:3362:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3343:21:',
+'musefs-core/src/scan\.rs:3347:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3359:29:',
+'musefs-core/src/scan\.rs:3363:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -185,9 +185,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:3742:29:',
+'musefs-core/src/scan\.rs:3746:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:3932:29: replace \+ with -',
+'musefs-core/src/scan\.rs:3936:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -356,6 +356,11 @@ exclude_re = [
     # mp3 frame runs_through `at < before` -> `<=`: `before` is where a tag starts, with
     # `T`, `I` or `3`, and no frame header does. Equivalent.
     'replace < with <= in runs_through',
+
+    # wav read_without_audio `want > file_len` -> `>=`: a file that ends where the header of
+    # its form does has no chunks, and is `NotWav` either way. Equivalent.
+    # guard: op=">" fn="read_without_audio" rows=1
+    'musefs-format/src/wav\.rs:258:17: replace > with >= in read_without_audio',
 
     # wav data_bounds `fmt > data` -> `>=`: both are payload offsets of different
     # chunks of one walk, which always advances, so they are never equal. Equivalent.

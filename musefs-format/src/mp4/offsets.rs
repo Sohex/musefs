@@ -107,7 +107,8 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     let (offsets, width) = match (table(b"stco"), table(b"co64")) {
         (Some(stco), _) => (stco, 4),
         (None, Some(co64)) => (co64, 8),
-        (None, None) => return Some(sizes.count == 0),
+        // Synthesis refuses a track without either, whatever its sizes.
+        (None, None) => return None,
     };
     let chunks = entries(offsets, width)?
         .chunks_exact(width)

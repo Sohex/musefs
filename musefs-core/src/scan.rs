@@ -1355,7 +1355,14 @@ fn probe_file(
     #[cfg(test)]
     fire_after_s1();
 
-    let probed = probe_body(path, &file, s1.size, window)?;
+    let probed = match probe_body(path, &file, s1.size, window) {
+        // It ends sooner than it says, or than it did a moment ago, for which the s2 check
+        // below has it read again. Either way the disk is not at fault.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            ProbeBody::Failed(skipped(path, &e.to_string()))
+        }
+        probed => probed?,
+    };
     // Inside the sandwich: the s2 check below covers the checksum reads too.
     let settled = match probed {
         ProbeBody::Failed(f) => Err(f),
@@ -1507,10 +1514,7 @@ fn probe_body(
         let mut f = file;
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
-            // An `UnexpectedEof` is the file's own fault, which ends too soon.
-            Err(mp4::Mp4ScanError::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
-                return Err(e);
-            }
+            Err(mp4::Mp4ScanError::Io(e)) => return Err(e),
             Err(e) => {
                 return Ok(ProbeBody::Failed(match e {
                     // 1.3.0 stored these, and no open of one can succeed.

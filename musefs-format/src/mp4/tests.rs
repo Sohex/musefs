@@ -4030,6 +4030,39 @@ fn samples_outside_mdat_are_refused() {
     }
 }
 
+/// A chunk's samples are those after the ones of the chunks before it, and no more than
+/// are left.
+#[test]
+fn a_chunk_has_its_own_samples_sizes() {
+    let refused = |sizes: &[u32], second: u32| {
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let count = u32::try_from(sizes.len()).unwrap();
+            let stbl = [
+                full(b"stco", &[2, at, at.wrapping_add(second)]),
+                full(b"stsc", &[1, 1, 2, 1]),
+                full(b"stsz", &[&[0, count], sizes].concat()),
+            ]
+            .concat();
+            let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &bx(b"stbl", &stbl))].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &bx(b"mdia", &mdia))].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", &[0x5A; 20]),
+            ];
+            boxes.concat()
+        };
+        refusal(&build(u32::try_from(build(0).len() - 20).unwrap()))
+    };
+    // The second chunk has the third sample, and the fourth if there is one.
+    assert_eq!(refused(&[9, 9, 1], 19), None);
+    assert_eq!(refused(&[1, 1, 9], 11), None);
+    assert_eq!(refused(&[1, 1, 9], 12), Some(OUTSIDE));
+    assert_eq!(refused(&[9, 9, 1, 1], 18), None);
+    assert_eq!(refused(&[9, 9, 1, 1], 19), Some(OUTSIDE));
+}
+
 /// Each run of `stsc` counts from its first chunk on, and each chunk from its own offset.
 #[test]
 fn every_chunk_of_every_track_is_looked_at() {

@@ -1001,6 +1001,10 @@ see the [Release notes](release-notes.md).
   `data` chunks or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
   as `unparseable`, and the log says `damaged file` and why.
 
+- **A disk error while scanning an M4A** is reported as one, as for the other formats, and no
+  longer as an `unparseable` file. And an MP3 or Ogg file that is cut short while a scan reads
+  it is read again, not reported as a disk error.
+
 - **Tags behind the audio of a WAV over 64 MiB are read.** A scan now seeks past the audio
   of a WAV of any size. Before, it read up to 64 MiB of each.
 

@@ -231,6 +231,20 @@ mod tests {
         frame
     }
 
+    /// A frame that begins in the tag does not run through it.
+    #[test]
+    fn frames_inside_a_tag_do_not_make_it_audio() {
+        // 8 kbit/s at 24 kHz takes 24 bytes.
+        let frames = mpeg([0xFF, 0xF3, 0x14, 0], 24, &[]).repeat(2);
+        for front in [200, 40_000] {
+            let mut file = vec![0; front];
+            file.extend(id3v1_trailer());
+            let inside = file.len() - frames.len();
+            file[inside..].copy_from_slice(&frames);
+            assert_eq!(whole(&file).unwrap(), vec![id3v1(front)]);
+        }
+    }
+
     /// #857: what a tag would begin with, inside a frame that ends where it would.
     #[test]
     fn a_tag_that_a_frame_runs_through_is_audio() {
@@ -242,6 +256,8 @@ mod tests {
             ([0xFF, 0xF5, 0xE8, 0], 1440, "MPEG-2 layer II, 160k, 16 kHz"),
             ([0xFF, 0xFB, 0x00, 0], 626, "free format"),
             ([0xFF, 0xFB, 0x02, 0], 627, "free format, padded"),
+            ([0xFF, 0xFF, 0x00, 0], 624, "layer I, free format"),
+            ([0xFF, 0xFF, 0x02, 0], 628, "layer I, free format, padded"),
             (
                 [0xFF, 0xE3, 0x08, 0],
                 5760,
@@ -251,11 +267,16 @@ mod tests {
             // Before it one without padding, which a real stream alternates.
             let mut unpadded = header;
             unpadded[2] &= !2;
-            let before = len - usize::from(header[2] >> 1 & 1);
+            let slot = if header[1] & 6 == 6 { 4 } else { 1 };
+            let before = len - slot * usize::from(header[2] >> 1 & 1);
             for tag in [&v1, &v2] {
                 let frame = mpeg(header, len, tag);
                 let chain = [mpeg(unpadded, before, &[]), frame.clone()].concat();
                 assert_eq!(whole(&chain).unwrap(), vec![], "{what}");
+                // The other way round as well.
+                let padded = mpeg(header, len, &[]);
+                let turned = [padded, mpeg(unpadded, before, tag)].concat();
+                assert_eq!(whole(&turned).unwrap(), vec![], "{what}, first");
                 // Followed by a tag of its own, that is the only one.
                 let tagged = [&chain[..], &v1].concat();
                 assert_eq!(whole(&tagged).unwrap(), vec![id3v1(chain.len())], "{what}");
