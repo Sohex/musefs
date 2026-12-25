@@ -118,7 +118,7 @@ bytes, so a rewrite that lands mid-read fails that read — and this guarantee
 holds on the hot path and not only through `resolve()`.
 
 It covers the reads that reach musefs, which is not every read. With
-`--keep-cache`, on by default, a read the kernel can satisfy from its page cache
+`--keep-cache`, on by default except on FreeBSD, a read the kernel can satisfy from its page cache
 never becomes a FUSE request, so no re-stat runs for it. An in-place rewrite of a
 backing file behind a file that is already open and cached is therefore not seen
 by those cached reads. The next open resolves the file again, and fails with `EIO`
@@ -201,6 +201,11 @@ given, files are opened with `FOPEN_DIRECT_IO`, a `getattr` reply has no lifetim
 mount that folds case neither has an entry. It also gives a process that opens a folder
 twice the same handle both times, so a folder is listed there without one, by cookies that
 carry the tree's generation.
+
+No two entries of the tree ever have one inode. The allocator sees to that, and the tree
+checks it for each file and folder it adds: a track that would need an inode in use is left
+out with an `error` in the log. So a mistake there costs a track, and cannot
+put a folder below itself, where every walk up to the root would go on for ever.
 
 Two kinds of entry get no lifetime in the kernel at all, because no notification would
 name them. One is a name looked up in another case than it is listed in, on a

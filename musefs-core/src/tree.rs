@@ -402,6 +402,8 @@ impl VirtualTree {
         self.track_to_inode.get(&track_id).copied()
     }
 
+    /// Put a track in the tree, unless an inode on its path is taken ([`Self::is_free`]).
+    /// Then it is left out, and so are the folders made for it.
     fn insert_file(&mut self, track_id: i64, path: &RenderedPath, alloc: &mut InodeAllocator) {
         let comps: Vec<&str> = path_components(path).collect();
         if comps.is_empty() {
@@ -410,15 +412,22 @@ impl VirtualTree {
         let mut dir = Self::ROOT;
         let mut dir_path = String::new();
         for comp in &comps[..comps.len() - 1] {
-            let (child, child_path) = self.ensure_dir(dir, &dir_path, comp, alloc);
+            let Some((child, child_path)) = self.ensure_dir(dir, &dir_path, comp, alloc) else {
+                self.leave_out(track_id, dir);
+                return;
+            };
             dir = child;
             dir_path = child_path;
+        }
+        let inode = alloc.file(track_id);
+        if !self.is_free(inode) {
+            self.leave_out(track_id, dir);
+            return;
         }
         let raw_name = comps[comps.len() - 1];
         let truncated = truncate_component(raw_name, true);
         let raw_name = truncated.as_ref();
         let (name, rendered) = self.intern_names(dir, raw_name);
-        let inode = alloc.file(track_id);
         self.track_to_inode.insert(track_id, inode);
         self.nodes.insert(
             inode,
@@ -437,22 +446,48 @@ impl VirtualTree {
         self.insert_folded_child(dir, &name, inode);
     }
 
+    /// May a new node have `inode`? One that is in use must not be given again: the new
+    /// node would take the place of the old one, and a folder that ends up below itself
+    /// that way makes every walk up to the root go on for ever.
+    ///
+    /// The allocator gives each track and each folder a number of its own, so this holds
+    /// already, as long as the store names a track once. It is checked here because the
+    /// walks depend on it, whatever the allocator or the store does.
+    fn is_free(&self, inode: u64) -> bool {
+        !self.nodes.contains_key(&inode)
+    }
+
+    /// Say that `track_id` is not in the tree, and drop the folders that were made for it,
+    /// of which `dir` is the last.
+    fn leave_out(&mut self, track_id: i64, dir: u64) {
+        log::error!(
+            "track {track_id} is not shown: an inode it needs is in use already. This is a \
+             bug in musefs, or the store is damaged"
+        );
+        self.prune_empty_dirs_upward(dir);
+    }
+
+    /// The folder `name` in `parent` and its path, made if it is not there yet. `None` if
+    /// its inode is taken.
     fn ensure_dir(
         &mut self,
         parent: u64,
         parent_path: &str,
         name: &str,
         alloc: &mut InodeAllocator,
-    ) -> (u64, String) {
+    ) -> Option<(u64, String)> {
         let truncated = truncate_component(name, false);
         let name = truncated.as_ref();
         if let Some(existing) = self.dir_child_named(parent, name) {
             let stored = &self.node(existing).expect("dir_child_named node").name;
-            return (existing, join_path(parent_path, stored));
+            return Some((existing, join_path(parent_path, stored)));
         }
         let (unique, rendered) = self.intern_names(parent, name);
         let full = join_path(parent_path, &unique);
         let inode = alloc.folder(&Name::from(full.as_str()));
+        if !self.is_free(inode) {
+            return None;
+        }
         self.nodes.insert(
             inode,
             Node {
@@ -470,7 +505,7 @@ impl VirtualTree {
             .insert(Arc::clone(&unique), inode);
         self.insert_rendered_child(parent, &rendered, &unique, inode);
         self.insert_folded_child(parent, &unique, inode);
-        (inode, full)
+        Some((inode, full))
     }
 
     /// The `(disambiguated, rendered)` name pair for a new child of `dir`, as
@@ -1360,6 +1395,51 @@ mod tests {
         assert_eq!(tree.inode_of_track(1), Some(3));
         let again = VirtualTree::build_with(&entries, &mut alloc);
         assert!(tree.equiv(&again), "an id out of range keeps its inode too");
+    }
+
+    /// An inode that is in use is not given to a second node, be it a file's or a
+    /// folder's. The track that needed it is left out, with the folders made for it, and
+    /// the rest of the tree is as if it had never been there.
+    #[test]
+    fn a_track_whose_inode_is_taken_is_left_out() {
+        type Tamper = fn(&mut InodeAllocator);
+        let rest: [(i64, RenderedPath); 2] = [(1, "A/x.flac".into()), (2, "A/y.flac".into())];
+        let cases: [(&str, i64, &str, Tamper); 6] = [
+            ("a track that is there already", 1, "B/C/z.flac", |_| {}),
+            ("a file on the root", -1, "B/C/z.flac", |a| {
+                a.strays.insert(-1, VirtualTree::ROOT);
+            }),
+            ("a file on its own folder", -1, "B/z.flac", |a| {
+                a.paths.insert("B".into(), 40);
+                a.strays.insert(-1, 40);
+            }),
+            ("a folder on the root", 3, "B/C/z.flac", |a| {
+                a.paths.insert("B/C".into(), VirtualTree::ROOT);
+            }),
+            ("a folder on the one it is in", 3, "B/C/z.flac", |a| {
+                a.paths.insert("B".into(), 40);
+                a.paths.insert("B/C".into(), 40);
+            }),
+            ("a folder on a file", 3, "A/C/z.flac", |a| {
+                a.paths.insert("A/C".into(), track_inode(1).unwrap());
+            }),
+        ];
+        for (what, id, path, tamper) in cases {
+            for ci in [false, true] {
+                let alloc = || {
+                    let mut alloc = InodeAllocator::new(false);
+                    tamper(&mut alloc);
+                    alloc
+                };
+                let without = VirtualTree::build_with_ci(&rest, &mut alloc(), ci);
+                let mut entries = rest.to_vec();
+                entries.push((id, path.into()));
+                let with = VirtualTree::build_with_ci(&entries, &mut alloc(), ci);
+                assert!(with.equiv(&without), "{what}");
+                assert_eq!(with.nodes.len(), without.nodes.len(), "{what}");
+                assert_eq!(with.path_of(track_inode(2).unwrap()), "A/y.flac", "{what}");
+            }
+        }
     }
 
     /// Every name that no longer leads where it did, once, folders included.

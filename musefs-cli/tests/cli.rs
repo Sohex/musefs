@@ -65,7 +65,8 @@ fn parses_mode_and_tuning_flags() {
             assert_eq!(args.attr_ttl_ms, 1000); // default
             assert_eq!(args.max_readahead_kib, 512); // default
             assert_eq!(args.max_background, 64); // default
-            assert!(args.keep_cache); // #432: default on
+            // #432: default on, except on FreeBSD.
+            assert_eq!(args.keep_cache, !cfg!(target_os = "freebsd"));
         }
         Command::Scan { .. } => panic!("expected mount"),
         _ => unreachable!(),
@@ -234,6 +235,7 @@ fn parse_mount_config_defaults_are_sensible() {
 #[test]
 fn parse_mount_config_keep_cache_sets_flag() {
     let args = mount_args(&[
+        "--keep-cache",
         "--template",
         "$title",
         "--mode",

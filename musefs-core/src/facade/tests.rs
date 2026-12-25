@@ -1306,6 +1306,19 @@ fn fs_with_poll_interval(interval: std::time::Duration) -> (tempfile::TempDir, M
     (dir, fs)
 }
 
+/// The FUSE layer decides by this how long the kernel may keep a name.
+#[test]
+fn folds_case_is_what_the_mount_was_opened_with() {
+    for case_insensitive in [false, true] {
+        let cfg = MountConfig {
+            case_insensitive,
+            ..MountConfig::default()
+        };
+        let fs = Musefs::open(musefs_db::Db::open_in_memory().unwrap(), cfg).unwrap();
+        assert_eq!(fs.folds_case(), case_insensitive);
+    }
+}
+
 #[test]
 fn poll_due_false_within_interval_true_after_expiry() {
     let (_d, fs) = fs_with_poll_interval(std::time::Duration::from_hours(1));

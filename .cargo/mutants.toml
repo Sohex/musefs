@@ -402,50 +402,6 @@ exclude_re = [
     # precedent. The decrement's correctness is pinned by the UTF-8-boundary truncation
     # tests; only the un-steppable `/=` replacement is excluded. Sole `-=` in the fn.
     'replace -= with /= in truncate_bytes',
-    # truncate_component empty-string const returns (`Cow::Borrowed("")` /
-    # `Cow::Owned("".to_owned())`): hang-class. An empty component is unreachable in
-    # production — callers pass non-empty `/`-split path components and the fn never
-    # shrinks a non-empty name to "" — and forcing every component empty makes a
-    # rebuild test spin past the timeout (reported TIMEOUT, never a clean kill). The
-    # NON-empty const returns (`"xyzzy"`) stay in scope and ARE caught, so the fn's real
-    # behavior is still pinned; only the unreachable empty returns are excluded. (`.`
-    # stands in for the `'` in `Cow<'_, str>`, which a TOML literal string can't hold.)
-    'replace truncate_component -> Cow<._, str> with Cow::Borrowed\(""\)',
-    'replace truncate_component -> Cow<._, str> with Cow::Owned\(""\.to_owned\(\)\)',
-
-    # #305 folded-inode allocator — hang-class (TIMEOUT-only) mutants, the SP3
-    # non-terminating-loop precedent. InodeAllocator::key() transforms a path into
-    # the inode map key (case-folded on folded mounts, identity otherwise).
-    # Replacing its body with a constant — `Default::default()` is the empty
-    # `Arc<str>` since #629 made the key a shared handle — makes every folder intern
-    # to one key, so every folder collapses onto a single inode and becomes its own
-    # parent; path_of's `while cur != ROOT` walk then spins forever (observed
-    # canceling the in-diff CI job). One const-return at one site. key()'s real
-    # behavior is pinned functionally: the fold-vs-identity branch is exercised by
-    # folded_dir_recase_keeps_survivor_inode (folded) and
-    # case_sensitive_keeps_both_dirs_separate (identity).
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::key -> Name with',
-    # folder and count_up const-returns `-> 0` / `-> 1`: same hang-class. A constant
-    # inode for every folder collides them all (inode 0, or ROOT for 1) into a
-    # self-parenting cycle, so path_of loops forever. The real contract, a fresh inode
-    # per new path and reuse on repeat, is pinned by
-    # build_with_keeps_inodes_stable_across_rebuilds and the prune_retired tests. The
-    # `+=` mutants of count_up are caught: `-=` underflows, and `*=` overflows in the
-    # 2,200 folders of tree_footprint.
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::folder -> u64 with [01]',
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::count_up -> u64 with [01]',
-    # A file's inode, the same class again. A constant one, from `file` or from
-    # `track_inode`, puts every file on one node, or on the root, and a rebuild walks in
-    # circles taking memory as it goes (it brought down a 4 GB run). The numbers
-    # themselves are pinned by files_and_folders_never_share_an_inode, and that they
-    # stay with their track by a_file_inode_stays_with_its_track.
-    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::file -> u64 with [01]',
-    'musefs-core/src/tree\.rs:\d+:\d+: replace track_inode -> Option<u64> with Some\([01]\)',
-    # So do the ones of its arithmetic, `2 * id + 1`: each gives two files one inode, or a
-    # file the root's or a folder's. They fail the test of the numbers too, but not before
-    # another has taken all the memory there is, which stopped a CI runner.
-    'musefs-core/src/tree\.rs:\d+:\d+: replace \* with [+/] in track_inode',
-    'musefs-core/src/tree\.rs:\d+:\d+: replace \+ with [-*] in track_inode',
 
     # Db::with_raw_conn is #[cfg(feature = "fuzzing")] — a test/fuzz-only raw
     # rusqlite-connection escape hatch enabled solely by the out-of-workspace fuzz

@@ -84,7 +84,9 @@ it. Raising verbosity during an interactive scan is safe.
   store per schema bump — it is at `warn` precisely so it lands in your
   scrollback before you ever try to run an older musefs against that store.
 - `error` sits above it, reserved for a caught panic in a synthesis or scan
-  worker, a scan aborted mid-ingest, and recovered lock poisoning.
+  worker, a scan aborted mid-ingest, recovered lock poisoning, and a track that cannot
+  be shown because the number its file or folder needs is in use (`track N is not
+  shown: …`). That last one is a bug in musefs or a damaged store: please report it.
 
 ### `-v` (`info`) — "why is my mount doing this"
 
