@@ -2123,17 +2123,6 @@ fn stored_text(probed: &Probed) -> impl Iterator<Item = (Cow<'_, str>, &str)> {
 fn check_id3_tag_fits(abs_path: &Path, probed: &Probed) -> Result<()> {
     use musefs_format::{ArtInput, BinaryTagInput, BlobLen, TagInput, mp3};
 
-    let cap = mp3::MAX_TAG_BODY;
-    let text: usize = probed.tags.iter().map(|(k, v)| k.len() + v.len()).sum();
-    let binary: usize = probed.binary_tags.iter().map(|b| b.payload.len()).sum();
-    let pictures = (probed.pictures.iter())
-        .map(|p| p.data.len() + p.mime.len() + p.description.len())
-        .sum::<usize>();
-    let len = (text + binary + pictures) as u64;
-    // What a frame needs besides comes to a few MiB at most, with as many as there can be.
-    if len <= cap / 2 {
-        return Ok(());
-    }
     let tags: Vec<TagInput> = stored_text(probed)
         .map(|(key, value)| TagInput::new(&key, value))
         .collect();
@@ -2165,12 +2154,17 @@ fn check_id3_tag_fits(abs_path: &Path, probed: &Probed) -> Result<()> {
         .collect();
     match mp3::synthesize_layout(0, 1, &tags, &binary, &arts) {
         Err(musefs_format::FormatError::TooLarge) => {
+            let text = (probed.tags.iter()).map(|(k, v)| k.len() + v.len());
+            let binary = probed.binary_tags.iter().map(|b| b.payload.len());
+            let pictures =
+                (probed.pictures.iter()).map(|p| p.data.len() + p.mime.len() + p.description.len());
+            let len = text.chain(binary).chain(pictures).sum::<usize>() as u64;
             Err(crate::error::CoreError::TrackMetadataTooLarge {
                 path: abs_path.to_path_buf(),
                 what: "its tags and pictures, without the headers of their frames, are",
                 format: "ID3",
                 len,
-                cap,
+                cap: mp3::MAX_TAG_BODY,
             })
         }
         // Any other error is not about the size, and is not this check's to report.

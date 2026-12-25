@@ -1606,6 +1606,21 @@ fn check_storable_refuses_an_id3_tag_that_cannot_be_made() {
         err.contains(&size) && err.contains("ID3 metadata limit"),
         "{err}"
     );
+    // Everything counts towards it.
+    let mut p = mk(high, musefs_db::Format::Mp3);
+    p.tags = vec![
+        ("title".into(), "Sun".into()),
+        ("mood".into(), "calm".into()),
+    ];
+    let binary = |key: &str, payload: &[u8]| EmbeddedBinaryTag {
+        key: key.into(),
+        payload: payload.to_vec(),
+    };
+    p.binary_tags = vec![binary("PRIV", b"12345"), binary("GEOB", b"123")];
+    p.pictures[0].description = "back".into();
+    let err = check_storable(Path::new("/x"), &p).unwrap_err().to_string();
+    let size = format!("are {} bytes", len + 5 + 3 + 4 + 4 + 5 + 3 + 4);
+    assert!(err.contains(&size), "{err}");
     // An M4A has room for more.
     check(MAX_ART_BYTES, musefs_db::Format::M4a).unwrap();
 }
@@ -1619,6 +1634,20 @@ fn check_storable_counts_only_what_is_stored() {
     pairs.push(("K", "v"));
     let err = check_storable(Path::new("/x"), &probed_with_text_tags(&pairs)).unwrap_err();
     assert!(err.to_string().contains("it has 4097 tags"), "{err}");
+
+    // Nor do binary tags without a payload, or without a name.
+    let mut p = probed_with_text_tags(&[]);
+    let binary = |key: &str, payload: &[u8]| EmbeddedBinaryTag {
+        key: key.into(),
+        payload: payload.to_vec(),
+    };
+    p.binary_tags = vec![binary("PRIV", b"1"); 4096];
+    p.binary_tags.push(binary("PRIV", b""));
+    p.binary_tags.push(binary("\u{1}", b"1"));
+    check_storable(Path::new("/x"), &p).unwrap();
+    p.binary_tags.push(binary("PRIV", b"1"));
+    let err = check_storable(Path::new("/x"), &p).unwrap_err();
+    assert!(err.to_string().contains("it has 4097 binary tags"), "{err}");
 }
 
 #[test]
