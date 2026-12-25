@@ -116,6 +116,8 @@ wait for the files that a scan is reading.
   default is two workers for each CPU.
 - What is not a read shares the other workers. If all of them wait for the disk, so does
   the next `open` or `stat`, until one is done.
+- A scan looks once more, while it has the store locked, at files that may have moved. On a
+  busy disk, one look waits for the reads before it, and a writer with it.
 - The kernel stops sending requests that a program has not asked for, such as read-ahead,
   while too many are under way (`--max-background`).
 

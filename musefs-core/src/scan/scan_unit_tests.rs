@@ -1171,42 +1171,79 @@ fn a_file_that_may_have_moved_is_hashed_before_the_batch() {
     assert_eq!(arrival(MatchStrictness::Auto), None, "its path is known");
 }
 
+/// A store with the track of a file of ten digits that is gone, and that file under another
+/// name, as a scan has probed it.
+fn moved_file(dir: &Path) -> (Db, i64, Unit) {
+    let new = dir.join("new.flac");
+    std::fs::write(&new, b"0123456789").unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let id = db
+        .upsert_track(&NewTrack {
+            backing_path: dir.join("gone.flac"),
+            format: Format::Flac,
+            audio_offset: 0,
+            audio_length: 10,
+            backing_size: 10,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        })
+        .unwrap();
+    let (print, hash) = ("c".repeat(64), DIGITS_HASH);
+    db.set_track_checksums(id, ChecksumWrite::Set(&print), ChecksumWrite::Set(hash))
+        .unwrap();
+    let mut unit = unit_with(new.to_str().unwrap(), Some(print));
+    unit.stamp = BackingStamp::from_metadata(&std::fs::metadata(&new).unwrap());
+    (db, id, unit)
+}
+
+/// SHA-256 of the ten digits.
+const DIGITS_HASH: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
 /// A file can change after it was hashed, while the batch hashes others. Then it is not
 /// known to be the one that is gone, whose track keeps its tags for the one that is.
 #[test]
 fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
     for changes in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join("new.flac");
-        std::fs::write(&new, b"0123456789").unwrap();
-        let db = Db::open_in_memory().unwrap();
-        let (fp, gone) = ("c".repeat(64), dir.path().join("gone.flac"));
-        let id = db
-            .upsert_track(&NewTrack {
-                backing_path: gone.clone(),
-                format: Format::Flac,
-                audio_offset: 0,
-                audio_length: 10,
-                backing_size: 10,
-                backing_mtime_ns: 0,
-                backing_ctime_ns: 0,
-                backing_ino: None,
-            })
-            .unwrap();
-        // SHA-256 of the ten digits.
-        let hash = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
-        let (print, hash) = (ChecksumWrite::Set(&fp), ChecksumWrite::Set(hash));
-        db.set_track_checksums(id, print, hash).unwrap();
-        let mut unit = unit_with(new.to_str().unwrap(), Some(fp.clone()));
-        unit.stamp = BackingStamp::from_metadata(&std::fs::metadata(&new).unwrap());
+        let (db, id, mut unit) = moved_file(dir.path());
         hash_arrival(&db, &mut unit, MatchStrictness::Auto).unwrap();
+        let new = unit.abs_path.clone();
         if changes {
             std::fs::write(&new, b"another song").unwrap();
         }
         ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Add).unwrap();
         let track = db.get_track(id).unwrap().unwrap();
-        assert_eq!(track.backing_path == gone, changes);
+        assert_eq!(track.backing_path != new, changes);
         assert_eq!(db.list_tracks().unwrap().len(), 1 + usize::from(changes));
+    }
+}
+
+/// What was no candidate before the batch is hashed in it, if that is what it takes. If the
+/// file that was gone is back by then, it keeps its track.
+#[test]
+fn a_file_that_nobody_has_hashed_is_hashed_in_the_batch() {
+    for (strictness, comes_back) in [
+        (MatchStrictness::Auto, false),
+        (MatchStrictness::Strict, false),
+        (MatchStrictness::Auto, true),
+        (MatchStrictness::Fast, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, id, unit) = moved_file(dir.path());
+        let (new, gone) = (unit.abs_path.clone(), dir.path().join("gone.flac"));
+        set_hook(&DURING_FULL_HASH_HOOK, move || {
+            if comes_back {
+                std::fs::write(&gone, b"0123456789").unwrap();
+            }
+        });
+        ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+        clear_hook(&DURING_FULL_HASH_HOOK);
+        let track = db.get_track(id).unwrap().unwrap();
+        assert_eq!(track.backing_path == new, !comes_back, "{strictness:?}");
+        // Fast does not read it, and so has no hash to vouch for.
+        let hash = (strictness != MatchStrictness::Fast).then_some(DIGITS_HASH);
+        assert_eq!(track.content_hash.as_deref(), hash, "{strictness:?}");
     }
 }
 
