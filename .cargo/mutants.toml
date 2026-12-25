@@ -434,6 +434,13 @@ exclude_re = [
     # 2,200 folders of tree_footprint.
     'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::folder -> u64 with [01]',
     'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::count_up -> u64 with [01]',
+    # A file's inode, the same class again. A constant one, from `file` or from
+    # `track_inode`, puts every file on one node, or on the root, and a rebuild walks in
+    # circles taking memory as it goes (it brought down a 4 GB run). The numbers
+    # themselves are pinned by files_and_folders_never_share_an_inode, and that they
+    # stay with their track by a_file_inode_stays_with_its_track.
+    'musefs-core/src/tree\.rs:\d+:\d+: replace InodeAllocator::file -> u64 with [01]',
+    'musefs-core/src/tree\.rs:\d+:\d+: replace track_inode -> Option<u64> with Some\([01]\)',
 
     # Db::with_raw_conn is #[cfg(feature = "fuzzing")] — a test/fuzz-only raw
     # rusqlite-connection escape hatch enabled solely by the out-of-workspace fuzz

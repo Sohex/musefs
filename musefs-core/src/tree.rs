@@ -1528,23 +1528,31 @@ mod tests {
 
     #[test]
     fn prune_retired_waits_for_threshold() {
-        // Drives the map to exactly 2x live nodes: prune must NOT fire at
-        // equality (pins the `<=` boundary for the mutation gate).
+        // Drives the map to exactly 2x live folders: prune must NOT fire at
+        // equality (pins the `<=` boundary for the mutation gate). Three live folders,
+        // the root among them, since at two "twice" and "two more" are the same.
         let mut alloc = InodeAllocator::new(false);
-        let t1 = VirtualTree::build_with(&[(1, "A/x.flac".into())], &mut alloc);
+        let build = |alloc: &mut InodeAllocator, a: &str, b: &str| {
+            let tree = VirtualTree::build_with(
+                &[
+                    (1, format!("{a}/x.flac").into()),
+                    (2, format!("{b}/y.flac").into()),
+                ],
+                alloc,
+            );
+            alloc.prune_retired(&tree);
+            tree
+        };
+        let t1 = build(&mut alloc, "A", "B"); // paths: "", A, B = 3
         let a_dir = t1.lookup(VirtualTree::ROOT, "A").unwrap();
-        // paths: "", A = 2
-        let t2 = VirtualTree::build_with(&[(1, "B/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t2); // paths 3, live 2 -> 3 <= 4, no prune
-        let t3 = VirtualTree::build_with(&[(1, "C/y.flac".into())], &mut alloc);
-        alloc.prune_retired(&t3); // paths 4, live 2 -> 4 <= 4, still no prune
+        build(&mut alloc, "C", "D"); // paths 5, live 3 -> 5 <= 6, no prune
+        build(&mut alloc, "D", "E"); // paths 6, live 3 -> 6 <= 6, still no prune
         assert_eq!(
             alloc.paths.get("A"),
             Some(&a_dir),
             "at exactly 2x live the retired entries must survive"
         );
-        let t4 = VirtualTree::build_with(&[(1, "D/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t4); // paths 5 > 4: prune fires
+        let t4 = build(&mut alloc, "E", "F"); // paths 7 > 6: prune fires
         assert!(
             !alloc.paths.contains_key("A"),
             "past 2x live the prune must fire"
