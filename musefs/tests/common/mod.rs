@@ -1,7 +1,9 @@
 //! What the tests that run the binary share. Not every one uses all of it.
 #![allow(dead_code)]
 
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub fn musefs() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_musefs"));
@@ -50,4 +52,55 @@ pub fn make_flac(comments: &[&str], audio: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&flac_block(4, &vorbis_comment_body(comments), true));
     out.extend_from_slice(audio);
     out
+}
+
+/// A mount by the binary, unmounted when it is dropped.
+pub struct Mounted {
+    child: Child,
+    dir: tempfile::TempDir,
+}
+
+impl Mounted {
+    /// Mount `db` with `flags`, and wait until it is there.
+    pub fn new(db: &Path, flags: &[&str]) -> Mounted {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = musefs();
+        // Where `fusermount3` is.
+        command.env("PATH", std::env::var_os("PATH").unwrap());
+        command.arg("mount").arg(dir.path()).arg("--db").arg(db);
+        let child = command.args(flags).stderr(Stdio::null()).spawn().unwrap();
+        let mounted = Mounted { child, dir };
+        let start = Instant::now();
+        let before = rustix::fs::stat(mounted.dir.path().parent().unwrap()).unwrap();
+        while rustix::fs::stat(mounted.dir.path()).unwrap().st_dev == before.st_dev {
+            assert!(start.elapsed() < Duration::from_secs(120), "no mount");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mounted
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let pid = rustix::process::Pid::from_child(&self.child);
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let _ = self.child.wait();
+    }
+}
+
+/// Everything below `dir`, folders after what is in them.
+pub fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(walk(&entry.path()));
+        }
+        found.push(entry.path());
+    }
+    found
 }
