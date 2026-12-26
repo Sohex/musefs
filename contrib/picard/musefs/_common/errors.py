@@ -46,6 +46,19 @@ class LibraryMissing(Exception):  # noqa: N818
         )
 
 
+class ForeignSideFile(sqlite3.OperationalError):  # noqa: N818
+    """SQLite would write over the file at ``path``, or delete it, for its name alone: it
+    is where SQLite keeps a file of its own beside the store, but is something else, such
+    as a hard link to a song. The store was not opened."""
+
+    def __init__(self, path):
+        self.path = path
+        super().__init__(
+            f"opening the musefs DB would destroy {path}: it has the name of a file that "
+            f"SQLite keeps beside the DB, but is something else, or a link; move it away"
+        )
+
+
 class ScanError(Exception):  # noqa: N818
     """A `musefs scan` invocation failed. ``kind`` is one of ``"not_found"``,
     ``"timeout"``, ``"failed"``; the remaining attributes carry enough context
@@ -64,7 +77,9 @@ class ScanError(Exception):  # noqa: N818
         if self.kind == "not_found":
             return f"musefs binary '{self.binary}' not found"
         if self.kind == "timeout":
-            return f"`{self.binary} scan` for {self.target} timed out after {self.timeout}s"
+            return (
+                f"`{self.binary} scan` for {self.target} gave no sign of life for {self.timeout}s"
+            )
         return (
             f"`{self.binary} scan` failed for {self.target} (exit {self.returncode}): {self.stderr}"
         )

@@ -1,7 +1,10 @@
 //! What the tests that run the binary share. Not every one uses all of it.
 #![allow(dead_code)]
 
-use std::process::Command;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 pub fn musefs() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_musefs"));
@@ -50,4 +53,67 @@ pub fn make_flac(comments: &[&str], audio: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&flac_block(4, &vorbis_comment_body(comments), true));
     out.extend_from_slice(audio);
     out
+}
+
+/// A mount by the binary, unmounted when it is dropped.
+pub struct Mounted {
+    child: Child,
+    dir: tempfile::TempDir,
+}
+
+impl Mounted {
+    /// Mount `db` with `flags`, and wait until it is there.
+    pub fn new(db: &Path, flags: &[&str]) -> Mounted {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = musefs();
+        // Where `fusermount3` is.
+        command.env("PATH", std::env::var_os("PATH").unwrap());
+        command.arg("mount").arg(dir.path()).arg("--db").arg(db);
+        let mut said = tempfile::tempfile().unwrap();
+        command.args(flags).stderr(said.try_clone().unwrap());
+        let child = command.spawn().unwrap();
+        let mut mounted = Mounted { child, dir };
+        let start = Instant::now();
+        let before = rustix::fs::stat(mounted.dir.path().parent().unwrap()).unwrap();
+        while rustix::fs::stat(mounted.dir.path()).unwrap().st_dev == before.st_dev {
+            let ended = mounted.child.try_wait().unwrap();
+            if ended.is_some() || start.elapsed() > Duration::from_secs(120) {
+                let mut stderr = String::new();
+                said.rewind().unwrap();
+                said.read_to_string(&mut stderr).unwrap();
+                panic!("no mount, {ended:?}: {stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mounted
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        // One that has ended has given up its number, which another process may have by now.
+        if self.child.try_wait().is_ok_and(|ended| ended.is_some()) {
+            return;
+        }
+        let pid = rustix::process::Pid::from_child(&self.child);
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let _ = self.child.wait();
+    }
+}
+
+/// Everything below `dir`, folders after what is in them.
+pub fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(walk(&entry.path()));
+        }
+        found.push(entry.path());
+    }
+    found
 }

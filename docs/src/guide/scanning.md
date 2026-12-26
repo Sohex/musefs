@@ -26,10 +26,13 @@ named `track` or `notes.txt` that points at a FLAC is scanned as that FLAC, and
 one named `song.flac` that points at a text file counts as skipped. It is stored
 under the path it resolves to.
 
+`--exclude` leaves something out: see [below](#leaving-folders-out).
+
 `scan` (with or without `--force`) shows a live progress indicator: on an
 interactive terminal, a discovery spinner followed by a determinate bar
 (position, percent, ETA, current file); on a non-interactive stderr (piped or
-logged), throttled `processed N/M (P%)` lines. `--quiet` (`-q`) suppresses the
+logged), throttled `processed N/M (P%)` lines, and if none has come for ten seconds
+one that says it is still working. `--quiet` (`-q`) suppresses the
 progress indicator and the per-target summary, for scripting; scan failures
 still surface on stderr (raise detail with `-v`/`-vv`, or `RUST_LOG=info`).
 Anything logged during the scan (skip warnings, per-file
@@ -51,7 +54,10 @@ Its own breakdown by reason is logged at end of scan too — `failed 38:
 unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is visible
 without `-v`; a further `walk errors N: unreadable=9, symlink=3` line accounts
 for directories and entries the walk itself could not read (those are counted in
-neither `skipped` nor `failed`, since no file was ever queued for them).
+neither `skipped` nor `failed`, since no file was ever queued for them). The run's last
+line has their number too, and the run [exits with `2`](troubleshooting.md#exit-codes).
+`symlink-cycle` counts links to a folder that has been walked already. Nothing is left out
+for those.
 
 The reasons are:
 
@@ -71,7 +77,8 @@ quietly missing its tags. `rejected` and `panicked` are worth reporting: unlike
 anticipate.
 
 A file that changes while it is being read is in none of these counts. It is
-logged and nothing is stored; the next scan picks it up.
+logged and nothing is stored; the next scan picks it up. The last line says how many
+there were, and the run exits with `2`.
 
 A file whose tags or pictures could only be read in part is stored without the parts
 that could not, and is not a failure. The scan logs a line saying what is missing, and
@@ -96,7 +103,8 @@ front of an [MP3](../formats/mp3.md#where-the-tags-are), and tags appended to an
 [M4A](../formats/m4a.md#lossy-edges), are stepped over unread. None of them is
 served.
 
-If any file fails (`failed Y` with `Y > 0`), `scan` exits **2** even though the
+If any file fails (`failed Y` with `Y > 0`), changes while it is read, or is in a folder
+that musefs may not read, `scan` exits **2** even though the
 batch otherwise completes and the parseable files are ingested — so a pipeline
 like `musefs scan … && musefs mount …` stops on a partial or total ingest
 failure rather than mounting an incomplete library. A successful scan exits `0`;
@@ -105,6 +113,46 @@ is the only machine-detectable signal; per-file failures otherwise surface only
 on stderr. The full exit-code contract, and how to raise log detail on those
 failures, are in
 [Logging & troubleshooting](troubleshooting.md#exit-codes).
+
+### Leaving folders out
+
+`--exclude` leaves a folder or a file alone, with all that is in it. Repeat it for more:
+
+```bash
+musefs scan /mnt/music --db library.db --exclude lost+found --exclude '.Trash-*'
+musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
+```
+
+- Without a slash it is a **name**, and counts at any depth below the target. `*` stands for
+  any characters, and `?` for one. Quote those, or the shell may expand them. `'*.wav'`
+  leaves out files. Upper and lower case differ.
+- With a slash it is the **path** of one folder or file, as it would be for a target:
+  `./incoming` is the one in the current folder. `*` and `?` mean nothing special here. A
+  slash at the end makes no path of a name: `incoming/` is the same as `incoming`. Links in it
+  are followed, also to a drive that is not mounted, but it is an error if musefs may not look at one. If there is nothing at the path, a warning
+  says so.
+
+You need it mostly when you scan a whole drive, rather than a folder on it. At the top of a
+drive there are often folders that only root, or another user, may read, and
+[a scan that cannot read a folder exits with `2`](troubleshooting.md#exit-codes):
+
+| Folder | Where it comes from |
+| ------ | ------------------- |
+| `lost+found` | ext4, ext3 and ext2; other filesystems after a repair |
+| `.snapshots` | snapper, mostly on btrfs |
+| `.Trash-*` | deleted files of each user, by file managers |
+| `.Trashes`, `.Spotlight-V100`, `.fseventsd` | macOS |
+
+The warnings name the first ten folders that could not be read. `-vv` shows them all. If your music is in one folder of the
+drive, scan that one, and you need no `--exclude`.
+
+It is about what this run reads. Tracks that are in the store already stay there, and in the
+mount. [`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and
+neither updates nor prunes such tracks. Give both the same. Nor does a track that is left out
+move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
+as a new one with the tags in the file. To keep the tags you gave it, run that scan without
+`--exclude`. With `-v`, a line says how much
+each one left out. A target that is itself left out is an error.
 
 ### Files musefs does not serve
 
@@ -122,7 +170,11 @@ Its log line says which of these it is:
 - **WAV**: RF64 and BW64, a waveform stored as `LIST('wavl')`, and a `fmt ` chunk after
   `data` ([WAV](../formats/wav.md#supported-surface)).
 
-If an earlier version stored a row for one, no scan can refresh it, and every
+A file that contradicts itself about where its audio is counts as `unparseable`, and its log
+line says `damaged file` and what is wrong with it. Players differ in what they make of one, or read
+bytes that the served file has elsewhere.
+
+If an earlier version stored a row for an `unsupported` file, no scan can refresh it, and every
 `revalidate` counts it as failed until `musefs revalidate --prune` removes it, along
 with any tags you had put on it.
 
@@ -164,6 +216,9 @@ before a moved file is retargeted:
   file, even when a stored `content_hash` exists.
 - **`strict`** — require a full-hash match; if the matched candidate has no
   stored `content_hash`, refuse the retarget and insert a fresh row instead.
+
+With any of them, a file whose size, times or inode have changed since the scan read it gets a
+track of its own.
 
 **Upgrading from musefs 1.3.0 or earlier.** Every command other than
 `migrate` refuses a 1.3.0 store until `musefs migrate --db library.db` upgrades it (see

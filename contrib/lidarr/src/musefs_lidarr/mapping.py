@@ -5,8 +5,6 @@ from dataclasses import dataclass
 
 from musefs_common import ArtImage, Record, realpath_key
 
-from .errors import MappingError
-
 
 @dataclass(frozen=True)
 class SkippedPath:
@@ -24,6 +22,13 @@ class SkippedPath:
 # files (e.g. a ``MUSEFS_LIDARR_MANAGED`` Vorbis comment) — see the Lidarr docs.
 MANAGED_KEY = "musefs_lidarr_managed"
 MANAGED_VALUE = "1"
+
+
+def written_value(tracks: int, digest: str = "0" * 64, described: str = "0" * 64) -> str:
+    """The marker's second value, from 2.0.0 on: how many of Lidarr's tracks the file has, a
+    digest of the tags and pictures that the sync left on it, and one of what the row says of
+    those pictures. ``ownership`` puts the digests in once they are written."""
+    return f"{tracks} {digest} {described}"
 
 
 def _text(value) -> str | None:
@@ -101,16 +106,15 @@ def build_pairs(*, track: dict, album: dict, artist: dict) -> list[tuple[str, st
     return _track_pairs(track) + _album_artist_pairs(album, artist)
 
 
-def match_track_file(path_key: str, track_files: list[dict]) -> dict | None:
-    """Return the track file whose real path equals ``path_key``, or None.
+NO_TRACK_FILE = "no matching Lidarr track file"
 
-    Raises ``MappingError`` if more than one track file matches.
-    """
-    matches = [tf for tf in track_files if realpath_key(tf["path"]) == path_key]
-    if len(matches) > 1:
-        ids = ", ".join(str(tf.get("id")) for tf in matches)
-        raise MappingError(f"multiple Lidarr track files match {path_key}: {ids}")
-    return matches[0] if matches else None
+
+def track_files_by_key(track_files: list[dict]) -> dict[str, list[dict]]:
+    """The track files by the real path of each, which is what the store has it under."""
+    by_key: dict[str, list[dict]] = defaultdict(list)
+    for track_file in track_files:
+        by_key[realpath_key(track_file["path"])].append(track_file)
+    return by_key
 
 
 def _tracks_by_file(tracks: list[dict]) -> dict[int, list[dict]]:
@@ -151,20 +155,24 @@ def records_for_paths(
 ) -> tuple[list[Record], list[SkippedPath]]:
     """Build a store ``Record`` per path; return (records, skipped).
 
-    A path is skipped when no track file matches it or its track/album/artist
-    metadata is unavailable. When ``art_by_album_id`` maps the file's album id to
+    A path is skipped when no track file matches it, or more than one does, or its
+    track/album/artist metadata is unavailable. When ``art_by_album_id`` maps the file's album id to
     an ``ArtImage``, that cover is attached to the record.
     """
     art_by_album_id = art_by_album_id or {}
     tracks_by_file = _tracks_by_file(tracks)
+    files_by_key = track_files_by_key(track_files)
     records = []
     skipped = []
     for path in paths:
         key = realpath_key(path)
-        track_file = match_track_file(key, track_files)
-        if track_file is None:
-            skipped.append(SkippedPath(path=path, reason="no matching Lidarr track file"))
+        matches = files_by_key.get(key, [])
+        if len(matches) != 1:
+            ids = ", ".join(str(track_file.get("id")) for track_file in matches)
+            reason = f"multiple Lidarr track files match: {ids}" if ids else NO_TRACK_FILE
+            skipped.append(SkippedPath(path=path, reason=reason))
             continue
+        track_file = matches[0]
         linked = tracks_by_file.get(int(track_file["id"]), [])
         if not linked:
             skipped.append(SkippedPath(path=path, reason="multi-track metadata unavailable"))
@@ -178,6 +186,7 @@ def records_for_paths(
         # tags repeat per linked track (a single-file/cue-style release) (#539).
         pairs = _album_artist_pairs(album, artist)
         pairs.append((MANAGED_KEY, MANAGED_VALUE))  # ownership marker (#546)
+        pairs.append((MANAGED_KEY, written_value(len(linked))))
         for track in linked:
             pairs.extend(_track_pairs(track))
         art = art_by_album_id.get(int(track_file["albumId"]))

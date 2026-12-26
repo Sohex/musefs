@@ -494,6 +494,77 @@ fn fingerprint_tier_samples_bounded_audio() {
     assert!(t.bounds.audio_length() > s.scan_bytes_read);
 }
 
+/// A file whose reads are counted, by number and by bytes.
+struct Counting(std::fs::File, u64, u64);
+
+impl std::io::Read for Counting {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1 += 1;
+        self.2 += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Counting {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+/// The formats that are read by seeking count what they read, and of a refused file too.
+#[test]
+fn what_the_seeking_readers_read_is_counted() {
+    let _guard = METRICS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let chunk = |id: &[u8; 4], body: &[u8]| {
+        let len = u32::try_from(body.len()).unwrap();
+        [id, &len.to_le_bytes()[..], body].concat()
+    };
+    let form = |chunks: &[Vec<u8>]| chunk(b"RIFF", &[b"WAVE", &chunks.concat()[..]].concat());
+    let fmt = chunk(
+        b"fmt ",
+        &[1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0],
+    );
+    let data = chunk(b"data", &vec![0x5A; 100_000]);
+    let list = chunk(b"LIST", b"INFOINAM\x02\0\0\0x\0");
+    let wav = form(&[fmt.clone(), data.clone(), list]);
+    let two = form(&[fmt, data.clone(), data]);
+    let m4a = common::minimal_m4a(&vec![0x5A; 100_000]);
+    let short = m4a[..m4a.len() - 1].to_vec();
+    for (name, bytes, taken) in [
+        ("a.wav", wav, true),
+        ("a.wav", two, false),
+        ("a.m4a", m4a, true),
+        ("a.m4a", short, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let db = musefs_db::Db::open_in_memory().unwrap();
+        metrics::reset();
+        let stats = scan_directory_with(&db, dir.path(), &no_checksum_opts()).unwrap();
+        let counted = metrics::snapshot();
+        assert_eq!(stats.scanned, u64::from(taken), "{name}");
+
+        let mut file = Counting(std::fs::File::open(&path).unwrap(), 0, 0);
+        let len = bytes.len() as u64;
+        let read = if name.ends_with("wav") {
+            musefs_format::wav::read_without_audio(&mut file, len, 1 << 20).is_ok()
+        } else {
+            musefs_format::mp4::read_structure_from(&mut file, len).is_ok()
+        };
+        assert_eq!(read, taken, "{name}");
+        assert!(file.2 > 0 && file.2 < 10_000, "{name}: {} bytes", file.2);
+        assert_eq!(
+            (counted.scan_preads, counted.scan_bytes_read),
+            (file.1, file.2),
+            "{name}"
+        );
+    }
+}
+
 /// #67 inverse: MP3 keeps its tail read (prefix + 128-byte ID3v1 trailer).
 #[test]
 fn scan_still_reads_id3v1_tail_for_mp3() {
@@ -566,7 +637,8 @@ fn mp3_tail_widening_reads_each_byte_once() {
     let mut audio = vec![0xFF, 0xFB];
     audio.resize(4096, 0);
     common::write_mp3(&path, &audio);
-    let tags = [500, 700, 900];
+    // Longer than any frame, so none is read to see whether it is one's audio (#857).
+    let tags = [12_500, 13_000, 13_500];
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -584,7 +656,7 @@ fn mp3_tail_widening_reads_each_byte_once() {
     assert_eq!((stats.scanned, stats.failed), (1, 0), "the file probes");
     // One window, then one widening per appended tag, newest first: each footer
     // points one tag further back, plus a window for what may sit in front.
-    let final_window = 500 + 700 + 900 + 138;
+    let final_window = tags.iter().sum::<usize>() as u64 + 138;
     assert!(
         len > final_window,
         "the tail window never reaches the ceiling"

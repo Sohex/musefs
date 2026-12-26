@@ -50,6 +50,11 @@ pub enum FormatError {
     /// (#819).
     #[error("unsupported Ogg: audio begins on the last header page")]
     OggSharedHeaderPage,
+    /// The file contradicts itself about where its audio is, and which part of it a
+    /// player goes by is anyone's guess. Not one of [`Self::is_unsupported`]'s: a file
+    /// that is still being written can look like this.
+    #[error("damaged file: {0}")]
+    Damaged(&'static str),
     #[error("synthesized region layout violates producer invariants: {0}")]
     InvalidLayout(#[from] crate::layout::LayoutError),
     #[error("producer invariant violated: {0}")]
@@ -129,6 +134,7 @@ mod tests {
             E::NotMp4,
             E::NotWav,
             E::Malformed,
+            E::Damaged(""),
             E::TooLarge,
         ] {
             assert!(!e.is_unsupported(), "{e:?}");

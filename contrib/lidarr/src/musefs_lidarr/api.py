@@ -138,7 +138,7 @@ class LidarrClient:
                     f"api_key={redacted(self._api_key)}"
                 )
                 if exc.code not in _RETRYABLE_STATUS:
-                    raise LidarrApiError(message) from exc
+                    raise LidarrApiError(message, status=exc.code) from exc
                 last_exc = exc
             except (URLError, TimeoutError) as exc:
                 last_exc = exc
@@ -203,6 +203,24 @@ class LidarrClient:
     def album(self, album_id: int):
         """Return a single album by id."""
         return self.get_json(f"/api/v1/album/{album_id}")
+
+    def files_now(self, *, album_mbid: str | None = None, artist_mbid: str | None = None):
+        """The track files of the album or the artist with this MusicBrainz id. There are
+        none if Lidarr does not have it, or no longer has it once it is asked for them."""
+        if album_mbid is not None:
+            found = self.get_json("/api/v1/album", {"foreignAlbumId": album_mbid})
+            of = "album_id"
+        else:
+            found = self.get_json("/api/v1/artist", {"mbId": artist_mbid})
+            of = "artist_id"
+        files = []
+        for one in found:
+            try:
+                files += self.track_files(**{of: one["id"]})
+            except LidarrApiError as exc:
+                if not exc.gone:
+                    raise
+        return files
 
     def artists(self):
         """Return all artists in the Lidarr library."""

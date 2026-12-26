@@ -20,6 +20,12 @@ Only files named `.wav` are probed. Of those:
 | Waveform stored as `LIST('wavl')` | Refused as **unsupported**, by name. |
 | `fmt ` chunk after `data` | Refused as **unsupported**, by name. |
 | `RF64` / `BW64` | Refused as **unsupported**, by name. |
+| More than one `data` chunk, or an empty one with something after it | Refused as **damaged** ([#860](https://github.com/Sohex/musefs/issues/860)). |
+
+A second `data` chunk counts where the size in the `RIFF` header leaves it out as well: FFmpeg
+plays that one. Anything else behind that size is ignored. musefs reads up to 64 MiB of what is
+there to find it, not counting the chunks it can skip. One that lies behind more than that, of zeros
+say, is ignored as well.
 
 ### RIFX
 
@@ -89,7 +95,14 @@ A file fails to parse, and is counted `unparseable`, when:
   its declared form;
 - the declared form runs past the end of the file, or the `data` payload runs
   past the form (see [form-size enforcement](#riff-form-size-enforcement));
-- its form size is a streaming sentinel (`0` or `0xFFFFFFFF`).
+- its form size is a streaming sentinel (`0` or `0xFFFFFFFF`);
+- it has more than one `data` chunk ([#860](https://github.com/Sohex/musefs/issues/860)). Some
+  players take the first, and FFmpeg the last;
+- its `data` chunk has a length of 0, and more of the file follows. A recorder that
+  stops before it has filled in the length leaves such a file, and players read it to its
+  end. Any tool that writes the length again makes it a WAV that musefs serves, such as
+  `ffmpeg -i broken.wav -c copy fixed.wav`;
+- it has more than 65,536 chunks, or more than 64 MiB of metadata.
 
 ## What round-trips
 
@@ -112,9 +125,8 @@ At scan time, tags are merged per field from both surfaces with **id3 taking
 precedence** and INFO filling gaps. Every `LIST` of type `INFO` is read,
 wherever lists of other types stand: a later one replaces the keys it carries, a
 blank value clearing one, and leaves the rest, as ffmpeg reads them. Because tag chunks may trail the `data`
-payload, the probe reads the whole file up to the 64 MiB probe ceiling; only a
-larger file falls back to bounds taken from the `data` chunk header (see the
-lossy edge below).
+payload, the probe seeks from one chunk header to the next, to the end of the form. It
+reads what stands before the audio and the chunks that hold tags, and no audio.
 
 ### Text in `INFO` chunks
 
@@ -141,12 +153,6 @@ musefs writes UTF-8, as it always has.
   output, placeholder-language `COMM`/`USLT` reset to `XXX`, `POPM` owner
   dropped, ID3v1 ignored, the frames that cannot be read (the authoritative list lives in
   [MP3's lossy edges](mp3.md#lossy-edges)).
-- **Tags trailing a very large `data` payload are not seen.** When the `data`
-  payload pushes any `LIST`/`INFO` or `id3 ` chunk beyond the scan probe
-  ceiling (64 MiB), the file is still ingested — the `data` chunk header gives
-  the audio bounds without reading the payload — but those trailing tag chunks
-  are not read at scan time. Front-positioned metadata is unaffected.
-
 - **ID3v2 tags in front of the container are not served there**
   ([#809](https://github.com/Sohex/musefs/issues/809)). They are ingested as a
   fallback, merged by [the rule MP3 uses](mp3.md#which-tag-wins): the `id3 ` chunk
@@ -194,7 +200,7 @@ top-level chunks (`fmt `, `data`, `LIST`, `id3 `, …). musefs enforces
 this at parse time:
 
 - `riff_wave_start` parses the RIFF size and returns `form_end = 8 + riff_size`.
-- `locate_audio` and `locate_audio_at_ceiling` reject any file where
+- `locate_audio` and `read_without_audio` reject any file where
   `form_end` exceeds the physical file **or** where the `data` chunk
   payload extends past `form_end`.
 - Streaming or concatenated WAVs that write `riff_size = 0` or

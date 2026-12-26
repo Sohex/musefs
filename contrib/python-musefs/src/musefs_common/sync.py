@@ -48,6 +48,11 @@ class SyncStats:
     skipped_invalid: int = 0  # record the store refuses, or the mount could not open
     invalid: list = field(default_factory=list)  # (record key, sqlite error message)
 
+    def add(self, other):
+        """Count what ``other`` counted as well."""
+        for name in vars(self):
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+
     def summary(self):
         return (
             f"synced={self.synced} skipped={self.skipped} "

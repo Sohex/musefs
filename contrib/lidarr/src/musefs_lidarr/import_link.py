@@ -54,7 +54,8 @@ def _same_symlink(source: Path, destination: Path) -> bool:
 def _same_inode(source: Path, destination: Path) -> bool:
     try:
         source_stat = source.stat()
-        destination_stat = destination.stat()
+        # Not through a symlink: one that leads to the source goes when the source does.
+        destination_stat = destination.lstat()
     except FileNotFoundError:
         return False
     return (
@@ -80,6 +81,11 @@ def ensure_link(source: Path, destination: Path, mode: LinkMode) -> None:
             return
         if mode is LinkMode.HARDLINK and _same_inode(source, destination):
             return
+        if mode is LinkMode.HARDLINK and _same_inode(source, destination.resolve()):
+            raise ImportLinkError(
+                f"destination is a symlink to the source, not a hard link: {destination}; "
+                "delete the symlink, which leaves the source as it is, and import again"
+            )
         raise ImportLinkError(
             f"destination already exists and does not match source: {destination}"
         )

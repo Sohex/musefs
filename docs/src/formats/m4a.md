@@ -102,6 +102,19 @@ which it is ([#822](https://github.com/Sohex/musefs/issues/822), [#823](https://
 - a `saio` box, which locates the auxiliary data of encrypted samples, that points
   outside the `mdat`. One that points into it is patched as chunk offsets are.
 
+A damaged file is refused as `unparseable`. That is one that is cut short, and one whose
+sample tables cannot be read or place a sample outside the `mdat` box, in the audio track
+or that of the chapters ([#859](https://github.com/Sohex/musefs/issues/859)). Players read such a
+sample from wherever the table points, which is somewhere else in the served file.
+
+Players disagree about these, so they are refused as well:
+
+- a track with two of a box there can be one of: `mdia`, `hdlr`, `minf`, `dinf`, `dref`, `stbl`,
+  `stsd`, `stsc`, `stsz` or `stz2`, and `stco` or `co64`. Some go by the first, and some by the
+  last;
+- an `stsc` that does not begin at the first chunk, whose entries are out of order, or that gives a
+  chunk no samples or no description. FFmpeg guesses what was meant.
+
 ## Metadata outside the `ilst`
 
 A `moov` may hold several `udta` boxes. The iTunes `ilst` is the first in any of them

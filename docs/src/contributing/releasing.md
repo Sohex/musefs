@@ -51,6 +51,10 @@ release-assets`, with `images` branching off `smoke` and a record-only
 `benchmarks` job beside it — and is the source of truth; this checklist is the
 human side.
 
+**Reviews, before a major release.** Have the branch reviewed by someone other than the
+author, one area each, with the [review briefs](review-briefs.md). Do so once the work is
+done and before the rest of this list, since what they find changes the branch.
+
 **Pre-flight.**
 
 1. Working tree clean, on the commit you intend to release.

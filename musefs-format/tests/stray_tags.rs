@@ -103,10 +103,9 @@ fn a_wav_parses_the_same_behind_tags() {
             let behind = [front.clone(), file.clone()].concat();
             let len = behind.len() as u64;
             let mut found = wav::locate_audio(&behind).unwrap();
-            assert_eq!(
-                wav::locate_audio_at_ceiling(&behind, len),
-                Ok(found.clone())
-            );
+            let mut reader = std::io::Cursor::new(&behind);
+            let read = wav::read_without_audio(&mut reader, len, len).unwrap();
+            assert_eq!(read.bounds, found);
             found.audio_offset -= front.len() as u64;
             assert_eq!(found, plain);
             assert_eq!(wav::read_structure(&behind), wav::read_structure(&file));

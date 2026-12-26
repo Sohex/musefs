@@ -1,0 +1,315 @@
+//! The files SQLite keeps beside a database. It goes by their names alone: it writes over
+//! whatever is called `library.db-shm`, and deletes it on the last close. If that is a hard
+//! link to a song, the song is gone. So the store is not opened beside a file with such a
+//! name that is not SQLite's.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::{DbError, Result};
+
+/// What SQLite adds to a database's name for the files it keeps beside it.
+pub(crate) const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// How a write-ahead log begins, in either byte order of its checksums.
+const WAL_MAGIC: [[u8; 4]; 2] = [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x83]];
+/// How a rollback journal begins.
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+/// How a database begins.
+const DATABASE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Refuse to open the store at `path` beside a file that opening it would destroy.
+pub(crate) fn check(path: &Path) -> Result<()> {
+    // SQLite puts them beside the file that a link leads to.
+    let mut database = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&database) else {
+            break;
+        };
+        database = database.parent().unwrap_or(Path::new("")).join(target);
+    }
+    for suffix in SIDE_FILES {
+        let path = side_file(&database, suffix);
+        if !may_be_sqlites(&path, suffix) {
+            return Err(DbError::ForeignSideFile { path });
+        }
+    }
+    Ok(())
+}
+
+/// The files that are not closed again, each once, and whether it may be SQLite's. While one is
+/// open, no other file gets its inode.
+static LEFT_OPEN: Mutex<BTreeMap<(u64, u64), (File, bool)>> = Mutex::new(BTreeMap::new());
+
+/// Whether the file at `path`, if there is one, is what SQLite left or keeps there.
+fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    // Under another name too it is somebody's copy, or no file of SQLite's at all. And it is
+    // not opened to see which: this process may have locks on it, as it would on a store, and
+    // closing it again would drop them.
+    if !meta.is_file() || meta.nlink() > 1 {
+        return false;
+    }
+    if suffix == "-shm" {
+        // Not opened either, as this is where SQLite has its locks. It grows by 4096 bytes at a time, from the 3 it begins with.
+        return meta.len() == 3 || meta.len().is_multiple_of(4096);
+    }
+    if meta.len() == 0 {
+        // Not written to yet. Nor opened, as it could be a new database, with locks on it.
+        return true;
+    }
+    let mut left_open = LEFT_OPEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inode = (meta.dev(), meta.ino());
+    if let Some((_, may_be)) = left_open.get(&inode) {
+        return *may_be;
+    }
+    let Ok(mut file) = File::open(path) else {
+        // SQLite cannot open it either, and says so.
+        return true;
+    };
+    let mut head = Vec::new();
+    let read = file.by_ref().take(32).read_to_end(&mut head);
+    // A database, whatever its name, or what may be one. This process may have locks on it, as
+    // above, so it stays open. Nothing else has any that closing it could drop.
+    if read.is_err() || head.starts_with(DATABASE_MAGIC) {
+        let may_be = read.is_err();
+        left_open.insert(inode, (file, may_be));
+        return may_be;
+    }
+    // Zeros: reset, or lost in a power cut. A journal gets its first 12 bytes last, once the
+    // rest is on the disk.
+    let (is_ours, blank) = if suffix == "-wal" {
+        let is_ours = WAL_MAGIC.iter().any(|magic| head.starts_with(magic));
+        (is_ours, 32)
+    } else {
+        (head.starts_with(&JOURNAL_MAGIC), 12)
+    };
+    is_ours || head.iter().take(blank).all(|b| *b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Db, PendingMigration};
+    use rusqlite::Connection;
+
+    /// Puts something that is the first file, or like it, where the second is.
+    type Put<'a> = &'a dyn Fn(&Path, &Path);
+
+    /// Every way to open the store at `path`, with what it says of a file that is in the way.
+    fn refusals(path: &Path) -> Vec<Option<PathBuf>> {
+        let refusal = |e: DbError| match e {
+            DbError::ForeignSideFile { path } => Some(path),
+            _ => None,
+        };
+        vec![
+            Db::open(path).err().and_then(refusal),
+            Db::open_readonly(path).err().and_then(refusal),
+            PendingMigration::open(path).err().and_then(refusal),
+        ]
+    }
+
+    /// Whoever made the link has a copy, and SQLite would write over it. Nor can it be opened
+    /// to see: it may be a file on which this process has locks, which closing it would drop.
+    #[test]
+    fn one_of_sqlites_that_has_another_name_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let [store, other] = ["s.db", "other.db"].map(|name| dir.path().join(name));
+        drop(Db::open(&store).unwrap());
+        for (suffix, magic) in [("-wal", &WAL_MAGIC[0][..]), ("-journal", &JOURNAL_MAGIC)] {
+            let side = side_file(&store, suffix);
+            std::fs::write(&side, [magic, &[0; 64]].concat()).unwrap();
+            assert!(may_be_sqlites(&side, suffix));
+            std::fs::hard_link(&side, dir.path().join("copy")).unwrap();
+            assert_eq!(refusals(&store), vec![Some(side.clone()); 3], "{suffix}");
+            std::fs::remove_file(dir.path().join("copy")).unwrap();
+            std::fs::remove_file(side).unwrap();
+        }
+
+        let holder = Connection::open(&other).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        std::fs::hard_link(&other, side_file(&store, "-wal")).unwrap();
+        assert!(refusals(&store).iter().all(Option::is_some));
+        assert_locked(&other);
+        drop(holder);
+    }
+
+    /// Whether this process still has SQLite's locks on the file, where that can be seen.
+    fn assert_locked(path: &Path) {
+        if let Ok(locks) = std::fs::read_to_string("/proc/locks") {
+            let held = format!(":{} ", std::fs::metadata(path).unwrap().ino());
+            assert!(locks.lines().any(|line| line.contains(&held)), "{locks}");
+        }
+    }
+
+    #[test]
+    fn a_database_that_is_called_like_a_side_file_keeps_its_locks() {
+        for suffix in SIDE_FILES {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("s.db");
+            let other = side_file(&store, suffix);
+            let holder = Connection::open(&other).unwrap();
+            holder.execute_batch("CREATE TABLE t (x)").unwrap();
+            holder
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+                .unwrap();
+            assert_locked(&other);
+            let _ = may_be_sqlites(&other, suffix);
+            assert_locked(&other);
+            if suffix != "-shm" {
+                assert!(!may_be_sqlites(&other, suffix), "{suffix}");
+                assert_eq!(refusals(&store), vec![Some(other.clone()); 3], "{suffix}");
+                assert_locked(&other);
+            }
+        }
+    }
+
+    /// How often this process has the file open.
+    fn times_open(path: &Path) -> Option<usize> {
+        let open = std::fs::read_dir("/proc/self/fd").ok()?;
+        let target =
+            |fd: std::io::Result<std::fs::DirEntry>| std::fs::read_link(fd.ok()?.path()).ok();
+        Some(open.filter_map(target).filter(|to| to == path).count())
+    }
+
+    #[test]
+    fn a_database_is_left_open_once_however_often_it_is_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for name in ["a.db-wal", "b.db-wal"] {
+            let other = dir.join(name);
+            Connection::open(&other)
+                .unwrap()
+                .execute_batch("CREATE TABLE t (x)")
+                .unwrap();
+            for _ in 0..5 {
+                assert!(!may_be_sqlites(&other, "-wal"), "{name}");
+            }
+            assert!(times_open(&other).is_none_or(|times| times == 1), "{name}");
+        }
+        // Another file in its place is looked at anew.
+        let other = dir.join("a.db-wal");
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, [0; 64]).unwrap();
+        assert!(may_be_sqlites(&other, "-wal"));
+    }
+
+    /// Before its first commit there is nothing in it, and so nothing to tell it by.
+    #[test]
+    fn a_new_database_that_is_called_like_a_side_file_keeps_its_locks() {
+        for suffix in ["-wal", "-journal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let other = side_file(&dir.path().join("s.db"), suffix);
+            let holder = Connection::open(&other).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(std::fs::metadata(&other).unwrap().len(), 0);
+            assert_locked(&other);
+            assert!(may_be_sqlites(&other, suffix));
+            assert_locked(&other);
+        }
+    }
+
+    #[test]
+    fn a_store_beside_a_file_that_is_not_sqlites_is_not_opened() {
+        let song = [b"fLaC\0\0\0\x22".to_vec(), vec![7; 20_000]].concat();
+        // Of a size that the file could have, and beginning like one that was not written to.
+        let zeros = vec![0; 8192];
+        let link = |from: &Path, to: &Path| std::fs::hard_link(from, to).unwrap();
+        let symlink = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+        let copy = |from: &Path, to: &Path| assert!(std::fs::copy(from, to).is_ok());
+        let ways: [(&str, &[u8], Put); 5] = [
+            ("link", &song, &link),
+            ("link to zeros", &zeros, &link),
+            ("link to nothing", &[], &link),
+            ("symlink", &song, &symlink),
+            ("copy", &song, &copy),
+        ];
+        for suffix in SIDE_FILES {
+            for (way, content, put) in ways {
+                let dir = tempfile::tempdir().unwrap();
+                let (store, original) = (dir.path().join("s.db"), dir.path().join("a.flac"));
+                drop(Db::open(&store).unwrap());
+                std::fs::write(&original, content).unwrap();
+                let side = side_file(&store, suffix);
+                put(&original, &side);
+                let linked = dir.path().join("linked.db");
+                std::os::unix::fs::symlink("s.db", &linked).unwrap();
+                for path in [&store, &linked] {
+                    let wanted = vec![Some(side.clone()); 3];
+                    assert_eq!(refusals(path), wanted, "{suffix} {way}");
+                }
+                assert_eq!(std::fs::read(&original).unwrap(), content, "{suffix} {way}");
+                assert_eq!(std::fs::read(&side).unwrap(), content, "{suffix} {way}");
+                std::fs::remove_file(&side).unwrap();
+                drop(Db::open(&linked).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn what_sqlite_leaves_beside_a_store_does_not_keep_it_shut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.db");
+        let _db = Db::open(&store).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            assert!(std::fs::metadata(side_file(&store, suffix)).unwrap().len() > 0);
+        }
+        // Beside connections that are open, and after a crash.
+        drop(Db::open(&store).unwrap());
+        drop(Db::open_readonly(&store).unwrap());
+        let crashed = dir.path().join("crashed.db");
+        let ways: [&dyn Fn() -> Result<()>; 3] = [
+            &|| Db::open(&crashed).map(drop),
+            &|| Db::open_readonly(&crashed).map(drop),
+            &|| PendingMigration::open(&crashed).map(drop),
+        ];
+        for open in ways {
+            // The one before has put it in order.
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::copy(side_file(&store, suffix), side_file(&crashed, suffix)).unwrap();
+            }
+            open().unwrap();
+        }
+
+        // A rollback journal of a transaction that never ended.
+        let old = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        conn.execute_batch(
+            "PRAGMA cache_size = 1; CREATE TABLE t (x); INSERT INTO t VALUES (zeroblob(100000)); \
+             BEGIN; UPDATE t SET x = zeroblob(200000);",
+        )
+        .unwrap();
+        let journal = side_file(&old, "-journal");
+        assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+        assert!(may_be_sqlites(&journal, "-journal"));
+        // One that was cut off before its first bytes were written.
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes[..12].fill(0);
+        assert!(bytes[12..32].iter().any(|b| *b != 0));
+        let cut_off = side_file(&dir.path().join("cut off"), "-journal");
+        std::fs::write(&cut_off, bytes).unwrap();
+        assert!(may_be_sqlites(&cut_off, "-journal"));
+        for (suffix, size) in [("-shm", 0), ("-shm", 3), ("-wal", 0), ("-journal", 512)] {
+            let path = side_file(&dir.path().join("zeros"), suffix);
+            std::fs::write(&path, vec![0; size]).unwrap();
+            assert!(may_be_sqlites(&path, suffix), "{suffix} {size}");
+        }
+    }
+}

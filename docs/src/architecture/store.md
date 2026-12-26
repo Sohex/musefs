@@ -554,8 +554,10 @@ again with the write lock held, and delete a row only as they read it: its path,
 inode and `content_version`. One table of cases,
 `musefs-core/tests/data/prune_cases.json`, is run against both. Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
-source-reported album/artist deletion removes the rows carrying the matching
-MusicBrainz id.
+source-reported album/artist deletion removes the rows that the plugin itself wrote and
+that carry the matching MusicBrainz id. How it tells whether another writer has changed one
+since is under
+[Together with beets or another tool](../integrations/lidarr.md#together-with-beets-or-another-tool).
 
 A transaction that reads before it writes should start with `BEGIN IMMEDIATE`, as those
 of `musefs-db` do. One that starts with a read is refused its first write at once
