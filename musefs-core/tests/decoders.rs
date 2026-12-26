@@ -468,9 +468,9 @@ const DAMAGES: &[Damage] = &[
     }),
 ];
 
-/// What `decoder` makes of the file at `path`: how much, and a digest of it. `None` if it
-/// does not play it.
-fn decode(decoder: &str, path: &str) -> Option<(usize, u64)> {
+/// What `decoder` makes of the file at `path`: how much, a digest of it, and whether it
+/// had nothing to complain of. `None` if it plays nothing.
+fn decode(decoder: &str, path: &str) -> Option<(usize, u64, bool)> {
     use std::hash::{DefaultHasher, Hasher};
     let out = match decoder {
         "ffmpeg" => run(
@@ -503,12 +503,12 @@ fn decode(decoder: &str, path: &str) -> Option<(usize, u64)> {
         "opusdec" => run("opusdec", &["--quiet", "--no-dither", path, "-"]),
         _ => unreachable!("{decoder}"),
     };
-    if !out.status.success() || out.stdout.is_empty() {
+    if out.stdout.is_empty() {
         return None;
     }
     let mut digest = DefaultHasher::new();
     digest.write(&out.stdout);
-    Some((out.stdout.len(), digest.finish()))
+    Some((out.stdout.len(), digest.finish(), out.status.success()))
 }
 
 /// The decoders to ask about `file`.
@@ -587,11 +587,16 @@ fn check(name: &str, ext: &str, file: &[u8], may_refuse: bool) -> (Vec<String>, 
     let wrong = decoders(name, ext, file).into_iter().filter_map(|decoder| {
         let was = decode(decoder, source.to_str().unwrap())?;
         let now = decode(decoder, out.to_str().unwrap());
-        (now != Some(was)).then(|| {
-            let now = now.map_or(0, |(len, _)| len);
+        // It may complain of the source alone: `flac` does of a tag at the end, which goes.
+        let alike = now.is_some_and(|now| (now.0, now.1) == (was.0, was.1) && now.2 >= was.2);
+        (!alike).then(|| {
+            let told = |(len, _, ok): (usize, u64, bool)| {
+                format!("{len} bytes{}", if ok { "" } else { ", and then fails," })
+            };
             format!(
-                "{decoder} plays {} bytes of the source and {now} of the served",
-                was.0
+                "{decoder} plays {} of the source and {} of the served",
+                told(was),
+                told(now.unwrap_or((0, 0, true)))
             )
         })
     });

@@ -194,7 +194,11 @@ Lidarr asks whether to delete the files too.
 
 - **If you keep them**, the tracks stay in the store, with their tags. So you can stop
   following an album in Lidarr and go on listening to it. To drop them later, delete the
-  files and run `musefs revalidate <library> --prune --db <store>`.
+  files and run `musefs revalidate <folder> --prune --db <store>`, with the folder they were
+  in. With hard links that is the library's. With symlinks it is that of the downloads,
+  which are the files to delete then: the store does not have the links. See
+  [What a prune keeps](../guide/maintenance.md#what-a-prune-keeps) for `--recursive` and `--confirm`, which it takes if
+  a whole folder is gone or the folder is empty.
 - **If you delete them**, the tracks that the plugin wrote go from the store, those that
   another tool has changed since among them. With symlinks, Lidarr deletes only the links:
   the downloads stay, and a `musefs scan` of their folder adds them again, with the tags in
@@ -343,8 +347,10 @@ binary are importable/on `PATH`.
   stored path is the downloaded file, which a rename does not move.
 - **An upgrade replaces the old track.** With symlinks the upgrade is a new
   download with a track of its own, so the sync removes the old download's: a row
-  this plugin wrote, for the same album, that is not a file Lidarr has now for any album, and
-  whose tracks are all on files it does have. The mount has to be able to open those
+  this plugin wrote, for the same album, that is not a file Lidarr has now, and
+  whose tracks are all on files it does have. `--all` asks for the files of every artist
+  before it removes one. The sync after an import knows only those of the album
+  ([#887](https://github.com/Sohex/musefs/issues/887)). The mount has to be able to open those
   files, and their rows in the store have to be of those tracks: an upgrade to one that
   musefs refuses leaves the old track. The download itself is not touched, but a later
   `musefs scan` over the downloads directory adds it back as a
@@ -366,7 +372,8 @@ binary are importable/on `PATH`.
 - **Ownership marker.** Every track the sync writes is stamped with a
   `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
   marker. The tag has a second value, with how many of Lidarr's tracks the file has and a
-  digest of the tags and pictures as written. Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
+  digest of the tags and pictures as written, and one of what the store says of the pictures
+  (MIME type, size, depth and colours). Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a

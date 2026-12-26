@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -39,6 +40,7 @@ from .ownership import (
     as_scanned,
     carry_over,
     ids_in,
+    is_ours,
     matches_file,
     note_written,
     parse_tag_mode,
@@ -294,8 +296,8 @@ def sync_records(
 
 
 def _as_scanned(config: SyncConfig, records, scanner) -> dict:
-    """What a scan puts on those files whose rows have no digest, and are not already as
-    Lidarr would have them. A new row is among them: another tool can have changed it
+    """What a scan puts on those files whose rows do not tell if they were changed, and are
+    not already as Lidarr would have them. A new row is among them: another tool can have changed it
     between the scan that made it and now."""
     if config.tags is TagMode.REPLACE:
         return {}
@@ -308,7 +310,7 @@ def _as_scanned(config: SyncConfig, records, scanner) -> dict:
             if record.key not in ids:
                 continue
             track = read_track(conn, ids[record.key])
-            if track is not None and not track.has_digest and not untouched(track, record, None):
+            if track is not None and track.is_unclear and not is_ours(track, record, None):
                 unclear.append(record.key)
     finally:
         conn.close()
@@ -481,8 +483,8 @@ def sync_rename_prune(
                 continue
             if (
                 config.tags is TagMode.REPLACE
-                or old.as_written
                 or as_lidarr_has_it
+                or is_ours(old, record, scanned.get(before))
                 or _hand_over(
                     conn, old, new_id if old.has_digest else None, warning_printer=warning_printer
                 )
@@ -501,7 +503,7 @@ def _album_of_each(track_files: list[dict]) -> dict[str, int | None]:
 
 def _scan_unclear(config: SyncConfig, paths, scanner) -> dict:
     """For each pair of a row's path and a path that its file is at: what a scan puts on the
-    file, by the first, if this plugin wrote the row without a digest."""
+    file, by the first, if this plugin wrote the row and it does not tell if it was changed."""
     if config.tags is TagMode.REPLACE or not paths:
         return {}
     unclear = {}
@@ -510,7 +512,7 @@ def _scan_unclear(config: SyncConfig, paths, scanner) -> dict:
         for row_path, file_path in paths:
             track_id = track_id_for_path(conn, row_path)
             track = None if track_id is None else read_track(conn, track_id)
-            if track is not None and track.marked and not track.has_digest:
+            if track is not None and track.marked and track.is_unclear:
                 unclear[row_path] = file_path
     finally:
         conn.close()
@@ -564,6 +566,7 @@ def prune_superseded(
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
+    files_of_others: Callable[[], set[str]] = set,
     scanner=run_scan,
     warning_printer=print,
 ) -> int:
@@ -575,7 +578,9 @@ def prune_superseded(
     each album here, so a row goes when all of this holds:
 
     - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
-    - its path is not one of the files Lidarr has, for any of them;
+    - its path is not one of the files Lidarr has, for any of them, and not one of
+      ``files_of_others``, the real paths of those it has for others. They are asked for only
+      if a row may go;
     - every track on it is on one of those files, whose rows have Lidarr's tags, or those
       of another tool, and which the mount can open.
 
@@ -601,6 +606,10 @@ def prune_superseded(
     paths -= set(album_of)
     if not paths:
         return 0  # as nearly always, and what follows looks at every file
+    elsewhere = paths & files_of_others()
+    paths -= elsewhere
+    if not paths:
+        return 0
     # From all the files at once: two albums can share one, and then it is of neither.
     records, _ = records_for_paths(
         paths=[track_file["path"] for track_file in track_files],
@@ -614,7 +623,7 @@ def prune_superseded(
 
     superseded = {}  # one row can be found under two albums, or two ids
     with _writing(config) as conn:
-        current = set(track_ids_for_paths(conn, list(album_of)).values())
+        current = set(track_ids_for_paths(conn, [*album_of, *elsewhere]).values())
         all_usable = _usable(conn, records, stats)
         for album_id, rows in before.items():
             left_behind = [
@@ -630,11 +639,7 @@ def prune_superseded(
                 fresh = scanned.get(path_value(old.path))
                 if (
                     config.tags is TagMode.REPLACE
-                    or old.as_written
-                    or (
-                        not old.has_digest
-                        and any(untouched(old, record, fresh) for record in usable.values())
-                    )
+                    or any(is_ours(old, record, fresh) for record in usable.values())
                     or _hand_over(
                         conn,
                         old,
@@ -871,6 +876,7 @@ def sync_event_with_payloads(
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
+    files_of_others: Callable[[], set[str]] = set,
     scanner=run_scan,
 ) -> LidarrStats:
     """Scan, write tags, then prune what a rename or an upgrade left behind, for one
@@ -898,6 +904,11 @@ def sync_event_with_payloads(
     )
     sync_rename_prune(config=config, event=event, stats=stats, scanner=scanner, **payloads)
     prune_superseded(
-        config=config, rows_before=rows_before, stats=stats, scanner=scanner, **payloads
+        config=config,
+        rows_before=rows_before,
+        stats=stats,
+        files_of_others=files_of_others,
+        scanner=scanner,
+        **payloads,
     )
     return stats

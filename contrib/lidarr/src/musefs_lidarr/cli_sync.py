@@ -4,6 +4,7 @@ import argparse
 import os
 import sqlite3
 import sys
+from functools import partial
 
 from musefs_common import ScanError, SchemaMismatch, realpath_key
 
@@ -47,7 +48,7 @@ def _doctor(client) -> int:
     return 1
 
 
-def _sync(sync_runner, config, rows_before, event, payloads) -> LidarrStats:
+def _sync(sync_runner, config, rows_before, event, payloads, **more) -> LidarrStats:
     return sync_runner(
         config=config,
         rows_before=rows_before,
@@ -57,6 +58,7 @@ def _sync(sync_runner, config, rows_before, event, payloads) -> LidarrStats:
         albums_by_id=payloads.albums_by_id,
         artists_by_id=payloads.artists_by_id,
         art_by_album_id=payloads.art_by_album_id,
+        **more,
     )
 
 
@@ -76,6 +78,31 @@ def _unclaimed(paths: list[str], artist_id: int, claimed: dict[str, int]) -> lis
     return free
 
 
+class _Files:
+    """The real paths of the files that Lidarr has for each artist, as far as it was asked."""
+
+    def __init__(self, client, artists: list[int]) -> None:
+        self.client, self.artists = client, artists
+        self.known: dict[int, set[str]] = {}
+
+    def had(self, artist_id: int, paths: list[str]) -> None:
+        self.known[artist_id] = {realpath_key(path) for path in paths}
+
+    def of_others(self, artist_id: int) -> set[str]:
+        """Those of every artist but this one. An artist that had no turn yet is asked for,
+        once."""
+        for other in self.artists:
+            if other != artist_id and other not in self.known:
+                try:
+                    files = self.client.track_files(artist_id=other)
+                except LidarrApiError as exc:
+                    if not exc.gone:
+                        raise
+                    files = []
+                self.had(other, [track_file["path"] for track_file in files])
+        return set().union(*(self.known[a] for a in self.known if a != artist_id))
+
+
 def _sync_all(client, config, sync_runner) -> int:
     """Sync every artist, one at a time, and let other syncs in between; return the exit
     code. An artist that fails is named and the others are still synced.
@@ -87,17 +114,29 @@ def _sync_all(client, config, sync_runner) -> int:
     claimed: dict[str, int] = {}  # which artist each path was synced for
     rows_before = managed_rows(config)
     artists = [int(artist["id"]) for artist in client.artists() if artist.get("id") is not None]
+    files = _Files(client, artists)
     for count, artist_id in enumerate(artists, 1):
         try:
             with store_lock(config.db_path):
                 payloads = collect_artist_payloads(client=client, artist_id=artist_id)
+                files.had(artist_id, payloads.paths)
                 event = LidarrEvent(
                     event_type=EventType.ALBUM_DOWNLOAD,
                     raw_type="ManualAll",
                     paths=_unclaimed(payloads.paths, artist_id, claimed),
                 )
                 if event.paths:
-                    total.add(_sync(sync_runner, config, rows_before, event, payloads))
+                    others = partial(files.of_others, artist_id)
+                    total.add(
+                        _sync(
+                            sync_runner,
+                            config,
+                            rows_before,
+                            event,
+                            payloads,
+                            files_of_others=others,
+                        )
+                    )
             in_a_row = 0
         except SYNC_ERRORS as exc:
             if isinstance(exc, LidarrApiError) and exc.gone:

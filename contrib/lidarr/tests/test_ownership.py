@@ -49,6 +49,7 @@ class World:
         # The rows of the files before a damaged one, by album and track.
         self.left = {}
         self.count = 0
+        self.had = {}  # what Lidarr had last for each path
 
     def sync(self, argv=(), **event):
         env = {
@@ -190,6 +191,22 @@ class World:
         self.check()
         self.deleted(event, True)
 
+    def describe_picture(self, path):
+        """Only what the row says of it. The bytes stay Lidarr's, and so does the marker."""
+        self.count += 1
+        column = ["mime", "width", "height", "depth", "colors"][self.count % 5]
+        conn = connect(self.db)
+        try:
+            track_id = track_id_for_path(conn, path)
+            conn.execute(
+                f"UPDATE track_art SET {column} = ? WHERE track_id = ?",
+                (f"image/{self.count}" if column == "mime" else self.count, track_id),
+            )
+            conn.commit()
+            self.rows[path] = self._tags(conn, track_id)
+        finally:
+            conn.close()
+
     def edit_picture(self, path):
         """Only that, in a row that loses the marker, and still has all of Lidarr's tags."""
         self.count += 1
@@ -238,10 +255,11 @@ class World:
             if tag.value_blob is None and tag.key != MANAGED_KEY
         )
         pictures = conn.execute(
-            "SELECT data FROM track_art JOIN art ON art.id = art_id WHERE track_id = ?",
+            "SELECT data, mime, width, height, depth, colors FROM track_art "
+            "JOIN art ON art.id = art_id WHERE track_id = ?",
             (track_id,),
         )
-        return tags, [bytes(row[0]) for row in pictures]
+        return tags, [(bytes(data), *about) for data, *about in pictures]
 
     def check(self):
         conn = connect(self.db)
@@ -257,11 +275,13 @@ class World:
             if path in self.rows and self.rows[path] is None:
                 tags = dict(tags)
                 group = tags["musicbrainz_releasegroupid"].rpartition("-")[2]
-                if pictures != [f"the picture at /cover/{group}".encode()]:
+                cover = f"the picture at /cover/{group}".encode()
+                if pictures != [(cover, "application/octet-stream", None, None, 0, 0)]:
                     continue
                 have = (tags["artist"], tags["title"], tags["musicbrainz_albumid"])
-                if path not in now or now[path] == have:
+                if now.get(path, self.had.get(path)) == have:
                     stored[path] = None
+        self.had.update(now)
         assert stored == self.rows
 
 
@@ -287,7 +307,7 @@ def test_what_another_tool_wrote_is_kept(seed, hardlink, tags, tmp_path, monkeyp
             ["edit"] * 4
             + ["upgrade"] * 3
             + ["damaged"] * 2
-            + ["edit in a sync", "picture", "rename", "all", "delete"]
+            + ["edit in a sync", "picture", "description", "rename", "all", "delete"]
         )
         album = rng.choice(sorted(world.lidarr.albums))
         done.append((what, album))
@@ -299,10 +319,11 @@ def test_what_another_tool_wrote_is_kept(seed, hardlink, tags, tmp_path, monkeyp
             world.upgrade(album, damaged)
         elif what == "edit in a sync":
             world.upgrade_with_an_edit_in_it(album, monkeypatch)
-        elif what == "picture":
+        elif what in ("picture", "description"):
             paths = [p for p in world.paths(album) if world.rows.get(p, 0) is None]
             if paths:
-                world.edit_picture(paths[0])
+                edit = world.edit_picture if what == "picture" else world.describe_picture
+                edit(paths[0])
         elif what == "rename":
             world.rename(album)
         elif what == "all":

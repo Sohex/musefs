@@ -398,10 +398,10 @@ fn what_is_in_memory_does_not_grow_over_a_long_run() {
             let title = musefs_db::Tag::new("title", &format!("Round {round}"), 0);
             let artist = musefs_db::Tag::new("artist", "Artist 0", 0);
             db.replace_tags(ids[round], &[artist, title]).unwrap();
-            let before = core.tree_snapshot().generation();
+            // Not until the tree is another one: that can have happened already.
+            let renamed = format!("Artist 0/Round {round}.flac");
             let start = Instant::now();
-            while core.tree_snapshot().generation() == before {
-                let _ = std::fs::metadata(library.mountpoint.path().join("nothing"));
+            while !library.mountpoint.path().join(&renamed).exists() {
                 assert!(start.elapsed() < Duration::from_secs(20), "no refresh");
             }
         }

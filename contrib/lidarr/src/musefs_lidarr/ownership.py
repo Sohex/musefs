@@ -17,6 +17,7 @@ from musefs_common import (
     MAX_ART_BYTES,
     ScanError,
     connect,
+    image_dimensions,
     replace_tags,
     replace_track_art,
     run_scan,
@@ -45,7 +46,7 @@ def parse_tag_mode(environ: dict[str, str]) -> TagMode:
 
 
 # What `written_value` makes.
-_WRITTEN = re.compile(r"(\d+) ([0-9a-f]{64})")
+_WRITTEN = re.compile(r"(\d+) ([0-9a-f]{64}) ([0-9a-f]{64})")
 
 # The tags that a sync writes once for each track of the file.
 _PER_TRACK = (
@@ -79,21 +80,34 @@ def as_before_2_0_0(pairs) -> list[tuple[str, str]]:
     return canonical((names.get(key, key), value) for key, value in kept)
 
 
+# The digest, the type and the description of a picture, and then what else a row says of it:
+# its MIME type, width, height, depth and number of colours.
+Picture = tuple[str, int, str, str, "int | None", "int | None", int, int]
+_SAID = 3  # where that begins
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class Track:
-    """A row as it is now. Its text tags are without the marker, and its pictures are the
-    digest, the type and the description of each: what a sync writes, or a scan changes
-    only along with the file."""
+    """A row as it is now. Its text tags are without the marker."""
 
     id: int
     path: bytes
     tags: list[tuple[str, str]]
-    pictures: list[tuple[str, int, str]]
+    pictures: list[Picture]
     marked: bool
-    written: tuple[int, str] | None
+    written: tuple[int, str, str] | None
 
-    def digest(self) -> str:
-        return hashlib.sha256(json.dumps([self.tags, self.pictures]).encode()).hexdigest()
+    def digests(self) -> tuple[str, str]:
+        """Of its tags and pictures, and of what it says of the pictures. That is apart, since
+        ``musefs`` may change it: where a picture is that of the file, it puts back what the
+        file says of it whenever it reads the file again."""
+        pictures = [picture[:_SAID] for picture in self.pictures]
+        said = [picture[_SAID:] for picture in self.pictures]
+        return _digest([self.tags, pictures]), _digest(said)
 
     @property
     def has_digest(self) -> bool:
@@ -103,7 +117,14 @@ class Track:
     @property
     def as_written(self) -> bool:
         """Whether it is known to be as the last sync left it."""
-        return self.has_digest and self.written[1] == self.digest()
+        return self.has_digest and self.written[1:] == self.digests()
+
+    @property
+    def is_unclear(self) -> bool:
+        """Whether it takes a look at the file to tell if another tool has changed it."""
+        if not self.has_digest:
+            return True
+        return not self.as_written and self.written[1] == self.digests()[0]
 
     @property
     def count(self) -> int:
@@ -128,8 +149,8 @@ def read_track(conn, track_id: int) -> Track | None:
     marks = [tag.value for tag in text if tag.key == MANAGED_KEY]
     written = next((match for match in map(_WRITTEN.fullmatch, marks) if match), None)
     pictures = conn.execute(
-        "SELECT sha256, picture_type, description FROM track_art JOIN art ON art.id = art_id "
-        "WHERE track_id = ? ORDER BY ordinal",
+        "SELECT sha256, picture_type, description, mime, width, height, depth, colors "
+        "FROM track_art JOIN art ON art.id = art_id WHERE track_id = ? ORDER BY ordinal",
         (track_id,),
     )
     return Track(
@@ -138,7 +159,7 @@ def read_track(conn, track_id: int) -> Track | None:
         tags=canonical((tag.key, tag.value) for tag in text),
         pictures=list(pictures),
         marked=MANAGED_VALUE in marks,
-        written=(int(written[1]), written[2]) if written else None,
+        written=(int(written[1]), written[2], written[3]) if written else None,
     )
 
 
@@ -148,7 +169,7 @@ def note_written(conn, track_id: int) -> None:
     conn.execute(
         "UPDATE tags SET value = ? WHERE track_id = ? AND key = ? AND value = ?",
         (
-            written_value(track.count, track.digest()),
+            written_value(track.count, *track.digests()),
             track_id,
             MANAGED_KEY,
             written_value(track.count),
@@ -166,13 +187,31 @@ def sum_ids(pairs) -> Counter:
     return sum(ids_in(pairs), Counter())
 
 
-def pictures_of(record) -> list[tuple[str, int, str]]:
+def pictures_of(record) -> list[Picture]:
     """The pictures that a sync writes for the record, as :class:`Track` has them."""
     return [
-        (hashlib.sha256(image.data).hexdigest(), image.picture_type, image.description)
+        (
+            hashlib.sha256(image.data).hexdigest(),
+            image.picture_type,
+            image.description,
+            image.mime,
+            *(image_dimensions(image.data) or (None, None)),
+            0,
+            0,
+        )
         for image in record.art or []
         if len(image.data) <= MAX_ART_BYTES
     ]
+
+
+def _without_dimensions(pictures: list[Picture]) -> list[Picture]:
+    """As a sync before 2.0.0 wrote them."""
+    return [(*picture[:4], None, None, 0, 0) for picture in pictures]
+
+
+def _without_colours(pictures: list[Picture]) -> list[Picture]:
+    """As a scan before 2.0.0 stored them, for a row that was not revalidated since."""
+    return [(*picture[:6], 0, 0) for picture in pictures]
 
 
 def untouched(track: Track, record, fresh: Track | None) -> bool:
@@ -180,20 +219,31 @@ def untouched(track: Track, record, fresh: Track | None) -> bool:
     did: its text and its pictures are each those of ``fresh``, which is what a scan makes
     of the file, or those that Lidarr has, now or in the layout from before 2.0.0."""
     texts = [canonical(record.pairs), as_before_2_0_0(record.pairs)]
-    pictures = [pictures_of(record)] if pictures_of(record) else []
+    pictures = []
+    if of_lidarr := pictures_of(record):
+        pictures += [of_lidarr, _without_dimensions(of_lidarr)]
     if fresh is not None:
         texts.append(fresh.tags)
-        pictures.append(fresh.pictures)
+        pictures += [fresh.pictures, _without_colours(fresh.pictures)]
     return track.tags in texts and track.pictures in pictures
 
 
+def is_ours(track: Track, record, fresh: Track | None) -> bool:
+    """Whether nobody has changed what this plugin or ``musefs`` put on the row, so that it
+    may go or get ``record``."""
+    if not track.has_digest:
+        return untouched(track, record, fresh)
+    if track.as_written or not track.is_unclear:
+        return track.as_written
+    return set(track.pictures) <= {*pictures_of(record), *(fresh.pictures if fresh else [])}
+
+
 def why_kept(track: Track, record, fresh: Track | None) -> str | None:
-    """Why a sync leaves the row alone, or None if it may write ``record`` to it: nobody has
-    changed what this plugin or the scan put there."""
-    if track.has_digest:
-        return None if track.as_written else CHANGED
-    if untouched(track, record, fresh):
+    """Why a sync leaves the row alone, or None if it may write ``record`` to it."""
+    if is_ours(track, record, fresh):
         return None
+    if track.has_digest:
+        return MAYBE_CHANGED if track.is_unclear and fresh is None else CHANGED
     return MAYBE_CHANGED if track.marked or fresh is None else CHANGED
 
 
@@ -245,9 +295,13 @@ def carry_over(conn, old: Track, new_id: int) -> None:
     text = [tag for tag in tags_for_track(conn, old.id) if tag.value_blob is None]
     replace_tags(conn, new_id, [(tag.key, tag.value) for tag in text])
     pictures = conn.execute(
-        "SELECT art_id, picture_type, description, mime, width, height FROM track_art "
-        "WHERE track_id = ? ORDER BY ordinal",
+        "SELECT art_id, picture_type, description, mime, width, height, depth, colors "
+        "FROM track_art WHERE track_id = ? ORDER BY ordinal",
         (old.id,),
     ).fetchall()
     # None as well, which can be what the other tool wanted.
-    replace_track_art(conn, new_id, pictures)
+    replace_track_art(conn, new_id, [picture[:6] for picture in pictures])
+    conn.executemany(
+        "UPDATE track_art SET depth = ?, colors = ? WHERE track_id = ? AND ordinal = ?",
+        [(*picture[6:], new_id, ordinal) for ordinal, picture in enumerate(pictures)],
+    )

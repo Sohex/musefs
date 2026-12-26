@@ -355,7 +355,7 @@ def test_sync_records_writes_tags(
         track = read_track(conn, track_id_for_path(conn, key))
     finally:
         conn.close()
-    written = written_value(1, track.digest())
+    written = written_value(1, *track.digests())
     assert track.as_written
     # The whole row set: a dropped artist or MBID row, a missing ownership
     # marker, or an album-level tag repeated per track (#539) all fail this.
@@ -1412,6 +1412,7 @@ def test_the_pictures_of_another_tool_move_too(upgrade):
         art = upsert_art(conn, b"cover")
         track_id = conn.execute("SELECT id FROM tracks").fetchone()[0]
         replace_track_art(conn, track_id, [(art, 4, "back", "image/png", 3, 2)])
+        conn.execute("UPDATE track_art SET depth = 8, colors = 16")
         conn.commit()
     finally:
         conn.close()
@@ -1419,8 +1420,10 @@ def test_the_pictures_of_another_tool_move_too(upgrade):
     assert upgrade.names() == ["new.flac"]
     conn = connect(upgrade.config.db_path)
     try:
-        row = conn.execute("SELECT picture_type, description, mime, width, height FROM track_art")
-        assert row.fetchall() == [(4, "back", "image/png", 3, 2)]
+        row = conn.execute(
+            "SELECT picture_type, description, mime, width, height, depth, colors FROM track_art"
+        )
+        assert row.fetchall() == [(4, "back", "image/png", 3, 2, 8, 16)]
     finally:
         conn.close()
 
@@ -1896,6 +1899,98 @@ def test_a_picture_shows_that_a_row_was_changed(upgrade, row, cover, capsys):
     changed = cover == "another tool's"
     assert upgrade.cover("own.flac") == [b"mine" if changed else b"lidarr"]
     assert ("left the tags of" in capsys.readouterr().err) == changed
+
+
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x03\0\0\0\0\0\0\0"
+
+
+def describe(upgrade, **fields):
+    """What is said of every picture, after ``fields`` were set, as another tool may."""
+    conn = connect(upgrade.config.db_path)
+    try:
+        for name, value in fields.items():
+            conn.execute(f"UPDATE track_art SET {name} = ?", (value,))
+        conn.commit()
+        return conn.execute(
+            "SELECT mime, width, height, depth, colors FROM track_art ORDER BY track_id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+DESCRIPTION = {"mime": "image/x-mine", "width": 9, "height": 9, "depth": 9, "colors": 9}
+
+
+@pytest.mark.parametrize("row", ["now", "before 2.0.0"])
+@pytest.mark.parametrize("field", DESCRIPTION)
+def test_what_another_tool_says_of_a_picture_is_kept(upgrade, row, field, capsys):
+    upgrade.art = {20: ArtImage(data=PNG, mime="image/png")}
+    path = upgrade.sync("own.flac")
+    assert describe(upgrade) == [("image/png", 3, 2, 0, 0)]
+    if row == "before 2.0.0":
+        upgrade.tag("own.flac", [*lidarr_pairs_of(upgrade, path), MANAGED], "not known")
+    mine = describe(upgrade, **{field: DESCRIPTION[field]})
+    upgrade.sync("own.flac")
+    assert describe(upgrade) == mine
+    assert "left the tags of" in capsys.readouterr().err
+    # It goes along to the file of an upgrade as well, or the old row stays.
+    upgrade.sync("new.flac")
+    assert mine[0] in describe(upgrade)
+
+
+@pytest.mark.parametrize("width, height", [(3, 2), (None, None)])
+def test_a_cover_from_before_2_0_0_has_no_dimensions_or_the_right_ones(upgrade, width, height):
+    upgrade.art = {20: ArtImage(data=PNG, mime="image/png")}
+    path = upgrade.sync("own.flac")
+    upgrade.tag("own.flac", [*lidarr_pairs_of(upgrade, path), MANAGED], "not known")
+    describe(upgrade, width=width, height=height)
+    upgrade.sync("own.flac")
+    assert describe(upgrade) == [("image/png", 3, 2, 0, 0)]
+
+
+@pytest.fixture
+def in_the_file(upgrade):
+    """Every file has the very picture that Lidarr has, and says more of it. ``musefs`` puts
+    that back in the store whenever it reads the file again."""
+    upgrade.art = {20: ArtImage(data=PNG, mime="image/png")}
+    scan = upgrade.scan
+
+    def with_the_picture(binary, db, targets, **kwargs):
+        result = scan(binary, db, targets, **kwargs)
+        conn = connect(db)
+        art = upsert_art(conn, PNG)
+        new = "SELECT id FROM tracks WHERE id NOT IN (SELECT track_id FROM track_art)"
+        for (track_id,) in conn.execute(new).fetchall():
+            replace_track_art(conn, track_id, [(art, 3, "", "image/PNG", 3, 2)])
+            conn.execute("UPDATE track_art SET depth = 24 WHERE track_id = ?", (track_id,))
+        conn.commit()
+        conn.close()
+        return result
+
+    upgrade.scan = with_the_picture
+    return {"mime": "image/PNG", "width": 3, "height": 2, "depth": 24}
+
+
+@pytest.mark.parametrize("then", ["old.flac", "new.flac"])
+def test_what_a_revalidate_says_of_a_picture_is_no_change_of_another_tool(
+    upgrade, in_the_file, then, capsys
+):
+    upgrade.sync("old.flac")
+    describe(upgrade, **in_the_file)
+    upgrade.sync(then)
+    assert upgrade.names() == [then]
+    assert describe(upgrade) == [("image/png", 3, 2, 0, 0)]
+    err = capsys.readouterr().err
+    assert "left the tags of" not in err and "has the tags of" not in err
+
+
+@pytest.mark.parametrize("depth", [24, 9])
+def test_a_rename_tells_that_from_a_change_too(rename, upgrade, in_the_file, depth):
+    upgrade.cover("old.flac", PNG)
+    upgrade.tag("old.flac", [*lidarr_pairs(upgrade), MANAGED])
+    describe(upgrade, **{**in_the_file, "depth": depth})
+    assert rename.prune() == 1
+    assert any("has the tags of" in said for said in rename.said) == (depth == 9)
 
 
 @pytest.mark.parametrize("cover", [b"mine", b"lidarr"])

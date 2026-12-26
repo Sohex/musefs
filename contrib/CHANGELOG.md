@@ -69,6 +69,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   scanned a second time, so a first `--all` takes about half as long again
   ([details](https://sohex.github.io/musefs/integrations/lidarr.html#together-with-beets-or-another-tool)).
 
+  A change counts too if it is only to what the store says of a picture: its MIME type,
+  width, height, depth or colours. `--all` removes no track of an upgrade whose file Lidarr
+  has for another artist.
 - **Lidarr: deleting an album or artist but keeping its files keeps the tracks** (musefs
   #856). They went from the store, with their tags. Deleting the files too still removes them.
 

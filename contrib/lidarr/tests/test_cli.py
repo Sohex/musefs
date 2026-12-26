@@ -588,6 +588,59 @@ def test_all_deletes_nothing_for_a_file_that_another_artist_has(db_path, tmp_pat
         conn.close()
 
 
+@pytest.mark.parametrize("turn", ["before", "after"])
+@pytest.mark.parametrize("other", ["has it", "is gone", "does not answer"])
+def test_all_keeps_the_row_of_a_file_that_another_artist_has(
+    db_path, tmp_path, make_track, turn, other
+):
+    """One file was the first artist's and is another's now. The first one's upgrade took its
+    row, and without a scan nothing made another."""
+    first, second = (1, 2) if turn == "before" else (2, 1)
+    conn = connect(db_path)
+    paths = {name: tmp_path / f"{name}.flac" for name in ("shared", "new")}
+    ids = {name: make_track(str(path)) for name, path in paths.items()}
+    for name, path in paths.items():
+        path.write_bytes(b"")
+        now = path.stat()
+        conn.execute(
+            "UPDATE tracks SET backing_mtime_ns = ?, backing_ctime_ns = ? WHERE id = ?",
+            (now.st_mtime_ns, now.st_ctime_ns, ids[name]),
+        )
+    # Edited, so that the other artist's own turn does not make it that artist's.
+    mine = {
+        MANAGED_KEY: MANAGED_VALUE,
+        "musicbrainz_releasegroupid": f"group-{first}",
+        "musicbrainz_trackid": f"recording-{first}",
+        "mood": "calm",
+    }
+    replace_tags(conn, ids["shared"], list(mine.items()))
+    conn.commit()
+    has = {first: "new", second: "shared"}
+
+    def track_files(*, artist_id):
+        if artist_id == second and other != "has it":
+            status = 404 if other == "is gone" else 500
+            raise LidarrApiError(f"HTTP {status}", status=status)
+        path = str(tmp_path / f"{has[artist_id]}.flac")
+        return [{"id": artist_id, "albumId": artist_id, "artistId": artist_id, "path": path}]
+
+    client = Artists(2)
+    client.track_files = track_files
+    client.tracks = lambda *, artist_id: [
+        {"trackFileId": artist_id, "title": "T", "foreignRecordingId": f"recording-{artist_id}"}
+    ]
+    client.album = lambda n: {"id": n, "title": f"Album {n}", "foreignAlbumId": f"group-{n}"}
+    env = {**ENV, "MUSEFS_DB": db_path, "MUSEFS_LIDARR_AUTOSCAN": "0"}
+    # Both delete it: "keep" would move the tags to the first artist's new file.
+    env["MUSEFS_LIDARR_TAGS"] = "replace"
+    argv = ["--all", "--skip-lidarr-preflight"]
+    code = run_sync(argv, env, client_factory=lambda _: client)
+    assert code == (other == "does not answer")
+    left = conn.execute("SELECT COUNT(*) FROM tracks WHERE id = ?", (ids["shared"],)).fetchone()
+    conn.close()
+    assert left == (0 if other == "is gone" else 1,)
+
+
 @pytest.mark.parametrize("made", ["not there", "empty"])
 def test_files_that_are_not_there_are_no_failure_before_the_first_scan(made, tmp_path, capsys):
     """Three in a row, and `--all` would give up, and say that the store has to be migrated."""

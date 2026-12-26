@@ -28,6 +28,10 @@ owner or attributes.
 **Limits**
 
 - Reading a file moves its access time, on a filesystem that keeps those.
+- musefs writes the store where you put it, with SQLite's files beside it, and so does
+  `migrate` with its snapshot, which goes beside the store unless `--snapshot` says
+  otherwise. If that is a folder of the library, the folder gets those files, and its times
+  change. The files that were there do not.
 - It is about musefs. The plugins read too, but the programs that they belong to write to
   files as they are set up to ([beets](../integrations/beets.md#never-writing-to-your-backing-audio-files),
   [Lidarr](../integrations/lidarr.md), Picard when you save).

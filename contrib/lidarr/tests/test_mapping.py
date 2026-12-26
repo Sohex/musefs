@@ -203,7 +203,7 @@ def test_records_for_paths_marks_records_as_lidarr_managed(
     pairs = records[0].pairs
     # And how many tracks the file has, with room for the digest of what is written.
     marks = [value for key, value in pairs if key == MANAGED_KEY]
-    assert marks == [MANAGED_VALUE, "1 " + "0" * 64]
+    assert marks == [MANAGED_VALUE, " ".join(["1", "0" * 64, "0" * 64])]
 
 
 def test_records_for_paths_returns_reason_for_missing_linked_tracks(

@@ -24,11 +24,11 @@ MANAGED_KEY = "musefs_lidarr_managed"
 MANAGED_VALUE = "1"
 
 
-def written_value(tracks: int, digest: str = "0" * 64) -> str:
-    """The marker's second value, from 2.0.0 on: how many of Lidarr's tracks the file has,
-    and a digest of the tags and pictures that the sync left on it. ``ownership`` puts the
-    digest in once they are written."""
-    return f"{tracks} {digest}"
+def written_value(tracks: int, digest: str = "0" * 64, described: str = "0" * 64) -> str:
+    """The marker's second value, from 2.0.0 on: how many of Lidarr's tracks the file has, a
+    digest of the tags and pictures that the sync left on it, and one of what the row says of
+    those pictures. ``ownership`` puts the digests in once they are written."""
+    return f"{tracks} {digest} {described}"
 
 
 def _text(value) -> str | None:
