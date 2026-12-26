@@ -5,10 +5,11 @@
 //! musefs or another writer could have done, and works out by itself what must come of
 //! it. What came of it is read with plain SQL, not with the code under test.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
 use musefs_cli::{Cli, Command, run_migrate};
 use musefs_db::{Db, LATEST_VERSION};
 use rusqlite::types::Value;
@@ -419,7 +420,7 @@ fn migrate(db: &Path, extra: &[&str]) -> Result<u64, String> {
     let mut argv = vec!["musefs", "migrate", "--db", db.to_str().unwrap(), "--yes"];
     argv.extend(["--jobs", "1", "--vacuum=false", "--revalidate=false"]);
     argv.extend(extra);
-    let Command::Migrate(args) = Cli::parse_from(argv).command else {
+    let Command::Migrate(args) = common::parse_from::<Cli>(argv).unwrap().command else {
         panic!("expected migrate");
     };
     run_migrate(&args).map_err(|e| format!("{e:#}"))

@@ -70,9 +70,8 @@ pub fn locate_audio(data: &[u8]) -> Result<Mp3Bounds> {
 /// run, or on the sync, is describing bytes that do not follow the audio.
 ///
 /// `Malformed` when a prepended tag declares more than the file holds, `NotMp3`
-/// when no frame header follows the run, `Adts` when AAC does, and `NeedMore` when the run, the three
-/// bytes that show it has ended, or the frames that prove a search lie past
-/// `prefix`.
+/// when no frame header follows the run, `Adts` when AAC does, and `NeedMore` when the run,
+/// the header of the first frame, or the frames that prove a search lie past `prefix`.
 pub fn locate_audio_bounded(
     prefix: &[u8],
     file_len: u64,
@@ -96,13 +95,23 @@ pub fn locate_audio_bounded(
         return Err(FormatError::NotMp3);
     }
 
+    // The whole header, for `first` below: without it, a prefix that ends in the header
+    // would take the end of a single frame for a tag.
+    let header_end = (audio_offset + frame::HEADER_LEN as u64).min(file_len);
+    if (prefix.len() as u64) < header_end {
+        return Ok(Extent::NeedMore { up_to: header_end });
+    }
+
     let mut id3v2_tags = front.id3v2_tags;
     let prepended = id3v2_tags.len();
     let mut audio_end = file_len;
+    // Audio of a single frame, which the trailer had nothing to hold against. Three bytes
+    // prove less than its header does, unlike the two that an ID3v2 tag has.
+    let first = frame::parse(header).map(|first| audio_offset + first.frame_len);
     for tag in trailer
         .tags
         .iter()
-        .take_while(|t| t.start >= audio_offset + 2)
+        .take_while(|t| t.start >= audio_offset + 2 && (t.id3v2 || first != Some(t.end)))
     {
         audio_end = tag.start;
         if tag.id3v2 {
@@ -1593,8 +1602,8 @@ mod tests {
     #[test]
     fn locate_audio_bounded_complete_with_no_id3v1() {
         let (full, audio_offset) = mp3_with_id3v2(8, b"frames");
-        // The tag, the sync, and the third byte that shows no tag follows.
-        let prefix = &full[..usize_from(audio_offset) + 3];
+        // The tag, and the header of the first frame.
+        let prefix = &full[..usize_from(audio_offset) + frame::HEADER_LEN];
         let file_len = full.len() as u64;
         match locate_audio_bounded(prefix, file_len, &no_trailer()).unwrap() {
             Extent::Complete(b) => {
@@ -1602,6 +1611,27 @@ mod tests {
                 assert_eq!(b.audio_length, file_len - audio_offset);
             }
             other @ Extent::NeedMore { .. } => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    /// A file of a single frame that holds what looks like a tag at its end, seen through
+    /// every prefix: the audio is the same, or more is asked for.
+    #[test]
+    fn a_prefix_that_ends_in_the_frame_header_asks_for_the_rest() {
+        // 417 bytes, at 128 kbit/s and 44.1 kHz.
+        let mut file = vec![0xFF, 0xFB, 0x90, 0x00];
+        file.resize(417, 0x55);
+        file[417 - 128..][..3].copy_from_slice(b"TAG");
+        let whole = locate_audio(&file).unwrap();
+        assert_eq!(whole.audio_length, 417);
+        let Extent::Complete(trailer) = locate_trailer(&file, 417).unwrap() else {
+            panic!("the whole file is there");
+        };
+        for len in 0..=417 {
+            match locate_audio_bounded(&file[..len], 417, &trailer).unwrap() {
+                Extent::Complete(bounds) => assert_eq!(bounds, whole, "{len}"),
+                Extent::NeedMore { up_to } => assert!(len < 4 && up_to > len as u64, "{len}"),
+            }
         }
     }
 
@@ -1623,7 +1653,7 @@ mod tests {
         full.extend_from_slice(b"TAG"); // ID3v1 marker
         full.extend(std::iter::repeat_n(0u8, 125)); // 128-byte tag total
         let file_len = full.len() as u64;
-        let prefix = &full[..usize_from(audio_offset) + 3];
+        let prefix = &full[..usize_from(audio_offset) + frame::HEADER_LEN];
         match locate_audio_bounded(prefix, file_len, &trailer_of(&full)).unwrap() {
             Extent::Complete(b) => {
                 assert_eq!(b.audio_offset, audio_offset);
@@ -1976,7 +2006,7 @@ mod tests {
         full.extend(std::iter::repeat_n(0u8, 125)); // 128-byte ID3v1 trailer
         let file_len = full.len() as u64;
         assert!(file_len >= audio_offset + 128); // both conditions true
-        let prefix = &full[..usize_from(audio_offset) + 3];
+        let prefix = &full[..usize_from(audio_offset) + frame::HEADER_LEN];
         match locate_audio_bounded(prefix, file_len, &trailer_of(&full)).unwrap() {
             Extent::Complete(b) => {
                 assert_eq!(b.audio_offset, audio_offset);
@@ -2002,7 +2032,7 @@ mod tests {
         assert!(file_len >= audio_offset + 128); // first operand TRUE
         let tail: [u8; 128] = full[full.len() - 128..].try_into().unwrap();
         assert_ne!(&tail[0..3], b"TAG"); // second operand FALSE
-        let prefix = &full[..usize_from(audio_offset) + 3];
+        let prefix = &full[..usize_from(audio_offset) + frame::HEADER_LEN];
         match locate_audio_bounded(prefix, file_len, &trailer_of(&full)).unwrap() {
             Extent::Complete(b) => {
                 assert_eq!(b.audio_offset, audio_offset);
@@ -2025,7 +2055,7 @@ mod tests {
         full.extend_from_slice(b"TAGxx"); // tail-ish marker, but file stays short
         let file_len = full.len() as u64;
         assert!(file_len < audio_offset + 128); // first operand FALSE
-        let prefix = &full[..usize_from(audio_offset) + 3];
+        let prefix = &full[..usize_from(audio_offset) + frame::HEADER_LEN];
         match locate_audio_bounded(prefix, file_len, &trailer_of(&full)).unwrap() {
             Extent::Complete(b) => {
                 assert_eq!(b.audio_offset, audio_offset);

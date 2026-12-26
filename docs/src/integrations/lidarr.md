@@ -194,7 +194,7 @@ Lidarr asks whether to delete the files too.
 
 - **If you keep them**, the tracks stay in the store, with their tags. So you can stop
   following an album in Lidarr and go on listening to it. To drop them later, delete the
-  files and run `musefs revalidate --prune`.
+  files and run `musefs revalidate <library> --prune --db <store>`.
 - **If you delete them**, the tracks that the plugin wrote go from the store, those that
   another tool has changed since among them. With symlinks, Lidarr deletes only the links:
   the downloads stay, and a `musefs scan` of their folder adds them again, with the tags in

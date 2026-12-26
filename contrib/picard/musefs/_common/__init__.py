@@ -17,6 +17,7 @@ from .constants import (
 )
 from .errors import (
     ArtDigestMismatch,
+    ForeignSideFile,
     LibraryMissing,
     ScanError,
     SchemaMismatch,
@@ -55,6 +56,7 @@ __all__ = [
     "SchemaMismatch",
     "ScanError",
     "ArtDigestMismatch",
+    "ForeignSideFile",
     "LibraryMissing",
     "TrackTooLarge",
     "ScanResult",

@@ -56,7 +56,8 @@ fn release_exclusive(conn: &Connection) -> Result<()> {
 /// a perfectly good backup to a path the caller never named, which the caller
 /// would then report as the snapshot it can fall back on.
 pub(crate) fn snapshot_into(conn: &Connection, dest: &Path, op: &'static str) -> Result<()> {
-    let Some(dest_str) = dest.to_str() else {
+    let literal = crate::literal(dest);
+    let Some(dest_str) = literal.to_str() else {
         return Err(DbError::Sqlite(rusqlite::Error::InvalidPath(
             dest.to_path_buf(),
         )));

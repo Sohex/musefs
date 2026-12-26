@@ -266,16 +266,22 @@ pub fn has_leading_id3(data: &[u8]) -> bool {
 /// Gated on a *leading* ID3v2 tag, which is what makes the trailer plausible in
 /// the first place: a stock FLAC then pays no tail read at all. An audio frame has to
 /// end where the trailer starts, or no audio be there: audio may happen to spell `TAG`
-/// 128 bytes from the end, and no byte of it may be dropped.
+/// 128 bytes from the end, and no byte of it may be dropped. Nor may a frame end where
+/// the file does (#857): the start of a frame can happen to pass for a whole one. A real
+/// trailer can happen to end one too, once in 65,536 files, and is then served as the
+/// audio's end, as it is in the original.
 fn audio_end(file_len: u64, audio_offset: u64, has_id3: bool, tail: Option<&[u8]>) -> u64 {
     if has_id3
-        && let Some((before, trailer)) = tail.and_then(<[u8]>::split_last_chunk::<128>)
+        && let Some(tail) = tail
+        && let Some((before, trailer)) = tail.split_last_chunk::<128>()
         && trailer.starts_with(b"TAG")
         && let Some(audio_len) = file_len.checked_sub(audio_offset + 128)
     {
         let audio_len = usize::try_from(audio_len).unwrap_or(usize::MAX);
-        let audio = &before[before.len().saturating_sub(audio_len)..];
-        if audio_len == 0 || frame::ends_in_a_frame(audio) {
+        let from = before.len().saturating_sub(audio_len);
+        if audio_len == 0
+            || frame::ends_in_a_frame(&before[from..]) && !frame::ends_in_a_frame(&tail[from..])
+        {
             return file_len - 128;
         }
     }

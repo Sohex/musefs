@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::side_files::{SIDE_FILES, side_file};
 use crate::{Db, Result, maintenance, schema};
 
 /// The present participle every refusal raised through this module reports.
@@ -229,11 +230,12 @@ impl PendingMigration {
         use rusqlite::OpenFlags;
 
         let path = path.as_ref().to_path_buf();
+        crate::side_files::check(&path)?;
         // Spelled as the default minus one flag rather than as a list, so this
         // says the same thing the paragraph above does and cannot drift if
         // rusqlite's default gains a flag.
         let conn = Connection::open_with_flags(
-            &path,
+            crate::literal(&path),
             OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -1045,15 +1047,6 @@ fn migrate_with(conn: &mut Connection, plan: Option<&Findings>, rehearsal: bool)
 /// destination that exists; recognisable so the next run can name one a kill
 /// left behind.
 const PARTIAL_SNAPSHOT: &str = ".partial-";
-
-/// What SQLite adds to a database's name for the files it keeps beside it.
-const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-fn side_file(database: &Path, suffix: &str) -> PathBuf {
-    let mut path = database.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
-}
 
 /// Whether `tag` is one `partial_snapshot_path` writes: exactly three non-empty
 /// runs of decimal digits joined by `-`, and nothing else.

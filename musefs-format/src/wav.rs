@@ -1,4 +1,5 @@
 use crate::bytes::{read_u32_be, read_u32_le};
+use crate::convert::usize_from;
 use crate::error::{FormatError, Result};
 use crate::id3v2;
 use crate::input::{BinaryTagInput, EmbeddedBinaryTag, EmbeddedPicture};
@@ -7,6 +8,8 @@ use crate::probe::Extent;
 use crate::size;
 use crate::skipped::Skipped;
 use std::collections::HashSet;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::num::NonZeroU64;
 
 /// The served audio bounds of a WAV: the `data` chunk's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,37 +92,113 @@ fn riff_wave_start(buf: &[u8]) -> Result<(usize, u64, ByteOrder)> {
     Ok((base + 12, base as u64 + 8 + u64::from(riff_size), order))
 }
 
-/// Walk the top-level WAVE chunks, returning `(fourcc, payload_offset, payload_len)`
-/// for each chunk whose 8-byte header is present. Sizes are decoded in the form's
-/// byte order. Advances header-to-header with RIFF word-alignment padding,
-/// skipping payloads. Stops (after recording it) when a chunk's declared payload
-/// runs past the buffer — e.g. the `data` chunk in a front-only buffer.
-fn walk_chunks(buf: &[u8]) -> Vec<([u8; 4], usize, u64)> {
+/// A top-level chunk of the form: where its payload is, and how long it says that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Chunk {
+    id: [u8; 4],
+    offset: u64,
+    len: u64,
+    /// The type of a `LIST`, where the file is long enough to hold it.
+    list: Option<[u8; 4]>,
+}
+
+/// Most chunks looked at. Real files have a dozen, and a file of nothing but chunk
+/// headers would have half a billion.
+const MAX_CHUNKS: usize = 1 << 16;
+
+/// Walk the chunks from `start` to the end of the declared form, or of the file, which is
+/// `file_len` long: what lies past the form is no part of it, so it must not surface to the audio
+/// locator or to tag extraction. Sizes are in the form's byte order. Goes from header to
+/// header, past the padding of odd payloads, and reads no payload. Stops (after recording
+/// it) at a chunk that runs past that.
+fn chunks_from<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    form_end: u64,
+    file_len: u64,
+    order: ByteOrder,
+) -> io::Result<Vec<Chunk>> {
     let mut out = Vec::new();
-    let Ok((mut pos, form_end, order)) = riff_wave_start(buf) else {
-        return out;
-    };
-    // Walk only within the declared RIFF form: chunks past `form_end` are not
-    // part of the file's contract, so they must not surface to the audio locator
-    // or to tag/picture extraction (which persists into the store at scan time).
-    let ceiling = crate::convert::usize_from(form_end.min(buf.len() as u64));
-    while pos + 8 <= ceiling {
-        let mut id = [0u8; 4];
-        id.copy_from_slice(&buf[pos..pos + 4]);
-        let size = u64::from(
-            order
-                .read_u32(buf, pos + 4)
-                .expect("chunk size field within the loop-guarded bounds"),
-        );
-        let payload_offset = pos + 8;
-        out.push((id, payload_offset, size));
-        let advance = 8u64 + size + (size & 1); // word-align: pad odd payloads
-        match (pos as u64).checked_add(advance) {
-            Some(next) if next <= ceiling as u64 => pos = crate::convert::usize_from(next),
-            _ => break,
-        }
+    let mut pos = start;
+    let ceiling = form_end.min(file_len);
+    while out.len() < MAX_CHUNKS && ceiling.saturating_sub(pos) >= 8 {
+        // The header, and the type of a `LIST` behind it.
+        let mut head = [0; 12];
+        let len = usize_from((file_len - pos).min(12));
+        r.seek(SeekFrom::Start(pos))?;
+        r.read_exact(&mut head[..len])?;
+        let [id, _, list] = *head.as_chunks::<4>().0 else {
+            unreachable!("three times four bytes")
+        };
+        let size = order.read_u32(&head, 4).expect("within the header");
+        let size = u64::from(size);
+        out.push(Chunk {
+            id,
+            offset: pos + 8,
+            len: size,
+            list: (&id == b"LIST" && len == 12).then_some(list),
+        });
+        pos += 8 + size + (size & 1); // word-align: pad odd payloads
     }
-    out
+    Ok(out)
+}
+
+/// Is there a `data` chunk among the chunks from `pos` to the end of the file, which are
+/// past the form? They are no part of it, but players that do not go by its size play it.
+/// Reads all of what is there but the payloads, a block at a time, since it can be a long
+/// run of zeros, which are chunks of no length.
+fn data_past_form<R: Read + Seek>(
+    r: &mut R,
+    mut pos: u64,
+    file_len: u64,
+    order: ByteOrder,
+) -> io::Result<bool> {
+    let mut block = [0; 4096];
+    while let Some(left @ 1..) = file_len.checked_sub(pos) {
+        let len = usize_from(left.min(4096));
+        let block = &mut block[..len];
+        r.seek(SeekFrom::Start(pos))?;
+        r.read_exact(block)?;
+        let mut at = 0;
+        // No more often than there are bytes, whatever they say.
+        for _ in 0..len {
+            let Some(head) = block
+                .get(usize_from(at)..)
+                .and_then(<[u8]>::first_chunk::<8>)
+            else {
+                break;
+            };
+            if head.starts_with(b"data") {
+                return Ok(true);
+            }
+            let size = u64::from(order.read_u32(head, 4).expect("within the header"));
+            at += 8 + size + (size & 1);
+        }
+        // Of what is too short for a header, past the end.
+        pos += at.max(8);
+    }
+    Ok(false)
+}
+
+/// The chunks of a file in memory, or of its front.
+fn walk_chunks(buf: &[u8]) -> Vec<Chunk> {
+    let Ok((start, form_end, order)) = riff_wave_start(buf) else {
+        return Vec::new();
+    };
+    let len = buf.len() as u64;
+    chunks_from(
+        &mut io::Cursor::new(buf),
+        start as u64,
+        form_end,
+        len,
+        order,
+    )
+    .expect("memory can be read")
+}
+
+/// The payload of `chunk` if it is whole in `buf`.
+fn payload(buf: &[u8], chunk: Chunk) -> Option<&[u8]> {
+    chunk_slice(buf, usize_from(chunk.offset), chunk.len)
 }
 
 /// Borrow a chunk's payload bytes if they fit fully in `buf`.
@@ -128,39 +207,50 @@ fn chunk_slice(buf: &[u8], offset: usize, len: u64) -> Option<&[u8]> {
     buf.get(offset..end)
 }
 
-/// The `data` payload bounds out of a form-bounded walk of `buf`, shared by the
-/// full and the ceiling locators (each has already checked `form_end` against the
-/// bound it trusts). Requires a `fmt ` and a top-level `data` after it, the order
+/// Where the chunks after the last of `chunks`, or after the form's header, would begin.
+fn end_of(chunks: &[Chunk], start: u64) -> u64 {
+    chunks
+        .last()
+        .map_or(start, |last| last.offset + last.len + (last.len & 1))
+}
+
+const SEVERAL_DATA: FormatError = FormatError::Damaged("there is more than one `data` chunk");
+const EMPTY_DATA: FormatError =
+    FormatError::Damaged("its `data` chunk says it is empty, and more of the file follows");
+
+/// The `data` payload bounds of a file `file_len` long, out of the `chunks` of its form,
+/// which ends at `form_end`. Requires a `fmt ` and a top-level `data` after it, the order
 /// RIFF gives and the only one [`read_structure`] can read (#818). A file with
 /// `fmt ` whose waveform is a `LIST('wavl')` instead is refused by name (#769): no
 /// mainstream decoder plays one.
-fn data_bounds(buf: &[u8], form_end: u64) -> Result<WavBounds> {
-    let chunks = walk_chunks(buf);
-    let fmt = chunks.iter().find(|(id, _, _)| id == b"fmt ");
-    let data = chunks.iter().find(|(id, _, _)| id == b"data");
-    match (fmt, data) {
-        (Some((_, fmt, _)), Some((_, data, _))) if fmt > data => {
-            Err(FormatError::WavFormatAfterData)
-        }
-        (Some(_), Some(&(_, off, len))) => {
-            // `walk_chunks` bounds chunk headers to `form_end`; this additionally
-            // rejects a `data` chunk whose payload spills past the form. (Each
-            // caller bounds `form_end` by the buffer or the file, so a separate
-            // check of `data_end` against those would be redundant.)
-            let data_end = (off as u64).saturating_add(len);
-            if data_end > form_end {
+///
+/// So is one that leaves open which bytes are its audio (#860): of two `data` chunks some
+/// players take the first and some the last, and one of no length is what a recorder
+/// leaves that never came to fill it in, which players read to the end of the file.
+fn data_bounds(chunks: &[Chunk], form_end: u64, file_len: u64) -> Result<WavBounds> {
+    if form_end > file_len || chunks.len() == MAX_CHUNKS {
+        return Err(FormatError::Malformed);
+    }
+    let named = |id| chunks.iter().filter(move |chunk| &chunk.id == id);
+    match (named(b"fmt ").next(), named(b"data").next()) {
+        (Some(fmt), Some(data)) if fmt.offset > data.offset => Err(FormatError::WavFormatAfterData),
+        (Some(_), Some(data)) => {
+            // The walk keeps headers within the form; this keeps the payload there.
+            if data.offset + data.len > form_end {
                 return Err(FormatError::Malformed);
             }
+            if named(b"data").count() > 1 {
+                return Err(SEVERAL_DATA);
+            }
+            if data.len == 0 && data.offset < file_len {
+                return Err(EMPTY_DATA);
+            }
             Ok(WavBounds {
-                audio_offset: off as u64,
-                audio_length: len,
+                audio_offset: data.offset,
+                audio_length: data.len,
             })
         }
-        (Some(_), None)
-            if chunks
-                .iter()
-                .any(|&(id, off, _)| &id == b"LIST" && buf.get(off..off + 4) == Some(b"wavl")) =>
-        {
+        (Some(_), None) if chunks.iter().any(|chunk| chunk.list == Some(*b"wavl")) => {
             Err(FormatError::WavWaveList)
         }
         _ => Err(FormatError::NotWav),
@@ -169,43 +259,122 @@ fn data_bounds(buf: &[u8], form_end: u64) -> Result<WavBounds> {
 
 /// Parse the file and return the `data` chunk payload bounds, or an error to skip
 /// it. Requires both `fmt ` and `data` within the declared RIFF form, and the
-/// `data` payload must fit in that form.
+/// `data` payload must fit in that form. No other `data` may follow the form.
 pub fn locate_audio(buf: &[u8]) -> Result<WavBounds> {
-    let (_, form_end, _) = riff_wave_start(buf)?;
-    if form_end > buf.len() as u64 {
-        return Err(FormatError::Malformed);
+    let (start, form_end, order) = riff_wave_start(buf)?;
+    let chunks = walk_chunks(buf);
+    let len = buf.len() as u64;
+    let bounds = data_bounds(&chunks, form_end, len)?;
+    let past = end_of(&chunks, start as u64);
+    if data_past_form(&mut io::Cursor::new(buf), past, len, order).expect("memory can be read") {
+        return Err(SEVERAL_DATA);
     }
-    data_bounds(buf, form_end)
+    Ok(bounds)
 }
 
-/// Bounded twin of [`locate_audio`]. WAV metadata chunks can trail the `data`
-/// payload, which the slice walk cannot skip past, so completion requires the
-/// whole file in `prefix`; otherwise request it. Equivalence is trivially
-/// preserved (the completing parse is exactly `locate_audio` on the full file).
-pub fn locate_audio_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<WavBounds>> {
-    if (prefix.len() as u64) < file_len {
-        // Named by the first bytes, so the rest need not be read.
-        if riff_wave_start(prefix) == Err(FormatError::Wav64) {
-            return Err(FormatError::Wav64);
+/// A WAV as [`read_without_audio`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WavFront {
+    pub bounds: WavBounds,
+    /// All that stands before the audio, as in the file.
+    pub front: Vec<u8>,
+    /// The same with an empty `data` chunk, and what chunks after it say of tags: for
+    /// [`read_metadata`], to which it is as good as the file.
+    pub metadata: Vec<u8>,
+}
+
+/// Error from [`read_without_audio`]: the file could not be read, or not be made out.
+#[derive(Debug, thiserror::Error)]
+pub enum WavReadError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error("WAV metadata is {size} bytes, exceeds the {cap}-byte metadata cap")]
+    MetadataTooLarge { size: u64, cap: u64 },
+}
+
+/// [`locate_audio`] for a file `file_len` long, seeking from chunk to chunk: the audio is
+/// not read, nor any chunk that has no say in the tags. What is read is in memory at once,
+/// so more than `cap` bytes of it is an error.
+pub fn read_without_audio<R: Read + Seek>(
+    r: &mut R,
+    file_len: u64,
+    cap: u64,
+) -> std::result::Result<WavFront, WavReadError> {
+    // The form's header, and whatever tags are in front of it.
+    let mut head = Vec::new();
+    let (mut have, mut want) = (0, 12u64);
+    while let Some(missing) = NonZeroU64::new(want.saturating_sub(have)) {
+        if want > file_len {
+            return Err(FormatError::NotWav.into());
         }
-        return Ok(Extent::NeedMore { up_to: file_len });
+        if want > cap {
+            return Err(WavReadError::MetadataTooLarge { size: want, cap });
+        }
+        append_region(r, have, missing.get(), &mut head)?;
+        have = want;
+        want = match id3v2::leading_tags_len(&head)? {
+            // It asks for more each time, up to a limit on tags.
+            Extent::NeedMore { up_to } => up_to,
+            Extent::Complete(tags) => tags as u64 + 12,
+        };
     }
-    Ok(Extent::Complete(locate_audio(prefix)?))
+    let (start, form_end, order) = riff_wave_start(&head)?;
+    let chunks = chunks_from(r, start as u64, form_end, file_len, order)?;
+    let bounds = data_bounds(&chunks, form_end, file_len)?;
+    if data_past_form(r, end_of(&chunks, start as u64), file_len, order)? {
+        return Err(SEVERAL_DATA.into());
+    }
+
+    // One that begins in the form counts, though it may run past a size that is too small.
+    let trailing: Vec<_> = chunks
+        .iter()
+        .skip_while(|chunk| &chunk.id != b"data")
+        .filter(|chunk| chunk.offset + chunk.len <= file_len && has_tags(chunk))
+        .collect();
+    let padded = |chunk: &&Chunk| 8 + chunk.len + chunk.len % 2;
+    let size = bounds.audio_offset + trailing.iter().map(padded).sum::<u64>();
+    if size > cap {
+        return Err(WavReadError::MetadataTooLarge { size, cap });
+    }
+    let mut front = Vec::new();
+    append_region(r, 0, bounds.audio_offset, &mut front)?;
+    let mut metadata = front.clone();
+    let data_len = metadata.len() - 4;
+    metadata[data_len..].fill(0);
+    for chunk in trailing {
+        append_region(r, chunk.offset - 8, 8 + chunk.len, &mut metadata)?;
+        // By its own length, as the walk has it: tags in front may be of an odd one.
+        metadata.resize(metadata.len() + usize_from(chunk.len % 2), 0);
+    }
+    let form = start - 12;
+    let form_len = u32::try_from(metadata.len() - form - 8).map_err(|_| FormatError::Malformed)?;
+    metadata[form + 4..form + 8].copy_from_slice(&order.u32_bytes(form_len));
+    Ok(WavFront {
+        bounds,
+        front,
+        metadata,
+    })
 }
 
-/// Best-effort WAV bounds when the file exceeds the probe budget: the `fmt `/`data`
-/// chunk headers sit at the front and are present in `prefix`, but the `data`
-/// payload — and hence any metadata chunks trailing it — lie beyond what we are
-/// willing to read. Trusts the declared `data` length, validated against the real
-/// `file_len` so a corrupt header claiming a payload larger than the file is still
-/// rejected. Unlike [`locate_audio`] the payload need not be present in `prefix`;
-/// any tags trailing it are necessarily lost.
-pub fn locate_audio_at_ceiling(prefix: &[u8], file_len: u64) -> Result<WavBounds> {
-    let (_, form_end, _) = riff_wave_start(prefix)?;
-    if form_end > file_len {
-        return Err(FormatError::Malformed);
-    }
-    data_bounds(prefix, form_end)
+/// Append the `len` bytes at `start` to `out`.
+fn append_region<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let from = out.len();
+    out.resize(from + usize_from(len), 0);
+    r.seek(SeekFrom::Start(start))?;
+    r.read_exact(&mut out[from..])
+}
+
+/// Is it a chunk that [`read_metadata`] reads?
+fn has_tags(chunk: &Chunk) -> bool {
+    matches!(&chunk.id, b"id3 " | b"ID3 " | b"CSET") || chunk.list == Some(*b"INFO")
 }
 
 /// Read the preserved structural chunks (`fmt `, optional `fact`) from the front
@@ -215,22 +384,13 @@ pub fn read_structure(front: &[u8]) -> Result<WavScan> {
     let (_, _, byte_order) = riff_wave_start(front)?;
     let chunks = walk_chunks(front);
 
-    let &(_, fmt_off, fmt_len) = chunks
-        .iter()
-        .find(|(id, _, _)| id == b"fmt ")
-        .ok_or(FormatError::NotWav)?;
-    let fmt = chunk_slice(front, fmt_off, fmt_len)
-        .ok_or(FormatError::Malformed)?
-        .to_vec();
-
-    let fact = match chunks.iter().find(|(id, _, _)| id == b"fact") {
-        Some(&(_, off, len)) => Some(
-            chunk_slice(front, off, len)
-                .ok_or(FormatError::Malformed)?
-                .to_vec(),
-        ),
-        None => None,
+    let whole = |chunk| {
+        let payload = payload(front, chunk).ok_or(FormatError::Malformed);
+        payload.map(<[u8]>::to_vec)
     };
+    let named = |id| chunks.iter().copied().find(|chunk| &chunk.id == id);
+    let fmt = whole(named(b"fmt ").ok_or(FormatError::NotWav)?)?;
+    let fact = named(b"fact").map(whole).transpose()?;
 
     Ok(WavScan {
         fmt,
@@ -400,20 +560,20 @@ fn info_to_key(id: &[u8; 4]) -> Option<&'static str> {
 }
 
 /// Find the embedded ID3v2 tag chunk payload, accepting `id3 ` or `ID3 ` casing.
-fn find_id3_chunk<'a>(buf: &'a [u8], chunks: &[([u8; 4], usize, u64)]) -> Option<&'a [u8]> {
-    let &(_, off, len) = chunks
+fn find_id3_chunk<'a>(buf: &'a [u8], chunks: &[Chunk]) -> Option<&'a [u8]> {
+    let chunk = chunks
         .iter()
-        .find(|(id, _, _)| id == b"id3 " || id == b"ID3 ")?;
-    chunk_slice(buf, off, len)
+        .find(|chunk| matches!(&chunk.id, b"id3 " | b"ID3 "))?;
+    payload(buf, *chunk)
 }
 
 /// The code page of a WAV's `INFO` text, which a `CSET` chunk may name. RIFF makes it
 /// ISO 8859-1 otherwise, and where the chunk says 0.
-fn info_code_page(buf: &[u8], chunks: &[([u8; 4], usize, u64)], order: ByteOrder) -> u16 {
+fn info_code_page(buf: &[u8], chunks: &[Chunk], order: ByteOrder) -> u16 {
     let cset = chunks
         .iter()
-        .find(|(id, _, _)| id == b"CSET")
-        .and_then(|&(_, off, len)| chunk_slice(buf, off, len)?.first_chunk::<2>());
+        .find(|chunk| &chunk.id == b"CSET")
+        .and_then(|&chunk| payload(buf, chunk)?.first_chunk::<2>());
     match (cset, order) {
         (None, _) => 0,
         (Some(&raw), ByteOrder::Little) => u16::from_le_bytes(raw),
@@ -520,8 +680,8 @@ pub fn read_metadata(buf: &[u8]) -> Mp3Metadata {
     for body in chunks
         .iter()
         .rev()
-        .filter(|(id, _, _)| id == b"LIST")
-        .filter_map(|&(_, off, len)| chunk_slice(buf, off, len)?.strip_prefix(b"INFO"))
+        .filter_map(|&chunk| payload(buf, chunk).filter(|_| &chunk.id == b"LIST"))
+        .filter_map(|list| list.strip_prefix(b"INFO"))
     {
         let mut unread = Vec::new();
         let mut list = read_info_tags(body, order, code_page, &mut metadata.skipped, &mut unread);
@@ -564,7 +724,6 @@ pub fn read_pictures(buf: &[u8]) -> Vec<EmbeddedPicture> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::convert::usize_from;
 
     /// Regression for the fuzz-discovered WAV OOM vector
     /// (fuzz/artifacts/wav/oom-4a21767820d5f05328f01d975fb6d3314f3fb902):
@@ -712,10 +871,7 @@ mod tests {
         buf[4..8].copy_from_slice(&40u32.to_be_bytes());
         assert_eq!(riff_wave_start(&buf), Ok((12, 48, ByteOrder::Big)));
         assert_eq!(locate_audio(&buf), Err(FormatError::Malformed));
-        assert_eq!(
-            locate_audio_at_ceiling(&buf, file_len),
-            Err(FormatError::Malformed)
-        );
+        assert_eq!(seek(&buf, file_len), Err(FormatError::Malformed));
     }
 
     #[test]
@@ -739,13 +895,13 @@ mod tests {
             buf.extend_from_slice(b"\0\0\0\x04WAVE");
             assert_eq!(riff_wave_start(&buf).as_ref(), Err(&error));
             if error == FormatError::Wav64 {
-                assert_eq!(locate_audio_bounded(&buf, 1 << 20), Err(error));
+                assert_eq!(seek(&buf, 1 << 20), Err(error));
             }
         }
     }
 
     #[test]
-    fn locate_audio_at_ceiling_reads_rifx_front() {
+    fn seeking_reads_rifx_front() {
         let data_len = 0x0300u32;
         let mut front = b"RIFX".to_vec();
         front.extend_from_slice(&(36 + data_len).to_be_bytes());
@@ -756,7 +912,7 @@ mod tests {
         front.extend_from_slice(b"data");
         front.extend_from_slice(&data_len.to_be_bytes());
         let audio_offset = front.len() as u64;
-        let b = locate_audio_at_ceiling(&front, audio_offset + u64::from(data_len)).unwrap();
+        let b = seek(&front, audio_offset + u64::from(data_len)).unwrap();
         assert_eq!(b.audio_offset, audio_offset);
         assert_eq!(b.audio_length, u64::from(data_len));
     }
@@ -859,13 +1015,14 @@ mod tests {
         // Every chunk the synthesizer writes carries a big-endian size: walked BE,
         // the chunks tile the form exactly and each lands where its size says.
         let chunks = walk_chunks(&out);
-        let ids: Vec<[u8; 4]> = chunks.iter().map(|(id, _, _)| *id).collect();
+        let ids: Vec<[u8; 4]> = chunks.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![*b"fmt ", *b"fact", *b"LIST", *b"id3 ", *b"data"]);
-        let &(_, last_off, last_len) = chunks.last().unwrap();
-        assert_eq!(
-            last_off as u64 + last_len + (last_len & 1),
-            out.len() as u64
-        );
+        let &Chunk {
+            offset: last_off,
+            len: last_len,
+            ..
+        } = chunks.last().unwrap();
+        assert_eq!(last_off + last_len + (last_len & 1), out.len() as u64);
         // The source payloads ride through untouched, and so does the audio.
         let again = locate_audio(&out).unwrap();
         assert_eq!(
@@ -876,8 +1033,8 @@ mod tests {
         let rescan = read_structure(&out).unwrap();
         assert_eq!(rescan, scan);
         // The INFO subchunk sizes inside the LIST are big-endian too.
-        let info = chunks.iter().find(|(id, _, _)| id == b"LIST").unwrap();
-        let body = chunk_slice(&out, info.1, info.2).unwrap();
+        let info = chunks.iter().find(|c| &c.id == b"LIST").unwrap();
+        let body = payload(&out, *info).unwrap();
         assert_eq!(&body[4..8], b"INAM");
         assert_eq!(u32::from_be_bytes(body[8..12].try_into().unwrap()), 4);
         let tags = read_tags(&out);
@@ -913,12 +1070,9 @@ mod tests {
         for buf in [le, be] {
             let len = buf.len() as u64;
             assert_eq!(locate_audio(&buf), Err(FormatError::WavWaveList));
+            assert_eq!(seek(&buf, len).unwrap_err(), FormatError::WavWaveList);
             assert_eq!(
-                locate_audio_bounded(&buf, len).unwrap_err(),
-                FormatError::WavWaveList
-            );
-            assert_eq!(
-                locate_audio_at_ceiling(&buf[..12 + 24 + 12], len),
+                seek(&buf[..12 + 24 + 12], len),
                 Err(FormatError::WavWaveList),
                 "the ceiling path sees only the list's header and type"
             );
@@ -942,17 +1096,14 @@ mod tests {
         let no_fmt = wav(&[(b"LIST", wavl_list(ByteOrder::Little))]);
         assert_eq!(locate_audio(&no_fmt), Err(FormatError::NotWav));
         let len = no_fmt.len() as u64;
-        assert_eq!(
-            locate_audio_at_ceiling(&no_fmt, len),
-            Err(FormatError::NotWav)
-        );
+        assert_eq!(seek(&no_fmt, len), Err(FormatError::NotWav));
         // A list header whose type lies past the buffer cannot be named.
         let le = wav(&[
             (b"fmt ", fmt_pcm()),
             (b"LIST", wavl_list(ByteOrder::Little)),
         ]);
         assert_eq!(
-            locate_audio_at_ceiling(&le[..12 + 24 + 8], le.len() as u64),
+            seek(&le[..12 + 24 + 8], le.len() as u64),
             Err(FormatError::NotWav)
         );
         // A top-level `data` chunk is the waveform, whatever else the file holds.
@@ -962,6 +1113,9 @@ mod tests {
             (b"data", vec![0x22; 6]),
         ]);
         assert_eq!(locate_audio(&both).unwrap().audio_length, 6);
+        // It is the type of a `LIST` that says so, whole, and not what another chunk holds.
+        let other = wav(&[(b"fmt ", fmt_pcm()), (b"junk", b"wavl".to_vec())]);
+        assert_eq!(locate_audio(&other), Err(FormatError::NotWav));
     }
 
     #[test]
@@ -970,7 +1124,7 @@ mod tests {
         // word-align term to matter; a wrong advance (either `+ → -`) lands off the
         // next header, so the second chunk is lost or misread.
         let buf = wav(&[(b"AAAA", vec![0x11; 3]), (b"data", vec![0xBB; 8])]);
-        let ids: Vec<[u8; 4]> = walk_chunks(&buf).iter().map(|(id, _, _)| *id).collect();
+        let ids: Vec<[u8; 4]> = walk_chunks(&buf).iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![*b"AAAA", *b"data"]);
     }
 
@@ -1216,41 +1370,298 @@ mod tests {
         assert_eq!(res, Err(FormatError::TooLarge));
     }
 
-    /// RIFF/WAVE with a `fmt ` (16-byte) chunk and a `data` chunk of `audio`.
-    fn wav_file(audio: &[u8]) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(b"fmt ");
-        body.extend_from_slice(&16u32.to_le_bytes());
-        body.extend(std::iter::repeat_n(0u8, 16));
-        body.extend_from_slice(b"data");
-        body.extend_from_slice(&u32::try_from(audio.len()).unwrap().to_le_bytes());
-        body.extend_from_slice(audio);
-        let mut v = b"RIFF".to_vec();
-        v.extend_from_slice(&u32::try_from(4 + body.len()).unwrap().to_le_bytes());
-        v.extend_from_slice(b"WAVE");
-        v.extend_from_slice(&body);
-        v
+    /// A file of `front`, and zeros up to `len`, that notes how much is read of it.
+    struct Long<'a> {
+        front: &'a [u8],
+        len: u64,
+        pos: u64,
+        read: u64,
     }
 
-    #[test]
-    fn locate_audio_bounded_complete_when_prefix_is_whole_file() {
-        let full = wav_file(b"AUDIOAUDIO");
-        let file_len = full.len() as u64;
-        match locate_audio_bounded(&full, file_len).unwrap() {
-            Extent::Complete(b) => assert_eq!(b.audio_length, 10),
-            other @ Extent::NeedMore { .. } => panic!("expected Complete, got {other:?}"),
+    impl Read for Long<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = usize_from((buf.len() as u64).min(self.len.saturating_sub(self.pos)));
+            for byte in &mut buf[..n] {
+                *byte = self.front.get(usize_from(self.pos)).copied().unwrap_or(0);
+                self.pos += 1;
+            }
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Long<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(pos) = to else {
+                panic!("{to:?}");
+            };
+            self.pos = pos;
+            Ok(pos)
+        }
+    }
+
+    fn long(front: &[u8], len: u64) -> Long<'_> {
+        Long {
+            front,
+            len,
+            pos: 0,
+            read: 0,
+        }
+    }
+
+    /// The bounds in a file of `front`, and zeros up to `len`.
+    fn seek(front: &[u8], len: u64) -> Result<WavBounds> {
+        match read_without_audio(&mut long(front, len), len, 1 << 20) {
+            Ok(found) => Ok(found.bounds),
+            Err(WavReadError::Format(e)) => Err(e),
+            Err(e) => panic!("{e}"),
         }
     }
 
     #[test]
-    fn locate_audio_bounded_needmore_when_prefix_short() {
-        let full = wav_file(b"AUDIOAUDIO");
-        let file_len = full.len() as u64;
-        let prefix = &full[..full.len() - 4];
-        match locate_audio_bounded(prefix, file_len).unwrap() {
-            Extent::NeedMore { up_to } => assert_eq!(up_to, file_len),
-            other @ Extent::Complete(_) => panic!("expected NeedMore, got {other:?}"),
+    fn seeking_reads_the_tags_on_both_sides_of_the_audio_and_nothing_else() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Tag2")]);
+        assert_eq!(id3.len() % 2, 1, "it needs a pad byte");
+        // Of an even length and of an odd one.
+        let [front, odd] = ["Front", "Front!"]
+            .map(|title| crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", title)]));
+        assert_ne!(front.len() % 2, odd.len() % 2);
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let list = |name| match order {
+                ByteOrder::Little => info_payload(&[(b"IART", name)]),
+                ByteOrder::Big => info_payload_be(&[(b"IART", name)]),
+            };
+            let audio = vec![0x5A; 100_001];
+            let chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![
+                (b"fmt ", fmt_pcm()),
+                (b"LIST", list("first")),
+                (b"data", audio.clone()),
+                (b"junk", vec![1; 50_000]),
+                (b"id3 ", id3.clone()),
+                (b"LIST", list("later")),
+            ];
+            let form = match order {
+                ByteOrder::Little => wav(&chunks),
+                ByteOrder::Big => rifx(&chunks),
+            };
+            for in_front in [&b""[..], &front, &odd] {
+                let file = [in_front, &form].concat();
+                let len = file.len() as u64;
+                let mut reader = long(&file, len);
+                let found = read_without_audio(&mut reader, len, 1 << 20).unwrap();
+                assert_eq!(found.bounds, locate_audio(&file).unwrap());
+                assert_eq!(found.front, file[..usize_from(found.bounds.audio_offset)]);
+                // A whole form of its own, as if the file had no more than that.
+                let kept: Vec<_> = (chunks.iter())
+                    .filter(|(id, _)| *id != b"junk")
+                    .map(|(id, body)| match *id {
+                        b"data" => (*id, vec![]),
+                        _ => (*id, body.clone()),
+                    })
+                    .collect();
+                let form = match order {
+                    ByteOrder::Little => wav(&kept),
+                    ByteOrder::Big => rifx(&kept),
+                };
+                assert_eq!(found.metadata, [in_front, &form].concat());
+                let (kept, whole) = (read_metadata(&found.metadata), read_metadata(&file));
+                assert_eq!(kept.tags, whole.tags);
+                assert_eq!(
+                    kept.tags,
+                    pairs(&[("title", "Tag2"), ("artist", "later")]),
+                    "{order:?}"
+                );
+                assert!(reader.read < 2_000, "{} bytes read", reader.read);
+            }
         }
+    }
+
+    #[test]
+    fn a_tag_chunk_that_runs_past_the_form_is_read() {
+        let list = info_payload(&[(b"IART", "whole")]);
+        let mut file = wav(&[(b"fmt ", fmt_pcm()), (b"data", vec![1; 8]), (b"LIST", list)]);
+        let len = file.len() as u64;
+        // Less its last bytes, and all but the chunk's header.
+        for short in [4, 18] {
+            let form = u32::try_from(file.len()).unwrap() - 8 - short;
+            file[4..8].copy_from_slice(&form.to_le_bytes());
+            let found = read_without_audio(&mut long(&file, len), len, 1 << 20).unwrap();
+            assert_eq!(read_tags(&found.metadata), pairs(&[("artist", "whole")]));
+            assert_eq!(read_tags(&file), read_tags(&found.metadata));
+        }
+        // Of the file it cannot run out.
+        let cut = &file[..file.len() - 3];
+        let found = read_without_audio(&mut long(cut, len - 3), len - 3, 1 << 20).unwrap();
+        assert_eq!(read_tags(&found.metadata), []);
+        assert_eq!(read_tags(cut), []);
+    }
+
+    /// What it holds in memory has a limit, wherever it is.
+    #[test]
+    fn metadata_over_the_cap_is_refused() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", &"x".repeat(900))]);
+        let data = (b"data", vec![0x5A; 5_000]);
+        let fmt = (b"fmt ", fmt_pcm());
+        let tag = (b"id3 ", id3.clone());
+        let before = wav(&[fmt.clone(), tag.clone(), data.clone()]);
+        let after = wav(&[fmt.clone(), data.clone(), tag]);
+        let in_front = [id3, wav(&[fmt, data])].concat();
+        for file in [before, after, in_front] {
+            let len = file.len() as u64;
+            let read = |cap| read_without_audio(&mut long(&file, len), len, cap);
+            assert!(matches!(
+                read(900),
+                Err(WavReadError::MetadataTooLarge { size, cap: 900 }) if size > 900 && size < 1_100
+            ));
+            assert!(read(1_100).is_ok());
+        }
+    }
+
+    /// The size it names is that of all it would hold, and the cap may be reached.
+    #[test]
+    fn the_metadata_cap_is_exact() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        // The last is of an odd length, and padded.
+        let lists = [info_payload(&[(b"IART", "x")]), b"INFO\0".to_vec()];
+        let [even, odd] = lists.clone().map(|list| (b"LIST", list));
+        let form = wav(&[(b"fmt ", fmt_pcm()), (b"data", vec![0x5A; 500]), even, odd]);
+        let file = [&id3[..], &form].concat();
+        let read = |cap| {
+            let len = file.len() as u64;
+            match read_without_audio(&mut long(&file, len), len, cap) {
+                Ok(_) => None,
+                Err(WavReadError::MetadataTooLarge { size, cap: named }) => {
+                    assert_eq!(named, cap);
+                    Some(size)
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let front = id3.len() as u64 + 12;
+        // The rest of the header, `fmt ` and the header of `data`; then each `LIST` with
+        // its header, and the padding of the second.
+        assert_eq!(lists.each_ref().map(|list| list.len() % 2), [0, 1]);
+        let lists: usize = lists.iter().map(|list| 8 + list.len()).sum();
+        let all = front + 8 + 16 + 8 + lists as u64 + 1;
+        let len = file.len() as u64;
+        let found = read_without_audio(&mut long(&file, len), len, len).unwrap();
+        assert_eq!(found.metadata.len() as u64, all);
+        assert_eq!(read(front - 1), Some(front));
+        for cap in [front, all - 1] {
+            assert_eq!(read(cap), Some(all));
+        }
+        assert_eq!(read(all), None);
+    }
+
+    #[test]
+    fn a_file_too_short_for_a_form_is_not_a_wav() {
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        let form = wav(&[]);
+        for file in [
+            &[][..],
+            &form[..11],
+            &form,
+            &id3,
+            &[&id3[..], &form[..11]].concat(),
+        ] {
+            assert_eq!(seek(file, file.len() as u64), Err(FormatError::NotWav));
+        }
+    }
+
+    /// #860.
+    #[test]
+    fn a_file_that_leaves_open_which_bytes_are_its_audio_is_damaged() {
+        let both = |file: &[u8]| {
+            let found = locate_audio(file);
+            assert_eq!(seek(file, file.len() as u64), found);
+            found
+        };
+        let (fmt, data) = ((b"fmt ", fmt_pcm()), (b"data", vec![0x5A; 64]));
+        let empty = (b"data", vec![]);
+        for second in [&data, &empty] {
+            let file = wav(&[fmt.clone(), data.clone(), second.clone()]);
+            assert_eq!(both(&file), Err(SEVERAL_DATA));
+        }
+        let list = (b"LIST", info_payload(&[(b"INAM", "x")]));
+        let file = wav(&[fmt.clone(), list, empty.clone()]);
+        assert_eq!(both(&file).unwrap().audio_length, 0);
+        // Whether or not what follows is part of the form.
+        assert_eq!(both(&[file, vec![0x5A; 64]].concat()), Err(EMPTY_DATA));
+        let file = wav(&[fmt, empty, (b"junk", vec![0x5A; 64])]);
+        assert_eq!(both(&file), Err(EMPTY_DATA));
+    }
+
+    /// The form's size may leave out a second `data`, which players find all the same.
+    #[test]
+    fn a_second_data_chunk_past_the_form_is_damage() {
+        let both = |file: &[u8]| {
+            let found = locate_audio(file);
+            assert_eq!(seek(file, file.len() as u64), found);
+            found
+        };
+        let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let chunk = |id: &[u8; 4], len: usize| {
+                let mut out = id.to_vec();
+                let size = u32::try_from(len).unwrap();
+                out.extend(match order {
+                    ByteOrder::Little => size.to_le_bytes(),
+                    ByteOrder::Big => size.to_be_bytes(),
+                });
+                out.resize(8 + len + len % 2, 0x5A);
+                out
+            };
+            for audio in [64, 63] {
+                let data = (b"data", vec![0x5A; audio]);
+                let form = match order {
+                    ByteOrder::Little => wav(&[(b"fmt ", fmt_pcm()), data]),
+                    ByteOrder::Big => rifx(&[(b"fmt ", fmt_pcm_be()), data]),
+                };
+                for front in [form.clone(), [&id3[..], &form[..]].concat()] {
+                    let bounds = both(&front).unwrap();
+                    assert_eq!(bounds.audio_length, audio as u64);
+                    // A block is read at a time: the header lies in one, across two, and
+                    // far past the first.
+                    let data = chunk(b"data", 64);
+                    for before in [
+                        vec![],
+                        chunk(b"junk", 5),
+                        vec![0; 4080],
+                        vec![0; 4088],
+                        vec![0; 4096],
+                        [vec![0; 24], chunk(b"junk", 4060)].concat(),
+                        chunk(b"junk", 100_000),
+                    ] {
+                        let file = [&front[..], &before, &data].concat();
+                        assert_eq!(both(&file), Err(SEVERAL_DATA), "{}", before.len());
+                        // Its header is enough, and nothing less is.
+                        let end = file.len() - 64;
+                        assert_eq!(both(&file[..end]), Err(SEVERAL_DATA));
+                        assert_eq!(both(&file[..end - 1]), Ok(bounds.clone()));
+                    }
+                    // Not one that is inside of another chunk, or that no chunk leads to.
+                    let hidden = [chunk(b"junk", 200), chunk(b"id3 ", 7)].concat();
+                    let mut hidden = [&front[..], &hidden].concat();
+                    hidden[front.len() + 8..][..4].copy_from_slice(b"data");
+                    assert_eq!(both(&hidden), Ok(bounds.clone()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_of_nothing_but_chunk_headers_ends() {
+        let filler: Vec<_> = (0..=MAX_CHUNKS).map(|_| (b"junk", vec![])).collect();
+        let few = [
+            vec![(b"fmt ", fmt_pcm()), (b"data", vec![1; 4])],
+            filler[..9].to_vec(),
+        ];
+        assert!(locate_audio(&wav(&few.concat())).is_ok());
+        let many = [vec![(b"fmt ", fmt_pcm()), (b"data", vec![1; 4])], filler];
+        assert_eq!(
+            locate_audio(&wav(&many.concat())),
+            Err(FormatError::Malformed)
+        );
     }
 
     /// A front-only RIFF/WAVE buffer: `fmt ` (16 bytes) plus a `data` chunk header
@@ -1273,42 +1684,39 @@ mod tests {
     }
 
     #[test]
-    fn locate_audio_at_ceiling_trusts_data_header_without_payload() {
+    fn seeking_trusts_data_header_without_payload() {
         let data_len = 200u64;
         let front = wav_front(data_len);
         let audio_offset = front.len() as u64; // 44
         let file_len = audio_offset + data_len;
-        let b = locate_audio_at_ceiling(&front, file_len).unwrap();
+        let b = seek(&front, file_len).unwrap();
         assert_eq!(b.audio_offset, audio_offset);
         assert_eq!(b.audio_length, data_len);
     }
 
     #[test]
-    fn locate_audio_at_ceiling_accepts_data_shorter_than_file() {
+    fn seeking_accepts_data_shorter_than_file() {
         // Chunks trailing the payload make the file larger than `off + len`.
         let data_len = 200u64;
         let front = wav_front(data_len);
         let audio_offset = front.len() as u64;
         let file_len = audio_offset + data_len + 64;
-        let b = locate_audio_at_ceiling(&front, file_len).unwrap();
+        let b = seek(&front, file_len).unwrap();
         assert_eq!(b.audio_offset, audio_offset);
         assert_eq!(b.audio_length, data_len);
     }
 
     #[test]
-    fn locate_audio_at_ceiling_rejects_data_running_past_file() {
+    fn seeking_rejects_data_running_past_file() {
         // A header claiming more payload than the file holds is corrupt, not trusted.
         let front = wav_front(1_000);
         let audio_offset = front.len() as u64;
         let file_len = audio_offset + 10;
-        assert_eq!(
-            locate_audio_at_ceiling(&front, file_len),
-            Err(FormatError::Malformed)
-        );
+        assert_eq!(seek(&front, file_len), Err(FormatError::Malformed));
     }
 
     #[test]
-    fn locate_audio_at_ceiling_requires_fmt_chunk() {
+    fn seeking_requires_fmt_chunk() {
         // `data` present but no `fmt `: not a usable WAV, must be rejected.
         let mut body = Vec::new();
         body.extend_from_slice(b"data");
@@ -1318,10 +1726,7 @@ mod tests {
         front.extend_from_slice(b"WAVE");
         front.extend_from_slice(&body);
         let file_len = front.len() as u64 + 200;
-        assert_eq!(
-            locate_audio_at_ceiling(&front, file_len),
-            Err(FormatError::NotWav)
-        );
+        assert_eq!(seek(&front, file_len), Err(FormatError::NotWav));
     }
 
     #[test]
@@ -1356,17 +1761,14 @@ mod tests {
     }
 
     #[test]
-    fn locate_audio_at_ceiling_rejects_form_end_before_data() {
+    fn seeking_rejects_form_end_before_data() {
         // Ceiling path: the `data` header is in-form but its payload spills past the
         // declared form (data 36..52, form_end = 48) while still fitting the physical
         // file. Must reject on the `data_end > form_end` check.
         let mut buf = wav(&[(b"fmt ", fmt_pcm()), (b"data", vec![0x11; 8])]);
         let file_len = buf.len() as u64;
         buf[4..8].copy_from_slice(&40u32.to_le_bytes()); // form_end = 48, inside the data payload
-        assert_eq!(
-            locate_audio_at_ceiling(&buf, file_len),
-            Err(FormatError::Malformed)
-        );
+        assert_eq!(seek(&buf, file_len), Err(FormatError::Malformed));
     }
 
     #[test]
@@ -1381,14 +1783,11 @@ mod tests {
     }
 
     #[test]
-    fn locate_audio_at_ceiling_rejects_fmt_outside_declared_form() {
+    fn seeking_rejects_fmt_outside_declared_form() {
         let mut buf = wav(&[(b"data", vec![0x11; 8]), (b"fmt ", fmt_pcm())]);
         let file_len = buf.len() as u64;
         buf[4..8].copy_from_slice(&20u32.to_le_bytes()); // form_end = 28: covers data, not fmt
-        assert_eq!(
-            locate_audio_at_ceiling(&buf, file_len),
-            Err(FormatError::NotWav)
-        );
+        assert_eq!(seek(&buf, file_len), Err(FormatError::NotWav));
     }
 
     #[test]
@@ -1420,10 +1819,6 @@ mod tests {
 
     // Documented EQUIVALENT mutants in this file (no test targets them; each was
     // confirmed by hand-apply — the relevant test stays green under the mutation):
-    //  * walk_chunks:49  guard `next <= buf.len()` → `true`. When `next > buf.len()`
-    //    the mutant sets `pos = next`, but the `while pos + 8 <= buf.len()` test is
-    //    then immediately false, so the output Vec is identical to the original's
-    //    `break` (the header was pushed before the advance).
     //  * synthesize_layout:186  `audio_length > u32::MAX` (both `==` and `>=`).
     //    `body_len >= audio_length`, so whenever this would fire, `riff_size`
     //    overflows and the :227 guard returns the identical TooLarge.
@@ -1466,18 +1861,10 @@ mod tests {
         let fmt = fmt_pcm();
         let after = wav_of(&[(b"data", &[7; 64]), (b"fmt ", &fmt)]);
         assert_eq!(locate_audio(&after), Err(FormatError::WavFormatAfterData));
-        let len = after.len() as u64;
-        let mut want = 12;
-        let bounded = loop {
-            match locate_audio_bounded(&after[..want], len) {
-                Ok(Extent::NeedMore { up_to }) => {
-                    assert!(up_to > want as u64 && up_to <= len);
-                    want = usize_from(up_to);
-                }
-                other => break other,
-            }
-        };
-        assert_eq!(bounded.unwrap_err(), FormatError::WavFormatAfterData);
+        assert_eq!(
+            seek(&after, after.len() as u64),
+            Err(FormatError::WavFormatAfterData)
+        );
         // A second one there is no matter.
         let both = wav_of(&[(b"fmt ", &fmt), (b"data", &[7; 64]), (b"fmt ", &fmt)]);
         assert!(locate_audio(&both).is_ok());
@@ -1519,7 +1906,20 @@ mod tests {
     #[test]
     fn a_code_page_is_in_the_byte_order_of_the_file() {
         for (raw, order) in [([0xA4, 3], ByteOrder::Little), ([3, 0xA4], ByteOrder::Big)] {
-            let chunks = [(*b"LIST", 0, 0), (*b"CSET", 0, 2)];
+            let chunks = [
+                Chunk {
+                    id: *b"LIST",
+                    offset: 0,
+                    len: 0,
+                    list: None,
+                },
+                Chunk {
+                    id: *b"CSET",
+                    offset: 0,
+                    len: 2,
+                    list: None,
+                },
+            ];
             assert_eq!(info_code_page(&raw, &chunks, order), 932);
             assert_eq!(info_code_page(&raw, &chunks[..1], order), 0);
         }

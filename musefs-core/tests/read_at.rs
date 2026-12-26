@@ -170,6 +170,7 @@ fn read_at_streams_art_image_segments() {
         // Splicing test: bypass the snapshot/version-recheck path (no real track
         // row backs this hand-built entry).
         streams_db_rowid: false,
+        held: musefs_core::HeldBytes::default(),
     };
 
     // Whole read: inline framing then the streamed art bytes.

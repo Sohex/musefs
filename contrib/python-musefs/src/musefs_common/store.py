@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import os
 import sqlite3
+import stat
 import struct
 from dataclasses import dataclass
 
@@ -12,7 +13,13 @@ from .constants import (
     MAX_ID3_TAG_BYTES,
     MAX_TAGS_PER_TRACK,
 )
-from .errors import ArtDigestMismatch, LibraryMissing, SchemaMismatch, TrackTooLarge
+from .errors import (
+    ArtDigestMismatch,
+    ForeignSideFile,
+    LibraryMissing,
+    SchemaMismatch,
+    TrackTooLarge,
+)
 
 # SQLite caps a statement's host parameters (SQLITE_MAX_VARIABLE_NUMBER: 999 on
 # the <3.32 floor). Chunk bulk IN-lists below it so large lookups never trip it.
@@ -102,8 +109,57 @@ def _savepoint(conn, name):
             conn.commit()
 
 
+# How the files begin that SQLite keeps beside a database.
+_WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+
+
+def _may_be_sqlites(path, suffix):
+    """Whether the file at ``path``, if there is one, is what SQLite left or keeps there.
+    The same rules as ``musefs-db/src/side_files.rs``, which has the reasons."""
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return True
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink > 1:
+        return False
+    if suffix == "-shm":
+        # Not opened: closing it would drop the locks this process has on it.
+        return meta.st_size == 3 or meta.st_size % 4096 == 0
+    if meta.st_size == 0:
+        return True  # It could be a new database, so it is not opened either.
+    try:
+        file = os.open(path, os.O_RDONLY)
+    except OSError:
+        return True  # SQLite cannot open it either, and says so.
+    # What is a database, or may be one, stays open: closing it would drop the locks that this
+    # process may have on it.
+    try:
+        head = os.read(file, 32)
+    except OSError:
+        return True
+    if not head.startswith(b"SQLite format 3\0"):
+        os.close(file)
+    magic, blank = (_WAL_MAGIC, 32) if suffix == "-wal" else (_JOURNAL_MAGIC, 12)
+    return head.startswith(magic) or not any(head[:blank])
+
+
+def _check_side_files(db_path):
+    """Raise ``ForeignSideFile`` if opening the DB would destroy a file beside it."""
+    # SQLite puts them beside the file that a link leads to.
+    database = os.path.realpath(os.fsdecode(db_path))
+    for suffix in ("-wal", "-shm", "-journal"):
+        if not _may_be_sqlites(database + suffix, suffix):
+            raise ForeignSideFile(database + suffix)
+
+
 def connect(db_path):
-    """Open the musefs DB with a busy timeout and foreign keys enabled."""
+    """Open the musefs DB with a busy timeout and foreign keys enabled. Raises
+    ``ForeignSideFile`` rather than let SQLite destroy a file that is not its own."""
+    if os.fsencode(db_path) != b":memory:":
+        # Some builds of SQLite take `file:x.db` for a URI. Behind a folder it is a path.
+        db_path = os.path.join(os.curdir, os.fsdecode(db_path))
+        _check_side_files(db_path)
     conn = sqlite3.connect(db_path)
     # 5s busy timeout so a brief write doesn't fail while the FUSE mount reads.
     conn.execute("PRAGMA busy_timeout = 5000")

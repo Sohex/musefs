@@ -20,6 +20,7 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
     ReplyStatx, ReplyXattr, Request, Session, StatxMask,
 };
+use jobs::JobPool;
 use musefs_core::CoreError;
 use musefs_core::Fh;
 use musefs_core::Invalidation;
@@ -30,6 +31,7 @@ use musefs_core::serve_warn;
 use std::num::NonZeroU64;
 
 mod convert;
+mod jobs;
 mod metrics_dir;
 mod platform;
 
@@ -307,8 +309,10 @@ fn placed_errno(err: &CoreError) -> Option<fuser::Errno> {
         | CoreError::TrackMetadataTooLarge { .. }
         | CoreError::TrackHasTooMany { .. }
         | CoreError::Format(_)
-        // A prune's refusal, which no mount makes.
+        // The refusals of a scan or a prune, which no mount makes.
         | CoreError::LibraryMissing { .. }
+        | CoreError::InvalidExclusion { .. }
+        | CoreError::ExcludedTarget { .. }
         | CoreError::InvalidTemplate(_) => fuser::Errno::EIO,
         // A variant added after this list: `errno` collapses it to `EIO` until
         // it is given a place above.
@@ -344,8 +348,8 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("<non-string panic>")
 }
 
-/// Submit `work` to the worker pool behind an outer panic boundary. Every pool
-/// submission goes through this; none calls `pool.execute` directly.
+/// Submit `work` to a lane of its own behind an outer panic boundary. What goes to the
+/// worker pool has the same one, in [`JobPool`].
 ///
 /// `threadpool` retires any worker that unwinds and spawns a replacement, which
 /// gets a fresh `ThreadId`. `DbPool::PerThread` keys its connections on that id
@@ -368,7 +372,8 @@ fn execute_guarded(pool: &ThreadPool, op: &'static str, work: impl FnOnce() + Se
 }
 
 /// Run `work` behind [`execute_guarded`]'s panic boundary on the calling thread,
-/// for a job [`Workers::submit`] runs in place because the queue is full.
+/// for a job a worker has taken, or one [`Workers::submit`] runs in place because the
+/// queue is full.
 fn run_guarded(op: &'static str, work: impl FnOnce()) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         log::error!(
@@ -451,7 +456,7 @@ fn configured_stateless_listing_cap(_config: &FuseConfig) -> usize {
 /// Cloning shares the pool, the count and the counter.
 #[derive(Clone)]
 struct Workers {
-    pool: ThreadPool,
+    pool: JobPool,
     /// Metadata jobs queued or running.
     admitted: Arc<AtomicUsize>,
     /// Jobs that found `admitted` at the cap: run in place, or for a
@@ -476,7 +481,7 @@ impl Drop for AdmittedSlot {
 impl Workers {
     fn new(pool: ThreadPool, cap: usize) -> Workers {
         Workers {
-            pool,
+            pool: JobPool::new(pool),
             admitted: Arc::new(AtomicUsize::new(0)),
             over_cap: Arc::new(AtomicU64::new(0)),
             cap,
@@ -529,7 +534,7 @@ impl Workers {
         if let Some(slot) = self.admit() {
             #[cfg(feature = "test-support")]
             self.record(op, PoolRoute::Queued);
-            execute_guarded(&self.pool, op, move || {
+            self.pool.other(op, move || {
                 let _slot = slot;
                 work();
             });
@@ -550,19 +555,25 @@ impl Workers {
         };
         #[cfg(feature = "test-support")]
         self.record(op, PoolRoute::Queued);
-        execute_guarded(&self.pool, op, move || {
+        self.pool.other(op, move || {
             let _slot = slot;
             work();
         });
         true
     }
 
-    /// Queue a read. Reads are admitted against their own cap before they get
-    /// here (#308), so they bypass this gate.
+    /// Queue a read, ahead of the other jobs (#862). Reads are admitted against their own
+    /// cap before they get here (#308), so they bypass this gate.
     fn submit_read(&self, work: impl FnOnce() + Send + 'static) {
         #[cfg(feature = "test-support")]
         self.record("read", PoolRoute::ReadLane);
-        execute_guarded(&self.pool, "read", work);
+        self.pool.read(work);
+    }
+
+    /// How many lookups one listing has in the queue or running, at most: as many as can
+    /// run (#862). More would only put those of others further back.
+    fn listing_share(&self) -> usize {
+        self.pool.others_max()
     }
 
     fn max_count(&self) -> usize {
@@ -614,13 +625,12 @@ where
 type DirListing = Vec<(u64, FileType, String)>;
 
 /// What one `DirListing` describes: a directory, as of one virtual-tree
-/// generation. `(TreeSnapshot::id(), inode)`.
+/// generation. `(TreeSnapshot::generation(), inode)`.
 ///
 /// Two handles that agree on both are asking for byte-identical listings, which
-/// is what lets them share one (#675). The generation half is a heap address and
-/// so is unique only among *live* snapshots — see [`DirHandles::shared`] for why
-/// that is sound here.
-type DirListingKey = (usize, u64);
+/// is what lets them share one (#675). A generation is never used again, so an entry
+/// says which tree it is of without keeping that tree in memory (#864).
+type DirListingKey = (u64, u64);
 
 /// One open directory handle: the listing `readdir` serves, plus which shared
 /// entry it is holding.
@@ -637,18 +647,6 @@ struct SharedListing {
     /// dropping its `Arc` while an in-flight `readdir` still serves a clone
     /// leaves that clone valid and this entry harmless.
     listing: Weak<DirListing>,
-    /// The generation this entry's key names, pinned for exactly as long as the
-    /// entry lives.
-    ///
-    /// Load-bearing, not decorative. The key's generation half is a heap
-    /// address, unique only among *live* snapshots, so an entry that outlived
-    /// its generation could be matched by a later tree allocated at the same
-    /// address and serve that new generation a listing of the old one. Pinning
-    /// here rather than in [`DirHandle`] is what forecloses it: a handle's
-    /// listing can outlive the handle by way of an in-flight `readdir`, but
-    /// nothing outlives this entry, because the entry outlives every handle on
-    /// it by construction (`handles` below).
-    _snapshot: TreeSnapshot,
     /// Open handles on this key. The entry is created with the first and removed
     /// with the last, so `shared` holds an entry exactly while `open` holds a
     /// handle for it — and its `listing` is therefore always upgradeable.
@@ -1138,6 +1136,10 @@ struct PlusRound {
     /// One slot per entry, each set at most once by the task that owns it, and
     /// left unset if that task never ran.
     slots: Vec<OnceLock<Resolution>>,
+    /// Which of them need a task, and how many of these have been queued. Each that is
+    /// done queues the next (#862).
+    pending: Vec<usize>,
+    queued: AtomicUsize,
     /// Resolutions still to come, plus one held by the dispatcher until every
     /// task is queued.
     outstanding: AtomicUsize,
@@ -1261,6 +1263,10 @@ fn unlinkable_plus_entry(child: u64, kind: FileType, style: &AttrStyle) -> PlusE
     }
 }
 
+/// A map of [`SentAttrs`] with room for up to this many is not worth shrinking: it is about
+/// 150 KB.
+const SENT_ATTRS_KEPT: usize = 1024;
+
 /// The attrs musefs last sent the kernel for each file inode the kernel may still
 /// hold, so that an unresolvable `readdirplus` entry can repeat them rather than
 /// send a size an old kernel would apply (see [`fallback_plus_entry`]).
@@ -1317,8 +1323,16 @@ impl SentAttrs {
     }
 
     /// The kernel no longer holds attrs for `ino`.
+    ///
+    /// The map gives its room back when most of it is empty: after a walk of a large
+    /// library, the kernel lets go of what it no longer needs, and so should this (#867).
     fn forget(&self, ino: u64) {
-        self.map().remove(&ino);
+        let mut attrs = self.map();
+        attrs.remove(&ino);
+        if attrs.capacity() > SENT_ATTRS_KEPT && attrs.len() < attrs.capacity() / 8 {
+            let room = (attrs.len() * 2).max(SENT_ATTRS_KEPT / 2);
+            attrs.shrink_to(room);
+        }
     }
 
     /// The attrs last sent for `ino`, if the kernel may still hold them.
@@ -1411,68 +1425,93 @@ fn start_plus_fill(
 /// than a join — the reason this op is shaped unlike every other one in this
 /// file. Fanning out is the point: concurrent `lookup`s already spread across
 /// the pool, so a handler that resolved a page serially would be slower than the
-/// round trips it removes for a threaded scanner (#667).
+/// round trips it removes for a threaded scanner (#667). It goes no wider than
+/// [`Workers::listing_share`], and each task that is done queues the next, so that one
+/// listing does not fill the queue in front of everybody else (#862).
 fn spawn_plus_round(fill: &Arc<PlusFill>, start: usize) {
     let end = start
         .saturating_add(READDIRPLUS_BATCH)
         .min(fill.listing.len());
+    let slots: Vec<OnceLock<Resolution>> = (start..end).map(|_| OnceLock::new()).collect();
+    let mut pending = Vec::new();
+    for (idx, (child, kind, _)) in fill.listing[start..end].iter().enumerate() {
+        match inline_plus_entry(*child, *kind, fill.expose_metrics, &fill.style) {
+            Some(entry) => {
+                let _ = slots[idx].set(Resolution::Resolved(entry));
+            }
+            None => pending.push(idx),
+        }
+    }
+    let at_once = pending.len().min(fill.pool.listing_share());
     let round = Arc::new(PlusRound {
         fill: Arc::clone(fill),
         start,
-        slots: (start..end).map(|_| OnceLock::new()).collect(),
+        slots,
+        pending,
+        queued: AtomicUsize::new(0),
         // The dispatcher's own count, released below: without it a task that
         // finishes while later ones are still being queued would assemble a
         // half-resolved round.
         outstanding: AtomicUsize::new(1),
     });
     let dispatching = PlusSlot(Arc::clone(&round));
-    for (idx, (child, kind, _)) in fill.listing[start..end].iter().enumerate() {
-        let (child, kind) = (*child, *kind);
-        if let Some(entry) = inline_plus_entry(child, kind, fill.expose_metrics, &fill.style) {
-            let _ = round.slots[idx].set(Resolution::Resolved(entry));
-            continue;
-        }
-        round.outstanding.fetch_add(1, Ordering::Relaxed);
-        let slot = PlusSlot(Arc::clone(&round));
-        let style = fill.style;
-        let resolve = move || {
-            let round = &slot.0;
-            let resolution = match synth_outcome(
-                "readdirplus",
-                child,
-                std::panic::AssertUnwindSafe(|| round.fill.core.getattr(child)),
-            ) {
-                Ok(attr) => Resolution::Resolved(PlusEntry {
-                    attr: to_file_attr(
-                        &attr,
-                        style.uid,
-                        style.gid,
-                        style.file_mode,
-                        style.dir_mode,
-                        style.mount_time,
-                    ),
-                    ttl: style.ttl,
-                }),
-                Err(_) => Resolution::Failed,
-            };
-            let _ = round.slots[idx].set(resolution);
-            // `slot` drops here, counting this resolution out and, if it is the
-            // last, assembling the round.
-        };
-        if start + idx == fill.page_start {
-            // The page's first entry runs here if the pool is over its
-            // admission cap (#694), like any other metadata job: a page has to
-            // carry at least one entry, since an empty reply reads as the end of
-            // the directory. Only this one, so a very wide directory still
-            // cannot chain round after round on one thread.
-            fill.pool.submit("readdirplus_attr", resolve);
-        } else {
-            // Over the cap every other entry is left unrun, and the page ends
-            // before it (see `plan_round`); the kernel asks again from there.
-            fill.pool.try_submit("readdirplus_attr", resolve);
-        }
+    for _ in 0..at_once {
+        queue_next_entry(&round);
     }
     drop(dispatching);
+}
+
+/// Queue the resolution of the next entry of `round` that needs one, if any is left.
+fn queue_next_entry(round: &Arc<PlusRound>) {
+    let Some(&idx) = round
+        .pending
+        .get(round.queued.fetch_add(1, Ordering::Relaxed))
+    else {
+        return;
+    };
+    let fill = Arc::clone(&round.fill);
+    let (child, _, _) = fill.listing[round.start + idx];
+    round.outstanding.fetch_add(1, Ordering::Relaxed);
+    let slot = PlusSlot(Arc::clone(round));
+    let resolve = move || {
+        let round = &slot.0;
+        let style = &round.fill.style;
+        let resolution = match synth_outcome(
+            "readdirplus",
+            child,
+            std::panic::AssertUnwindSafe(|| round.fill.core.getattr(child)),
+        ) {
+            Ok(attr) => Resolution::Resolved(PlusEntry {
+                attr: to_file_attr(
+                    &attr,
+                    style.uid,
+                    style.gid,
+                    style.file_mode,
+                    style.dir_mode,
+                    style.mount_time,
+                ),
+                ttl: style.ttl,
+            }),
+            Err(_) => Resolution::Failed,
+        };
+        let _ = round.slots[idx].set(resolution);
+        queue_next_entry(round);
+        // `slot` drops here, counting this resolution out and, if it is the
+        // last, assembling the round.
+    };
+    if round.start + idx == fill.page_start {
+        // The page's first entry runs here if the pool is over its
+        // admission cap (#694), like any other metadata job: a page has to
+        // carry at least one entry, since an empty reply reads as the end of
+        // the directory. Only this one, so a very wide directory still
+        // cannot chain round after round on one thread.
+        fill.pool.submit("readdirplus_attr", resolve);
+    } else {
+        // Over the cap the entry is left unrun, and with it those that would have
+        // followed. The page ends before it (see `plan_round`), and the kernel asks
+        // again from there.
+        fill.pool.try_submit("readdirplus_attr", resolve);
+    }
 }
 
 /// Emit a finished round into the reply, then send it or start the next one.
@@ -1556,7 +1595,6 @@ fn try_admit_dir_handle(
     rejections: &AtomicU64,
     cap: usize,
     key: DirListingKey,
-    snapshot: TreeSnapshot,
     listing: Arc<DirListing>,
 ) -> Option<u64> {
     if handles.open.len() >= cap {
@@ -1566,7 +1604,6 @@ fn try_admit_dir_handle(
     let fh = counter.fetch_add(1, Ordering::Relaxed);
     let shared = handles.shared.entry(key).or_insert(SharedListing {
         listing: Arc::downgrade(&listing),
-        _snapshot: snapshot,
         handles: 0,
     });
     // An entry that was already there carries the listing every other handle on
@@ -1583,9 +1620,8 @@ fn try_admit_dir_handle(
 /// Counting handles rather than testing the `Weak` is what keeps that entry's
 /// lifetime exact. An in-flight `readdir` that cloned the `Arc` under the lock
 /// and is serving it outside the lock would otherwise keep a released key's
-/// entry alive for as long as it ran, and with it the tree generation the entry
-/// pins. The clone it is serving stays valid either way: the index hands out
-/// listings, it never gates access to one.
+/// entry alive for as long as it ran. The clone it is serving stays valid either way: the
+/// index hands out listings, it never gates access to one.
 ///
 /// An unknown fh — the stateless sentinel, a duplicate `releasedir` — releases
 /// nothing.
@@ -1627,6 +1663,48 @@ fn drop_cached(notifier: &OnceLock<Notifier>, sent: &SentAttrs, what: &Invalidat
     };
     if let Err(e) = dropped {
         serve_warn!("the kernel would not drop {what:?} from its cache: {e}");
+    }
+}
+
+/// Files waiting to be closed on the lane for it, at most. After that the workers close
+/// them, so that a disk that hangs cannot have musefs hold ever more of them open.
+const MAX_QUEUED_CLOSES: usize = 256;
+
+/// Where files of the library are closed: on a thread of its own (#863).
+///
+/// Closing one can take a while, on NFS and on FUSE filesystems such as mergerfs, rclone or
+/// sshfs. Nobody waits for it, since `release` has no result. On the dispatch thread it would
+/// stop the whole mount, and on the workers it would take the place of something that
+/// somebody does wait for.
+struct CloseLane {
+    lane: ThreadPool,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl CloseLane {
+    fn new() -> CloseLane {
+        CloseLane {
+            lane: threadpool::Builder::new()
+                .num_threads(1)
+                .thread_name("musefs-close".to_string())
+                .build(),
+            waiting: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn submit(&self, workers: &Workers, close: impl FnOnce() + Send + 'static) {
+        // Its place in the queue, given back when it is done or dropped.
+        let waiting = self.waiting.fetch_add(1, Ordering::Relaxed);
+        let slot = AdmittedSlot(Arc::clone(&self.waiting));
+        let close = move || {
+            let _slot = slot;
+            close();
+        };
+        if waiting < MAX_QUEUED_CLOSES {
+            execute_guarded(&self.lane, "release", close);
+        } else {
+            workers.submit("release", close);
+        }
     }
 }
 
@@ -1691,6 +1769,8 @@ pub struct MusefsFs {
     /// thread, where `poll_refresh_notify`'s `inval_inode` notifications would be
     /// written to the very channel fuser is reading.
     refresh: ThreadPool,
+    /// Files of the library being closed (#863).
+    closes: CloseLane,
     uid: u32,
     gid: u32,
     mount_time: SystemTime,
@@ -1765,6 +1845,24 @@ pub struct MusefsFs {
     metrics_fh: Arc<AtomicU64>,
 }
 
+/// How long an unmount waits for a refresh that is still running, at most.
+const REFRESH_AT_UNMOUNT: Duration = Duration::from_secs(5);
+
+/// The session drops this once the mount is gone. A program that goes on afterwards may
+/// want the store for something else, so a refresh that is still running is waited for (#867).
+impl Drop for MusefsFs {
+    fn drop(&mut self) {
+        let start = std::time::Instant::now();
+        while self.poll_pending.load(Ordering::Acquire) {
+            if start.elapsed() > REFRESH_AT_UNMOUNT {
+                log::warn!("a refresh of the store is still running after the unmount");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl MusefsFs {
     pub fn new(core: Musefs, config: FuseConfig) -> MusefsFs {
         MusefsFs::over(Arc::new(core), config)
@@ -1801,6 +1899,7 @@ impl MusefsFs {
                 .num_threads(1)
                 .thread_name("musefs-refresh".to_string())
                 .build(),
+            closes: CloseLane::new(),
             uid: config.uid,
             gid: config.gid,
             mount_time: SystemTime::now(),
@@ -2163,11 +2262,10 @@ impl Filesystem for MusefsFs {
         let dir_handle_cap = self.dir_handle_cap;
         let expose_metrics = self.config.expose_metrics;
         self.pool.submit("opendir", move || {
-            // Pin the tree generation first: it names what a listing of this
-            // directory would contain, so it is both what the build reads and
-            // what the result is keyed by (#675).
+            // One generation of the tree is both what the build reads and what the
+            // result is keyed by (#675).
             let snapshot = core.tree_snapshot();
-            let key = (snapshot.id(), ino.0);
+            let key = (snapshot.generation(), ino.0);
             let cached = shared_listing(
                 &handles
                     .lock()
@@ -2203,7 +2301,6 @@ impl Filesystem for MusefsFs {
                     &rejections,
                     dir_handle_cap,
                     key,
-                    snapshot,
                     listing,
                 )
             };
@@ -2239,10 +2336,12 @@ impl Filesystem for MusefsFs {
                 .remove(&fh.0);
             return reply.ok();
         }
-        // Cheap (a backing-map remove + a slab remove); no need to offload to the pool.
         if let Some(fh) = NonZeroU64::new(fh.0) {
-            self.passthrough.remove(fh.get());
-            self.core.release_handle(Fh::from(fh));
+            let registered = self.passthrough.take(fh.get());
+            let file = self.core.detach_handle(Fh::from(fh));
+            self.closes.submit(&self.pool, move || {
+                drop((registered, file));
+            });
         }
         reply.ok();
     }
@@ -2472,7 +2571,7 @@ impl Filesystem for MusefsFs {
                         &handles
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        (snapshot.id(), ino.0),
+                        (snapshot.generation(), ino.0),
                     ) {
                         return Ok(listing);
                     }
@@ -2559,7 +2658,7 @@ impl Filesystem for MusefsFs {
                         &handles
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        (snapshot.id(), ino.0),
+                        (snapshot.generation(), ino.0),
                     ) {
                         return Ok(listing);
                     }
@@ -2648,7 +2747,8 @@ pub fn mount(core: Musefs, mountpoint: &Path, fs_name: &str) -> std::io::Result<
     mount_with(core, mountpoint, fs_name, FuseConfig::default())
 }
 
-/// Mount `core` at `mountpoint` with explicit fuse tuning, blocking until unmounted.
+/// Mount `core` at `mountpoint` with explicit fuse tuning, blocking until unmounted, and
+/// for up to five seconds more if a refresh of the store is still running then.
 pub fn mount_with(
     core: Musefs,
     mountpoint: &Path,
@@ -2805,7 +2905,10 @@ mod tests {
         pool.join();
         pool.execute(move || tx.send(std::thread::current().id()).unwrap());
         pool.join();
-        let (first, second) = (rx.recv().unwrap(), rx.recv().unwrap());
+        let (first, second) = (
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        );
         assert_ne!(first, second, "an unwinding task must retire its worker");
         assert_eq!(pool.panic_count(), 1);
     }
@@ -2824,7 +2927,10 @@ mod tests {
             tx.send(std::thread::current().id()).unwrap();
         });
         pool.join();
-        let (first, second) = (rx.recv().unwrap(), rx.recv().unwrap());
+        let (first, second) = (
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        );
         assert_eq!(first, second, "a caught panic must not retire the worker");
         assert_eq!(pool.panic_count(), 0);
     }
@@ -2992,9 +3098,13 @@ mod tests {
         let tx = ids_tx.clone();
         workers.submit("test", move || {
             tx.send(std::thread::current().id()).unwrap();
-            parked.recv().unwrap();
+            parked.recv_timeout(Duration::from_secs(5)).unwrap();
         });
-        assert_ne!(ids.recv().unwrap(), std::thread::current().id(), "queued");
+        assert_ne!(
+            ids.recv_timeout(Duration::from_secs(5)).unwrap(),
+            std::thread::current().id(),
+            "queued"
+        );
         assert_eq!(workers.admitted.load(Ordering::Relaxed), 1);
 
         let tx = ids_tx.clone();
@@ -3002,7 +3112,7 @@ mod tests {
             tx.send(std::thread::current().id()).unwrap();
         });
         assert_eq!(
-            ids.recv().unwrap(),
+            ids.recv_timeout(Duration::from_secs(5)).unwrap(),
             std::thread::current().id(),
             "at the cap, run on the caller"
         );
@@ -3451,6 +3561,77 @@ mod tests {
         assert_eq!(stale_enumeration("readdir", 7), fuser::Errno::ESTALE);
     }
 
+    /// #867.
+    #[test]
+    fn sent_attrs_give_their_room_back() {
+        let sent = SentAttrs::default();
+        sent.start_recording();
+        let attr = |ino| {
+            let file = (FileType::RegularFile, 0o444, 1);
+            make_attr(ino, 1, file, 0, 0, SystemTime::UNIX_EPOCH)
+        };
+        for ino in 0..20_000 {
+            sent.record(&attr(ino));
+        }
+        assert!(sent.map().capacity() >= 20_000);
+        for ino in 100..20_000 {
+            sent.forget(ino);
+        }
+        let room = sent.map().capacity();
+        assert!((100..=SENT_ATTRS_KEPT).contains(&room), "{room}");
+        assert!((0..100).all(|ino| sent.last(ino).is_some()));
+        // Not over and over, for a few. A map may count the place of what was removed as
+        // taken, until it is next rebuilt.
+        for ino in 0..100 {
+            sent.forget(ino);
+        }
+        let left = sent.map().capacity();
+        assert!((room - 100..=room).contains(&left), "{left} of {room}");
+    }
+
+    /// #867.
+    #[test]
+    fn unmounting_waits_for_a_refresh() {
+        let (_dir, fs, _) = test_snapshot();
+        let running = Arc::clone(&fs.poll_pending);
+        running.store(true, Ordering::Release);
+        let refresh = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            running.store(false, Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        drop(fs);
+        assert!(start.elapsed() > Duration::from_millis(50));
+        refresh.join().unwrap();
+    }
+
+    /// #863: closes wait for each other, and past the limit the workers take them.
+    #[test]
+    fn closes_have_a_thread_of_their_own_up_to_a_limit() {
+        let closes = CloseLane::new();
+        let workers = Workers::new(ThreadPool::new(1), 10);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        closes.submit(&workers, move || {
+            let _ = wait.recv();
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        for n in 1..=MAX_QUEUED_CLOSES {
+            let tx = tx.clone();
+            closes.submit(&workers, move || tx.send(n).unwrap());
+        }
+        // Only the one over the limit is done, by a worker.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(MAX_QUEUED_CLOSES)
+        );
+        workers.join();
+        assert!(rx.try_recv().is_err());
+        go.send(()).unwrap();
+        closes.lane.join();
+        assert_eq!(rx.try_iter().count(), MAX_QUEUED_CLOSES - 1);
+        assert_eq!(closes.waiting.load(Ordering::Relaxed), 0);
+    }
+
     fn empty_dir_handles() -> DirHandles {
         DirHandles::default()
     }
@@ -3466,8 +3647,7 @@ mod tests {
                 &counter,
                 &rejections,
                 usize_from(n),
-                (snapshot.id(), ino),
-                snapshot.clone(),
+                (snapshot.generation(), ino),
                 listing(&["a"]),
             )
             .expect("fixture admits below its own cap");
@@ -3485,8 +3665,7 @@ mod tests {
             &counter,
             &rejections,
             2,
-            (snapshot.id(), 1),
-            snapshot.clone(),
+            (snapshot.generation(), 1),
             listing(&["a"]),
         );
         assert_eq!(
@@ -3516,8 +3695,7 @@ mod tests {
             &counter,
             &rejections,
             2,
-            (snapshot.id(), 9),
-            snapshot.clone(),
+            (snapshot.generation(), 9),
             listing(&["a"]),
         );
         assert_eq!(fh, None, "at cap must reject");
@@ -3543,7 +3721,7 @@ mod tests {
         let mut handles = empty_dir_handles();
         let counter = AtomicU64::new(1);
         let rejections = AtomicU64::new(0);
-        let key = (snapshot.id(), 1);
+        let key = (snapshot.generation(), 1);
         let mut fhs = Vec::new();
         for _ in 0..8 {
             // Each open builds its own listing, as two racing `opendir` workers
@@ -3555,7 +3733,6 @@ mod tests {
                     &rejections,
                     16,
                     key,
-                    snapshot.clone(),
                     listing(&["a", "b"]),
                 )
                 .expect("below cap"),
@@ -3580,39 +3757,26 @@ mod tests {
     /// generation, is a different listing — sharing must not outlive a refresh.
     #[test]
     fn a_different_directory_or_generation_does_not_share() {
-        let (_d, fs, snapshot) = test_snapshot();
         let mut handles = empty_dir_handles();
         let counter = AtomicU64::new(1);
         let rejections = AtomicU64::new(0);
-        let admit = |handles: &mut DirHandles, key: DirListingKey, snap: TreeSnapshot| {
-            try_admit_dir_handle(
-                handles,
-                &counter,
-                &rejections,
-                16,
-                key,
-                snap,
-                listing(&["a"]),
-            )
-            .expect("below cap")
+        let admit = |handles: &mut DirHandles, key: DirListingKey| {
+            try_admit_dir_handle(handles, &counter, &rejections, 16, key, listing(&["a"]))
+                .expect("below cap")
         };
-        let a = admit(&mut handles, (snapshot.id(), 1), snapshot.clone());
-        let b = admit(&mut handles, (snapshot.id(), 2), snapshot.clone());
+        let generation = 7;
+        let a = admit(&mut handles, (generation, 1));
+        let b = admit(&mut handles, (generation, 2));
         assert!(
             !Arc::ptr_eq(&handles.open[&a].listing, &handles.open[&b].listing),
             "two directories are two listings"
         );
 
-        // A snapshot taken later is a distinct generation even when the tree
-        // behind it has not changed, because it is a distinct allocation.
-        let later = fs.core.tree_snapshot();
-        let c = admit(&mut handles, (later.id(), 1), later.clone());
-        if later.id() != snapshot.id() {
-            assert!(
-                !Arc::ptr_eq(&handles.open[&a].listing, &handles.open[&c].listing),
-                "a new generation must not serve the old generation's listing"
-            );
-        }
+        let c = admit(&mut handles, (generation + 1, 1));
+        assert!(
+            !Arc::ptr_eq(&handles.open[&a].listing, &handles.open[&c].listing),
+            "a new generation must not serve the old generation's listing"
+        );
     }
 
     #[test]
@@ -3621,14 +3785,13 @@ mod tests {
         let mut handles = empty_dir_handles();
         let counter = AtomicU64::new(1);
         let rejections = AtomicU64::new(0);
-        let key = (snapshot.id(), 1);
+        let key = (snapshot.generation(), 1);
         let first = try_admit_dir_handle(
             &mut handles,
             &counter,
             &rejections,
             16,
             key,
-            snapshot.clone(),
             listing(&["a"]),
         )
         .unwrap();
@@ -3638,7 +3801,6 @@ mod tests {
             &rejections,
             16,
             key,
-            snapshot.clone(),
             listing(&["a"]),
         )
         .unwrap();
@@ -3667,17 +3829,14 @@ mod tests {
 
     /// The index entry must live exactly as long as the handles on it, which is
     /// why it counts them rather than testing the `Weak`. A listing outlives its
-    /// handle whenever an in-flight `readdir` is serving a clone of it, and an
-    /// entry kept alive by that clone would pin the tree generation it names —
-    /// leaving the key matchable by a later tree allocated at the same address,
-    /// which would then be served a listing of the old generation.
+    /// handle whenever an in-flight `readdir` is serving a clone of it.
     #[test]
     fn shared_index_entry_lives_exactly_as_long_as_its_handles() {
         let (_d, _fs, snapshot) = test_snapshot();
         let mut handles = empty_dir_handles();
         let counter = AtomicU64::new(1);
         let rejections = AtomicU64::new(0);
-        let key = (snapshot.id(), 1);
+        let key = (snapshot.generation(), 1);
         let admit = |handles: &mut DirHandles| {
             try_admit_dir_handle(
                 handles,
@@ -3685,7 +3844,6 @@ mod tests {
                 &rejections,
                 16,
                 key,
-                snapshot.clone(),
                 listing(&["a", "b"]),
             )
             .expect("below cap")
@@ -3751,8 +3909,7 @@ mod tests {
                 &counter,
                 &rejections,
                 1,
-                (snapshot.id(), ino),
-                snapshot.clone(),
+                (snapshot.generation(), ino),
                 listing(&["a"]),
             )
         };
@@ -3784,8 +3941,7 @@ mod tests {
             &counter,
             &rejections,
             2,
-            (snapshot.id(), 9),
-            snapshot.clone(),
+            (snapshot.generation(), 9),
             listing(&["a"]),
         );
         assert_eq!(fh, Some(12), "a freed slot admits again");
@@ -4217,6 +4373,8 @@ mod errno_tests {
                 | CoreError::TrackHasTooMany { .. }
                 | CoreError::Format(_)
                 | CoreError::LibraryMissing { .. }
+                | CoreError::InvalidExclusion { .. }
+                | CoreError::ExcludedTarget { .. }
                 | CoreError::InvalidTemplate(_) => libc::EIO,
                 other => panic!(
                     "{other:?} is a CoreError variant this table does not know: decide \
