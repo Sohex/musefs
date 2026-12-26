@@ -1133,10 +1133,12 @@ END;
 
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
--- statement ends. A writer that lets SQLite pick the id never matches.
+-- statement ends. A writer that lets SQLite pick the id never matches. The bytes are
+-- compared too, since a writer can give a digest that is not theirs (#872).
 CREATE TRIGGER art_reject_replace
 BEFORE INSERT ON art
-WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id
+             AND (sha256 <> NEW.sha256 OR data <> NEW.data))
 BEGIN
     SELECT RAISE(ABORT,
         'art rows are immutable; insert a new content-addressed row and relink via track_art');
@@ -1473,7 +1475,7 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
 /// Bring the store up to the latest version it may transparently reach, and
 /// refuse if a gated step stands between that and [`LATEST_VERSION`].
 pub fn migrate(conn: &mut Connection) -> Result<()> {
-    run(conn, GatePolicy::Enforce, None)
+    run(conn, GatePolicy::Enforce, &Around::default())
 }
 
 /// Bring the store all the way to [`LATEST_VERSION`], gated steps included.
@@ -1482,22 +1484,39 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 /// gated because it does something the user has to be told about first, and
 /// this function is the point at which they already have been.
 pub fn migrate_all(conn: &mut Connection) -> Result<()> {
-    run(conn, GatePolicy::Bypass, None)
+    run(conn, GatePolicy::Bypass, &Around::default())
 }
 
-/// [`migrate_all`], running `first` inside the migration's own transaction
-/// before any step, so that an upgrade failing anywhere rolls `first` back with
-/// it. It runs on a store already at [`LATEST_VERSION`] too, where there is no
-/// step for it to precede. `musefs migrate --repair`'s deletes are what this is
-/// for.
-pub(crate) fn migrate_all_after(conn: &mut Connection, first: Prelude<'_>) -> Result<()> {
-    run(conn, GatePolicy::Bypass, Some(first))
+/// [`migrate_all`] with other work inside the migration's own transaction, so that an
+/// upgrade failing anywhere rolls that back with it.
+pub(crate) fn migrate_all_around(conn: &mut Connection, around: &Around<'_>) -> Result<()> {
+    run(conn, GatePolicy::Bypass, around)
 }
 
-/// Work a run does inside its transaction before the first step.
-pub(crate) type Prelude<'a> = &'a dyn Fn(&Connection) -> Result<()>;
+/// What a run does inside its transaction besides the steps.
+#[derive(Default)]
+pub(crate) struct Around<'a> {
+    /// Before the first step. It is run on a store already at [`LATEST_VERSION`] too.
+    pub before: Option<Work<'a>>,
+    /// After the last step.
+    pub after: Option<Work<'a>>,
+    /// The run is on a throwaway copy, so nothing is announced.
+    pub rehearsal: bool,
+}
 
-fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) -> Result<()> {
+pub(crate) type Work<'a> = &'a dyn Fn(&Connection) -> Result<()>;
+
+/// The error without the text of the whole step, which rusqlite quotes in it.
+fn without_sql(err: rusqlite::Error) -> rusqlite::Error {
+    match err {
+        rusqlite::Error::SqlInputError { error, msg, .. } => {
+            rusqlite::Error::SqliteFailure(error, Some(msg))
+        }
+        other => other,
+    }
+}
+
+fn run(conn: &mut Connection, policy: GatePolicy, around: &Around<'_>) -> Result<()> {
     let latest = LATEST_VERSION;
     let current = conn.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?;
     // A store at a user_version past anything this binary knows about was written
@@ -1515,7 +1534,7 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
     }
     // Fast path: already at the latest version with nothing to run first, so no
     // transaction is needed.
-    if current >= latest && first.is_none() {
+    if current >= latest && around.before.is_none() {
         return Ok(());
     }
     // Test seam: the window between the read above and the write lock below is
@@ -1558,7 +1577,9 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
             Some(path) => format!(" at {path}"),
             None => String::new(),
         };
-        if current == 0 {
+        if around.rehearsal {
+            log::debug!("rehearsing the upgrade from version {current} to version {stop}");
+        } else if current == 0 {
             // A store this binary is creating from scratch — nothing is being
             // taken anywhere it cannot come back from, so this stays quiet at
             // the default filter.
@@ -1573,16 +1594,25 @@ fn run(conn: &mut Connection, policy: GatePolicy, first: Option<Prelude<'_>>) ->
                  builds older than this one"
             );
         }
-        work = Some((at, std::time::Instant::now()));
+        work = (!around.rehearsal).then(|| (at, std::time::Instant::now()));
     }
-    if let Some(first) = first {
-        first(&tx)?;
+    check_ours(&tx, current)?;
+    if let Some(before) = around.before {
+        before(&tx)?;
     }
     for (target, migration) in (1i64..).zip(MIGRATIONS) {
         if current < target && target <= stop {
-            tx.execute_batch(migration.sql)?;
+            tx.execute_batch(migration.sql).map_err(without_sql)?;
             tx.pragma_update(None, "user_version", target)?;
         }
+    }
+    if let Some(after) = around.after {
+        after(&tx)?;
+    }
+    // Before the commit: past it a store with something in it that is not musefs's is at
+    // a version that neither this build nor the one before it opens (#851).
+    if stop == latest {
+        validate_identity(&tx)?;
     }
     tx.commit()?;
     if let Some((at, started)) = work {
@@ -1680,6 +1710,22 @@ mod migration_logging_tests {
         conn.pragma_update(None, "user_version", 1i64).unwrap();
     }
 
+    /// A rehearsal upgrades a copy, so it announces no upgrade of the store.
+    #[test]
+    fn a_rehearsal_announces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        store_at_v1(&Connection::open(&path).unwrap());
+        let pending = crate::PendingMigration::open(&path).unwrap();
+        let captured = capture();
+        pending.rehearse().unwrap();
+        let records = captured.records();
+        assert!(
+            records.iter().all(|(level, _)| *level >= Level::Debug),
+            "{records:?}"
+        );
+    }
+
     /// The announcement fires only for an upgrade this call actually performs.
     /// Another writer can migrate the store while we wait for the write lock, in
     /// which case the version read *under* the lock is already the latest and
@@ -1772,7 +1818,7 @@ mod migration_logging_tests {
     #[test]
     fn the_warning_names_the_store_path() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("library.db");
+        let path = dir.path().canonicalize().unwrap().join("library.db");
         {
             let conn = Connection::open(&path).unwrap();
             store_at_v1(&conn);
@@ -2190,9 +2236,12 @@ fn reference_objects() -> &'static std::collections::BTreeMap<(String, String), 
     static REF: std::sync::OnceLock<std::collections::BTreeMap<(String, String), String>> =
         std::sync::OnceLock::new();
     REF.get_or_init(|| {
-        let mut conn =
-            Connection::open_in_memory().expect("in-memory connection for schema reference");
-        migrate(&mut conn).expect("reference migration must succeed on a fresh DB");
+        let conn = Connection::open_in_memory().expect("in-memory connection for schema reference");
+        // Not through `run`, which compares what it made with this.
+        for migration in MIGRATIONS {
+            (conn.execute_batch(migration.sql))
+                .expect("reference migration must succeed on a fresh DB");
+        }
         read_schema_objects(&conn).expect("reading reference schema must succeed")
     })
 }
@@ -2202,7 +2251,7 @@ fn read_schema_objects(
 ) -> crate::Result<std::collections::BTreeMap<(String, String), String>> {
     let mut stmt = conn.prepare(
         "SELECT type, name, COALESCE(sql, '') FROM sqlite_master \
-         WHERE name NOT LIKE 'sqlite_%'",
+         WHERE name NOT GLOB 'sqlite_*'",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -2224,7 +2273,90 @@ fn schema_mismatch(key: &(String, String), what: &str) -> crate::error::DbError 
     }
 }
 
+/// Refuse a store of `version` with anything in it that is not musefs's: an object it does
+/// not make, or one that is not as it makes it.
+///
+/// An upgrade makes the tables anew, so these would go without a word. Before that, a trigger
+/// acts on what it does, and so does a table: with a foreign key or an `ON CONFLICT` of its
+/// own, what a repair deletes takes other rows along. What is missing is let through, since
+/// the upgrade makes that too, or fails.
+pub(crate) fn check_ours(conn: &Connection, version: i64) -> crate::Result<()> {
+    let made = Connection::open_in_memory()?;
+    for (target, migration) in (1i64..).zip(MIGRATIONS) {
+        if target <= version {
+            made.execute_batch(migration.sql).map_err(without_sql)?;
+        }
+    }
+    let reference = read_schema_objects(&made)?;
+    for (key, sql) in &read_schema_objects(conn)? {
+        match reference.get(key) {
+            None => return Err(schema_mismatch(key, "unexpected")),
+            Some(text) => {
+                // Of anything but a table there are none.
+                let ours = columns(&made, &key.1)?;
+                if let Some(more) = columns(conn, &key.1)?.iter().find(|c| !ours.contains(c)) {
+                    let what = format!("a column {more} is unexpected");
+                    return Err(schema_mismatch(key, &what));
+                }
+                // The releases before 2.0.0 had another cap here in version 2.
+                let as_released = || {
+                    (version, key.1.as_str()) == (2, "tags")
+                        && text.replacen("<= 16777215)", "<= 262144)", 1) == *sql
+                };
+                if text != sql && !as_released() {
+                    return Err(schema_mismatch(key, "altered"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names of the columns of `table`, generated ones too.
+fn columns(conn: &Connection, table: &str) -> crate::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_xinfo(?1)")?;
+    let names = stmt.query_map([table], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Refuse what [`migrate`] and [`validate_identity`] would, as far as the version and the
+/// schema show it, and write nothing. For an open that has yet to change anything.
+pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<()> {
+    // One read, or a store that another process is creating could show its old version
+    // with its new tables.
+    let tx = conn.unchecked_transaction()?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if found > LATEST_VERSION {
+        return Err(crate::error::DbError::StoreTooNew {
+            found,
+            supported: LATEST_VERSION,
+        });
+    }
+    if reachable(found, GatePolicy::Enforce) < LATEST_VERSION {
+        return Err(gated(found));
+    }
+    if found == LATEST_VERSION {
+        validate_objects(&tx)
+    } else {
+        check_ours(&tx, found)
+    }
+}
+
 pub(crate) fn validate_identity(conn: &Connection) -> crate::Result<()> {
+    validate_objects(conn)?;
+    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = fk.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        return Err(crate::error::DbError::SchemaMismatch {
+            object: format!("foreign key violation in table {table}"),
+        });
+    }
+    Ok(())
+}
+
+/// Whether every object is as this build makes it, and there are no others.
+fn validate_objects(conn: &Connection) -> crate::Result<()> {
     let reference = reference_objects();
     let actual = read_schema_objects(conn)?;
 
@@ -2238,15 +2370,6 @@ pub(crate) fn validate_identity(conn: &Connection) -> crate::Result<()> {
             (None, Some(_)) => return Err(schema_mismatch(key, "unexpected")),
             _ => {}
         }
-    }
-
-    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
-    let mut rows = fk.query([])?;
-    if let Some(row) = rows.next()? {
-        let table: String = row.get(0)?;
-        return Err(crate::error::DbError::SchemaMismatch {
-            object: format!("foreign key violation in table {table}"),
-        });
     }
     Ok(())
 }
@@ -3800,10 +3923,21 @@ mod schema_py_tests {
              # Byte cap on `tags.value`, mirrored so an external writer can check a\n\
              # value before the `CHECK` does. Generated from the Rust constant: it\n\
              # moved once already (#644) and a hand-kept copy would silently rot.\n\
-             MAX_TAG_VALUE_LEN = {max_tag_value_len}\n",
+             MAX_TAG_VALUE_LEN = {max_tag_value_len}\n\
+             \n\
+             # What one track may hold for the mount to open it. No `CHECK` can see a\n\
+             # whole track, so a writer has to.\n\
+             MAX_TAGS_PER_TRACK = {max_tags}  # text rows, and binary ones apart from them\n\
+             MAX_ART_ROWS_PER_TRACK = {max_art}\n\
+             MAX_FLAC_COMMENT_BYTES = {max_flac}  # every text tag together, in a FLAC\n\
+             MAX_ID3_TAG_BYTES = {max_id3}  # tags and pictures together, in an MP3 or WAV\n",
             sql = render_schema_sql(),
             version = MIGRATIONS.len(),
-            max_tag_value_len = crate::limits::MAX_TAG_VALUE_LEN
+            max_tag_value_len = crate::limits::MAX_TAG_VALUE_LEN,
+            max_tags = crate::limits::MAX_TAGS_PER_TRACK,
+            max_art = crate::limits::MAX_ART_ROWS_PER_TRACK,
+            max_flac = crate::limits::MAX_FLAC_COMMENT_BYTES,
+            max_id3 = crate::limits::MAX_ID3_TAG_BYTES,
         )
     }
 
@@ -5065,6 +5199,96 @@ mod identity_tests {
         assert!(matches!(err, DbError::SchemaMismatch { .. }));
     }
 
+    /// `_` stands for any character in a `LIKE`, so this name passed for one of SQLite's.
+    #[test]
+    fn an_object_whose_name_only_looks_like_one_of_sqlites_is_rejected() {
+        let conn = migrated();
+        conn.execute_batch("CREATE TABLE sqliteMetadata (x)")
+            .unwrap();
+        let err = validate_identity(&conn).unwrap_err();
+        assert!(
+            matches!(&err, DbError::SchemaMismatch { object } if object.contains("sqliteMetadata")),
+            "{err:?}"
+        );
+    }
+
+    /// Every version as musefs made it passes, and so does what the releases made, whose
+    /// step to version 2 had a lower cap on a tag. SQLite's own tables are no one's.
+    #[test]
+    fn a_store_of_an_older_version_holds_only_what_is_musefss() {
+        for version in 0..=LATEST_VERSION {
+            let conn = Connection::open_in_memory().unwrap();
+            for migration in &MIGRATIONS[..usize::try_from(version).unwrap()] {
+                let sql = migration.sql;
+                conn.execute_batch(sql).unwrap();
+            }
+            if version == 2 {
+                let released = "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_master SET sql = replace(sql, '16777215', '262144')
+                     WHERE name = 'tags';
+                     PRAGMA writable_schema = OFF";
+                conn.execute_batch(released).unwrap();
+            }
+            conn.execute_batch("ANALYZE").unwrap();
+            check_ours(&conn, version).unwrap_or_else(|e| panic!("{version}: {e}"));
+        }
+    }
+
+    #[test]
+    fn what_is_not_musefss_is_named_at_every_version() {
+        let foreign = [
+            ("CREATE TABLE mine (a)", "table mine (unexpected)"),
+            ("CREATE VIEW mine AS SELECT 1", "view mine (unexpected)"),
+            (
+                "CREATE INDEX mine ON tracks(format)",
+                "index mine (unexpected)",
+            ),
+            (
+                "ALTER TABLE tags ADD COLUMN mine",
+                "table tags (a column mine is unexpected)",
+            ),
+            (
+                "ALTER TABLE tags ADD COLUMN mine AS (key) VIRTUAL",
+                "table tags (a column mine is unexpected)",
+            ),
+            (
+                "DROP TRIGGER tags_ad;
+                 CREATE TRIGGER tags_ad AFTER DELETE ON tags BEGIN SELECT 1; END",
+                "trigger tags_ad (altered)",
+            ),
+            (
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = rtrim(sql, ')') || ',
+                     FOREIGN KEY (track_id, ordinal) REFERENCES track_art (track_id, ordinal)
+                     ON DELETE CASCADE)' WHERE name = 'tags';
+                 PRAGMA writable_schema = RESET",
+                "table tags (altered)",
+            ),
+            (
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = replace(sql, 'PRIMARY KEY (track_id, ordinal)',
+                     'PRIMARY KEY (track_id, ordinal) ON CONFLICT REPLACE')
+                     WHERE name = 'track_art';
+                 PRAGMA writable_schema = RESET",
+                "table track_art (altered)",
+            ),
+        ];
+        for version in 1..=LATEST_VERSION {
+            for (sql, named) in foreign {
+                let conn = Connection::open_in_memory().unwrap();
+                for migration in &MIGRATIONS[..usize::try_from(version).unwrap()] {
+                    conn.execute_batch(migration.sql).unwrap();
+                }
+                conn.execute_batch(sql).unwrap();
+                let err = check_ours(&conn, version).unwrap_err();
+                assert!(
+                    matches!(&err, DbError::SchemaMismatch { object } if object == named),
+                    "{version}, {sql}: {err:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn altered_table_is_rejected() {
         let conn = migrated();
@@ -5226,17 +5450,20 @@ mod art_immutability_tests {
             [track, art],
         )
         .unwrap();
-        let replace = |sha: &str| {
+        let replace = |sha: &str, data: [u8; 3]| {
             conn.execute(
                 "INSERT OR REPLACE INTO art (id, sha256, byte_len, data) \
-                 VALUES (?1, ?2, 3, X'040506')",
-                params![art, sha],
+                 VALUES (?1, ?2, 3, ?3)",
+                params![art, sha.repeat(64), data],
             )
         };
-        let err = replace(&"b".repeat(64)).unwrap_err().to_string();
-        assert!(err.contains("art rows are immutable"), "{err}");
+        // Other bytes under the same digest are as much of a change (#872).
+        for (sha, data) in [("b", [4, 5, 6]), ("b", [1, 2, 3]), ("a", [4, 5, 6])] {
+            let err = replace(sha, data).unwrap_err().to_string();
+            assert!(err.contains("art rows are immutable"), "{err}");
+        }
         // The same content under its own id is no change.
-        replace(&"a".repeat(64)).unwrap();
+        replace("a", [1, 2, 3]).unwrap();
     }
 
     #[test]

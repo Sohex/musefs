@@ -111,6 +111,9 @@ track whose file resolved to `/nas/...`, even once that file is gone. Prune such
 tracks by running `revalidate --prune` over the directory their files resolve
 into.
 
+[`--exclude`](scanning.md#leaving-folders-out) leaves a folder out of it all. Its tracks are
+neither updated nor pruned, whatever became of their files, and with whichever flags.
+
 It shares `scan`'s probe flags — `--jobs N`, `--follow-symlinks`, `--quiet` /
 `-q`, and `--checksum` (a row missing a checksum that tier computes is
 re-probed to fill it, whether or not its file changed) — and shows the same
@@ -248,10 +251,28 @@ has it open — a mount, a running scan, another `musefs migrate`:
 musefs: the store is in use — unmount the filesystem or stop any scan before migrating: <SQLite error>
 ```
 
+### What is not musefs's
+
+The upgrade makes the store's tables anew, so anything that something else added to it
+would be lost: a table, a view, an index, a trigger, or a column. A trigger could also act
+on what the upgrade does. `migrate` looks for these first, and refuses the store if it
+finds one:
+
+```text
+musefs: refusing to upgrade library.db: it holds something that is not musefs's, and that the upgrade would lose: table my_notes (unexpected). If that is yours, copy what you need of it and drop just that, then run `musefs migrate` again. Nothing has been changed
+```
+
+musefs 1.x does not open such a store either.
+
+A table of musefs's own can also be defined in another way than musefs does it, as with a
+foreign key more. What the upgrade does could then delete rows, so `migrate` refuses that too.
+**Do not drop such a table**: it holds what is in the store. Put its definition back instead.
+A store that musefs 0.x made is refused like this as well. Scan your music into a new store.
+
 ### Rows the new schema refuses
 
-Before anything is copied or written, `migrate` checks whether every row in the
-store is valid under the schema it is about to become. A row can fail that for
+Before it writes a snapshot or changes anything, `migrate` checks whether every row in
+the store is valid under the schema it is about to become. A row can fail that for
 one of two reasons: it was written before the constraint that now refuses it, or
 it was written by a tool with the constraints turned off.
 
@@ -261,14 +282,17 @@ If any are found, the command reports them per table and stops:
 2 rows in this store are not valid under the new schema:
   tags: 1 row(s)
   art: 1 row(s)
+  1 art row(s) hold a picture under a digest or length that is not its own: --repair corrects them
+In all, --repair deletes 1 row(s), corrects 1 picture(s) and moves 0 picture link(s).
 They were written before the constraint that now refuses them, or by a writer with the constraints turned off.
-musefs: refusing to upgrade library.db: 2 row(s) would be rejected. Pass --repair to delete them, or fix them yourself first. The upgrade changes nothing until this is resolved
+musefs: refusing to upgrade library.db: 2 row(s) would be rejected. Pass --repair to delete 1 and correct 1, or fix them yourself first. The upgrade changes nothing until this is resolved
 ```
 
 Nothing has happened at this point — no snapshot, no rewrite. Either fix the
 rows with whatever wrote them, or pass `--repair` to have `migrate` **delete**
-them. It will not do that on its own: dropping a row an external tool chose to
-write is exactly the kind of thing that should not happen without being asked.
+them, apart from pictures it can correct (below). It will not do that on its own:
+dropping a row an external tool chose to write is exactly the kind of thing that
+should not happen without being asked.
 
 `--repair` deletes after the snapshot is taken, so the rows are still in the copy
 you can go back to — which is why it refuses to run alongside `--no-snapshot`.
@@ -281,26 +305,16 @@ snapshot is. The count is what will actually go: a child
 whose parent does not survive is reported with it, rather than left to the
 cascade to take silently.
 
-**Art filed under a digest that is not lowercase hex.** From 2.0.0 an `art` row's
+**A picture filed under a wrong digest or length.** From 2.0.0 an `art` row's
 `sha256` must be 64 lowercase hexadecimal characters
-([#761](https://github.com/Sohex/musefs/issues/761)). musefs and the `contrib`
-plugins have always written that form, so a row that fails this was written by
-another tool. `--repair` **deletes such a row**. Where a correctly filed row
-already holds the same bytes, each picture link to it moves onto that row, so
-the track keeps the picture; `migrate` reports those links as relinked rather
-than refused. Where none does, the links are deleted with the row and each track
-that used it loses that picture, which then survives only in the snapshot.
-`migrate` does not lowercase the digest for you, because a correctly filed row
-for the same image may already exist, and two rows cannot share one.
-
-Fixing the row by hand first is possible but not a one-statement edit. Art rows
-cannot be changed once written, before 2.0.0 as well, so you insert a correctly
-filed row for the image — or find the one that already holds those bytes —
-point each `track_art` row at it, and then delete the old row. A digest that is
-not hex at all has to be recomputed from the image outside SQLite, which has no
-SHA-256 function. And because the store you are fixing still keeps the MIME type
-and dimensions on the `art` row, a link you move onto an existing row takes that
-row's values; a `revalidate` restores them for pictures the file embeds itself.
+([#761](https://github.com/Sohex/musefs/issues/761)), and its `byte_len` the length of
+the image. musefs and the `contrib` plugins have always written them so, and a row that
+fails this was written by another tool. The image itself is fine, so `--repair` **keeps
+it** and works out the right digest and length from its bytes. If another row already
+holds the same image, the links move to that row and the refused one goes. Every link
+keeps its own type, dimensions and description. The one picture that is deleted, with
+its links, is one whose digest belongs to a row with *other* bytes, where no row holds
+the same image: two rows cannot have one digest.
 
 **One path stored twice.** Before 2.0.0 a track's path was text, and a tool that
 bound it as bytes could add a second row for a file musefs already had: SQLite
@@ -319,6 +333,11 @@ is not there — the kind an external tool can leave behind with foreign keys
 turned off. Such a row passes every constraint in its own table and fails only
 when the upgrade puts it back.
 
+Then `migrate` goes through the whole upgrade on a throwaway copy, without the image
+bytes, in SQLite's temporary directory. That finds what a check of the rows cannot, such
+as a trigger that is missing. If the upgrade would fail, `migrate` says
+why and stops there, with no snapshot written and nothing changed.
+
 The check reports what the migration would actually do, because it asks the
 migration's own schema rather than a second description of it: the target
 tables are built exactly as the upgrade builds them, and every row is offered to
@@ -336,14 +355,25 @@ that file is your store exactly as it was. Put it somewhere else with
 `--snapshot PATH`, or skip it with `--no-snapshot`. `migrate` refuses to
 overwrite an existing snapshot.
 
+The snapshot is a copy of the store as it is. If the store has rows that the new schema
+refuses, or is damaged, so is the snapshot.
+
 The copy is written under a temporary name beside the snapshot's —
 `library.db.v2.bak.partial-<pid>-<seq>-<nanos>`, three numbers — synced to disk,
 and only then given the snapshot's name, so a file under the snapshot's own name
 is always complete. A run that is killed or crashes while copying leaves the
-temporary file instead. It can never be a usable snapshot, so the next `migrate`
-removes it, says so, and takes the snapshot again. Only a name of exactly that
-shape is removed: `library.db.v2.bak.partial-2026` or any other file that merely
-resembles one is left alone.
+temporary file instead. The next `migrate` names it and leaves it where it is, since it
+has only the name to go by. Such a file is not a usable snapshot, and can be deleted
+once you have made sure that it is one, and not a file of yours with a name like it, and
+that no other `migrate` is running.
+
+`migrate` refuses a name for the snapshot that ends in `-wal`, `-shm` or `-journal`.
+SQLite uses those for the files of the database without that ending, this store or another,
+and deletes them. It also refuses a name that has files with those endings beside it, which
+SQLite would take for part of the snapshot.
+
+If the upgrade fails after the snapshot was written, the snapshot stays. Before you run
+`migrate` again, move it away, or delete it if the store is fine.
 
 The name is given by an operation that fails rather than replace a file already
 there, so a file something else creates under the snapshot's name while the copy
@@ -368,10 +398,13 @@ multiples of the store's size on disk (with its `-wal` and `-shm`):
 
 | Phase | Beside the store | The snapshot's filesystem | SQLite's temporary directory |
 | ----- | ---------------- | ------------------------- | ---------------------------- |
-| Checking the rows | — | — | 1×, deleted afterwards |
+| Checking the rows, and the upgrade | — | — | 1×, deleted afterwards |
 | The snapshot | — | 1×, kept | — |
 | The upgrade | 2× | 1× | — |
 | A vacuum afterwards | 2× | 1× | 1× |
+
+The first phase can need more in a store with few pictures: the copy that the upgrade is
+tried on takes up to three times what is in the store besides them.
 
 Each filesystem needs its largest phase, adding up whatever that phase puts on
 it. With everything on one filesystem that is three times the store, or four
@@ -442,12 +475,13 @@ The two offers decline themselves unless you ask for them:
 | Flag | Effect |
 | ---- | ------ |
 | `--yes` / `-y` | Upgrade without asking. Required off a terminal. |
-| `--repair` | Delete rows the new schema refuses. Nothing is deleted without it; refuses alongside `--no-snapshot`. |
+| `--repair` | Delete rows the new schema refuses, and correct pictures filed under a wrong digest or length. Nothing is deleted without it; refuses alongside `--no-snapshot`. |
 | `--snapshot PATH` | Write the snapshot here instead of beside the store. |
 | `--no-snapshot` | Take no snapshot. The upgrade is then not reversible. |
 | `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. On a store already upgraded it does nothing and says so; run `musefs vacuum`. |
-| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. One that counts failures, or leaves a track not re-probed, makes `migrate` exit `2`; given again on an upgraded store, it runs while any track is still owed one; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
+| `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. One that counts failures, or leaves a track not re-probed, makes `migrate` exit `2`; given again on an upgraded store, it runs while any track is still owed one; one that cannot run at all, because the tracks share no directory below `/`, or `--exclude` leaves out all of them, fails the command once the store is upgraded. |
 | `--jobs N` | Probe worker threads for that revalidate. |
+| `--exclude NAME\|PATH` | Leave a folder or file out of that revalidate, [as elsewhere](scanning.md#leaving-folders-out). Tracks in it stay owed one. Can be repeated. |
 
 `--db`, `--yes` and `--jobs` also read `MUSEFS_DB`, `MUSEFS_YES` and
 `MUSEFS_JOBS`, so a `MUSEFS_YES` set in an environment file, such as a systemd

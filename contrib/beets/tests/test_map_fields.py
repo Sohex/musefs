@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
-from beetsplug._core import map_fields
+import pytest
+
+from beetsplug._core import TWINS, map_fields
 
 # Fields a real beets Item exposes via Item._media_tag_fields. Tests attach this
 # so map_fields iterates the same boundary it will in production.
@@ -178,3 +180,44 @@ def test_real_item_bare_emits_no_zero_sentinel_fields():
     d = dict(map_fields(it))
     assert d["original_year"] == "1999"
     assert d["bpm"] == "128"
+
+
+def test_an_extra_field_wins_over_a_key_in_other_letter_case():
+    it = item(title="Song", mine="Mine", other="Other")
+    assert dict(map_fields(it, {"mine": "Title"})) == {"Title": "Mine"}
+    assert dict(map_fields(it, {"mine": "Title", "other": "TITLE"})) == {"TITLE": "Other"}
+
+
+def test_every_artist_id_goes_under_the_one_key():
+    it = item(
+        mb_artistid="1",
+        mb_artistids=["1", "2"],
+        mb_albumartistids=["3", "4"],
+        albumtype="ep",
+        albumtypes=["ep", "live"],
+    )
+    it._media_tag_fields = [name for name in vars(it) if name.startswith(("mb_", "albumtype"))]
+    assert map_fields(it) == [
+        ("releasetype", "ep"),
+        ("releasetype", "live"),
+        ("musicbrainz_albumartistid", "3"),
+        ("musicbrainz_albumartistid", "4"),
+        ("musicbrainz_artistid", "1"),
+        ("musicbrainz_artistid", "2"),
+    ]
+
+
+def test_every_list_that_beets_writes_is_known():
+    """One that is not is written under a name that no player reads, beside only the first
+    of its values (#871)."""
+    pytest.importorskip("beets")
+    from beets.library import Item
+    from mediafile import ListMediaField, MediaFile
+
+    lists = {
+        name
+        for name in Item._media_tag_fields
+        if isinstance(vars(MediaFile).get(name), ListMediaField)
+    }
+    assert len(lists) > 10
+    assert lists <= set(TWINS), "decide which key a new list goes under, and add it to TWINS"

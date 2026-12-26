@@ -14,6 +14,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Added
 
+- **`TrackTooLarge`** (musefs #870), a `sqlite3.IntegrityError`: `replace_tags`,
+  `merge_tags` and `replace_track_art` raise it, and write nothing, for a track that would
+  then hold more than the mount can open. `sync_files` skips such a record and counts it
+  in `skipped_invalid`. The limits are in `musefs_common.constants`, and
+  [listed](https://sohex.github.io/musefs/architecture/store.html#what-one-track-can-hold).
+
 - **Picard 3 is supported** (musefs #833), by the same plugin folder as Picard 2. It
   goes in another place, `plugins3`:
   [where](https://sohex.github.io/musefs/integrations/picard.html#install).
@@ -55,6 +61,68 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   Picard 3.
 
 ### Changed
+
+- **Lidarr: a sync leaves a track alone once another tool has changed it** (musefs #856),
+  and says how many it left. An upgrade or a rename takes the changed tags and pictures
+  along. Before, every sync wrote Lidarr's tags over them, and
+  `MUSEFS_LIDARR_TAGS=replace` still does. To tell, each file that is new to the plugin is
+  scanned a second time, so a first `--all` takes about half as long again
+  ([details](https://sohex.github.io/musefs/integrations/lidarr.html#together-with-beets-or-another-tool)).
+
+  A change counts too if it is only to what the store says of a picture: its MIME type,
+  width, height, depth or colours. `--all` removes no track of an upgrade whose file Lidarr
+  has for another artist.
+- **Lidarr: deleting an album or artist but keeping its files keeps the tracks** (musefs
+  #856). They went from the store, with their tags. Deleting the files too still removes them.
+
+- **Lidarr: `musefs_lidarr_managed` has more values**. The second notes what the sync wrote,
+  and then there is one for each album that uses the file. The first is still `1`.
+
+- **Lidarr: a download that several albums use keeps its track until none of them does**
+  (musefs #887). With symlinks, an upgrade of one album, or deleting it, could remove the
+  track that another was using, until that one's next sync.
+
+- **`run_scan`'s `timeout` is for a scan that shows no sign of life** (musefs #868), not
+  for one that takes long, and `SCAN_TIMEOUT_SECONDS` is 600 instead of 120. A first scan
+  of a large library, or of one on a slow disk, was stopped after two minutes. `musefs`
+  now prints a line every ten seconds while it gets on, or once the file it is at is
+  done.
+
+- **Lidarr: one sync at a time** (musefs #869). Each takes a lock on the store before it
+  asks Lidarr anything, and the others wait. It makes
+  [two small files beside the store](https://sohex.github.io/musefs/integrations/lidarr.html#one-sync-at-a-time).
+  `--all` works through one artist at a time, and lets waiting syncs go first in between.
+  An artist that fails no longer stops the rest: it is named, and the exit code is 1. After
+  three in a row `--all` gives up, and those after them are not synced. It asks for each
+  artist's data in that artist's turn.
+
+- **Lidarr: what goes while a sync runs does not stop it.** An album or an artist that
+  Lidarr has deleted since it was asked, or a file that is gone when it is scanned, is
+  named and passed over. If no file is there and no scan has made the store yet, the files are
+  skipped. That failed, left an empty store behind, and advised a migration.
+
+- **Lidarr: an upgrade deletes the old row only if the new file's row has its tracks.**
+  Where two artists had one file, the row could be the other artist's, and the only one
+  with the track was deleted.
+
+- **Lidarr: a path that two of its track files share is skipped**, with a message. It
+  stopped the whole sync.
+
+- **beets: a sync keeps what other tools wrote** (musefs #844). It ran
+  `musefs scan --force`, which replaces every tag and picture in the store with the
+  file's own, for the whole music directory: other tools' tags went, and so did those of
+  files that beets does not know. It now runs `musefs scan` and `musefs revalidate`. A tag
+  that beets does not manage, and that is changed in a file later, therefore no longer
+  gets to the store by itself: use `musefs scan --force`, or `--restore-backing`, which
+  forces the scan for the files being synced and no others. `--restore-backing` now works
+  together with `--revalidate` too.
+
+- **beets: every artist id and album type** (musefs #871). `mb_artistids`,
+  `mb_albumartistids` and `albumtypes` went under those names, which nothing reads, and
+  `musicbrainz_artistid`, `musicbrainz_albumartistid` and `albumtype` had only the first
+  value. These now have every value, and the next sync removes the other three. The album
+  type goes under `releasetype` instead of `albumtype`, which beets itself did not find in the file. A template
+  that has `$albumtype` in it needs the new name.
 
 - **`prune_missing` keeps what an unmounted drive would have taken.** A pass over the
   whole store deleted the row of every file it did not find. It now keeps a track
@@ -155,6 +223,64 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **Lidarr: a rename no longer deletes a track that the plugin did not write** (musefs
+  #845), or one whose file has no track under its new name yet, or has another one there.
+
+- **Lidarr: an upgrade removes the old file's track only once the new one can take its
+  place** (musefs #846). It went also if musefs refuses the new file, if that was damaged
+  after it was scanned, if the store had refused its tags, or if only one of two tracks was
+  replaced, also where both have the same recording.
+
+- **Lidarr: a delete that waits for its turn spares what was added again meanwhile.**
+
+- **Lidarr: `--all` finishes on a large library** (musefs #868). It looked every file up
+  again for each of the others, which comes to about 2½ hours for 20,000 files, and then gave
+  all of them to `musefs` in one command line, which the system refuses at some tens of
+  thousands. The first is now done once for each file, and `run_scan` splits the second,
+  for beets and Picard as well.
+
+- **Lidarr: a slow sync no longer puts old tags on a file that has since been upgraded**
+  (musefs #869). It could ask Lidarr before the upgrade and write after it.
+
+- **Lidarr: a sync no longer stops at a file that is gone**, as after another upgrade
+  meanwhile. That one is named and the rest are synced. Whatever else goes wrong is one
+  line and exit code 1, not a traceback.
+
+- **Lidarr: `hardlink` mode refuses a symlink that is already there** (musefs #873). It
+  passed for a hard link, and the library's file was gone once the download was deleted.
+
+- **`run_scan` takes a file called like an option for a file.** With one called `--prune`, it
+  passed on the option. Files now come last on the command line, after `--`.
+- **`run_scan` accepts `bytes` paths** (musefs #868). It turned one into a list of numbers.
+
+- **`run_scan` no longer passes on `MUSEFS_FORCE` and `MUSEFS_PRUNE`** (musefs #847). Set
+  for the user's own runs, they made every plugin's scan replace the tags in the store, or
+  delete tracks. Every other variable is still passed on.
+
+- **beets: a key with a comma in it no longer takes another tag with it** (musefs #848).
+  The list of keys that the plugin wrote was joined by commas, so a field mapped to
+  `x,manual` made a later sync delete the tag `manual`. It is now JSON, under
+  `musefs_managed_keys`. The old list, `musefs_managed`, is still read, if there is one way
+  to read it as keys that the plugin wrote. If not, nothing is deleted by it: a name in it
+  can be of a mapping that is no longer in the config, and have been part of a key.
+
+- **beets: `--restore-backing` only touches the files being synced.** Where a folder had
+  taken the place of a file, it reset the tags of everything in that folder. And a track
+  whose file was missing, or could not be read, forgot which tags were still to be deleted
+  from it.
+
+- **`merge_tags` replaces what an older scan called the same field.** An MP3, a WAV or an
+  M4A scanned before 2.0.0 has `MusicBrainz Album Artist Id` and `MusicBrainz Album Type`
+  in the store, beside which `musicbrainz_albumartistid` and `releasetype` would have been
+  served as a second value (`NATIVE_NAMES`).
+
+- **beets: a field mapped to a key in other letter case replaces it.** `Title` was written
+  beside `title`, and a sync after the case of a mapping changed deleted the tag that it
+  was to write. A field mapped to `beets_path` wins over the computed one.
+
+- **beets: a missing file no longer stops the scan of the rest**, and a long list of files
+  no longer fails with "Argument list too long".
 
 - **Lidarr: the two MusicBrainz track ids are no longer swapped.** The recording id
   was written as `musicbrainz_releasetrackid` and the release track's id as

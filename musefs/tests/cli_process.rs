@@ -16,56 +16,10 @@
 //! (exit 1), never reaching a mount.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn musefs() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_musefs"));
-    // No MUSEFS_* should leak in from the developer's shell.
-    cmd.env_clear();
-    cmd
-}
-
-fn flac_block(block_type: u8, body: &[u8], is_last: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push((if is_last { 0x80 } else { 0 }) | (block_type & 0x7F));
-    let len = body.len();
-    out.push(u8::try_from((len >> 16) & 0xFF).unwrap());
-    out.push(u8::try_from((len >> 8) & 0xFF).unwrap());
-    out.push(u8::try_from(len & 0xFF).unwrap());
-    out.extend_from_slice(body);
-    out
-}
-
-fn streaminfo_body() -> Vec<u8> {
-    let mut b = vec![
-        0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0xC4, 0x42, 0xF0, 0x00,
-        0x00, 0x00, 0x00,
-    ];
-    b.extend_from_slice(&[0u8; 16]);
-    b
-}
-
-fn vorbis_comment_body(comments: &[&str]) -> Vec<u8> {
-    let vendor = "orig";
-    let mut out = Vec::new();
-    out.extend_from_slice(&u32::try_from(vendor.len()).unwrap().to_le_bytes());
-    out.extend_from_slice(vendor.as_bytes());
-    out.extend_from_slice(&u32::try_from(comments.len()).unwrap().to_le_bytes());
-    for c in comments {
-        out.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
-        out.extend_from_slice(c.as_bytes());
-    }
-    out
-}
-
-fn make_flac(comments: &[&str], audio: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&flac_block(0, &streaminfo_body(), false));
-    out.extend_from_slice(&flac_block(4, &vorbis_comment_body(comments), true));
-    out.extend_from_slice(audio);
-    out
-}
+mod common;
+use common::{make_flac, musefs};
 
 /// A directory holding one ingestible FLAC, plus the DB path to scan it into.
 fn library_with_one_flac() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
@@ -1027,7 +981,8 @@ fn store_before_the_upgrade(dir: &Path) -> (PathBuf, rusqlite::Connection) {
          VALUES ('{}', 'image/png', 1, 1, 1, X'00'); \
          INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
          VALUES (1, 1, 3, 'cover', 0);",
-        "a".repeat(64)
+        // The digest of that one byte.
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
     ))
     .unwrap();
     (path, conn)
@@ -1061,6 +1016,43 @@ fn migrate(db: &Path, extra: &[&str]) -> Output {
         .args(extra)
         .output()
         .unwrap()
+}
+
+/// All that a repair does is said before anyone is asked, or a run without `--repair` ends:
+/// that it corrects a picture is no promise that it deletes nothing.
+#[test]
+fn migrate_says_all_that_a_repair_does_before_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    musefs_db::seed_store_at_version(&db, 2).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+         INSERT INTO art (sha256, mime, byte_len, data) VALUES ('short', 'image/png', 3, x'010203');
+         INSERT INTO tags (track_id, key, value) VALUES (999, 'orphan', 'v');",
+    )
+    .unwrap();
+    drop(conn);
+    let all =
+        "In all, --repair deletes 1 row(s), corrects 1 picture(s) and moves 0 picture link(s).";
+    let asking = |args: &[&str]| {
+        let out = musefs()
+            .args(["migrate", "--db"])
+            .arg(&db)
+            .args(args)
+            .output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The second gets as far as the question, which nobody is there to answer.
+    for said in [asking(&[]), asking(&["--repair"])] {
+        assert!(said.contains(all), "{said}");
+        assert!(!said.contains("deletes nothing"), "{said}");
+    }
+    let done = migrate(&db, &["--repair"]);
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert_eq!((count(&db, "tags"), count(&db, "art")), (0, 1));
 }
 
 /// Without `--yes` and without a terminal to ask on, `migrate` refuses, names the
@@ -1248,12 +1240,11 @@ fn migrate_refuses_to_choose_between_two_curated_rows_for_one_path() {
     );
 }
 
-/// An upgrade that fails after `--repair` rolls the repair back with it, and
-/// the error says so and names the snapshot. The failure is a table of the name
-/// the upgrade builds its first holding table under, which nothing in the
-/// pre-flight looks at.
+/// A trigger that a step takes away, and that is not there, is not a row that the check
+/// could name. The upgrade is tried on a copy, so it is refused before there is
+/// a snapshot to be in the way of the next run (#853).
 #[test]
-fn a_failed_upgrade_after_a_repair_says_it_rolled_back_and_names_the_snapshot() {
+fn an_upgrade_that_would_fail_is_refused_before_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let (db, conn) = store_before_the_upgrade(dir.path());
     conn.pragma_update(None, "ignore_check_constraints", true)
@@ -1263,35 +1254,98 @@ fn a_failed_upgrade_after_a_repair_says_it_rolled_back_and_names_the_snapshot() 
         [format!("k{}junk", '\0')],
     )
     .unwrap();
-    conn.execute_batch("CREATE TABLE tracks_hold_v4 (x)")
-        .unwrap();
+    conn.execute_batch("DROP TRIGGER tags_ad").unwrap();
     drop(conn);
     let before = user_version(&db);
-    let snapshot = dir.path().join(format!("library.db.v{before}.bak"));
 
     let out = migrate(&db, &["--repair"]);
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stdout: {stdout} stderr: {stderr}"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains(&format!(
-            "failed: the upgrade was rolled back, and the store is unchanged at schema \
-             version {before}, the rows --repair was to delete included; the snapshot taken \
-             before it is at {}",
-            snapshot.display()
-        )),
+        stderr.contains("was tried on a copy first. Nothing has been changed"),
         "{stderr}"
     );
-    assert!(!stdout.contains("repaired: deleted"), "{stdout}");
+    assert!(stderr.contains("no such trigger: tags_ad"), "{stderr}");
+    assert!(stderr.len() < 600, "it does not quote the SQL: {stderr}");
     assert_eq!(user_version(&db), before);
-    assert_eq!(count(&db, "tags"), 2, "the refused tag is back");
-    assert_eq!(user_version(&snapshot), before, "and the snapshot is there");
+    assert_eq!(count(&db, "tags"), 2, "the refused tag is there");
+    assert!(
+        !dir.path()
+            .join(format!("library.db.v{before}.bak"))
+            .exists()
+    );
+}
+
+/// What is not musefs's in a store would go with the tables the upgrade makes anew. That it
+/// is there is said before anything else, by name.
+#[test]
+fn an_upgrade_that_would_lose_what_is_not_musefss_is_refused() {
+    for (sql, named) in [
+        (
+            "CREATE TABLE sqliteMetadata (id INTEGER REFERENCES tracks(id) ON DELETE CASCADE);
+             INSERT INTO sqliteMetadata SELECT id FROM tracks",
+            "table sqliteMetadata (unexpected)",
+        ),
+        (
+            "ALTER TABLE tracks ADD COLUMN rating",
+            "table tracks (a column rating is unexpected)",
+        ),
+        (
+            "CREATE TRIGGER extra AFTER DELETE ON tags BEGIN SELECT 1; END",
+            "trigger extra (unexpected)",
+        ),
+        (
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = rtrim(sql, ')') || ', CHECK (ordinal < 9))'
+                 WHERE name = 'tags';
+             PRAGMA writable_schema = RESET",
+            "table tags (altered)",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = store_before_the_upgrade(dir.path());
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let before = user_version(&db);
+        for extra in [&["--repair"][..], &["--no-snapshot"]] {
+            let out = migrate(&db, extra);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(named), "{stderr}");
+            assert!(stderr.contains("Nothing has been changed"), "{stderr}");
+            // A table of musefs's own holds the store's data, whoever altered it.
+            let altered = named.ends_with("(altered)");
+            assert_eq!(stderr.contains("Do not drop it"), altered, "{stderr}");
+            assert_eq!(stderr.contains("drop just that"), !altered, "{stderr}");
+            assert_eq!(user_version(&db), before);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+}
+
+/// A store that is at this version already, and still is not one of musefs's, is an error
+/// and not "nothing to migrate" (#851).
+#[test]
+fn a_current_store_that_cannot_be_opened_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    drop(musefs_db::Db::open(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // As a run killed right after its commit leaves it.
+    conn.pragma_update(None, "journal_mode", "delete").unwrap();
+    let out = migrate(&db, &[]);
+    assert!(out.status.success());
+    drop(conn);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    conn.execute_batch("CREATE TABLE extra (a)").unwrap();
+    drop(conn);
+    let out = migrate(&db, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("nothing to migrate"));
 }
 
 #[test]
@@ -1619,4 +1673,360 @@ fn retired_fast_and_strict_are_refused() {
         !db.exists(),
         "a refused scan must not have created the store"
     );
+}
+
+/// What is in a folder that cannot be read is not in the mount, so the run was not complete.
+#[test]
+fn a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = (dir.path().join("music"), dir.path().join("m.db"));
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let song = make_flac(&["TITLE=T"], &[0xAA; 30]);
+    std::fs::write(root.join("a.flac"), &song).unwrap();
+    std::fs::write(locked.join("b.flac"), &song).unwrap();
+    let codes = |extra: &[&str]| {
+        let scan = [&["scan"][..], extra].concat();
+        let revalidate = [&["revalidate"][..], extra].concat();
+        let prune = [&["revalidate", "--prune"][..], extra].concat();
+        let preview = [&["revalidate", "--prune", "--dry-run"][..], extra].concat();
+        [scan, revalidate, prune, preview].map(|args| {
+            let mut command = musefs();
+            command.args(args).arg(&root).arg("--db").arg(&db);
+            let out = command.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), said.contains("not readable"))
+        })
+    };
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    // Root reads it all the same.
+    if std::fs::read_dir(&locked).is_err() {
+        assert_eq!(codes(&[]), [(Some(2), true); 4]);
+    }
+    mode(0o755);
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+
+    let link = root.join("link");
+    symlink("nowhere", &link).unwrap();
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(2), true); 4]);
+    // What it leads to has been read.
+    std::fs::remove_file(&link).unwrap();
+    symlink(&root, &link).unwrap();
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(0), false); 4]);
+}
+
+/// The paths of the tracks in the store, below `root`.
+fn tracks_below(db: &Path, root: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStringExt;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut rows = conn
+        .prepare("SELECT CAST(backing_path AS BLOB) FROM tracks ORDER BY 1")
+        .unwrap();
+    rows.query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|path| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path.unwrap()));
+            path.strip_prefix(root).unwrap().to_str().unwrap().into()
+        })
+        .collect()
+}
+
+struct Excluding {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Excluding {
+    fn new(files: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("music");
+        for (n, file) in (0u8..).zip(files) {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, make_flac(&["TITLE=T"], &[n; 30])).unwrap();
+        }
+        let db = dir.path().join("m.db");
+        Self {
+            _dir: dir,
+            root,
+            db,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let mut command = musefs();
+        command.args(args).arg("--db").arg(&self.db);
+        let out = command.current_dir(&self.root).output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.code(), String::from_utf8(said).unwrap())
+    }
+
+    fn tracks(&self) -> Vec<String> {
+        tracks_below(&self.db, &self.root)
+    }
+}
+
+#[test]
+fn what_is_excluded_is_not_scanned() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let files = [
+        "a.flac",
+        "new/b.flac",
+        "x/new/c.flac",
+        "x/d.flac",
+        "lost+found/e.flac",
+    ];
+    let library = Excluding::new(&files);
+    let locked = library.root.join("lost+found");
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    let all: &[&str] = &["scan", ".", "--exclude", "lost+found", "--exclude"];
+    for (exclude, wanted) in [
+        ("new", &["a.flac", "x/d.flac"][..]),
+        ("./new", &["a.flac", "x/d.flac", "x/new/c.flac"]),
+        ("?.flac", &[]),
+        ("x/", &["a.flac", "new/b.flac"]),
+    ] {
+        let (code, said) = library.run(&[all, &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+    mode(0o755);
+
+    // A link by its own name, and by what it leads to.
+    symlink(library.root.join("x"), locked.join("link")).unwrap();
+    let below = ["scan", "lost+found", "--follow-symlinks", "--exclude"];
+    let behind = ["lost+found/e.flac", "x/d.flac", "x/new/c.flac"];
+    for (exclude, wanted) in [
+        ("nothing", &behind[..]),
+        ("new", &behind[..2]),
+        ("link", &behind[..1]),
+        ("x", &behind[..1]),
+        ("./x", &behind[..1]),
+    ] {
+        let (code, said) = library.run(&[&below[..], &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+
+    // A target goes by both its names too, and none is read if one is left out.
+    symlink(
+        library.root.join("x/d.flac"),
+        library.root.join("skip.flac"),
+    )
+    .unwrap();
+    symlink(library.root.join("x"), library.root.join("skip")).unwrap();
+    let dry_run = &["revalidate", "--prune", "--dry-run"][..];
+    for command in [&["scan"][..], &["revalidate"], dry_run] {
+        for (target, exclude) in [
+            ("skip.flac", "skip.flac"),
+            ("skip.flac", "d.flac"),
+            ("skip.flac", "./x"),
+            ("skip", "skip"),
+            ("skip/", "s*p"),
+            ("skip", "x"),
+        ] {
+            let (code, said) =
+                library.run(&[command, &[".", target, "--exclude", exclude]].concat());
+            assert_eq!(code, Some(1), "{command:?} {target} {exclude}: {said}");
+            assert!(said.contains("is a target, but --exclude"), "{said}");
+            assert!(
+                !library.db.exists() || library.tracks().is_empty(),
+                "{said}"
+            );
+        }
+    }
+
+    let (_, said) = library.run(&["-v", "scan", ".", "--exclude", "new", "--exclude", "./gone"]);
+    assert!(said.contains("excluded new=2, ./gone=0"), "{said}");
+    assert!(said.contains("--exclude ./gone: there is no"), "{said}");
+}
+
+/// Whatever became of its files: they are neither looked at nor known to be gone.
+#[test]
+fn what_is_excluded_is_neither_updated_nor_pruned() {
+    for exclude in ["usb", "./usb"] {
+        let library = Excluding::new(&["a.flac", "b.flac", "usb/c.flac", "usb/d.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::remove_file(library.root.join("b.flac")).unwrap();
+        std::fs::remove_file(library.root.join("usb/c.flac")).unwrap();
+        std::fs::write(library.root.join("usb/d.flac"), "no longer a song").unwrap();
+        let prune = [
+            "revalidate",
+            ".",
+            "--prune",
+            "--recursive",
+            "--confirm",
+            "--exclude",
+            exclude,
+        ];
+        let dry_run = [&prune[..], &["--dry-run"]].concat();
+        let (code, said) = library.run(&dry_run);
+        assert_eq!(
+            (code, said.matches("would prune ").count()),
+            (Some(0), 1),
+            "{said}"
+        );
+        let (code, said) = library.run(&prune);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        // With the folder gone too, and then with all of the others.
+        std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        std::fs::remove_file(library.root.join("a.flac")).unwrap();
+        // What is left out does not show that the rest is there.
+        let (code, said) = library.run(&["revalidate", ".", "--prune", "--exclude", exclude]);
+        assert_eq!(code, Some(1), "{said}");
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["usb/c.flac", "usb/d.flac"]);
+    }
+}
+
+/// A link that leads to a drive that is not mounted: the tracks go by where that was.
+#[test]
+fn a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned() {
+    let library = Excluding::new(&["a.flac", "usb/private/b.flac", "usb/c.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let link = library.root.with_file_name("link");
+    std::os::unix::fs::symlink("music/usb", &link).unwrap();
+    std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+    let private = link.join("private");
+    let exclude = ["--exclude", private.to_str().unwrap()];
+    let prune = ["revalidate", ".", "--prune", "--recursive", "--confirm"];
+    let (code, said) = library.run(&[&prune[..], &exclude].concat());
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(library.tracks(), ["a.flac", "usb/private/b.flac"]);
+}
+
+#[test]
+fn an_exclusion_that_cannot_be_meant_changes_nothing() {
+    let library = Excluding::new(&["x/a.flac", "b.flac"]);
+    for (args, says) in [
+        (&["scan", ".", "--exclude", "."][..], "is neither the name"),
+        (
+            &["revalidate", ".", "--exclude", "/"],
+            "is neither the name",
+        ),
+        (
+            &["migrate", "--yes", "--exclude", ".."],
+            "is neither the name",
+        ),
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains(says), "{args:?}: {said}");
+        assert!(!library.db.exists(), "{args:?}");
+    }
+    let (root, x) = (library.root.to_str().unwrap(), "./x");
+    for args in [
+        &["scan", x, "--exclude", x][..],
+        &["scan", x, "--exclude", root],
+        &["revalidate", ".", x, "--exclude", "x"],
+        &["revalidate", "x/a.flac", "--exclude", x],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // By its own name too: `scan * --exclude x`, say.
+    for args in [
+        &["scan", x, "--exclude", "x"][..],
+        &["scan", "b.flac", "--exclude", "*.flac"],
+        &["revalidate", "b.flac", "--exclude", "b.*"],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // But not by that of a folder above it.
+    assert_eq!(library.run(&["scan", x, "--exclude", "music"]).0, Some(0));
+    assert_eq!(library.tracks(), ["x/a.flac"]);
+}
+
+/// A file that is found elsewhere takes its track along, but not one that is left out.
+#[test]
+fn a_track_that_is_excluded_does_not_move_to_another_file() {
+    let moves = ["new/a.flac", "usb/a.flac"];
+    let stays = ["new/a.flac"];
+    for (target, exclude, wanted) in [
+        (".", "usb", &moves[..]),
+        (".", "./usb", &moves),
+        // Beside the target, so that only a scan of more would read it.
+        ("new", "usb", &moves),
+        ("new", "./usb", &moves),
+        (".", "other", &stays),
+        ("new", "music", &stays),
+    ] {
+        let library = Excluding::new(&["usb/a.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::create_dir(library.root.join("new")).unwrap();
+        std::fs::rename(
+            library.root.join("usb/a.flac"),
+            library.root.join("new/a.flac"),
+        )
+        .unwrap();
+        let (code, said) = library.run(&["scan", target, "--exclude", exclude]);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), wanted, "{target} {exclude}: {said}");
+        assert_eq!(
+            said.contains("the track of that is excluded"),
+            wanted.len() == 2,
+            "{said}"
+        );
+    }
+}
+
+/// SQLite has names that are none of a file, and `--db` takes a path.
+#[test]
+fn a_store_is_where_db_says_whatever_its_name() {
+    let library = Excluding::new(&["a.flac"]);
+    let run = |db: &str| {
+        let mut command = musefs();
+        command.args(["scan", ".", "--db", db]);
+        let out = command.current_dir(&library.root).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    for db in [":memory:", "file:m.db", "file:m.db?mode=memory"] {
+        assert_eq!(run(db).0, Some(0), "{db}");
+        assert_eq!(
+            tracks_below(&library.root.join(db), &library.root),
+            ["a.flac"]
+        );
+        // What SQLite would write over is looked for beside it there as well.
+        let side = library.root.join(format!("{db}-wal"));
+        std::fs::hard_link(library.root.join("a.flac"), &side).unwrap();
+        let (code, said) = run(db);
+        assert_eq!(code, Some(1), "{db}");
+        assert!(said.contains("would destroy"), "{db}: {said}");
+        std::fs::remove_file(side).unwrap();
+    }
+    assert!(!library.root.join("m.db").exists());
+}
+
+#[test]
+fn a_snapshot_is_where_it_was_asked_for_whatever_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let before = user_version(&db);
+    let mut command = musefs();
+    command.args(["migrate", "--yes", "--snapshot", "file:old.db", "--db"]);
+    let out = command.arg(&db).current_dir(dir.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(user_version(&dir.path().join("file:old.db")), before);
+    assert!(!dir.path().join("old.db").exists());
+}
+
+#[test]
+#[should_panic(expected = "database does not exist")]
+fn a_test_whose_mount_does_not_start_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    common::Mounted::new(&dir.path().join("none.db"), &[]);
 }

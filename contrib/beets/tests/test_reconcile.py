@@ -120,7 +120,7 @@ def test_run_scan_passes_shared_timeout(monkeypatch):
     assert captured["revalidate"] is False  # reconcile/plain scan never revalidates
     assert captured["force"] is True
     assert captured["prune"] is False
-    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 120
+    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
 def test_run_scan_revalidate_passes_prune(monkeypatch):
@@ -144,7 +144,7 @@ def test_run_scan_revalidate_passes_prune(monkeypatch):
     assert captured["revalidate"] is True
     assert captured["force"] is False
     assert captured["prune"] is True
-    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 120
+    assert captured["timeout"] == musefs_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
 def _partial_result():
@@ -200,25 +200,21 @@ def test_reconcile_pending_still_syncs_after_a_partial_scan(monkeypatch):
     assert plugin._log.warnings == []  # a partial scan is not an error
 
 
-def test_reconcile_pending_autoscan_forces_scan(monkeypatch):
-    captured = {}
+def test_reconcile_pending_autoscan_does_not_force(monkeypatch, tmp_path):
+    calls = []
 
     def fake_run_scan(db_path, targets, *, revalidate=False, force=False, prune=False):
-        captured["targets"] = targets
-        captured["revalidate"] = revalidate
-        captured["force"] = force
-        captured["prune"] = prune
+        calls.append((targets, revalidate, force, prune))
 
+    file = tmp_path / "a.flac"
+    file.touch()
     plugin = _plugin(monkeypatch)
     plugin._autoscan = lambda: True
     plugin._run_scan = fake_run_scan
-    plugin._pending = [SimpleNamespace(path=b"/music/a.flac")]
+    plugin._pending = [SimpleNamespace(path=bytes(file)), SimpleNamespace(path=b"/gone.flac")]
     plugin._reconcile_pending()
 
-    assert captured["targets"] == ["/music/a.flac"]
-    assert captured["force"] is True
-    assert captured["revalidate"] is False
-    assert captured["prune"] is False
+    assert calls == [([str(file)], False, False, False), ([str(file)], True, False, False)]
 
 
 def test_removal_only_command_does_not_prune(db_path, tmp_path):

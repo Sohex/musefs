@@ -1,5 +1,39 @@
 # Test tiers
 
+## What a test has to be
+
+The suite had thousands of tests, mutation testing and fuzzing when seven reviews found 36
+faults in 2.0.0 ([#861](https://github.com/Sohex/musefs/issues/861)). Hence:
+
+- **What a test compares with does not share the code it checks.** A second parser of ours
+  agrees with the first about a file that both read wrong. Ask another decoder, the
+  filesystem, the kernel, SQLite, or a fresh mount.
+- **Watch it fail.** Take the fix out, or break what it covers, before you trust it.
+- **The test chooses the workers, the CPUs and the size of the library.** A pool of 32
+  hides what one worker shows, and ten files hide what 10,000 do.
+- **Something else runs meanwhile.** Whatever reads and then writes needs a test in which
+  another program comes in between.
+
+Mutation testing shows that a test notices when a line changes. It cannot show that a line
+is missing, or that what was meant is wrong. Fuzzing finds crashes, and what its own check
+can see. Neither finds a race, or what is slow.
+
+A new feature goes into the harness that checks its promise:
+
+| What it touches | Harness |
+| --- | --- |
+| What the mount or the kernel caches, what a refresh reports | `musefs-fuse/tests/coherence.rs` |
+| What waits for a disk, what stays in memory | `musefs-fuse/tests/slow_disks.rs` |
+| What changes or deletes tracks and tags | `musefs-core/src/scan/second_writer_tests.rs`, `musefs-core/tests/data/prune_cases.json` |
+| What a writer may store | `musefs-core/tests/data/limit_cases.json` |
+| The schema, `migrate` | `musefs-cli/tests/migrate_safety.rs`, `musefs/tests/{migrate_killed,upgrade_from_release}.rs` |
+| Where the audio of a file is | `musefs-core/tests/decoders.rs` |
+| A command, or a mode of the mount | `musefs/tests/{originals,at_size,failures}.rs` |
+| The Lidarr plugin | `contrib/lidarr/tests/{test_overlap,test_ownership,test_shared,test_at_size}.py` |
+| The beets plugin | `contrib/beets/tests/{test_foreign_tags,test_at_size}.py` |
+
+[Guarantees](guarantees.md) says what each of them shows.
+
 ## Test tiers beyond `cargo test`
 
 ### Property tests
@@ -77,6 +111,28 @@ invalid formats, orphaned/oversized art, stale binary-tag handles, content-versi
 mismatch) via the `musefs-db` `fuzzing`-gated `with_raw_conn`, plus binary-tag
 streaming and distinct Opus/Vorbis/OggFLAC fixtures.
 
+### Slow disks and long runs
+
+`musefs-fuse/tests/slow_disks.rs` mounts a library whose files are on a filesystem that
+waits before it answers (`musefs-latencyfs`), and times what else the mount and the store
+have to do meanwhile. It also keeps folders and files open over many refreshes and compares
+the mount's own gauges with what they should be. Every case prints the longest wait it saw.
+
+```bash
+cargo test -p musefs-fuse --test slow_disks -- --ignored --nocapture --test-threads=1
+```
+
+### Commands at size
+
+`musefs/tests/at_size.rs` runs each command on 1,000 files and on 8,000, prints what it
+took, and fails if that is more than three times what is in proportion. The plugins have
+a `test_at_size.py` each.
+
+```bash
+cargo test -p musefs --test at_size -- --ignored --nocapture
+MUSEFS_AT_SIZE=10000 cargo test -p musefs --test at_size -- --ignored --nocapture  # and 80,000
+```
+
 ### Cache coherence on a real mount
 
 `musefs-fuse/tests/coherence.rs` mounts a small library and takes it through random edits:
@@ -118,6 +174,24 @@ MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test interop_emit -- --ign
 MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test composition -- --ignored emit_composition_fixtures
 MUSEFS_INTEROP_DIR=/tmp/i python -m pytest tests/interop
 ```
+
+### Independent decoders
+
+`musefs-core/tests/decoders.rs` takes files from real encoders, damages them or makes them
+ambiguous, and has decoders that know nothing of musefs play the source and the served
+file. What one plays of the source it has to play of the served file, unless the scan has
+refused it. A comparison of bytes cannot find that musefs is wrong about where the audio is.
+
+```bash
+# needs ffmpeg, lame, flac, mpg123, sox, faad and opusdec
+cargo test -p musefs-core --test decoders -- --ignored
+MUSEFS_DECODERS_SEED="7 8" MUSEFS_DECODERS_KEEP=/tmp/kept \
+  cargo test -p musefs-core --test decoders -- --ignored
+```
+
+CI runs it on fixed seeds, and weekly on random ones. Before you take a failure for a fault
+of musefs, look at the kept files with a second decoder: some have quirks of their own,
+which the test lists. A new format or shape of file belongs in `SOURCES` or `DAMAGES`.
 
 ### Composition of metadata representations
 

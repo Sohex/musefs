@@ -5,11 +5,24 @@ import contextlib
 import hashlib
 import os
 import sqlite3
+import stat
 import struct
 from dataclasses import dataclass
 
-from .constants import EXPECTED_USER_VERSION
-from .errors import ArtDigestMismatch, LibraryMissing, SchemaMismatch
+from .constants import (
+    EXPECTED_USER_VERSION,
+    MAX_ART_ROWS_PER_TRACK,
+    MAX_FLAC_COMMENT_BYTES,
+    MAX_ID3_TAG_BYTES,
+    MAX_TAGS_PER_TRACK,
+)
+from .errors import (
+    ArtDigestMismatch,
+    ForeignSideFile,
+    LibraryMissing,
+    SchemaMismatch,
+    TrackTooLarge,
+)
 
 # SQLite caps a statement's host parameters (SQLITE_MAX_VARIABLE_NUMBER: 999 on
 # the <3.32 floor). Chunk bulk IN-lists below it so large lookups never trip it.
@@ -99,8 +112,72 @@ def _savepoint(conn, name):
             conn.commit()
 
 
+# How the files begin that SQLite keeps beside a database.
+_WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+_JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+
+
+# The files that are not closed again, and whether each may be SQLite's. While one is open, no
+# other file gets its inode.
+_LEFT_OPEN = {}
+
+
+def _may_be_sqlites(path, suffix):
+    """Whether the file at ``path``, if there is one, is what SQLite left or keeps there.
+    The same rules as ``musefs-db/src/side_files.rs``, which has the reasons."""
+    try:
+        meta = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # which leaves open what is there
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink > 1:
+        return False
+    if suffix == "-shm":
+        # Not opened: closing it would drop the locks this process has on it.
+        return meta.st_size == 3 or meta.st_size % 4096 == 0
+    if meta.st_size == 0:
+        return True  # It could be a new database, so it is not opened either.
+    inode = (meta.st_dev, meta.st_ino)
+    if inode in _LEFT_OPEN:
+        return _LEFT_OPEN[inode]
+    try:
+        file = os.open(path, os.O_RDONLY)
+    except OSError:
+        return True  # SQLite cannot open it either, and says so.
+    # What is a database, or may be one, stays open: closing it would drop the locks that this
+    # process may have on it.
+    try:
+        head = os.read(file, 32)
+    except OSError:
+        _LEFT_OPEN[inode] = True
+        return True
+    if head.startswith(b"SQLite format 3\0"):
+        _LEFT_OPEN[inode] = False
+        return False
+    os.close(file)
+    magic, blank = (_WAL_MAGIC, 32) if suffix == "-wal" else (_JOURNAL_MAGIC, 12)
+    return head.startswith(magic) or not any(head[:blank])
+
+
+def _check_side_files(db_path):
+    """Raise ``ForeignSideFile`` if opening the DB would destroy a file beside it. Returns
+    where it is, for that to be opened: SQLite and the system take ``library.db/`` for
+    different things."""
+    # SQLite puts them beside the file that a link leads to.
+    database = os.path.realpath(os.fsdecode(db_path))
+    for suffix in ("-wal", "-shm", "-journal"):
+        if not _may_be_sqlites(database + suffix, suffix):
+            raise ForeignSideFile(database + suffix)
+    return database
+
+
 def connect(db_path):
-    """Open the musefs DB with a busy timeout and foreign keys enabled."""
+    """Open the musefs DB with a busy timeout and foreign keys enabled. Raises
+    ``ForeignSideFile`` rather than let SQLite destroy a file that is not its own."""
+    if os.fsencode(db_path) != b":memory:":
+        # With its folder in front, or some builds of SQLite would take `file:x.db` for a URI.
+        db_path = _check_side_files(db_path)
     conn = sqlite3.connect(db_path)
     # 5s busy timeout so a brief write doesn't fail while the FUSE mount reads.
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -396,27 +473,91 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
         )
 
 
+def _is_flac_key(key):
+    """Whether a FLAC can have a comment of this name. Any other is not served in one."""
+    return bool(key) and all(" " <= c <= "~" and c != "=" for c in key)
+
+
+def _check_opens(conn, track_id):
+    """Raise ``TrackTooLarge`` if the mount could not open the track as it is now.
+
+    Called after the writes, inside their savepoint, so that what is judged is all that
+    the row holds, with the tags that a merge left in place."""
+
+    def one(sql):
+        return conn.execute(sql, (track_id,)).fetchone()
+
+    tags = "FROM tags WHERE track_id = ? AND value_blob IS"
+    text = one(f"SELECT count(*), total(length(CAST(value AS BLOB))) {tags} NULL")
+    binary = one(f"SELECT count(*), total(length(value_blob)) {tags} NOT NULL")
+    art = one(
+        "SELECT count(*), total(byte_len + length(CAST(mime AS BLOB)) "
+        "+ length(CAST(description AS BLOB))) "
+        "FROM track_art JOIN art ON art.id = art_id WHERE track_id = ?"
+    )
+    for what, (count, _), limit in (
+        ("tags", text, MAX_TAGS_PER_TRACK),
+        ("binary tags", binary, MAX_TAGS_PER_TRACK),
+        ("pictures", art, MAX_ART_ROWS_PER_TRACK),
+    ):
+        if count > limit:
+            raise TrackTooLarge(f"{count} {what}, over the {limit} that musefs serves of one file")
+
+    row = one("SELECT format FROM tracks WHERE id = ?")
+    fmt = row[0] if row else None
+    # An ID3 frame has a header and names of its own. A key is at most 1 KiB, and the same
+    # again covers the rest.
+    frames = 2048 * (text[0] + binary[0] + art[0])
+    if fmt in ("flac", "oggflac") and text[1] + frames > MAX_FLAC_COMMENT_BYTES:
+        # Each comment is a length, the key, "=" and the value. The block starts with the
+        # name of its writer, "musefs", and a count.
+        rows = conn.execute(f"SELECT key, length(CAST(value AS BLOB)) {tags} NULL", (track_id,))
+        size = 14 + sum(5 + len(key) + length for key, length in rows if _is_flac_key(key))
+        limit, room = MAX_FLAC_COMMENT_BYTES, "the tags of a FLAC"
+    elif fmt in ("mp3", "wav"):
+        size = int(text[1] + binary[1] + art[1]) + frames
+        limit, room = MAX_ID3_TAG_BYTES, "the tags and pictures of an MP3 or a WAV"
+    else:
+        return
+    if size > limit:
+        raise TrackTooLarge(f"{size} bytes, over the {limit} there is room for in {room}")
+
+
 def replace_tags(conn, track_id, pairs):
     """Replace all tags for a track. Duplicate keys get incrementing ordinals
     (mirroring musefs scan ingest).
 
     Atomic via an internal savepoint (see ``_savepoint``), so a crash between the
     DELETE and the INSERT can never leave the track's text tags wiped -- safe
-    even when called on an autocommit connection."""
+    even when called on an autocommit connection. Raises :class:`TrackTooLarge`, and
+    writes nothing, if the mount could not open the track with them."""
+    with _savepoint(conn, "musefs_replace_tags"):
+        _replace_tags(conn, track_id, pairs)
+        _check_opens(conn, track_id)
+
+
+def _replace_tags(conn, track_id, pairs):
     # Scope to the plugin-owned text rows: scanner-written binary tags
     # (value_blob NOT NULL) must survive a sync (#82).
-    with _savepoint(conn, "musefs_replace_tags"):
-        conn.execute("DELETE FROM tags WHERE track_id = ? AND value_blob IS NULL", (track_id,))
-        ordinals = {}
-        rows = []
-        for key, value in pairs:
-            ordinal = ordinals.get(key, 0)
-            ordinals[key] = ordinal + 1
-            rows.append((track_id, key, value, ordinal))
-        conn.executemany(
-            "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?, ?, ?, ?)",
-            rows,
-        )
+    conn.execute("DELETE FROM tags WHERE track_id = ? AND value_blob IS NULL", (track_id,))
+    ordinals = {}
+    rows = []
+    for key, value in pairs:
+        ordinal = ordinals.get(key, 0)
+        ordinals[key] = ordinal + 1
+        rows.append((track_id, key, value, ordinal))
+    conn.executemany(
+        "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?, ?, ?, ?)",
+        rows,
+    )
+
+
+# Key -> what a scan by a release before 2.0.0 called the same field of an MP3, a WAV or an
+# M4A: its name in the file.
+NATIVE_NAMES = {
+    "musicbrainz_albumartistid": "MusicBrainz Album Artist Id",
+    "releasetype": "MusicBrainz Album Type",
+}
 
 
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
@@ -429,32 +570,41 @@ def merge_tags(conn, track_id, managed_pairs, delete_keys):
 
     Atomic via an internal savepoint (see ``_savepoint``): the per-key deletes
     and the rewrite either all land or none do, even on an autocommit
-    connection."""
+    connection. Raises :class:`TrackTooLarge`, and writes nothing, if the mount could not
+    open the track with them and the tags that stay."""
     with _savepoint(conn, "musefs_merge_tags"):
-        by_key = {}
-        for key, value in managed_pairs:
-            by_key.setdefault(key, []).append(value)
+        _merge_tags(conn, track_id, managed_pairs, delete_keys)
+        _check_opens(conn, track_id)
 
-        # Case-fold the key match: a scan seeds an unmapped tag in the file's
-        # native case (e.g. Vorbis ``LABEL``) while the plugin canonicalises to
-        # lowercase (``label``). Vorbis keys render case-insensitively, so an
-        # exact-case delete would leave the scan row and render a duplicate (#407).
-        for key in set(by_key) | set(delete_keys or ()):
-            conn.execute(
-                "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) "
-                "AND value_blob IS NULL",
-                (track_id, key),
-            )
 
-        rows = [
-            (track_id, key, value, ordinal)
-            for key, values in by_key.items()
-            for ordinal, value in enumerate(values)
-        ]
-        conn.executemany(
-            "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?, ?, ?, ?)",
-            rows,
+def _merge_tags(conn, track_id, managed_pairs, delete_keys):
+    by_key = {}
+    for key, value in managed_pairs:
+        by_key.setdefault(key, []).append(value)
+
+    # Case-fold the key match: a scan seeds an unmapped tag in the file's
+    # native case (e.g. Vorbis ``LABEL``) while the plugin canonicalises to
+    # lowercase (``label``). Vorbis keys render case-insensitively, so an
+    # exact-case delete would leave the scan row and render a duplicate (#407).
+    cleared = set(by_key) | set(delete_keys or ())
+    row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if row and row[0] in ("mp3", "wav", "m4a"):  # elsewhere it is another field
+        cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
+    for key in cleared:
+        conn.execute(
+            "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",
+            (track_id, key),
         )
+
+    rows = [
+        (track_id, key, value, ordinal)
+        for key, values in by_key.items()
+        for ordinal, value in enumerate(values)
+    ]
+    conn.executemany(
+        "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?, ?, ?, ?)",
+        rows,
+    )
 
 
 _EXT_MIME = {
@@ -626,15 +776,21 @@ def replace_track_art(conn, track_id, arts):
 
     Atomic via an internal savepoint (see ``_savepoint``): the DELETE and the
     re-insert either both land or neither does, even on an autocommit
-    connection."""
-    rows = [_track_art_row(track_id, i, art) for i, art in enumerate(arts)]
+    connection. Raises :class:`TrackTooLarge`, and writes nothing, if the mount could not
+    open the track with them."""
     with _savepoint(conn, "musefs_replace_track_art"):
-        conn.execute("DELETE FROM track_art WHERE track_id = ?", (track_id,))
-        conn.executemany(
-            "INSERT INTO track_art (track_id, art_id, picture_type, description, "
-            "mime, width, height, ordinal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            rows,
-        )
+        _replace_track_art(conn, track_id, arts)
+        _check_opens(conn, track_id)
+
+
+def _replace_track_art(conn, track_id, arts):
+    rows = [_track_art_row(track_id, i, art) for i, art in enumerate(arts)]
+    conn.execute("DELETE FROM track_art WHERE track_id = ?", (track_id,))
+    conn.executemany(
+        "INSERT INTO track_art (track_id, art_id, picture_type, description, "
+        "mime, width, height, ordinal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
 
 
 def _track_art_row(track_id, ordinal, art):

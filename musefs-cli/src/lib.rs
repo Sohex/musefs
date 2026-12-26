@@ -11,8 +11,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanDuration};
-use musefs_core::{MountConfig, Musefs};
-use musefs_db::{Db, PendingMigration};
+use musefs_core::{Exclusions, MountConfig, Musefs};
+use musefs_db::{Db, PendingMigration, Rejections};
 
 use crate::progress::ScanReporter;
 
@@ -266,6 +266,12 @@ pub enum Command {
         /// files and directories are logged and skipped.
         #[arg(long, env = "MUSEFS_FOLLOW_SYMLINKS", value_parser = clap::builder::BoolishValueParser::new())]
         follow_symlinks: bool,
+        /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
+        /// name, at any depth, with `*` for any characters and `?` for one, or a path if
+        /// there is a slash in it other than at its end: `new/` is a name, and `./new` a path. Can be
+        /// repeated.
+        #[arg(long, value_name = "NAME|PATH")]
+        exclude: Vec<PathBuf>,
         /// Suppress the per-target summary on stdout (failures still surface via
         /// the `log` facade on stderr; raise detail with `RUST_LOG=info`).
         #[arg(long, short, env = "MUSEFS_QUIET", value_parser = clap::builder::BoolishValueParser::new())]
@@ -315,6 +321,12 @@ pub enum Command {
         /// files and directories are logged and skipped.
         #[arg(long, env = "MUSEFS_FOLLOW_SYMLINKS", value_parser = clap::builder::BoolishValueParser::new())]
         follow_symlinks: bool,
+        /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
+        /// name, at any depth, with `*` for any characters and `?` for one, or a path if
+        /// there is a slash in it other than at its end: `new/` is a name, and `./new` a path. Can be
+        /// repeated.
+        #[arg(long, value_name = "NAME|PATH")]
+        exclude: Vec<PathBuf>,
         /// Suppress the per-target summary on stdout (failures still surface via
         /// the `log` facade on stderr; raise detail with `RUST_LOG=info`).
         #[arg(long, short, env = "MUSEFS_QUIET", value_parser = clap::builder::BoolishValueParser::new())]
@@ -359,7 +371,8 @@ pub struct MigrateArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "no_snapshot")]
     pub snapshot: Option<PathBuf>,
     /// Delete rows the upgraded schema refuses, instead of stopping to report
-    /// them. Nothing is deleted without this.
+    /// them. Nothing is deleted without this. Pictures filed under a wrong digest
+    /// or length are corrected.
     ///
     /// Refuses alongside `--no-snapshot`: the rows are deleted for good, and the
     /// snapshot is the only copy they survive in.
@@ -380,6 +393,39 @@ pub struct MigrateArgs {
     /// Probe worker threads for that revalidate (0 = available parallelism).
     #[arg(long, env = "MUSEFS_JOBS", default_value_t = 0)]
     pub jobs: usize,
+    /// Leave a folder or file out of that revalidate, as `revalidate --exclude` does. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub exclude: Vec<PathBuf>,
+}
+
+/// What `--exclude` names. Asked before anything else is done, so that a mistake in it
+/// leaves neither a new store behind nor an upgrade without its revalidate.
+fn exclusions(given: &[PathBuf], targets: &[PathBuf]) -> Result<Exclusions> {
+    let exclude = Exclusions::new(given)?;
+    // All of them before any is read.
+    for target in targets {
+        exclude.check(target)?;
+    }
+    exclude.warn_of_missing();
+    Ok(exclude)
+}
+
+/// What a run could not read, for its last line, if there was any: it is why the run exits
+/// with 2 where nothing failed.
+struct Unread(u64, u64);
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(unread, raced) = self;
+        if *unread > 0 {
+            write!(f, ", {unread} folder(s) or link(s) not readable")?;
+        }
+        if *raced > 0 {
+            write!(f, ", {raced} changed while being read")?;
+        }
+        Ok(())
+    }
 }
 
 /// Open (creating/migrating) the DB at `db_path` once, then scan each target in
@@ -388,7 +434,8 @@ pub struct MigrateArgs {
 /// the first failing target aborts the batch; targets already scanned stay
 /// committed (ingest is an idempotent upsert).
 ///
-/// Returns the total per-file `failed` count across all targets. Per-file
+/// Returns how much it left undone across all targets: files that failed or changed
+/// while they were read, and what the walk could not read. Per-file
 /// failures (an unparseable/uningestible entry) do not abort the batch — only a
 /// hard `Err` does — so the caller inspects the returned count to signal partial
 /// or total ingest failure via the process exit code (#554).
@@ -402,35 +449,39 @@ pub fn run_scan(
     quiet: bool,
     checksum: ChecksumMode,
     match_mode: MatchMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude, targets)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.strictness = match_mode.into();
     opts.force = force;
-    let mut total_failed = 0u64;
+    let mut undone = 0u64;
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
         let stats = musefs_core::scan_directory_with(&db, target, &opts)
             .with_context(|| format!("scanning {}", target.display()))?;
-        total_failed += stats.failed;
+        undone += stats.failed + stats.raced + stats.unread;
         if !quiet {
             // Suspended like a log record: the bar is still ticking between
             // targets, and an un-lifted frame would swallow the summary line.
             progress::suspend(|| {
                 println!(
-                    "scanned {}: {} file(s), {} already present, skipped {}, failed {} in {}",
+                    "scanned {}: {} file(s), {} already present, skipped {}, failed {}{} in {}",
                     target.display(),
                     stats.scanned,
                     stats.already_present,
                     stats.skipped,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             });
@@ -438,7 +489,7 @@ pub fn run_scan(
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
-    Ok(total_failed)
+    Ok(undone)
 }
 
 /// The warning `mount`, `scan` and `revalidate` print while tracks still await
@@ -471,11 +522,15 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why.
-fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
+/// A target that cannot be resolved stays, for the pass over it to say why. `looked` is
+/// called for each: a plugin gives thousands, which on a slow disk takes a while.
+fn outermost(targets: &[PathBuf], looked: impl Fn()) -> Vec<(&PathBuf, Vec<PathBuf>)> {
     let resolved: Vec<Option<PathBuf>> = targets
         .iter()
-        .map(|target| std::fs::canonicalize(target).ok())
+        .map(|target| {
+            looked();
+            std::fs::canonicalize(target).ok()
+        })
         .collect();
     let mut first: HashMap<&Path, usize> = HashMap::new();
     for (n, path) in resolved.iter().enumerate() {
@@ -509,8 +564,9 @@ fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
-/// Returns how many files and tracks it left undone: those that failed, and those a
-/// prune kept because their folder is gone too.
+/// Returns how much it left undone: files that failed or changed while they were read,
+/// what the walk could not read, and tracks that a prune kept because their folder is
+/// gone too.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_revalidate(
@@ -523,19 +579,22 @@ pub fn run_revalidate(
     follow_symlinks: bool,
     quiet: bool,
     checksum: ChecksumMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude, targets)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, || reporter.looked());
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -552,16 +611,17 @@ pub fn run_revalidate(
             }
             stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.kept;
+        undone += stats.failed + stats.raced + stats.unread + stats.kept;
         if !quiet {
             progress::suspend(|| {
                 println!(
-                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed in {}",
+                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed{} in {}",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
                     stats.pruned,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             });
@@ -589,7 +649,9 @@ pub fn run_prune_preview(
     follow_symlinks: bool,
     quiet: bool,
     checksum: ChecksumMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude, targets)?;
     anyhow::ensure!(
         db_path.exists(),
         "database does not exist: {}",
@@ -601,11 +663,12 @@ pub fn run_prune_preview(
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, || reporter.looked());
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -621,7 +684,7 @@ pub fn run_prune_preview(
             }
             preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.kept;
+        undone += stats.failed + stats.raced + stats.unread + stats.kept;
         progress::suspend(|| {
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
@@ -629,12 +692,13 @@ pub fn run_prune_preview(
             if !quiet {
                 println!(
                     "dry run of {}: {} would be updated, {} unchanged, {} would be pruned, \
-                     {} failed in {}; nothing was written",
+                     {} failed{} in {}; nothing was written",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
                     stats.pruned,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             }
@@ -942,7 +1006,8 @@ pub fn run_vacuum(db: &Path) -> Result<()> {
 /// at its peak, measured on a library-shaped store (#705):
 ///
 /// 1. the row check copies every row into a temporary database in SQLite's
-///    temporary directory — the store once — and deletes it again;
+///    temporary directory — the store once — and deletes it again, and so does the
+///    rehearsal, whose own size `run_migrate_on` checks before either;
 /// 2. the snapshot writes a compacted copy, at most the store once, which stays;
 /// 3. the upgrade rebuilds every table in one transaction under a rollback
 ///    journal: the file grows by a copy of its tables while the journal holds the
@@ -1067,15 +1132,19 @@ struct Disks<'a> {
     temp_dir: &'a dyn Fn() -> PathBuf,
 }
 
-/// The clause a repair report adds for picture links moved rather than deleted.
-fn moved_links(relinked: u64) -> String {
-    if relinked == 0 {
-        String::new()
-    } else {
-        format!(
-            ", and {relinked} picture link(s) moved onto a correctly filed copy of the same image"
-        )
-    }
+/// What a repair report adds for pictures that are kept rather than deleted.
+fn also_repaired(plan: &Rejections) -> String {
+    let clause = |count: u64, what: &str| match count {
+        0 => String::new(),
+        _ => format!(", and {count} {what}"),
+    };
+    clause(
+        plan.relinked(),
+        "picture link(s) moved onto a correctly filed copy of the same image",
+    ) + &clause(
+        plan.refiled(),
+        "picture(s) given their right digest and length",
+    )
 }
 
 /// The error an upgrade that failed is reported with: where the store stands
@@ -1106,7 +1175,11 @@ fn upgrade_failed(
         Err(_) => "the store could not be reopened to check its state".to_owned(),
     };
     let copy = match snapshot {
-        Some(dest) => format!("the snapshot taken before it is at {}", dest.display()),
+        Some(dest) => format!(
+            "the snapshot taken before it is at {}. Move it, or delete it if the store is \
+             fine, before you run migrate again",
+            dest.display()
+        ),
         None => "no snapshot was taken (--no-snapshot)".to_owned(),
     };
     anyhow::Error::new(err).context(format!(
@@ -1178,11 +1251,12 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         false,
         false,
         ChecksumMode::Fingerprint,
+        &args.exclude,
     )?;
     let owed = Db::open(&args.db)?.count_tracks_awaiting_revalidate()?;
     if failed > 0 || owed > 0 {
         println!(
-            "the store is upgraded, but the revalidate counted {failed} failed file(s) and left \
+            "the store is upgraded, but the revalidate left {failed} file(s) or folder(s) undone and \
              {owed} track(s) not re-probed; this run exits 2. If their files are gone for good, \
              `musefs revalidate {} --db {} --prune` removes them, with --recursive if \
              their folders are gone too, and --confirm if it was all of them.",
@@ -1208,6 +1282,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
 /// a script chaining on the exit status must be able to tell a partial
 /// revalidate from a clean one.
 pub fn run_migrate(args: &MigrateArgs) -> Result<u64> {
+    Exclusions::new(&args.exclude)?;
     run_migrate_on(
         args,
         &Disks {
@@ -1236,16 +1311,25 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             db.display()
         );
     }
+    // SQLite puts its files beside the store itself, so its size and the free space are
+    // looked up there if `db` is a link to it.
+    let real_db = std::fs::canonicalize(db)
+        .with_context(|| format!("resolving the store's path {}", db.display()))?;
+    let real_db = real_db.as_path();
     let pending =
         PendingMigration::open(db).with_context(|| format!("opening store {}", db.display()))?;
     let from = pending.current_version();
     let to = pending.target_version();
     if pending.is_current() {
+        drop(pending);
+        // Its version says nothing about what is in it. Opening it as every other command
+        // does checks that first, and then puts it back in the journal mode it is used in, which a
+        // run killed right after its commit has not done.
+        let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
         println!(
             "{} is already at schema version {to}; nothing to migrate.",
             db.display()
         );
-        drop(pending);
         if args.vacuum == Some(true) {
             println!(
                 "  --vacuum was not run; to compact it: musefs vacuum --db {}",
@@ -1255,13 +1339,34 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if args.revalidate != Some(true) {
             return Ok(0);
         }
-        let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
         if store.count_tracks_awaiting_revalidate()? == 0 {
             return Ok(0);
         }
         let root = common_library_root(&store.list_backing_paths()?);
         drop(store);
         return revalidate_upgraded(args, &root.ok_or_else(no_library_root)?);
+    }
+
+    match pending.check_ours() {
+        // To drop this would be to lose what the store is for.
+        Err(musefs_db::DbError::SchemaMismatch { object })
+            if object.starts_with("table ") && object.ends_with(" (altered)") =>
+        {
+            anyhow::bail!(
+                "refusing to upgrade {}: {object} is not defined as musefs defines it, and the \
+                 upgrade could then delete rows. Do not drop it, as it holds what is in the store. \
+                 Put its definition back, and run `musefs migrate` again. If musefs 0.x made this \
+                 store, `musefs scan` your music into a new one. Nothing has been changed",
+                db.display()
+            )
+        }
+        Err(musefs_db::DbError::SchemaMismatch { object }) => anyhow::bail!(
+            "refusing to upgrade {}: it holds something that is not musefs's, and that the \
+             upgrade would lose: {object}. If that is yours, copy what you need of it and \
+             drop just that, then run `musefs migrate` again. Nothing has been changed",
+            db.display()
+        ),
+        checked => checked?,
     }
 
     // Refuse a store somebody else is using before reporting anything, so the
@@ -1291,16 +1396,17 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // Checking the rows copies every one of them into a temporary database, so
     // the room for that is checked before the check runs rather than with the
     // rest below.
-    let footprint = store_footprint(db);
+    let footprint = store_footprint(real_db);
     let temp_dir = (disks.temp_dir)();
     let temp_free = (disks.available)(&temp_dir)?;
-    if temp_free < footprint {
+    let checking = footprint.max(pending.rehearsal_size()?);
+    if temp_free < checking {
         anyhow::bail!(
             "not enough free space for SQLite's temporary files in {}: checking the \
              store's rows needs about {}, have {}. Free some space there, or point \
              SQLITE_TMPDIR at a directory with room. Nothing has been changed",
             temp_dir.display(),
-            HumanBytes(footprint),
+            HumanBytes(checking),
             HumanBytes(temp_free)
         );
     }
@@ -1346,6 +1452,20 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
                 refused.relinked()
             );
         }
+        if refused.refiled() > 0 {
+            println!(
+                "  {} art row(s) hold a picture under a digest or length that is not its \
+                 own: --repair corrects them",
+                refused.refiled()
+            );
+        }
+        println!(
+            "In all, --repair deletes {} row(s), corrects {} picture(s) and moves {} picture \
+             link(s).",
+            refused.deleted(),
+            refused.refiled(),
+            refused.relinked()
+        );
         println!(
             "They were written before the constraint that now refuses them, or by a \
              writer with the constraints turned off."
@@ -1353,10 +1473,14 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if !args.repair {
             anyhow::bail!(
                 "refusing to upgrade {}: {} row(s) would be rejected. Pass --repair to \
-                 delete them, or fix them yourself first. The upgrade changes nothing \
+                 delete {}, or fix them yourself first. The upgrade changes nothing \
                  until this is resolved",
                 db.display(),
-                refused.total()
+                refused.total(),
+                match refused.refiled() {
+                    0 => "them".to_owned(),
+                    refiled => format!("{} and correct {refiled}", refused.deleted()),
+                }
             );
         }
         // Refused here, before the snapshot, rather than by the repair after it:
@@ -1376,6 +1500,23 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         }
     }
 
+    // Nothing else can write to the store, so what the repair will do is settled here.
+    // It does it in the upgrade's own transaction.
+    let repair = if refused.is_empty() {
+        None
+    } else {
+        Some(pending.repair()?)
+    };
+    // What the check of the rows cannot see, such as a table that is not musefs's. After
+    // the snapshot it would leave that behind, to be in the way of the next run.
+    pending.rehearse().with_context(|| {
+        format!(
+            "refusing to upgrade {}: it would fail, and was tried on a copy first. \
+             Nothing has been changed",
+            db.display()
+        )
+    })?;
+
     let snapshot = if args.no_snapshot {
         None
     } else {
@@ -1386,34 +1527,40 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         )
     };
     if let Some(dest) = &snapshot {
-        // A run killed while writing its snapshot leaves the copy under a
-        // temporary name beside it, never under `dest`. That copy can never be
-        // finished, so it goes before anything is decided about the destination.
-        let cleared = PendingMigration::clear_partial_snapshots(dest).with_context(|| {
-            format!("removing an interrupted snapshot beside {}", dest.display())
-        })?;
-        for leftover in cleared {
+        // A run killed while writing its snapshot leaves the copy under a temporary name
+        // beside it. Only its name says so, and a name can mislead, so it is left.
+        let leftovers = pending
+            .partial_snapshots(dest)
+            .with_context(|| format!("looking beside {}", dest.display()))?;
+        for leftover in leftovers {
             println!(
-                "removed {}: an incomplete snapshot an interrupted run left behind.",
+                "{} has the name of a snapshot that an interrupted run did not finish. It is \
+                 not used. Before you delete it, make sure that it is one, since migrate has \
+                 only the name to go by, and that no other migrate is running.",
                 leftover.display()
             );
         }
-    }
-    if let Some(dest) = &snapshot
-        && dest.exists()
-    {
-        anyhow::bail!(
-            "snapshot destination already exists: {} (move it, or pass --snapshot PATH, \
-             or --no-snapshot to skip the snapshot)",
-            dest.display()
-        );
+        if dest.exists() {
+            anyhow::bail!(
+                "snapshot destination already exists: {} (move it, or pass --snapshot PATH, \
+                 or --no-snapshot to skip the snapshot)",
+                dest.display()
+            );
+        }
+        pending.check_snapshot_destination(dest).with_context(|| {
+            format!(
+                "refusing to write a snapshot to {} (pass --snapshot PATH). Nothing has been \
+                 changed",
+                dest.display()
+            )
+        })?;
     }
 
     // Every filesystem the run writes to has to hold its largest phase. An
     // unanswered vacuum offer counts when there is a terminal to put it to,
     // since it may be accepted; off one it declines itself.
     let vacuum = args.vacuum.unwrap_or_else(prompt::interactive);
-    let store_dir = parent_dir(db);
+    let store_dir = parent_dir(real_db);
     let snapshot_dir = snapshot.as_deref().map(parent_dir);
     let store_fs = filesystem_of(store_dir);
     let snapshot_fs = snapshot_dir.map(filesystem_of);
@@ -1500,21 +1647,16 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         println!("snapshot written to {}", dest.display());
     }
 
-    // After the snapshot, so the deleted rows are in the copy the user can go
-    // back to, and after the confirmation, so --repair alone never deletes.
-    // Nothing is deleted yet: the repair runs inside the upgrade's transaction.
-    let repair = if refused.is_empty() {
-        None
-    } else {
-        let plan = pending.repair()?;
+    // The repair comes after the snapshot, so the deleted rows are in the copy the user
+    // can go back to, and after the confirmation, so --repair alone never deletes.
+    if let Some(plan) = &repair {
         println!(
             "--repair: {} row(s) the new schema refuses will be deleted as part of the \
              upgrade{}; if the upgrade fails, they are kept.",
-            plan.total(),
-            moved_links(plan.relinked())
+            plan.deleted(),
+            also_repaired(plan)
         );
-        Some(plan)
-    };
+    }
 
     let started = Instant::now();
     let store = match pending.apply() {
@@ -1537,19 +1679,21 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     if let Some(plan) = &repair {
         println!(
             "repaired: deleted {} row(s) the new schema refused{}",
-            plan.total(),
-            moved_links(plan.relinked())
+            plan.deleted(),
+            also_repaired(plan)
         );
-        println!(
-            "  they are in the snapshot at {}, if you want them back.",
-            snapshot
-                .as_ref()
-                .expect("--repair refuses --no-snapshot, so there is always one")
-                .display()
-        );
+        if plan.deleted() > 0 {
+            println!(
+                "  they are in the snapshot at {}, if you want them back.",
+                snapshot
+                    .as_ref()
+                    .expect("--repair refuses --no-snapshot, so there is always one")
+                    .display()
+            );
+        }
     }
 
-    let grown = store_footprint(db);
+    let grown = store_footprint(real_db);
     if grown > footprint {
         println!(
             "the store grew from {} to {}; a vacuum reclaims the difference.",
@@ -1559,7 +1703,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
     if prompt::decide(args.vacuum, "Compact the store now?", grown > footprint)? {
         store.vacuum()?;
-        println!("{}", vacuum_summary(db, grown, store_footprint(db)));
+        println!("{}", vacuum_summary(db, grown, store_footprint(real_db)));
     } else if grown > footprint {
         println!("  run later: musefs vacuum --db {}", db.display());
     }
@@ -1731,6 +1875,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             force,
             jobs,
             follow_symlinks,
+            exclude,
             quiet,
             checksum,
             match_mode,
@@ -1745,10 +1890,11 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 quiet,
                 checksum,
                 match_mode,
+                &exclude,
             )?;
             // Per-file ingest failures are not a hard error (they don't abort the
             // batch), but a pipeline like `scan && mount` needs a machine-detectable
-            // signal that not everything ingested. Exit 2 marks any per-file failure
+            // signal that not everything ingested. Exit 2 marks anything left undone
             // (partial or total); it overlaps clap's usage-error code, but only ever
             // fires after a successful parse + run (#554).
             Ok(if failed > 0 {
@@ -1766,6 +1912,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             dry_run,
             jobs,
             follow_symlinks,
+            exclude,
             quiet,
             checksum,
         } => {
@@ -1780,6 +1927,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     follow_symlinks,
                     quiet,
                     checksum,
+                    &exclude,
                 )?
             } else {
                 run_revalidate(
@@ -1792,6 +1940,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     follow_symlinks,
                     quiet,
                     checksum,
+                    &exclude,
                 )?
             };
             Ok(if failed > 0 {
@@ -1816,11 +1965,40 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_args;
+
+#[cfg(test)]
 mod tests {
+    /// What a run left undone makes it exit with 2, so its last line says so too.
+    #[test]
+    fn the_last_line_says_what_was_not_read() {
+        let said = |unread, raced| super::Unread(unread, raced).to_string();
+        assert_eq!(said(0, 0), "");
+        assert_eq!(said(2, 0), ", 2 folder(s) or link(s) not readable");
+        assert_eq!(said(0, 1), ", 1 changed while being read");
+        assert_eq!(
+            said(1, 3),
+            ", 1 folder(s) or link(s) not readable, 3 changed while being read"
+        );
+    }
+
+    use super::test_args::parse_from;
+
     use super::*;
 
     /// #705: the warning names the count and the command while any track lacks
     /// both values a probe writes, and says nothing once none does.
+    /// Resolving thousands of targets on a slow disk is not to look like being stuck.
+    #[test]
+    fn a_revalidate_reports_for_each_target_before_the_first_pass() {
+        let looked = std::cell::Cell::new(0);
+        let targets = ["/not-there/a", "/not-there/b", "/not-there/b"].map(PathBuf::from);
+        let outer = outermost(&targets, || looked.set(looked.get() + 1));
+        assert_eq!(looked.get(), 3);
+        assert_eq!(outer.len(), 3);
+    }
+
     #[test]
     fn the_owed_revalidate_warning_lasts_until_every_track_is_reprobed() {
         let db = Db::open_in_memory().unwrap();
@@ -1928,7 +2106,6 @@ mod tests {
     /// out. The boundary is exact: the same run with that room completes.
     #[test]
     fn migrate_refuses_up_front_when_a_filesystem_is_short() {
-        use clap::Parser;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.db");
         musefs_db::seed_store_at_version(&db, musefs_db::LATEST_VERSION - 1).unwrap();
@@ -1958,7 +2135,7 @@ mod tests {
                 "{what}: no snapshot written: {names:?}"
             );
         };
-        let cli = Cli::parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "migrate",
             "--db",
@@ -1970,7 +2147,7 @@ mod tests {
             "--jobs",
             "1",
         ]);
-        let Command::Migrate(args) = cli.command else {
+        let Command::Migrate(args) = cli.unwrap().command else {
             panic!("expected Migrate");
         };
         let temp = dir.path().join("tmp");
@@ -2109,8 +2286,7 @@ mod tests {
 
     #[test]
     fn migrate_command_parses_its_flags() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "migrate",
             "--db",
@@ -2143,8 +2319,7 @@ mod tests {
     /// scripted run silently do work nobody asked for.
     #[test]
     fn migrate_offers_default_to_unset_not_false() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "migrate", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "migrate", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Migrate(args) => {
                 assert_eq!(args.vacuum, None);
@@ -2163,9 +2338,8 @@ mod tests {
     /// quietly honoured.
     #[test]
     fn migrate_rejects_repair_alongside_no_snapshot() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from([
+            parse_from::<Cli>([
                 "musefs",
                 "migrate",
                 "--db",
@@ -2177,16 +2351,15 @@ mod tests {
         );
         // Either alone is fine.
         for flag in ["--repair", "--no-snapshot"] {
-            Cli::try_parse_from(["musefs", "migrate", "--db", "/tmp/x.db", flag])
+            parse_from::<Cli>(["musefs", "migrate", "--db", "/tmp/x.db", flag])
                 .unwrap_or_else(|e| panic!("{flag} alone must parse: {e}"));
         }
     }
 
     #[test]
     fn migrate_rejects_a_named_snapshot_alongside_no_snapshot() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from([
+            parse_from::<Cli>([
                 "musefs",
                 "migrate",
                 "--db",
@@ -2201,8 +2374,7 @@ mod tests {
 
     #[test]
     fn read_ahead_budget_flag_maps_to_mount_config() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2250,8 +2422,7 @@ mod tests {
 
     #[test]
     fn read_ahead_budget_zero_disables() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2270,9 +2441,8 @@ mod tests {
 
     #[test]
     fn read_ahead_prefetch_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2281,7 +2451,7 @@ mod tests {
             "Phase-2 prefetch must default off"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--read-ahead-prefetch"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--read-ahead-prefetch"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2293,9 +2463,8 @@ mod tests {
 
     #[test]
     fn trust_backing_mtime_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2304,7 +2473,7 @@ mod tests {
             "the getattr re-stat must stay the default"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--trust-backing-mtime"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--trust-backing-mtime"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2316,9 +2485,8 @@ mod tests {
 
     #[test]
     fn skip_on_missing_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2327,7 +2495,7 @@ mod tests {
             "skip-on-missing must default off"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--skip-on-missing"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--skip-on-missing"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2336,8 +2504,7 @@ mod tests {
 
     #[test]
     fn scan_command_parses_jobs_flag() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db", "--jobs", "3"])
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db", "--jobs", "3"])
             .unwrap();
         match cli.command {
             Command::Scan { jobs, targets, .. } => {
@@ -2353,8 +2520,7 @@ mod tests {
 
     #[test]
     fn scan_command_quiet_flag_defaults_off_and_parses() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan { quiet, .. } => assert!(!quiet),
             Command::Mount(..) => panic!("expected Scan"),
@@ -2364,7 +2530,7 @@ mod tests {
         }
         for arg in ["--quiet", "-q"] {
             let cli =
-                Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db", arg]).unwrap();
+                parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db", arg]).unwrap();
             match cli.command {
                 Command::Scan { quiet, .. } => assert!(quiet),
                 Command::Mount(..) => panic!("expected Scan"),
@@ -2377,8 +2543,7 @@ mod tests {
 
     #[test]
     fn scan_command_parses_follow_symlinks_flag() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "scan",
             "/m",
@@ -2400,8 +2565,7 @@ mod tests {
 
     #[test]
     fn scan_command_follow_symlinks_defaults_off() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan {
                 follow_symlinks, ..
@@ -2415,9 +2579,8 @@ mod tests {
 
     #[test]
     fn scan_command_parses_multiple_paths() {
-        use clap::Parser;
         let cli =
-            Cli::try_parse_from(["musefs", "scan", "/a", "/b", "/c", "--db", "/tmp/x.db"]).unwrap();
+            parse_from::<Cli>(["musefs", "scan", "/a", "/b", "/c", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan { targets, .. } => {
                 assert_eq!(
@@ -2438,8 +2601,7 @@ mod tests {
 
     #[test]
     fn scan_accepts_force() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/d", "--force"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/d", "--force"]).unwrap();
         let Command::Scan { force, .. } = cli.command else {
             panic!("expected Scan");
         };
@@ -2448,15 +2610,12 @@ mod tests {
 
     #[test]
     fn revalidate_subcommand_parses_with_prune() {
-        use clap::Parser;
         let cli =
-            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
+            parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
         // One widens what `--prune` deletes and one lists it: neither asks for anything
         // alone.
         for flag in ["--recursive", "--confirm", "--dry-run"] {
-            assert!(
-                Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err()
-            );
+            assert!(parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err());
         }
         let Command::Revalidate { prune, targets, .. } = cli.command else {
             panic!("expected Revalidate");
@@ -2467,22 +2626,19 @@ mod tests {
 
     #[test]
     fn scan_rejects_prune() {
-        use clap::Parser;
-        assert!(Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/d", "--prune"]).is_err());
+        assert!(parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/d", "--prune"]).is_err());
     }
 
     #[test]
     fn revalidate_rejects_force() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--force"]).is_err()
+            parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", "--force"]).is_err()
         );
     }
 
     #[test]
     fn mount_args_parse_into_configs() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt/muse",
@@ -2521,11 +2677,10 @@ mod tests {
 
     #[test]
     fn workers_flag_maps_through_with_auto_default() {
-        use clap::Parser;
         let parse = |extra: &[&str]| {
             let mut argv = vec!["musefs", "mount", "/mnt/muse", "--db", "/tmp/x.db"];
             argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).unwrap();
+            let cli = parse_from::<Cli>(argv).unwrap();
             let Command::Mount(args) = cli.command else {
                 panic!("expected Mount");
             };
@@ -2538,11 +2693,10 @@ mod tests {
 
     #[test]
     fn keep_cache_flag_forms() {
-        use clap::Parser;
         let parse = |extra: &[&str]| {
             let mut argv = vec!["musefs", "mount", "/mnt/muse", "--db", "/tmp/x.db"];
             argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).unwrap();
+            let cli = parse_from::<Cli>(argv).unwrap();
             let Command::Mount(args) = cli.command else {
                 panic!("expected Mount");
             };
@@ -2559,8 +2713,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_defaults_to_os() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2570,7 +2723,6 @@ mod tests {
 
     #[test]
     fn case_insensitive_is_overridable() {
-        use clap::Parser;
         // The boolish set (1/0, yes/no, on/off, t/f) parses, not just true/false.
         for (val, want) in [
             ("true", true),
@@ -2582,7 +2734,7 @@ mod tests {
             ("on", true),
             ("off", false),
         ] {
-            let cli = Cli::try_parse_from([
+            let cli = parse_from::<Cli>([
                 "musefs",
                 "mount",
                 "/mnt",
@@ -2623,8 +2775,7 @@ mod tests {
 
     #[test]
     fn owner_and_modes_flow_into_fuse_config() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2652,8 +2803,7 @@ mod tests {
 
     #[test]
     fn owner_flags_default_to_process_identity() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2681,9 +2831,8 @@ mod tests {
 
     #[test]
     fn owner_or_group_auto_enables_allow_other() {
-        use clap::Parser;
         for arg in [["--owner", "0"], ["--group", "0"]] {
-            let cli = Cli::try_parse_from([
+            let cli = parse_from::<Cli>([
                 "musefs",
                 "mount",
                 "/mnt",
@@ -2703,8 +2852,7 @@ mod tests {
 
     #[test]
     fn allow_other_defaults_off_without_owner_group() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2714,8 +2862,7 @@ mod tests {
 
     #[test]
     fn expose_metrics_defaults_off() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount")
         };
@@ -2734,8 +2881,7 @@ mod tests {
 
     #[test]
     fn explicit_allow_other_flag_enables_it() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2753,8 +2899,7 @@ mod tests {
 
     #[test]
     fn vacuum_command_parses_db_path() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "vacuum", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "vacuum", "--db", "/tmp/x.db"]).unwrap();
         let Command::Vacuum { db } = cli.command else {
             panic!("expected Vacuum");
         };

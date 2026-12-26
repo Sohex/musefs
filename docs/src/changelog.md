@@ -16,6 +16,23 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  it are neither updated nor pruned, nor moved to another file. [More in the guide](guide/scanning.md#leaving-folders-out).
+
+- **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
+  hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
+
+- **A scan that is not on a terminal shows that it is getting on**
+  ([#868](https://github.com/Sohex/musefs/issues/868)): a line every ten seconds, or once the file it is at is done,
+  also while it lists folders and looks at files that have not changed. The plugins stop a
+  scan that shows none for ten minutes, where they used to stop one that took two.
+
+- **[Review briefs](contributing/review-briefs.md)**, for the reviews before a major release,
+  and [conventions for data](contributing/conventions.md#conventions-for-data). Every
+  command of the docs is now checked against the command line, timed on a small and a large
+  library, and run on a disk that fills up.
+
 - **A page of guarantees**, [what musefs promises](contributing/guarantees.md) with the
   tests that show it, checked in CI by `scripts/check_guarantees.py`
   ([#861](https://github.com/Sohex/musefs/issues/861)). A weekly job runs the cache
@@ -171,8 +188,7 @@ see the [Release notes](release-notes.md).
   leaves nothing under its name, and names `--snapshot PATH` and `--no-snapshot`.
   So a `migrate` killed mid-copy never leaves a torn file under the snapshot's
   name for someone to restore from, a file created under that name meanwhile is
-  never replaced, and a rerun removes the leftover temporary copy, and only a
-  file of exactly that name's shape, and says so.
+  never replaced, and a rerun names the leftover temporary copy.
   Afterwards it reports that the store grew and offers a vacuum, and reports
   how many tracks lost the fingerprint this upgrade retires and offers a
   `revalidate` over the directory the library shares, which recomputes them.
@@ -295,6 +311,12 @@ see the [Release notes](release-notes.md).
   much memory the daemon was using.
 
 ### Changed
+
+- **MP3, WAV and M4A: the album artist ids and the album type have a key of their own.**
+  `MusicBrainz Album Artist Id` and `MusicBrainz Album Type` are scanned as
+  `musicbrainz_albumartistid` and `releasetype`, as in a FLAC, and those keys are served
+  under the names that players look for. A store that already has the old names serves them
+  as before.
 
 - **The published crates no longer ship tests that cannot build outside the
   repository.** Cargo strips path-only dev-dependencies at publish, so the
@@ -695,9 +717,8 @@ see the [Release notes](release-notes.md).
   case-sensitive, so one clause refuses uppercase and non-hex alike — beside the
   NUL test it keeps, since `GLOB` stops at an embedded NUL. The two track columns
   cost nothing, as the refill nulls both. An `art` row that fails is not
-  lowercased, because a lowercase row for the same bytes may already exist: it
-  goes through the pre-flight like any other refused row, reported with the links
-  that point at it, and `--repair` deletes both after the snapshot.
+  let through as it is: it goes through the pre-flight like any other refused row, and
+  `--repair` gives it the digest its bytes have.
 
 - **`art` is rebuilt by the same migration** — the third of the four, and the
   one with an ordering constraint the others did not have. `track_art.art_id`
@@ -983,6 +1004,92 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
+  files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
+  names alone. If one was a hard link to a song, any command wrote over the song, `mount`
+  included. Now musefs and the plugins do not open a store beside a file with such a name
+  that has another name too, or that they can tell is not SQLite's, and say which one it is.
+  What they can tell has [limits](contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
+  `migrate` looks again once you have answered its question.
+
+- **`migrate` refuses a store whose tables someone has altered**, as with a foreign key of
+  their own. It rebuilt them as musefs has them, which could delete rows of other tables.
+
+- **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
+  wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.
+  Both are now files of just that name.
+
+- **A `scan` or `revalidate` that could not read all of the library exits with `2`.** With a
+  folder that it may not read, a followed link that leads nowhere, or a file that changed
+  while it was read, it exited with `0`. The last line says how many there were. A cron job
+  or a unit that stops on that code now does so for a folder such as `lost+found` too, if
+  the user that musefs runs as may not read it. `--exclude` leaves it out.
+
+- **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). Each
+  of them tried ` (2)`, ` (3)` and so on from the start, until one was free, so the time took
+  the square of their number: 40 seconds for 20,000 untagged files, in the first mount and in
+  every refresh that changed them. It is less than one second now, and the names are the
+  same. A refresh also looked through all of a folder whose name ends in a number in
+  brackets, such as `Album (2019)`, once for each of its tracks that changed. It does so once.
+  Names that differ only in case, with `--case-insensitive`, or only near the end of a very
+  long name took the same ages, and no longer do.
+
+- **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
+  on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now
+  go before other work. Closing a file on one held up everything
+  ([#863](https://github.com/Sohex/musefs/issues/863)).
+
+- **A scan reads a moved file before it locks the store, not after**
+  ([#876](https://github.com/Sohex/musefs/issues/876)). Other programs that write to the store had to wait for as
+  long as that took. And a file that changes while the scan goes on no longer gets the track, and the
+  edited tags, of the one that moved.
+
+- **The header of a long M4A is kept in memory on machines with many CPUs**
+  ([#865](https://github.com/Sohex/musefs/issues/865)). With 32 of them it was built again for every open. And if
+  several programs open a file at once, it is built once.
+
+- **A folder that stays open no longer keeps a copy of the whole library's tree** for each
+  refresh ([#864](https://github.com/Sohex/musefs/issues/864)).
+
+- **What a deleted track leaves in the caches goes too**
+  ([#867](https://github.com/Sohex/musefs/issues/867)). A `getattr` or an `open` that was under way during the
+  refresh put an entry back that nothing removed. A prefetch that ended after its file was
+  closed could stay counted in the read-ahead budget. The record of attributes sent to the
+  kernel gives its room back, and `mount_with` waits up to five seconds for a refresh that is
+  still running at the unmount.
+
+- **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
+  ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether audio
+  frames run through it, however short they are and whatever pads the last one.
+
+- **`scan` refuses files whose audio it could not place, instead of serving part of it.**
+  These are an M4A whose sample tables point outside its `mdat` box, contradict themselves or are
+  there twice, or whose PCM or ADPCM is longer than that box, whatever number of samples it states ([#859](https://github.com/Sohex/musefs/issues/859)),
+  an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
+  `data` chunks, the second inside or outside the size in its header, or an empty one with audio
+  behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
+  as `unparseable`, and the log says `damaged file` and why.
+
+- **The scan's read counters** (`musefs_scan_bytes_total` and the number of reads) counted nothing
+  for an M4A. They count every read now, of refused files too.
+
+- **A disk error while scanning an M4A** is reported as one, as for the other formats, and no
+  longer as an `unparseable` file. And an MP3 or Ogg file that is cut short while a scan reads
+  it counts as changed while it was read, not as a disk error. The next scan reads it.
+
+- **Tags behind the audio of a WAV over 64 MiB are read.** A scan now seeks past the audio
+  of a WAV of any size. Before, it read up to 64 MiB of each.
+
+- **An M4A whose last `moov` box, or an `ftyp` at the end of the file, leaves its size open is
+  served whole.** Such a box runs to the end, and took in what musefs writes after it.
+
+- **`scan` refuses a file that the mount could not open**
+  ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
+  tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,
+  with more than fits in one ID3 tag. It was stored without a word, and every open of it
+  failed. The limits are
+  [listed](architecture/store.md#what-one-track-can-hold).
+
 - **A file whose other hard link is removed keeps serving**
   ([#830](https://github.com/Sohex/musefs/issues/830)). ctime is part of the
   freshness stamp, and removing a link or a `chmod` moves it without touching the
@@ -1265,6 +1372,45 @@ see the [Release notes](release-notes.md).
   file then blocked the rerun; `DuplicatePath` and
   `DbError::AmbiguousDuplicatePath` carry the path for that. A failed upgrade
   says where the snapshot is, and whether the store was rolled back.
+
+- **`musefs migrate` leaves a store or a snapshot that opens, whatever it finds**
+  ([#849](https://github.com/Sohex/musefs/issues/849),
+  [#850](https://github.com/Sohex/musefs/issues/850),
+  [#851](https://github.com/Sohex/musefs/issues/851),
+  [#852](https://github.com/Sohex/musefs/issues/852),
+  [#853](https://github.com/Sohex/musefs/issues/853),
+  [#872](https://github.com/Sohex/musefs/issues/872)).
+  - Nothing is deleted by name. `PendingMigration::partial_snapshots` lists what looks
+    like an interrupted snapshot, and replaces `clear_partial_snapshots`, which deleted
+    it: with the right `--snapshot`, the store itself or a snapshot still being written.
+  - `PendingMigration::check_snapshot_destination` refuses a name that ends as SQLite's
+    side files do, since SQLite deletes those of any database by name, and a name that has side files of another store
+    beside it, which SQLite would replay into the snapshot.
+  - `PendingMigration::rehearse` runs the real steps, and the repair, on a temporary copy
+    without the image bytes, before the snapshot. What the row check could not name used
+    to fail after it, and the snapshot then blocked the rerun.
+  - The identity check is part of the upgrade's transaction. It ran after the commit, so
+    a store with a foreign table ended up at a version that neither this build nor 1.3.0
+    opens. A second `migrate` said "nothing to migrate" about it; now it opens the store.
+  - What is not musefs's is refused under the write lock before the repair and the first
+    step, and by `PendingMigration::check_ours` before anything is reported: any object it
+    does not make, a trigger or an index that is not as it makes it, or a column more. The
+    rebuild dropped an index, a trigger or a column without a word, and a trigger could
+    delete the links of a picture that a repair corrected. The text of a table is not
+    compared, since the released version 2 has another cap on a tag.
+  - The identity check left out names `LIKE 'sqlite_%'`, where `_` stands for any
+    character. A table named `sqliteMetadata` with a cascade from `tracks` passed, and was
+    emptied. It is a `GLOB` now.
+  - `Db::open` checks the version and the schema before it sets the journal mode, which
+    stays with the file. A database that it refused was left in WAL mode.
+  - A repair corrects a picture's digest and length (`Rejections::refiled`) and deletes
+    it only where another row has that digest for other bytes. A link that moves to
+    another row keeps its own type and dimensions, as it moves after V4 has put those on
+    the link. `Rejections::deleted` counts what goes, and the report before the question
+    says how many rows are deleted, corrected and moved.
+  - `PendingMigration::repair` claims the store, since its plan names rows by number.
+  - The space beside the store is looked up beside the file itself when `--db` is a link.
+  - `art_reject_replace` compares the bytes as well as the digest.
 
 - **An MP3 that begins with more than one ID3v2 tag scans**
   ([#767](https://github.com/Sohex/musefs/issues/767)). `mp3::locate_audio` and

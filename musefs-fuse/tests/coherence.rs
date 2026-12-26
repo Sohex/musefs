@@ -285,7 +285,7 @@ fn full() -> ScanOptions {
 impl World {
     fn new(setup: Setup, seed: u64) -> World {
         let home = tempfile::tempdir().unwrap();
-        let library = home.path().join("library");
+        let library = home.path().canonicalize().unwrap().join("library");
         let mount = home.path().join("mount");
         std::fs::create_dir(&library).unwrap();
         std::fs::create_dir(&mount).unwrap();

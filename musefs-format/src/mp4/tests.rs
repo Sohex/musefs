@@ -536,6 +536,21 @@ fn first_stco(head: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// It comes first in the served file, where a size of 0, "to the end", would take in all
+/// the rest.
+#[test]
+fn an_ftyp_at_the_end_that_leaves_its_size_open_gets_it() {
+    let buf = mk_mp4(true, b"AUDIODATA", &[42]);
+    let ftyp = usize_from(u64::from(read_u32_be(&buf, 0).unwrap()));
+    let (first, rest) = buf.split_at(ftyp);
+    let mut last = [rest, first].concat();
+    last[rest.len()..rest.len() + 4].fill(0);
+    let scan = read_structure(&last).unwrap();
+    let layout = synthesize_layout(&scan, &[TagInput::new("title", "New")], &[], &[]).unwrap();
+    assert_eq!(&inline_head(&layout)[..ftyp], first);
+    crate::fuzz_check::assert_mp4_single_metadata_system(&last, &scan, &layout);
+}
+
 #[test]
 fn synthesize_no_art_patches_stco() {
     let buf = mk_mp4(true, b"AUDIODATA", &[42, 100]);
@@ -3230,10 +3245,10 @@ fn synthesize_strips_keyed_meta_from_a_chaptered_m4b_keeping_chapters() {
 
 #[test]
 fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
-    // `validate_moov` parses only a track's first `mdia`, so a second one can be
-    // garbled inside. The reader still ingests the keyed `meta` in its readable
-    // prefix; synthesis must drop that same box, copying the unreadable rest
-    // through, rather than failing the file or serving the stale value.
+    // The scan refuses a track with two `mdia` (#859), and synthesis does not depend on
+    // that. The reader ingests the keyed `meta` in the readable prefix of a garbled one;
+    // synthesis must drop that same box, copying the unreadable rest through, rather
+    // than failing the file or serving the stale value.
     let keyed = keyed_meta(&[("com.apple.quicktime.title", text("Old"))]);
     let junk = [0, 0, 0, 99, b'j', b'u', b'n', b'k'];
     let garbled = bx(b"mdia", &[keyed.clone(), junk.to_vec()].concat());
@@ -3244,8 +3259,25 @@ fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
         vec![("title".to_string(), "Old".to_string())]
     );
 
-    let (_, s) = synthesize_single_system(&buf, &[TagInput::new("title", "New")]);
-    let mp = &s.moov[8..];
+    assert_eq!(refusal(&buf), Some(SEVERAL));
+    let mut scan = read_structure(&mp4_around(
+        &bx(b"trak", &soun_mdia(&[])),
+        b"AUDIODATA",
+        &[0],
+    ))
+    .unwrap();
+    scan.moov = child_box_bytes(&buf, b"moov").remove(0);
+    assert!(buf.ends_with(b"AUDIODATA"));
+    scan.mdat_payload_offset = buf.len() as u64 - 9;
+    let layout = synthesize_layout(&scan, &[TagInput::new("title", "New")], &[], &[]).unwrap();
+    let served = serve_unstreamed(&layout, &buf);
+    assert!(served.ends_with(b"AUDIODATA"));
+    assert_eq!(
+        read_tags(&served),
+        vec![("title".to_string(), "New".to_string())]
+    );
+    let moov = child_box_bytes(&served, b"moov").remove(0);
+    let mp = &moov[8..];
     let new_trak = child_boxes(mp).unwrap()[1];
     assert_eq!(new_trak.total_len, trak.len() - keyed.len());
     let trak_payload = new_trak.payload(mp);
@@ -3944,4 +3976,429 @@ fn boxes_are_found_only_inside_their_parents() {
     let buf = [bx(b"trak", &mdia(&table)), mdia(b"")].concat();
     let found = find_path(&buf, &[b"trak", b"mdia", b"stco"]).unwrap();
     assert_eq!(found, Some((24, 8)));
+}
+
+/// A full box: version and flags of zero, and `body`.
+fn full(kind: &[u8; 4], body: &[u32]) -> Vec<u8> {
+    let body: Vec<u8> = body.iter().flat_map(|n| n.to_be_bytes()).collect();
+    bx(kind, &[&[0; 4][..], &body].concat())
+}
+
+const OUTSIDE: FormatError = FormatError::Damaged("its sample tables point outside the `mdat` box");
+const UNREADABLE: FormatError = FormatError::Damaged("its sample tables cannot be read");
+const SEVERAL: FormatError =
+    FormatError::Damaged("a track has two of a box that it can have one of");
+
+/// What becomes of a file with one chunk at the start of 8 bytes of audio, and `tables`.
+fn with_tables(tables: &[Vec<u8>]) -> Option<FormatError> {
+    let tables = tables.concat();
+    refusal(&mp4_with_tables(
+        |_| vec![],
+        |_| tables.clone(),
+        &[],
+        b"8 bytes!",
+    ))
+}
+
+/// #859: every sample is where synthesis takes it from.
+#[test]
+fn samples_outside_mdat_are_refused() {
+    // One run of chunks, of `n` samples each.
+    let stsc = |n| full(b"stsc", &[1, 1, n, 1]);
+    let listed = |sizes: &[u32]| {
+        let count = u32::try_from(sizes.len()).unwrap();
+        full(b"stsz", &[&[0, count], sizes].concat())
+    };
+    let packed = |bits, count, sizes: &[u8]| {
+        let head = [0, 0, 0, 0, 0, 0, 0, bits, 0, 0, 0, count];
+        bx(b"stz2", &[&head[..], sizes].concat())
+    };
+    for (sizes, per_chunk, fits) in [
+        (listed(&[3, 5]), 2, true),
+        (listed(&[3, 6]), 2, false),
+        // The chunk ends before the second, or holds more than there are.
+        (listed(&[3, 6]), 1, true),
+        (listed(&[3, 5]), 9, true),
+        (listed(&[]), 1, true),
+        (full(b"stsz", &[4, 2]), 2, true),
+        (full(b"stsz", &[4, 3]), 3, false),
+        (full(b"stsz", &[4, 3]), 2, true),
+        (full(b"stsz", &[u32::MAX, u32::MAX]), u32::MAX, false),
+        (packed(4, 3, &[0x35, 0x0F]), 3, true),
+        (packed(4, 3, &[0x35, 0x10]), 3, false),
+        (packed(4, 2, &[0x36]), 2, false),
+        (packed(8, 2, &[3, 5]), 2, true),
+        (packed(8, 2, &[3, 6]), 2, false),
+        (packed(16, 2, &[0, 3, 0, 5]), 2, true),
+        (packed(16, 2, &[0, 3, 1, 5]), 2, false),
+    ] {
+        let expected = (!fits).then_some(OUTSIDE);
+        let what = format!("{sizes:02x?} with {per_chunk}");
+        assert_eq!(with_tables(&[stsc(per_chunk), sizes]), expected, "{what}");
+    }
+    // Sizes no table is allowed, tables cut short, and none that says what a chunk holds.
+    for tables in [
+        vec![stsc(1), packed(5, 1, &[1])],
+        vec![stsc(1), packed(16, 2, &[0, 3, 0])],
+        vec![stsc(1), full(b"stsz", &[0, 2, 1])],
+        vec![stsc(1), full(b"stsz", &[0])],
+        vec![full(b"stsc", &[2, 1, 1, 1]), listed(&[1])],
+        vec![listed(&[1])],
+    ] {
+        assert_eq!(with_tables(&tables), Some(UNREADABLE), "{tables:02x?}");
+    }
+}
+
+/// A run that breaks the rules leaves it to the player what its chunks hold.
+#[test]
+fn runs_of_chunks_that_break_the_rules_are_refused() {
+    let sizes = full(b"stsz", &[4, 2]);
+    // What each run says: its first chunk, the samples of a chunk, and their description.
+    for (runs, fine) in [
+        (&[[1, 2, 1]][..], true),
+        (&[[1, 1, 1], [2, 1, 1]], true),
+        (&[[1, 1, 1], [2, 1, 2], [9, 1, 1]], true),
+        (&[], false),
+        (&[[0, 2, 1]], false),
+        (&[[2, 2, 1]], false),
+        (&[[1, 0, 1]], false),
+        (&[[1, 2, 0]], false),
+        (&[[1, 2, 1], [2, 0, 1]], false),
+        (&[[1, 2, 1], [2, 1, 0]], false),
+        (&[[1, 2, 1], [1, 2, 1]], false),
+        (&[[1, 2, 1], [3, 2, 1], [2, 2, 1]], false),
+    ] {
+        let count = u32::try_from(runs.len()).unwrap();
+        let stsc = full(b"stsc", &[&[count], runs.as_flattened()].concat());
+        let expected = (!fine).then_some(UNREADABLE);
+        assert_eq!(
+            with_tables(&[stsc.clone(), sizes.clone()]),
+            expected,
+            "{runs:?}"
+        );
+        // With no samples there are none to look for.
+        let none = full(b"stsz", &[0, 0]);
+        assert_eq!(with_tables(&[stsc, none]), None, "{runs:?}");
+    }
+}
+
+/// One player takes the first of two boxes and another the last.
+#[test]
+fn two_of_a_box_that_there_can_be_one_of_are_refused() {
+    let dinf = bx(b"dinf", &full(b"dref", &[0]));
+    let moov = |doubled: Option<&str>, late: bool| {
+        // Each box that is in `doubled` twice, with other boxes between the two or not.
+        let two = |kind: &[u8; 4], one: &[u8]| {
+            let kind = std::str::from_utf8(kind).unwrap();
+            if doubled != Some(kind) {
+                return one.to_vec();
+            }
+            let between = if late { bx(b"free", b"") } else { vec![] };
+            [one, &between, one].concat()
+        };
+        let also = |kind: &str, with: Vec<u8>| if doubled == Some(kind) { with } else { vec![] };
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let stbl = [
+                two(b"stsd", &full(b"stsd", &[0])),
+                two(b"stco", &full(b"stco", &[1, at])),
+                also("co64", full(b"co64", &[1, 0, at])),
+                two(b"stsc", &full(b"stsc", &[1, 1, 2, 1])),
+                two(b"stsz", &full(b"stsz", &[4, 2])),
+                also("stz2", full(b"stz2", &[4, 0])),
+            ]
+            .concat();
+            let dinf = two(b"dinf", &bx(b"dinf", &two(b"dref", &full(b"dref", &[0]))));
+            let minf = [dinf, two(b"stbl", &bx(b"stbl", &stbl))].concat();
+            let hdlr = two(b"hdlr", &bx(b"hdlr", &hdlr));
+            let mdia = [hdlr, two(b"minf", &bx(b"minf", &minf))].concat();
+            // More than one is fine of those that say nothing of where samples are.
+            let udta = bx(b"udta", b"").repeat(2);
+            let trak = [two(b"mdia", &bx(b"mdia", &mdia)), udta].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &trak)].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", b"8 bytes!"),
+            ];
+            boxes.concat()
+        };
+        build(u32::try_from(build(0).len() - 8).unwrap())
+    };
+    assert!(contains(&moov(None, false), &dinf));
+    for late in [false, true] {
+        assert_eq!(refusal(&moov(None, late)), None);
+        for kind in [
+            "mdia", "hdlr", "minf", "dinf", "dref", "stbl", "stsd", "stsc", "stsz", "stz2", "stco",
+            "co64",
+        ] {
+            assert_eq!(refusal(&moov(Some(kind), late)), Some(SEVERAL), "{kind}");
+        }
+    }
+}
+
+/// Two boxes that differ on what a track is make it damaged, not one of a kind that is not
+/// served: `--prune` removes the rows of those.
+#[test]
+fn a_track_of_two_kinds_is_damaged() {
+    let video = {
+        let hdlr = [&[0u8; 8][..], b"vide", &[0; 12]].concat();
+        bx(b"mdia", &bx(b"hdlr", &hdlr))
+    };
+    let sound = soun_mdia(&[]);
+    for both in [
+        [video.clone(), sound.clone()].concat(),
+        [sound, video].concat(),
+    ] {
+        let buf = mp4_around(&bx(b"trak", &both), b"AUDIODATA", &[0]);
+        assert_eq!(refusal(&buf), Some(SEVERAL));
+    }
+}
+
+/// A size of 1 stands for what the sample description says, or for nothing.
+#[test]
+fn quicktime_samples_of_size_one_take_what_the_description_says() {
+    let stsd = |entries: u32, version: u16, samples: u32, bytes: u32| {
+        let mut entry = vec![0u8; 52];
+        entry[..8].copy_from_slice(b"\0\0\0\x34QDM2");
+        entry[16..18].copy_from_slice(&version.to_be_bytes());
+        entry[36..40].copy_from_slice(&samples.to_be_bytes());
+        // Per channel, which is not it.
+        entry[40..44].copy_from_slice(&99u32.to_be_bytes());
+        entry[44..48].copy_from_slice(&bytes.to_be_bytes());
+        let count = [&[0; 4][..], &entries.to_be_bytes()].concat();
+        bx(b"stsd", &[count, entry].concat())
+    };
+    let check = |stsd: &[u8], samples: u32| {
+        let stsc = full(b"stsc", &[1, 1, samples, 1]);
+        let with = |sizes| with_tables(&[stsd.to_vec(), stsc.clone(), sizes]);
+        let found = with(full(b"stsz", &[1, samples]));
+        // A table may also list each 1, which comes to the same.
+        if let Ok(count) = usize::try_from(samples)
+            && count < 1000
+        {
+            let listed = [&[0, samples], &vec![1; count][..]].concat();
+            assert_eq!(with(full(b"stsz", &listed)), found);
+            let mut packed = full(b"stz2", &[8, samples]);
+            packed.extend(vec![1; count]);
+            let len = u32::try_from(packed.len()).unwrap();
+            packed[..4].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(with(packed), found);
+        }
+        found
+    };
+    // The chunk is of 8 bytes. ADPCM of 2 bytes for 16 samples:
+    assert_eq!(check(&stsd(1, 1, 16, 2), 64), None);
+    assert_eq!(check(&stsd(1, 1, 16, 2), 80), Some(OUTSIDE));
+    // PCM of 4 bytes for each:
+    assert_eq!(check(&stsd(1, 1, 1, 4), 2), None);
+    assert_eq!(check(&stsd(1, 1, 1, 4), 3), Some(OUTSIDE));
+    assert_eq!(check(&stsd(1, 1, 1, u32::MAX), u32::MAX), Some(OUTSIDE));
+    // It does not say, or not of which.
+    for stsd in [
+        stsd(1, 0, 16, 2),
+        stsd(1, 2, 16, 2),
+        stsd(2, 1, 16, 2),
+        stsd(1, 1, 0, 2),
+        stsd(1, 1, 16, 0),
+        bx(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 1, 0]),
+        vec![],
+    ] {
+        assert_eq!(check(&stsd, 80), None, "{stsd:02x?}");
+    }
+}
+
+/// PCM is played to the end of each chunk, however many samples the file says it has.
+#[test]
+fn the_number_of_samples_does_not_say_how_long_pcm_is() {
+    let stsd = |kind: &[u8; 4], channels: u16, bits: u16| {
+        let mut entry = [0u8; 36];
+        entry[3] = 36;
+        entry[4..8].copy_from_slice(kind);
+        entry[24..26].copy_from_slice(&channels.to_be_bytes());
+        entry[26..28].copy_from_slice(&bits.to_be_bytes());
+        bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat())
+    };
+    // The chunk is of 8 bytes. Each kind with as many samples as fit in it.
+    for (kind, channels, bits, fit) in [
+        (b"sowt", 1, 16, 4),
+        (b"twos", 2, 16, 2),
+        (b"raw ", 1, 8, 8),
+        (b"NONE", 1, 32, 2),
+        (b"ipcm", 1, 32, 2),
+        (b"fpcm", 1, 64, 1),
+        (b"ulaw", 2, 16, 4),
+        (b"alaw", 1, 16, 8),
+        (b"in24", 1, 16, 2),
+        (b"in32", 1, 16, 2),
+        (b"fl32", 2, 16, 1),
+        (b"fl64", 1, 16, 1),
+    ] {
+        let size = u32::from(channels) * 8 / fit.max(1) / u32::from(channels);
+        for sizes in [[size, fit], [size, 1], [size, 0], [0, 0], [1, fit], [1, 0]] {
+            let with = |samples| {
+                let stsc = full(b"stsc", &[1, 1, samples, 1]);
+                with_tables(&[stsd(kind, channels, bits), stsc, full(b"stsz", &sizes)])
+            };
+            let what = format!("{kind:?} {sizes:?}");
+            assert_eq!(with(fit), None, "{what}");
+            assert_eq!(with(fit + 1), Some(OUTSIDE), "{what}");
+        }
+    }
+    // Which chunks there are has to be readable for that.
+    let tables = |stsd| [stsd, full(b"stsc", &[1, 2, 4, 1]), full(b"stsz", &[2, 0])];
+    assert_eq!(with_tables(&tables(stsd(b"sowt", 1, 16))), Some(UNREADABLE));
+    // Of anything else, no more is played than the samples that have a size.
+    for (kind, channels, bits) in [(b"mp4a", 1, 16), (b"sowt", 0, 16), (b"sowt", 1, 0)] {
+        assert_eq!(with_tables(&tables(stsd(kind, channels, bits))), None);
+    }
+    // Version 2 states it for any kind.
+    let v2 = |frames: u32, bytes: u32| {
+        let mut entry = [0u8; 72];
+        entry[3] = 72;
+        entry[4..8].copy_from_slice(b"lpcm");
+        entry[16..18].copy_from_slice(&[0, 2]);
+        entry[64..68].copy_from_slice(&bytes.to_be_bytes());
+        entry[68..].copy_from_slice(&frames.to_be_bytes());
+        let stsd = bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat());
+        with_tables(&[
+            stsd,
+            full(b"stsc", &[1, 1, 3, 1]),
+            full(b"stsz", &[bytes, 1]),
+        ])
+    };
+    assert_eq!(v2(1, 2), None);
+    assert_eq!(v2(1, 3), Some(OUTSIDE));
+    assert_eq!(v2(3, 3), None);
+}
+
+/// The same goes for ADPCM whose tables count each sample, as QuickTime wrote them, and not
+/// for that whose tables count packets.
+#[test]
+fn nor_how_long_adpcm_is_that_is_counted_by_sample() {
+    // 64 samples in 2 bytes.
+    let stsd = |version: u8, kind: &[u8; 4]| {
+        let mut entry = [0u8; 72];
+        entry[3] = 72;
+        entry[4..8].copy_from_slice(kind);
+        entry[17] = version;
+        // Of version 2, what the older fields say is no number of channels.
+        entry[24..28].copy_from_slice(&[0, if version == 2 { 3 } else { 1 }, 0, 16]);
+        entry[48..52].copy_from_slice(&[0, 0, 0, u8::from(version == 2)]);
+        entry[56..60].copy_from_slice(&[0, 0, 0, 32]);
+        entry[36..40].copy_from_slice(&[0, 0, 0, 64]);
+        entry[44..48].copy_from_slice(&[0, 0, 0, 2]);
+        bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat())
+    };
+    let stts = |entries: u32, ticks: u32| full(b"stts", &[entries, 256, ticks]);
+    // The chunk is of 8 bytes, which are 256 samples.
+    let with = |stts, samples: u32, sizes: [u32; 2]| {
+        let stsc = full(b"stsc", &[1, 1, samples, 1]);
+        with_tables(&[stsd(1, b"QDM2"), stts, stsc, full(b"stsz", &sizes)])
+    };
+    for sizes in [[1, 256], [1, 64], [1, 0], [2, 1], [0, 0]] {
+        assert_eq!(with(stts(1, 1), 256, sizes), None, "{sizes:?}");
+        assert_eq!(with(stts(1, 1), 320, sizes), Some(OUTSIDE), "{sizes:?}");
+    }
+    for stts in [stts(1, 64), stts(2, 1), full(b"stts", &[1])] {
+        assert_eq!(with(stts.clone(), 320, [2, 4]), None, "{stts:?}");
+        assert_eq!(with(stts.clone(), 320, [1, 4]), Some(OUTSIDE), "{stts:?}");
+    }
+    // Of these the kind says it, whatever the file does.
+    for (kind, version, samples, bytes) in [
+        (b"ima4", 0, 64, 34),
+        (b"ima4", 1, 64, 34),
+        (b"MAC3", 1, 6, 2),
+        (b"MAC6", 0, 6, 1),
+        (b"MAC6", 1, 6, 1),
+        (b"in24", 1, 1, 3),
+        (b"in24", 2, 1, 3),
+        (b"sowt", 2, 1, 4),
+        (b"ulaw", 1, 1, 1),
+    ] {
+        // In a chunk that is as long as the `mdat`.
+        for (packets, expected) in [(8 / bytes, None), (8 / bytes + 1, Some(OUTSIDE))] {
+            let tables = [
+                stsd(version, kind),
+                stts(1, 1),
+                full(b"stsc", &[1, 1, (packets * samples).max(1), 1]),
+                full(b"stsz", &[1, 1]),
+            ];
+            let what = format!("{kind:?} {version} {packets}");
+            assert_eq!(with_tables(&tables), expected, "{what}");
+        }
+    }
+}
+
+/// A chunk's samples are those after the ones of the chunks before it, and no more than
+/// are left.
+#[test]
+fn a_chunk_has_its_own_samples_sizes() {
+    let refused = |sizes: &[u32], second: u32| {
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let count = u32::try_from(sizes.len()).unwrap();
+            let stbl = [
+                full(b"stco", &[2, at, at.wrapping_add(second)]),
+                full(b"stsc", &[1, 1, 2, 1]),
+                full(b"stsz", &[&[0, count], sizes].concat()),
+            ]
+            .concat();
+            let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &bx(b"stbl", &stbl))].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &bx(b"mdia", &mdia))].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", &[0x5A; 20]),
+            ];
+            boxes.concat()
+        };
+        refusal(&build(u32::try_from(build(0).len() - 20).unwrap()))
+    };
+    // The second chunk has the third sample, and the fourth if there is one.
+    assert_eq!(refused(&[9, 9, 1], 19), None);
+    assert_eq!(refused(&[1, 1, 9], 11), None);
+    assert_eq!(refused(&[1, 1, 9], 12), Some(OUTSIDE));
+    assert_eq!(refused(&[9, 9, 1, 1], 18), None);
+    assert_eq!(refused(&[9, 9, 1, 1], 19), Some(OUTSIDE));
+}
+
+/// Each run of `stsc` counts from its first chunk on, and each chunk from its own offset.
+#[test]
+fn every_chunk_of_every_track_is_looked_at() {
+    // 30 bytes: chunks of 2, 2 and 3 samples of 4 bytes.
+    let audio = b"012345678901234567890123456789";
+    let with = |offsets: [u32; 3], wide: bool| {
+        let build = |at: u32| {
+            let hdlr = [&[0u8; 8][..], b"soun", &[0; 12]].concat();
+            let places = offsets.map(|o| at.wrapping_add(o));
+            let chunks = if wide {
+                let pairs: Vec<u32> = places.iter().flat_map(|&p| [0, p]).collect();
+                full(b"co64", &[&[3], &pairs[..]].concat())
+            } else {
+                full(b"stco", &[&[3], &places[..]].concat())
+            };
+            let stsc = full(b"stsc", &[2, 1, 2, 1, 3, 3, 1]);
+            let stbl = [chunks, stsc, full(b"stsz", &[4, 7])].concat();
+            let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &bx(b"stbl", &stbl))].concat();
+            let moov = [bx(b"mvhd", &[0; 8]), bx(b"trak", &bx(b"mdia", &mdia))].concat();
+            let boxes = [
+                bx(b"ftyp", b"M4A isom"),
+                bx(b"moov", &moov),
+                bx(b"mdat", audio),
+            ];
+            boxes.concat()
+        };
+        let len = build(0).len();
+        refusal(&build(u32::try_from(len - audio.len()).unwrap()))
+    };
+    for wide in [false, true] {
+        assert_eq!(with([0, 8, 18], wide), None);
+        // In any order, and with gaps.
+        assert_eq!(with([22, 0, 9], wide), None);
+        for offsets in [[23, 8, 16], [0, 23, 16], [0, 8, 19]] {
+            assert_eq!(with(offsets, wide), Some(OUTSIDE), "{offsets:?}");
+        }
+        assert_eq!(with([0, u32::MAX, 16], wide), Some(OUTSIDE));
+    }
 }

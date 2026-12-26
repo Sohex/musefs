@@ -59,7 +59,7 @@ jobs:
           # any exists.
           if [ -z "$changed" ]; then
             echo "src=false" >> "$GITHUB_OUTPUT"
-          elif printf '%s\n' "$changed" | grep -qvE '^(docs/|.*\.md$)'; then
+          elif grep -qvE '^(docs/|.*\.md$)' <<<"$changed"; then
             echo "src=true" >> "$GITHUB_OUTPUT"
           else
             echo "src=false" >> "$GITHUB_OUTPUT"
@@ -70,12 +70,12 @@ jobs:
           # (e.g. the jemalloc global allocator) can break the FreeBSD build
           # without touching the FUSE surface. Release tags run it unconditionally
           # (gated in the job's `if`, not here).
-          if printf '%s\n' "$changed" | grep -qE '^(musefs/|musefs-fuse/|scripts/freebsd-vm/|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+          if grep -qE '^(musefs/|musefs-fuse/|scripts/freebsd-vm/|Cargo\.lock$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
             echo "fuse=true" >> "$GITHUB_OUTPUT"
           else
             echo "fuse=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^(contrib/lidarr/|scripts/(lidarr|mock_lidarr|store_assert|configure_connection)|musefs-[a-z]+/src/|Cargo\.(toml|lock))'; then
+          if grep -qE '^(contrib/lidarr/|scripts/(lidarr|mock_lidarr|store_assert|configure_connection)|musefs-[a-z]+/src/|Cargo\.(toml|lock))' <<<"$changed"; then
             echo "lidarr=true" >> "$GITHUB_OUTPUT"
           else
             echo "lidarr=false" >> "$GITHUB_OUTPUT"
@@ -83,7 +83,7 @@ jobs:
           # Read/synthesis surface only: the A/B wall-clock job is expensive
           # (builds criterion twice), so gate it to changes that can actually
           # move read latency. tests/ and benches/ are excluded by the anchors.
-          if printf '%s\n' "$changed" | grep -qE '^(musefs-core/src/|musefs-format/src/)'; then
+          if grep -qE '^(musefs-core/src/|musefs-format/src/)' <<<"$changed"; then
             echo "perf=true" >> "$GITHUB_OUTPUT"
           else
             echo "perf=false" >> "$GITHUB_OUTPUT"
@@ -175,6 +175,10 @@ jobs:
           python-version: '3.x'
       - name: Install mutagen + pytest
         run: pip install -r tests/interop/requirements.txt pytest
+      - name: Install decoders
+        run: ./scripts/apt-install.sh ffmpeg lame flac mpg123 sox libsox-fmt-all faad opus-tools
+      - name: Decoders play served files as they play the source
+        run: cargo test -p musefs-core --test decoders -- --ignored
       - name: Emit synthesized fixtures
         run: |
           export MUSEFS_INTEROP_DIR="$RUNNER_TEMP/interop"
@@ -392,6 +396,19 @@ jobs:
             --ignored --exact structure_only_reads_are_kernel_passthrough \
             --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/passthrough.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/passthrough.log"
+      # The upgrade is tested on stores that the last release made, and with it.
+      - name: Fetch musefs 1.3.0
+        env:
+          NAME: musefs-1.3.0-x86_64-unknown-linux-musl.tar.gz
+          SHA256: 62604f7a7fd35c062b08764c44ad68c874e40e94ba9aaa2e17d100f695c963e0
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          curl -fsSL --retry 5 --retry-all-errors -o "$NAME" \
+            "https://github.com/Sohex/musefs/releases/download/v1.3.0/$NAME"
+          echo "$SHA256  $NAME" | sha256sum -c -
+          tar xzf "$NAME" musefs
+          echo "MUSEFS_1_3_0=$PWD/musefs" >> "$GITHUB_ENV"
       - name: Binary-level end-to-end tests (musefs)
         run: cargo test -p musefs -- --ignored
       - name: latencyfs end-to-end tests
@@ -585,13 +602,28 @@ jobs:
       - name: Every guarantee names a test that some job runs
         run: python3 scripts/check_guarantees.py
 
+  # `check` runs this with the rest of the tests, but not for a docs-only change, and that is
+  # what it is about.
+  docs-commands:
+    needs: changes
+    if: needs.changes.outputs.src == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Every command in the docs is one that musefs accepts
+        run: cargo test -p musefs-cli --test docs_commands
+
   # Single required status check for branch protection. Always runs (even when
   # the heavy jobs were skipped on a docs-only change) so the check is always
   # reported; green when every needed job either succeeded or was skipped, red
   # if any failed or was cancelled.
   ci-ok:
     if: always()
-    needs: [changes, guarantees, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, macos, freebsd, asan, msrv]
+    needs: [changes, guarantees, docs-commands, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, macos, freebsd, asan, msrv]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate required-job results

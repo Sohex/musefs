@@ -1135,10 +1135,12 @@ END;
 
 -- The same statement given an existing art id would put other bytes under it, past
 -- `art_reject_content_update`, and foreign keys allow it: the id is back before the
--- statement ends. A writer that lets SQLite pick the id never matches.
+-- statement ends. A writer that lets SQLite pick the id never matches. The bytes are
+-- compared too, since a writer can give a digest that is not theirs (#872).
 CREATE TRIGGER art_reject_replace
 BEFORE INSERT ON art
-WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id AND sha256 <> NEW.sha256)
+WHEN EXISTS (SELECT 1 FROM art WHERE id = NEW.id
+             AND (sha256 <> NEW.sha256 OR data <> NEW.data))
 BEGIN
     SELECT RAISE(ABORT,
         'art rows are immutable; insert a new content-addressed row and relink via track_art');
@@ -1153,3 +1155,10 @@ USER_VERSION = 4
 # value before the `CHECK` does. Generated from the Rust constant: it
 # moved once already (#644) and a hand-kept copy would silently rot.
 MAX_TAG_VALUE_LEN = 16777215
+
+# What one track may hold for the mount to open it. No `CHECK` can see a
+# whole track, so a writer has to.
+MAX_TAGS_PER_TRACK = 4096  # text rows, and binary ones apart from them
+MAX_ART_ROWS_PER_TRACK = 4096
+MAX_FLAC_COMMENT_BYTES = 16777215  # every text tag together, in a FLAC
+MAX_ID3_TAG_BYTES = 268435455  # tags and pictures together, in an MP3 or WAV
