@@ -52,6 +52,12 @@ store upgrade is one-way without the snapshot `migrate` takes.
     row is restamped to match;
   - an over-cap directory listing stays stable across a refresh ([#695]);
   - metadata work on the worker pool is admission-controlled ([#694]);
+  - a slow disk no longer holds up files on other disks, or programs that write to the store
+    during a scan ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount));
+  - thousands of tracks that render to one name, as untagged ones do, mount in a second
+    where 20,000 took 40 ([#884]);
+  - a song that is a hard link with the name of one of SQLite's files beside the store,
+    such as `library.db-shm`, is no longer overwritten: the store is not opened;
   - content-addressed art is verified ([#724]);
   - under `--follow-symlinks`, a link is scanned by its target's format, not
     its own name, whether the walk reaches it or it is the scan root ([#766]);
@@ -304,6 +310,21 @@ A few files need more than that:
   `revalidate` until one with `--prune` removes them. Until then the AAC files still
   play from the mount, and the others fail to open. A prune deletes the tags you
   edited along with the track: `--prune --dry-run` lists what would go, and why.
+- **Damaged files that 1.3.0 stored and 2.0.0 refuses**: an M4A whose sample tables point
+  outside its `mdat` box, contradict themselves or are there twice ([#859](https://github.com/Sohex/musefs/issues/859)), an Ogg FLAC with
+  a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV
+  with two `data` chunks, or an empty one with audio behind it ([#860](https://github.com/Sohex/musefs/issues/860)).
+  1.3.0 served them with audio missing. They count as `unparseable` in every
+  `revalidate`, with `damaged file` in the log, and no prune removes them while they are
+  there, since a file that is still being written can look the same. Until then the WAVs
+  play as they did, and the others fail to open. Replace such a file, or delete it and run
+  `musefs revalidate <library> --prune --db <store>`.
+- **MP3s and FLACs that lost the end of their last frame** ([#857](https://github.com/Sohex/musefs/issues/857)).
+  Where the audio happened to spell an ID3v1 tag, 1.3.0 left out the last 128 bytes. The
+  revalidate puts them back.
+- **WAVs over 64 MiB with tags behind the audio.** 1.3.0 did not read those. They reach a
+  file already in the store only through `musefs scan --force <file>`. That replaces the
+  tags you edited in the store with those of the file, so note them first.
 - **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
   so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
   and `revalidate` exits `2` while any remain. Until they are removed, the mount
@@ -342,6 +363,21 @@ violation on one file used to stop the scan with exit `1`. Now that file fails,
 everything else is stored, and the scan exits `2` with the file counted under
 `rejected` in the `failed N: …` summary. A script that treated exit `1` as "the
 store refused something" should check for `2` and read the summary.
+
+**`scan` and `revalidate` exit `2` when they could not read all of the library.** A folder
+they may not read, a followed link that leads nowhere, or a file that changes while it is
+read used to leave the exit code at `0`. The rest of the library is in the store as before.
+
+This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a whole drive** and
+not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
+one there are often folders that only root or another user may read, such as `lost+found` on
+ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
+The warnings name the first ten, and `-vv` shows them all. Scan the folder with the music in it instead, or leave them out with
+the new [`--exclude`](guide/scanning.md#leaving-folders-out):
+
+```bash
+musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
+```
 
 **Other `scan` output a script may read:**
 
@@ -426,6 +462,13 @@ that uses one of those tags will give different paths. It also removes tracks th
 upgrades left behind in symlink mode. Do this only if one
 Lidarr writes to the store: two sharing it would
 [remove each other's tracks](integrations/lidarr.md#notes).
+
+A sync now leaves a track alone once another tool has changed its tags, and tracks written
+by an earlier version give no sign of that. So this first run writes only to those that have
+what Lidarr had written, with its cover or the file's own, and says how many it left. If no other tool edits them, run it as
+`MUSEFS_LIDARR_TAGS=replace musefs-lidarr-sync --all` to correct them all. And if you delete
+an album in Lidarr but keep its files, its tracks now stay in the mount
+([details](integrations/lidarr.md#together-with-beets-or-another-tool)).
 
 That run now finishes on a large library, where it could take hours or be cut off. The
 plugin also makes two small lock files beside the store, so that
@@ -707,6 +750,7 @@ update is needed alongside musefs.
 [#838]: https://github.com/Sohex/musefs/issues/838
 [#839]: https://github.com/Sohex/musefs/issues/839
 [#866]: https://github.com/Sohex/musefs/issues/866
+[#884]: https://github.com/Sohex/musefs/issues/884
 
 ## v1.2.0
 

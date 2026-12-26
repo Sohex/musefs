@@ -37,8 +37,9 @@ class Lidarr:
     """What Lidarr knows and has on disk. ``state`` is taken for one answer or one change
     at a time, so a sync that asks twice can get answers from before and after a change."""
 
-    def __init__(self, tmp_path, rng):
-        self.root, self.rng = tmp_path, rng
+    def __init__(self, tmp_path, *, hardlink=False):
+        self.root = tmp_path
+        self.place = os.link if hardlink else os.symlink
         self.state = threading.Lock()
         self.artists = {n: {"id": n, "artistName": f"Artist {n}"} for n in (1, 2, 3)}
         for n, artist in self.artists.items():
@@ -51,13 +52,14 @@ class Lidarr:
                 "artistId": 1 + album % 3,
                 "title": f"Album {album}",
                 "foreignAlbumId": f"group-{album}",
+                "images": [{"coverType": "cover", "url": f"/cover/{album}"}],
             }
             self.links[album] = [
                 tmp_path / "library" / f"{album}" / f"{track}.flac" for track in range(TRACKS)
             ]
             self.upgrade(album)
 
-    def upgrade(self, album):
+    def upgrade(self, album, make=lambda: FLAC + os.urandom(64)):
         """Other files take the place of the ones there, and leave those where they are."""
         self.next_id += 1
         release = self.next_id
@@ -69,10 +71,10 @@ class Lidarr:
         self.files = {k: v for k, v in self.files.items() if v["albumId"] != album}
         for track, link in enumerate(self.links[album]):
             file = downloads / f"{track}.flac"
-            file.write_bytes(FLAC + os.urandom(64))
+            file.write_bytes(make())
             link.parent.mkdir(parents=True, exist_ok=True)
             link.unlink(missing_ok=True)
-            link.symlink_to(file)
+            self.place(file, link)
             self.next_id += 1
             self.files[self.next_id] = {
                 "id": self.next_id,
@@ -98,8 +100,17 @@ class Lidarr:
     def delete(self, album):
         for link in self.links[album]:
             link.unlink()
-        del self.albums[album]
         self.files = {k: v for k, v in self.files.items() if v["albumId"] != album}
+        return self.albums.pop(album)
+
+    def add_again(self, album, was):
+        """As another album to Lidarr, with an id of its own, and the same to MusicBrainz."""
+        self.next_id += 1
+        again = self.next_id
+        self.albums[again] = {**was, "id": again}
+        self.links[again] = self.links.pop(album)
+        self.upgrade(again)
+        return again
 
     def retitle(self, artist):
         """Another name for an artist, which each of the artist's files has."""
@@ -129,6 +140,25 @@ class Client:
         time.sleep(self.rng.choice([0, 0, 0.002, 0.03]))
         return answer
 
+    def _mbid(self, file):
+        return self.lidarr.albums[file["albumId"]]["foreignAlbumId"]
+
+    def files_now(self, *, album_mbid=None, artist_mbid=None):
+        def files():
+            artists = {
+                artist["id"]
+                for artist in self.lidarr.artists.values()
+                if artist["foreignArtistId"] == artist_mbid
+            }
+            albums = {
+                album["id"]
+                for album in self.lidarr.albums.values()
+                if album["foreignAlbumId"] == album_mbid or album["artistId"] in artists
+            }
+            return [file for file in self.lidarr.files.values() if file["albumId"] in albums]
+
+        return self._answer(files)
+
     def _files(self, artist_id, album_id):
         return [
             file
@@ -151,14 +181,26 @@ class Client:
     def track_files(self, *, artist_id=None, album_id=None):
         return self._answer(lambda: self._files(artist_id, album_id))
 
+    def media_cover(self, url):
+        return f"the picture at {url}".encode()
+
+    def _ids(self, file):
+        """Every other album stays the same release for good, and has one recording on all
+        its tracks. The others are another release after each upgrade."""
+        mbid, track = self._mbid(file), file["track"]
+        if int(mbid.rpartition("-")[2]) % 2:
+            return f"recording-{mbid}-{track}", f"track-{file['release']}-{track}"
+        return f"recording-{mbid}", f"track-{mbid}-{track}"
+
     def tracks(self, *, artist_id=None, album_id=None):
         return self._answer(
             lambda: [
                 {
                     "trackFileId": file["id"],
                     "title": f"{file['albumId']}/{file['track']} of {file['release']}",
-                    "foreignRecordingId": f"recording-{file['albumId']}-{file['track']}",
-                    "foreignTrackId": f"track-{file['release']}-{file['track']}",
+                    "albumId": file["albumId"],
+                    "foreignRecordingId": self._ids(file)[0],
+                    "foreignTrackId": self._ids(file)[1],
                 }
                 for file in self._files(artist_id, album_id)
             ]
@@ -168,7 +210,7 @@ class Client:
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
     rng = random.Random(seed)
-    lidarr = Lidarr(tmp_path, rng)
+    lidarr = Lidarr(tmp_path)
     db = str(tmp_path / "musefs.db")
     raised, threads = [], []
 
@@ -193,13 +235,13 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
 
     start(["--all"])
     threads[0].join()
-    steps = ["upgrade"] * 3 + ["rename", "retitle", "all", "delete"]
+    steps = ["upgrade"] * 6 + ["rename", "retitle", "all"] * 2 + ["delete", "add again"]
     # The last two so that nothing makes up for an `--all` that wrote what it was told before.
     for what in [*rng.choices(steps, k=13), "all", "retitle"]:
         album = rng.choice(sorted(lidarr.albums))
         ids = {
             "Lidarr_Album_Id": str(album),
-            "Lidarr_Album_MBId": f"group-{album}",
+            "Lidarr_Album_MBId": lidarr.albums[album]["foreignAlbumId"],
             "Lidarr_Artist_Id": str(lidarr.albums[album]["artistId"]),
         }
         if what == "all":
@@ -223,10 +265,16 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
                 paths = "|".join(lidarr.retitle(artist))
             ids = {"Lidarr_Artist_Id": str(artist), "Lidarr_TrackFile_Paths": paths}
             start(Lidarr_EventType="Rename", **ids)
-        elif len(lidarr.albums) > 3:
+        elif what == "add again" or len(lidarr.albums) > 3:
             with lidarr.state:
-                lidarr.delete(album)
-            start(Lidarr_EventType="AlbumDeleted", **ids)
+                was = lidarr.delete(album)
+            start(Lidarr_EventType="AlbumDeleted", Lidarr_Artist_DeletedFiles="True", **ids)
+            if what == "add again":
+                with lidarr.state:
+                    again = lidarr.add_again(album, was)
+                ids["Lidarr_Album_Id"] = str(again)
+                added = "|".join(map(str, lidarr.links[again]))
+                start(Lidarr_EventType="AlbumDownload", Lidarr_AddedTrackPaths=added, **ids)
         time.sleep(rng.choice([0, 0.01, 0.05, 0.15]))
     for thread in threads:
         thread.join()

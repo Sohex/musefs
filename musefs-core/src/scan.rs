@@ -11,6 +11,7 @@ use musefs_format::{
 
 use crate::byte_budget::ByteBudget;
 use crate::error::Result;
+use crate::exclude::Exclusions;
 use crate::freshness::{BackingStamp, InodeKeeping};
 use musefs_db::limits::{
     MAX_ART_DESCRIPTION_LEN, MAX_ART_MIME_LEN, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN,
@@ -214,7 +215,11 @@ pub struct ScanStats {
     /// Files skipped because a track already exists at that path.
     pub already_present: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// Per-extension tally of files skipped during the directory walk because their
@@ -295,8 +300,10 @@ enum SkipReason {
     Raced,
     /// A directory or directory entry the walk could not read or classify.
     WalkUnreadable,
-    /// A symlink the walk could not resolve, or one closing a cycle.
+    /// A symlink the walk could not resolve.
     WalkSymlink,
+    /// A symlink to a folder that the walk has been to: nothing is left out for it.
+    WalkCycle,
     /// Not a file passed over but part of one: it is stored without the tags or
     /// pictures that could not be read (#815, #816).
     PartialMetadata,
@@ -305,7 +312,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 11] = [
+    const ALL: [SkipReason; 12] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -316,6 +323,7 @@ impl SkipReason {
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
         SkipReason::PartialMetadata,
     ];
 
@@ -334,7 +342,11 @@ impl SkipReason {
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
     /// queued for them, so they are neither `skipped` (the unsupported-extension
     /// tally) nor `failed` (a probe or ingest that ran and lost).
-    const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
+    const WALK: [SkipReason; 3] = [
+        SkipReason::WalkUnreadable,
+        SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
+    ];
 
     /// Counted in no `ScanStats` field either: the file itself was stored.
     const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
@@ -351,6 +363,7 @@ impl SkipReason {
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::WalkCycle => "symlink-cycle",
             SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
@@ -453,6 +466,11 @@ impl FailureTally {
         self.summary("walk errors", &SkipReason::WALK)
     }
 
+    /// How much the walk could not read: see [`ScanStats::unread`].
+    fn unread(&self) -> u64 {
+        self.count(SkipReason::WalkUnreadable) + self.count(SkipReason::WalkSymlink)
+    }
+
     /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
     fn stored_summary(&self) -> Option<String> {
         self.summary("stored with problems", &SkipReason::STORED)
@@ -549,6 +567,22 @@ struct WalkTally<'a> {
     nested: HashSet<PathBuf>,
     /// Paths left out because the walk has their file by another one.
     doubles: Vec<PathBuf>,
+    /// The folder the walk began with.
+    root: &'a Path,
+    exclude: &'a Exclusions,
+    /// How much each exclusion left out.
+    excluded: Vec<u64>,
+}
+
+impl WalkTally<'_> {
+    fn is_excluded(&mut self, path: &Path) -> bool {
+        let found = self.exclude.find(path, self.root);
+        if let Some(n) = found {
+            log::debug!("excluded: {}", path.display());
+            self.excluded[n] += 1;
+        }
+        found.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,7 +595,11 @@ pub struct RevalidateStats {
     /// missing or empty too. See [`revalidate_with`].
     pub kept: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// A track a prune would delete: see [`preview_prune`].
@@ -621,7 +659,9 @@ fn collect_audio(
     follow_symlinks: bool,
 ) -> std::io::Result<SkipTally> {
     let failures = FailureTally::default();
-    collect_audio_with(root, &[], out, follow_symlinks, None, &failures).map(|(skips, _)| skips)
+    let exclude = Exclusions::default();
+    collect_audio_with(root, &[], &exclude, out, follow_symlinks, None, &failures)
+        .map(|(skips, _)| skips)
 }
 
 /// Walk `root`, and those of `nested` that this does not get to. Also returns the paths to
@@ -629,6 +669,7 @@ fn collect_audio(
 fn collect_audio_with(
     root: &Path,
     nested: &[PathBuf],
+    exclude: &Exclusions,
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     progress: Option<&ProgressSink>,
@@ -644,6 +685,9 @@ fn collect_audio_with(
         failures,
         nested: dirs.iter().cloned().collect(),
         doubles: files,
+        root,
+        exclude,
+        excluded: vec![0; exclude.len()],
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
@@ -661,6 +705,9 @@ fn collect_audio_with(
             &mut tally,
             progress,
         )?;
+    }
+    if let Some(summary) = exclude.summary(&tally.excluded) {
+        log::info!("{summary}");
     }
     Ok((tally.skips, tally.doubles))
 }
@@ -726,6 +773,9 @@ fn collect_audio_inner(
             }
         };
         let path = entry.path();
+        if tally.is_excluded(&path) {
+            continue;
+        }
         let ftype = match entry.file_type() {
             Ok(ftype) => ftype,
             Err(e) => {
@@ -783,6 +833,7 @@ fn collect_audio_inner(
             let resolved = std::fs::canonicalize(&path)
                 .and_then(|target| std::fs::metadata(&target).map(|meta| (target, meta)));
             match resolved {
+                Ok((target, _)) if tally.is_excluded(&target) => {}
                 Ok((target, meta)) if meta.is_dir() => {
                     descend(
                         &target,
@@ -863,7 +914,7 @@ fn descend(
     };
     if !visited.insert(dir_key(&meta)) {
         tally.failures.record(
-            SkipReason::WalkSymlink,
+            SkipReason::WalkCycle,
             format_args!("skipping symlink cycle at {}", path.display()),
         );
         return Ok(());
@@ -971,16 +1022,17 @@ fn before_audio(prefix: &[u8], audio_offset: u64) -> &[u8] {
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
-/// from `prefix`. Shared by the bounded, full-buffer, and ceiling probe paths.
+/// from `metadata`: the file, or what [`wav::read_without_audio`] made of it. `front` is
+/// all that comes before the audio.
 ///
 /// ID3v2 tags in front of the container (#809) are a fallback, as for a FLAC (see
 /// [`flac_probed`]): the `id3 ` chunk and the INFO lists win per key.
-fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
-    let own = wav::read_metadata(prefix);
+fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed {
+    let own = wav::read_metadata(metadata);
     let (mut tags, mut pictures) = (own.tags, own.pictures);
     let (mut binary_tags, mut skipped) = (own.binary_tags, own.skipped);
-    if id3v2::starts_with_tag(prefix) {
-        let id3 = mp3::read_leading(prefix);
+    if id3v2::starts_with_tag(front) {
+        let id3 = mp3::read_leading(front);
         fill_absent_keys(&mut tags, id3.tags);
         if pictures.is_empty() {
             pictures = id3.pictures;
@@ -999,7 +1051,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
         binary_tags,
         structural_blocks: Vec::new(),
         skipped,
-        own_header: Some(own_header(&[before_audio(prefix, bounds.audio_offset)])),
+        own_header: Some(own_header(&[front])),
     }
 }
 
@@ -1172,7 +1224,8 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
         ))
     } else if has_ext(path, "wav") {
         let bounds = wav::locate_audio(bytes).ok()?;
-        Some(wav_probed(bytes, &bounds))
+        let front = before_audio(bytes, bounds.audio_offset);
+        Some(wav_probed(bytes, front, &bounds))
     } else {
         None
     }
@@ -1191,6 +1244,23 @@ fn extend_window(file: &std::fs::File, prefix: &mut Vec<u8>, len: u64) -> std::i
     prefix.truncate(start + n);
     crate::metrics::on_scan_read(n as u64);
     Ok(())
+}
+
+/// A backing file read through `Read` and `Seek`, with each read counted.
+struct Counted<'a>(&'a std::fs::File);
+
+impl std::io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        crate::metrics::on_scan_read(n as u64);
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Counted<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
 }
 
 /// The window to read after a probe over `have` bytes answered
@@ -1266,9 +1336,10 @@ fn read_tail_128(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<
 /// footer of a tag appended in front of it.
 const MP3_TAIL_WINDOW: u64 = 138;
 
-/// Most reads [`read_mp3_tail`] makes: the first window, one per appended tag the
-/// format layer walks (it stops at 64), and one spare.
-const MAX_MP3_TAIL_READS: usize = 66;
+/// Most reads [`read_mp3_tail`] makes: the first window, two per appended tag the
+/// format layer walks (it stops at 64), of which one is to see whether an audio frame
+/// runs through it, one for the ID3v1 trailer, and one spare.
+const MAX_MP3_TAIL_READS: usize = 131;
 
 /// An MP3's trailing tags, and the window on the end of the file that holds them.
 struct Mp3Tail {
@@ -1352,7 +1423,14 @@ fn probe_file(
     #[cfg(test)]
     fire_after_s1();
 
-    let probed = probe_body(path, &file, s1.size, window)?;
+    let probed = match probe_body(path, &file, s1.size, window) {
+        // It ends sooner than it says, or than it did a moment ago, for which the s2 check
+        // below has it read again. Either way the disk is not at fault.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            ProbeBody::Failed(skipped(path, &e.to_string()))
+        }
+        probed => probed?,
+    };
     // Inside the sandwich: the s2 check below covers the checksum reads too.
     let settled = match probed {
         ProbeBody::Failed(f) => Err(f),
@@ -1488,7 +1566,7 @@ pub(crate) fn same_content(
 
 /// The per-format metadata dispatch for one already-opened backing file, over
 /// its first `file_len` bytes. Split out of `probe_file` so the fstat-sandwich
-/// wrapper stays legible. Never reads the audio payload (M4A uses the seek
+/// wrapper stays legible. Never reads the audio payload (M4A and WAV use a seek
 /// reader; front-anchored formats read only the metadata extent).
 /// `ProbeBody::Failed` is an unsupported/unparseable/oversize file — a verdict
 /// for the caller to tally and log, distinct from the outer `Err`, which is an
@@ -1501,19 +1579,17 @@ fn probe_body(
 ) -> std::io::Result<ProbeBody> {
     // M4A: seek reader, never touches mdat.
     if has_ext(path, "m4a") || has_ext(path, "m4b") {
-        let mut f = file;
+        let mut f = Counted(file);
         let scan = match mp4::read_structure_from(&mut f, file_len) {
             Ok(s) => s,
+            Err(mp4::Mp4ScanError::Io(e)) => return Err(e),
             Err(e) => {
                 return Ok(ProbeBody::Failed(match e {
                     // 1.3.0 stored these, and no open of one can succeed.
                     mp4::Mp4ScanError::Format(ref e) if e.is_unsupported() => {
                         Failure::unsupported(path, e.to_string())
                     }
-                    _ => Failure::new(
-                        SkipReason::Unparseable,
-                        format!("skipping {}: {e}", path.display()),
-                    ),
+                    _ => skipped(path, &e.to_string()),
                 }));
             }
         };
@@ -1544,6 +1620,25 @@ fn probe_body(
         }));
     }
 
+    // WAV: seeks from chunk to chunk, past the audio, since tags may follow it.
+    if has_ext(path, "wav") {
+        let mut f = Counted(file);
+        let failure = match wav::read_without_audio(&mut f, file_len, MAX_PROBE_BYTES) {
+            Ok(wav) => {
+                let probed = wav_probed(&wav.metadata, &wav.front, &wav.bounds);
+                return Ok(ProbeBody::Parsed(probed));
+            }
+            Err(wav::WavReadError::Io(e)) => return Err(e),
+            Err(wav::WavReadError::Format(e)) => match refused(&e) {
+                Probe::Unsupported(why) => Failure::unsupported(path, why),
+                Probe::Skip(why) => skipped(path, &why),
+                Probe::Done(_) | Probe::NeedMore(_) => unreachable!("a refusal"),
+            },
+            Err(e) => skipped(path, &e.to_string()),
+        };
+        return Ok(ProbeBody::Failed(failure));
+    }
+
     // Front-anchored formats: read a window, widen on NeedMore.
     // Never read past the probe ceiling, however large the file or whatever a
     // (possibly corrupt) header asks for via `NeedMore`.
@@ -1554,7 +1649,7 @@ fn probe_body(
     // Only the FLAC arm of probe_prefix consumes the 128-byte ID3v1 tail, for the
     // rare file that puts an ID3v2 tag in front of the `fLaC` marker (#602) — a
     // stock .flac still pays no tail read (#67). An Ogg file finds its own in the
-    // tail read for the chain check below, and a .wav never looks for one. The
+    // tail read for the chain check below. The
     // `ID3` magic sits in the first 3 bytes, so this verdict does not change as
     // the window widens below.
     let tail = if has_ext(path, "flac") && flac::has_leading_id3(&prefix) {
@@ -1586,10 +1681,7 @@ fn probe_body(
         ) {
             Probe::Done(p) => return Ok(ProbeBody::Parsed(p)),
             Probe::Skip(why) => {
-                return Ok(ProbeBody::Failed(Failure::new(
-                    SkipReason::Unparseable,
-                    format!("skipping {}: {why}", path.display()),
-                )));
+                return Ok(ProbeBody::Failed(skipped(path, &why)));
             }
             Probe::Unsupported(why) => {
                 return Ok(ProbeBody::Failed(Failure::unsupported(path, why)));
@@ -1610,23 +1702,13 @@ fn probe_body(
     // of the same prefix could only agree with it — or, for a file longer than
     // the ceiling, mistake the prefix's end for the file's, which stored the
     // audio region cut short and ran the Ogg chain check mid-file.
-    // A WAV whose `data` payload runs past the probe ceiling fails the strict
-    // full-buffer parse (the payload isn't present to bound), yet its `fmt `/`data`
-    // headers sit at the front: trust the declared bounds and serve the audio,
-    // accepting the loss of any tag chunks trailing the payload.
-    // A `LIST('wavl')` waveform is refused here by name too, as the bounded path
-    // refuses it for a file under the ceiling (#769).
-    if has_ext(path, "wav") && file_len > MAX_PROBE_BYTES {
-        match wav::locate_audio_at_ceiling(&prefix, file_len) {
-            Ok(bounds) => return Ok(ProbeBody::Parsed(wav_probed(&prefix, &bounds))),
-            Err(e) if e.is_unsupported() => {
-                let refusal = Failure::unsupported(path, e.to_string());
-                return Ok(ProbeBody::Failed(refusal));
-            }
-            Err(_) => {}
-        }
-    }
     Ok(ProbeBody::Failed(unparseable(path, file_len)))
+}
+
+/// The verdict on a file that musefs cannot make out, and `why`.
+fn skipped(path: &Path, why: &str) -> Failure {
+    let message = format!("skipping {}: {why}", path.display());
+    Failure::new(SkipReason::Unparseable, message)
 }
 
 /// The "nothing parsed" verdict for one file, naming the probe ceiling when the
@@ -1649,7 +1731,7 @@ enum Probe {
     NeedMore(u64),
     /// The file is not servable, for the reason named — which reaches the user as
     /// `skipping <path>: <reason>`.
-    Skip(&'static str),
+    Skip(String),
     /// The file parsed, but is in a shape musefs refuses to serve. Reported the
     /// same way as [`Probe::Skip`], under its own reason (#747).
     Unsupported(String),
@@ -1659,12 +1741,14 @@ enum Probe {
 const UNPARSEABLE: &str = "no parseable audio metadata";
 
 /// The verdict on a file whose format-layer probe failed: one musefs knows and does
-/// not serve is refused by name.
+/// not serve is refused by name, and one that contradicts itself with what is wrong.
 fn refused(e: &FormatError) -> Probe {
     if e.is_unsupported() {
         Probe::Unsupported(e.to_string())
+    } else if matches!(e, FormatError::Damaged(_)) {
+        Probe::Skip(e.to_string())
     } else {
-        Probe::Skip(UNPARSEABLE)
+        Probe::Skip(UNPARSEABLE.into())
     }
 }
 
@@ -1711,7 +1795,7 @@ fn probe_prefix(
     } else if has_ext(path, "mp3") {
         // No tail: its trailing tags reach past the probe ceiling, or do not walk.
         let Some(mp3_tail) = mp3_tail else {
-            return Probe::Skip(UNPARSEABLE);
+            return Probe::Skip(UNPARSEABLE.into());
         };
         match mp3::locate_audio_bounded(prefix, file_len, &mp3_tail.trailer) {
             Ok(Extent::Complete(b)) => {
@@ -1728,7 +1812,7 @@ fn probe_prefix(
                         ogg::classify_end(prefix, &t.bytes, t.start, header.serial)
                     });
                 let Some(audio_length) = audio_end.checked_sub(header.audio_offset) else {
-                    return Probe::Skip(UNPARSEABLE);
+                    return Probe::Skip(UNPARSEABLE.into());
                 };
                 // The header region only proves the file is not multiplexed. A
                 // chain's second bitstream begins after the first one's audio, so
@@ -1755,14 +1839,8 @@ fn probe_prefix(
             Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
             Err(e) => refused(&e),
         }
-    } else if has_ext(path, "wav") {
-        match wav::locate_audio_bounded(prefix, file_len) {
-            Ok(Extent::Complete(b)) => Probe::Done(wav_probed(prefix, &b)),
-            Ok(Extent::NeedMore { up_to }) => Probe::NeedMore(up_to),
-            Err(e) => refused(&e),
-        }
     } else {
-        Probe::Skip(UNPARSEABLE)
+        Probe::Skip(UNPARSEABLE.into())
     }
 }
 
@@ -1821,12 +1899,14 @@ impl WritePolicy {
 }
 
 /// What became of a probed file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ingested {
     Written,
     /// The [`WritePolicy`] had nothing to write: the track was added, or deleted, by
     /// something else since the pass began.
     Left,
+    /// Nothing yet: it may have moved, and it takes its full hash to tell. That is for the
+    /// caller to work out while it does not keep the store from others, and to try again.
+    Unhashed(Box<Unit>),
 }
 
 /// Knobs for a scan. `jobs == 0` means "use available parallelism".
@@ -1866,6 +1946,8 @@ pub struct ScanOptions {
     /// walk of the root can miss one, behind a folder that cannot be listed. They are part
     /// of the same pass, so each track below the root is updated and pruned once.
     pub nested: Vec<PathBuf>,
+    /// What below the root to leave alone: it is not read, and what is stored of it stays.
+    pub exclude: Exclusions,
 }
 
 impl Default for ScanOptions {
@@ -1883,6 +1965,7 @@ impl Default for ScanOptions {
             prune_recursive: false,
             prune_confirmed: false,
             nested: Vec::new(),
+            exclude: Exclusions::default(),
         }
     }
 }
@@ -1902,8 +1985,17 @@ struct Unit {
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
+    arrival: Arrival,
     /// The line to log of it once stored: see [`partial_metadata`].
     partial: Option<String>,
+}
+
+/// What [`hash_arrival`] found of a file at a path that has no track.
+enum Arrival {
+    /// Nothing has asked for its hash yet.
+    NotLookedAt,
+    /// Its full hash, or that there is none to be had.
+    Hashed(Option<String>),
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -2696,6 +2788,84 @@ fn contradicts(stored: Option<&str>, computed: Option<&str>) -> bool {
     matches!((stored, computed), (Some(stored), Some(computed)) if stored != computed)
 }
 
+/// Whose files are gone, for one that has moved to be found among.
+fn missing(tracks: Vec<musefs_db::Track>) -> Vec<musefs_db::Track> {
+    tracks
+        .into_iter()
+        .filter(|t| match std::fs::metadata(&t.backing_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(_) => false,
+            Err(e) => {
+                log::warn!(
+                    "skipping retarget candidate {}: cannot stat backing path ({e})",
+                    t.backing_path.display()
+                );
+                false
+            }
+        })
+        .collect()
+}
+
+/// Whether it takes the full hash of a file to tell that it is the one `gone` had.
+fn needs_hash(strictness: MatchStrictness, gone: &musefs_db::Track) -> bool {
+    match strictness {
+        MatchStrictness::Fast => false,
+        MatchStrictness::Auto | MatchStrictness::Strict => gone.content_hash.is_some(),
+    }
+}
+
+/// The full hash of the file of `unit`: from the probe if it has it, or else read now.
+fn arrival_hash(unit: &Unit) -> Option<String> {
+    if let Some(hash) = &unit.content_hash {
+        return Some(hash.clone());
+    }
+    match hash_confirm(&unit.abs_path, unit.stamp) {
+        Ok(Some(hash)) => Some(hash),
+        // Hashed a file that is no longer the one the probe
+        // stamped, so a comparison would decide an identity
+        // question on torn bytes (#690). Refuse to answer.
+        Ok(None) => {
+            log::warn!(
+                "hash confirm for {} saw the file change under it; inserting fresh",
+                unit.abs_path.display()
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!(
+                "hash confirm failed for {}: {e}; inserting fresh",
+                unit.abs_path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
+/// is one that has moved. It takes as long as reading the file, so it is done before the
+/// batch keeps every other writer from the store (#876).
+fn hash_arrival(
+    db: &Db,
+    unit: &mut Unit,
+    strictness: MatchStrictness,
+    is_excluded: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
+    let Some(fingerprint) = unit.fingerprint.as_deref() else {
+        return Ok(());
+    };
+    let mut store = db;
+    if store.existing_track(&unit.abs_path)?.is_some() {
+        return Ok(());
+    }
+    if let [gone] = &missing(store.tracks_by_fingerprint(fingerprint)?)[..]
+        && needs_hash(strictness, gone)
+        && !is_excluded(&gone.backing_path)
+    {
+        unit.arrival = Arrival::Hashed(arrival_hash(unit));
+    }
+    Ok(())
+}
+
 /// Decide how to ingest one probed unit: retarget a relocated row when a unique
 /// fingerprint match exists whose backing file is gone, otherwise ingest fresh.
 /// The strict/auto confirm hash, if computed here, is persisted on the retarget
@@ -2705,6 +2875,7 @@ fn ingest_unit(
     unit: Unit,
     strictness: MatchStrictness,
     policy: WritePolicy,
+    is_excluded: &dyn Fn(&Path) -> bool,
 ) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
     #[cfg(test)]
@@ -2750,55 +2921,32 @@ fn ingest_unit(
     if existing.is_none()
         && let Some(fp) = unit.fingerprint.as_deref()
     {
-        let candidates: Vec<musefs_db::Track> = w
-            .tracks_by_fingerprint(fp)?
-            .into_iter()
-            .filter(|t| match std::fs::metadata(&t.backing_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Ok(_) => false,
-                Err(e) => {
-                    log::warn!(
-                        "skipping retarget candidate {}: cannot stat backing path ({e})",
-                        t.backing_path.display()
-                    );
-                    false
-                }
-            })
-            .collect();
-        if candidates.len() == 1 {
+        let candidates = missing(w.tracks_by_fingerprint(fp)?);
+        #[cfg(test)]
+        fire_hook(&AFTER_MISSING_HOOK);
+        // One that is excluded counts among them: leaving it out makes none of the others the
+        // one that has moved.
+        if let [gone] = &candidates[..]
+            && is_excluded(&gone.backing_path)
+        {
+            log::warn!(
+                "{} may be {}, moved, but the track of that is excluded; inserting fresh",
+                unit.abs_path.display(),
+                gone.backing_path.display(),
+            );
+        } else if candidates.len() == 1 {
             let cand = &candidates[0];
-            // Does this strictness need a full-hash confirm against this candidate?
-            let needs_full = match strictness {
-                MatchStrictness::Fast => false,
-                MatchStrictness::Auto | MatchStrictness::Strict => cand.content_hash.is_some(),
-            };
-            // The new file's full hash: worker-computed if present, else read now
-            // (the file is present — it's the move destination). A read error here
-            // must not abort the whole scan — log it and fall through with `None`,
-            // which fails the confirm and inserts this unit fresh.
-            let new_hash: Option<String> = match (&unit.content_hash, needs_full) {
-                (Some(h), _) => Some(h.clone()),
-                (None, true) => match hash_confirm(Path::new(&unit.abs_path), unit.stamp) {
-                    Ok(Some(h)) => Some(h),
-                    // Hashed a file that is no longer the one the probe
-                    // stamped, so the comparison below would decide an identity
-                    // question on torn bytes (#690). Refuse to answer.
-                    Ok(None) => {
-                        log::warn!(
-                            "hash confirm for {} saw the file change under it; inserting fresh",
-                            unit.abs_path.display()
-                        );
-                        None
+            // Worked out before the batch took the store ([`hash_arrival`]), unless
+            // something in it, or just before it, has made this a candidate since. A file
+            // that cannot be hashed fails the confirm, and is inserted fresh.
+            let new_hash = match &unit.arrival {
+                Arrival::Hashed(hash) => hash.clone(),
+                Arrival::NotLookedAt => {
+                    if unit.content_hash.is_none() && needs_hash(strictness, cand) {
+                        return Ok(Ingested::Unhashed(Box::new(unit)));
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "hash confirm failed for {}: {e}; inserting fresh",
-                            unit.abs_path.display()
-                        );
-                        None
-                    }
-                },
-                (None, false) => None,
+                    unit.content_hash.clone()
+                }
             };
             let confirmed = match strictness {
                 MatchStrictness::Fast => true,
@@ -2808,12 +2956,17 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // The hash may have taken a while, and a drive can have come back in it. A
-            // file that is there again keeps its track, and this one is a copy (#842).
+            // All of that can have taken a while, the look at the other candidates too. So
+            // both files are looked at again, as the last thing before the move. One that is
+            // no longer what the probe saw is not to get this track's tags, whatever it is
+            // that confirmed it.
+            let changed = confirmed && !still_as_probed(&unit.abs_path, unit.stamp);
+            // And a drive can have come back. A file that is there again keeps its track,
+            // and this one is a copy (#842).
             let back = confirmed && !is_gone(&cand.backing_path);
             // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
-            if confirmed && !back {
+            if confirmed && !changed && !back {
                 w.retarget_track(
                     cand.id,
                     &unit.abs_path,
@@ -2830,7 +2983,12 @@ fn ingest_unit(
                 )?;
                 return Ok(Ingested::Written);
             }
-            if back {
+            if changed {
+                log::warn!(
+                    "{} changed since it was read, so it may be another file; inserting fresh",
+                    unit.abs_path.display(),
+                );
+            } else if back {
                 log::warn!(
                     "{} is back, so {} is a copy of it; inserting fresh",
                     cand.backing_path.display(),
@@ -2931,6 +3089,7 @@ fn scan_directory_in(
     // does for a link passed as the root.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    opts.exclude.check_target(root, root)?;
     let mut files = Vec::new();
     let mut tally = SkipTally::default();
     let failures = Arc::new(FailureTally::default());
@@ -2944,6 +3103,7 @@ fn scan_directory_in(
         let (skips, doubles) = collect_audio_with(
             root,
             &[],
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -2982,6 +3142,7 @@ fn scan_directory_in(
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
     let mut stats = run_pipeline(
         Some(db),
+        root,
         files,
         opts,
         if opts.force {
@@ -3056,8 +3217,10 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// Without a `writer` nothing is written, and `scanned` counts the files that would
 /// have been. Checksums are computed all the same: a file that cannot be hashed counts
 /// as failed, and a preview has to count what the pass would.
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     writer: Option<&Db>,
+    root: &Path,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
@@ -3073,6 +3236,7 @@ fn run_pipeline(
     let window = opts.window;
     let tier = opts.checksum;
     let strictness = opts.strictness;
+    let is_excluded = |path: &Path| opts.exclude.protects(path, root);
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));
     let failed = Arc::new(AtomicU64::new(0));
@@ -3144,6 +3308,7 @@ fn run_pipeline(
                             weight,
                             fingerprint: checksums.fingerprint,
                             content_hash: checksums.content_hash,
+                            arrival: Arrival::NotLookedAt,
                             partial,
                         };
                         if tx.send(unit).is_err() {
@@ -3204,14 +3369,11 @@ fn run_pipeline(
     let mut failures_seen = 0u64;
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
-    let mut flush = |batch: &mut Vec<Unit>,
-                     batch_bytes: &mut u64,
+    // Write a batch in one transaction. Returns the files that have to be hashed first.
+    let mut store = |batch: &mut Vec<Unit>,
                      scanned: &mut u64,
                      finished: &mut u64|
-     -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
+     -> Result<Vec<Unit>> {
         let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes
         // the Probed — capture each unit's weight before the move (#68).
@@ -3220,8 +3382,9 @@ fn run_pipeline(
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
         let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
+        let mut unhashed = Vec::new();
         for mut unit in batch.drain(..) {
-            released += unit.weight;
+            let weight = unit.weight;
             let partial = unit.partial.take();
             let abs_path = unit.abs_path.clone();
             // One savepoint per file. A constraint the scanner cannot pre-check
@@ -3229,10 +3392,16 @@ fn run_pipeline(
             // the transaction, so the offending file's writes have to be undone
             // without taking the batch down with them (#662).
             let written = match &mut bw {
-                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy, &is_excluded)),
                 None => Ok(Ingested::Written),
             };
             match written {
+                // It keeps its place in the budget, and the line to log of it.
+                Ok(Ingested::Unhashed(mut unit)) => {
+                    unit.partial = partial;
+                    unhashed.push(*unit);
+                    continue;
+                }
                 Ok(what) => committed.push((abs_path, partial, what)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
@@ -3258,6 +3427,7 @@ fn run_pipeline(
                     return Err(e);
                 }
             }
+            released += weight;
         }
         if let Some(bw) = bw {
             bw.commit()?;
@@ -3265,7 +3435,7 @@ fn run_pipeline(
         for (abs_path, partial, what) in committed {
             *finished += 1;
             let done = *finished;
-            let event = if what == Ingested::Left {
+            let event = if matches!(what, Ingested::Left) {
                 left += 1;
                 ScanProgress::Left { done, total }
             } else {
@@ -3286,6 +3456,26 @@ fn run_pipeline(
         // Coalesce into one wakeup: the commit frees the whole batch, so a single
         // release avoids waking every blocked producer once per committed file.
         budget.release(released);
+        Ok(unhashed)
+    };
+    let mut flush = |batch: &mut Vec<Unit>,
+                     batch_bytes: &mut u64,
+                     scanned: &mut u64,
+                     finished: &mut u64|
+     -> Result<()> {
+        if let Some(db) = writer {
+            for unit in &mut *batch {
+                hash_arrival(db, unit, strictness, &is_excluded)?;
+            }
+        }
+        // Once more at most: what comes back unhashed is hashed then.
+        while let [_, ..] = &batch[..] {
+            let mut unhashed = store(batch, scanned, finished)?;
+            for unit in &mut unhashed {
+                unit.arrival = Arrival::Hashed(arrival_hash(unit));
+            }
+            *batch = unhashed;
+        }
         *batch_bytes = 0;
         Ok(())
     };
@@ -3397,6 +3587,7 @@ fn run_pipeline(
         already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
+        unread: failures.unread(),
     };
     // Every `failed` increment must be paired with a `failures.record`, or the
     // breakdown would silently understate the number it exists to explain.
@@ -3440,6 +3631,7 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
         already_present: 0,
         failed: 0,
         raced: 0,
+        unread: 0,
     };
     for path in files {
         let bytes = std::fs::read(&path)?;
@@ -3637,6 +3829,9 @@ fn revalidate_pass<M>(
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    for target in std::iter::once(&canon).chain(&opts.nested) {
+        opts.exclude.check_target(target, root)?;
+    }
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
     if root.is_file() {
@@ -3647,6 +3842,7 @@ fn revalidate_pass<M>(
         let (_, doubles) = collect_audio_with(
             root,
             &opts.nested,
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -3789,6 +3985,7 @@ fn revalidate_pass<M>(
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
+        root,
         changed,
         opts,
         WritePolicy::StructuralOnly,
@@ -3808,7 +4005,9 @@ fn revalidate_pass<M>(
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) {
+            if !track.backing_path.starts_with(root)
+                || opts.exclude.find(&track.backing_path, root).is_some()
+            {
                 continue;
             }
             stored += 1;
@@ -3924,6 +4123,7 @@ fn revalidate_pass<M>(
         kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
+        unread: failures.unread(),
     };
     Ok((stats, pruned))
 }
@@ -4112,19 +4312,28 @@ pub(crate) fn full_file_hash(file: &std::fs::File) -> std::io::Result<String> {
 fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<String>> {
     let file = std::fs::File::open(path)?;
     crate::metrics::on_scan_open();
-    // `expect` is a stamp the probe recorded, so this side records the same way
-    // (#757): where the filesystem's inode numbers are not recorded it holds
-    // none, and a live one would never equal it. Whether it holds one says how
-    // the probe recorded it, so the filesystem need not be asked again.
-    let keeps_inodes = expect.ino.is_some();
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     let hash = full_file_hash(&file)?;
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     Ok(Some(hash))
+}
+
+/// Whether `meta` is of the file that the probe stamped with `expect`.
+///
+/// `expect` is a stamp the probe recorded, so this side records the same way
+/// (#757): where the filesystem's inode numbers are not recorded it holds
+/// none, and a live one would never equal it. Whether it holds one says how
+/// the probe recorded it, so the filesystem need not be asked again.
+fn describes(meta: &std::fs::Metadata, expect: BackingStamp) -> bool {
+    BackingStamp::from_metadata(meta).recordable(expect.ino.is_some()) == expect
+}
+
+fn still_as_probed(path: &Path, expect: BackingStamp) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| describes(&meta, expect))
 }
 
 /// Test-only hooks for two windows the barrier tests reach into: a full-file
@@ -4141,6 +4350,8 @@ thread_local! {
     static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked at the row for a file, and is about to write it.
     static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked for tracks whose files are gone, and is about to choose one.
+    static AFTER_MISSING_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// A prune has looked at every file, and deleted nothing yet.
     static BEFORE_DELETE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }

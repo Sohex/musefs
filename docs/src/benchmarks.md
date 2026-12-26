@@ -545,6 +545,9 @@ O(art-size) per file.
 | ogg  | 873 000 | 847 400 | −25 600 | **−128 B** |
 | wav  | 853 600 | 828 000 | −25 600 | **−128 B** |
 
+The 0 for M4A is of a counter that left the seek reader out. 2.0.0 counts what it reads, so
+later runs show more, and the WAV figure counts single reads.
+
 Non-MP3 formats drop exactly the 128-byte ID3v1 tail per file (−25 600 B over the
 200-track corpus). MP3 is unchanged; M4A uses the seek-reader, not the
 front-anchored probe path.

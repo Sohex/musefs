@@ -245,7 +245,7 @@ Everything in `__all__`, imported from the top-level `musefs_common` package.
   without it, and `ScanError` on a hard failure.
 - `ScanResult(binary, target, verb, returncode, partial, stderr)` — a completed
   run. `partial` marks the exit-2 partial success (the batch committed; some
-  file failed to ingest) and `warning()` renders its non-fatal message.
+  file failed to ingest, or some folder could not be read) and `warning()` renders its non-fatal message.
 
 **Building records**
 
@@ -351,6 +351,9 @@ for a custom write loop)
 
 **Exceptions**
 
+- `ForeignSideFile(path)` — from `connect`: SQLite would destroy the file at `path`, for
+  it has the name of one that SQLite keeps beside the DB, but is something else. A
+  `sqlite3.OperationalError`.
 - `SchemaMismatch(found)` — schema-version skew; `.found` is the DB's version.
   The message names which side is behind and the fix: a store newer than the
   plugin means upgrading the plugin, an older one means upgrading musefs and running

@@ -356,10 +356,10 @@ pub(super) fn build_udta(
 ///
 /// The walk is lenient, the same walk `keyed_metas` reads with: the well-formed
 /// prefix of children is re-emitted (minus keyed `meta`s) and everything from the
-/// first unreadable child on is copied through verbatim. `validate_moov` parses
-/// only a track's first `mdia`, so a later one can be garbled; a strict walk
-/// would fail the file, and a verbatim copy would serve a keyed `meta` the scan
-/// ingested.
+/// first unreadable child on is copied through verbatim. A strict walk would fail a
+/// file for a garbled box in one of several `mdia`, and a verbatim copy would serve a keyed
+/// `meta` the scan ingested. The scan refuses a track with several (#859), but that is not
+/// for this to rely on.
 fn without_keyed_meta(container: &[u8], b: BoxRef, descend: bool) -> Result<Vec<u8>> {
     let payload = b.payload(container);
     let children = child_boxes_lenient(payload);

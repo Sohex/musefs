@@ -9,6 +9,7 @@ reported success.
 Usage: picard_driver.py <file> <db> <musefs binary> <cover image> file|cluster
 """
 
+import faulthandler
 import logging
 import os
 import sys
@@ -17,6 +18,10 @@ import traceback
 AUDIO, DB, MUSEFS, COVER, SELECT = sys.argv[1:]
 STEP_MS = 100
 LIMIT_MS = 30_000
+
+# That limit needs a Picard that still handles its events. One that does not says where it is
+# stuck, and test_e2e.py ends it.
+faulthandler.dump_traceback_later(60)
 
 # Picard reads its own command line from here.
 sys.argv = ["picard", "--debug", "--stand-alone-instance", "--no-restore", "--no-player"]
