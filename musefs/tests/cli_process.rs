@@ -1290,6 +1290,17 @@ fn an_upgrade_that_would_lose_what_is_not_musefss_is_refused() {
             "ALTER TABLE tracks ADD COLUMN rating",
             "table tracks (a column rating is unexpected)",
         ),
+        (
+            "CREATE TRIGGER extra AFTER DELETE ON tags BEGIN SELECT 1; END",
+            "trigger extra (unexpected)",
+        ),
+        (
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = rtrim(sql, ')') || ', CHECK (ordinal < 9))'
+                 WHERE name = 'tags';
+             PRAGMA writable_schema = RESET",
+            "table tags (altered)",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (db, conn) = store_before_the_upgrade(dir.path());
@@ -1302,6 +1313,10 @@ fn an_upgrade_that_would_lose_what_is_not_musefss_is_refused() {
             assert_eq!(out.status.code(), Some(1), "{stderr}");
             assert!(stderr.contains(named), "{stderr}");
             assert!(stderr.contains("Nothing has been changed"), "{stderr}");
+            // A table of musefs's own holds the store's data, whoever altered it.
+            let altered = named.ends_with("(altered)");
+            assert_eq!(stderr.contains("Do not drop it"), altered, "{stderr}");
+            assert_eq!(stderr.contains("drop just that"), !altered, "{stderr}");
             assert_eq!(user_version(&db), before);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }

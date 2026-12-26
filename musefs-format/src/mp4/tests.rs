@@ -4272,6 +4272,44 @@ fn the_number_of_samples_does_not_say_how_long_pcm_is() {
     assert_eq!(v2(3, 3), None);
 }
 
+/// The same goes for ADPCM whose tables count each sample, as QuickTime wrote them, and not
+/// for that whose tables count packets.
+#[test]
+fn nor_how_long_adpcm_is_that_is_counted_by_sample() {
+    // 64 samples in 2 bytes.
+    let stsd = |version: u8, kind: &[u8; 4]| {
+        let mut entry = [0u8; 72];
+        entry[3] = 72;
+        entry[4..8].copy_from_slice(kind);
+        entry[17] = version;
+        entry[24..28].copy_from_slice(&[0, 3, 0, 16]);
+        entry[36..40].copy_from_slice(&[0, 0, 0, 64]);
+        entry[44..48].copy_from_slice(&[0, 0, 0, 2]);
+        bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat())
+    };
+    let stts = |entries: u32, ticks: u32| full(b"stts", &[entries, 256, ticks]);
+    // The chunk is of 8 bytes, which are 256 samples.
+    let with = |stts, samples: u32, sizes: [u32; 2]| {
+        let stsc = full(b"stsc", &[1, 1, samples, 1]);
+        with_tables(&[stsd(1, b"ima4"), stts, stsc, full(b"stsz", &sizes)])
+    };
+    for sizes in [[1, 256], [1, 64], [1, 0], [2, 1], [0, 0]] {
+        assert_eq!(with(stts(1, 1), 256, sizes), None, "{sizes:?}");
+        assert_eq!(with(stts(1, 1), 320, sizes), Some(OUTSIDE), "{sizes:?}");
+    }
+    for stts in [stts(1, 64), stts(2, 1), full(b"stts", &[1])] {
+        assert_eq!(with(stts.clone(), 320, [2, 4]), None, "{stts:?}");
+        assert_eq!(with(stts.clone(), 320, [1, 4]), Some(OUTSIDE), "{stts:?}");
+    }
+    // Of version 2, what the older fields say is no number of channels.
+    let tables = [
+        stsd(2, b"in24"),
+        full(b"stsc", &[1, 1, 2, 1]),
+        full(b"stsz", &[4, 2]),
+    ];
+    assert_eq!(with_tables(&tables), None);
+}
+
 /// A chunk's samples are those after the ones of the chunks before it, and no more than
 /// are left.
 #[test]

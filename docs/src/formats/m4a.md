@@ -108,6 +108,7 @@ or that of the chapters ([#859](https://github.com/Sohex/musefs/issues/859)). Pl
 sample from wherever the table points, which is somewhere else in the served file. Of PCM,
 each chunk has to be in the `mdat` as a whole, whatever number and size of samples the
 `stsz` gives: players take the size from the sample description, and play each chunk to its end.
+So do they with ADPCM whose tables count single samples, as QuickTime wrote it.
 
 Players disagree about these, so they are refused as well:
 

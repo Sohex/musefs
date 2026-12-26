@@ -1064,7 +1064,7 @@ see the [Release notes](release-notes.md).
 
 - **`scan` refuses files whose audio it could not place, instead of serving part of it.**
   These are an M4A whose sample tables point outside its `mdat` box, contradict themselves or are
-  there twice, or whose PCM is longer than that box, whatever number of samples it states ([#859](https://github.com/Sohex/musefs/issues/859)),
+  there twice, or whose PCM or ADPCM is longer than that box, whatever number of samples it states ([#859](https://github.com/Sohex/musefs/issues/859)),
   an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
   `data` chunks, the second inside or outside the size in its header, or an empty one with audio
   behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count

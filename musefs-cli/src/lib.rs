@@ -1348,10 +1348,22 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
 
     match pending.check_ours() {
+        // To drop this would be to lose what the store is for.
+        Err(musefs_db::DbError::SchemaMismatch { object })
+            if object.starts_with("table ") && object.ends_with(" (altered)") =>
+        {
+            anyhow::bail!(
+                "refusing to upgrade {}: {object} is not defined as musefs defines it, and the \
+                 upgrade could then delete rows. Do not drop it, as it holds what is in the store. \
+                 Put its definition back, and run `musefs migrate` again. If musefs 0.x made this \
+                 store, `musefs scan` your music into a new one. Nothing has been changed",
+                db.display()
+            )
+        }
         Err(musefs_db::DbError::SchemaMismatch { object }) => anyhow::bail!(
             "refusing to upgrade {}: it holds something that is not musefs's, and that the \
-             upgrade would lose: {object}. If it is yours, copy what you need of it and drop \
-             it, then run `musefs migrate` again. Nothing has been changed",
+             upgrade would lose: {object}. If that is yours, copy what you need of it and \
+             drop just that, then run `musefs migrate` again. Nothing has been changed",
             db.display()
         ),
         checked => checked?,

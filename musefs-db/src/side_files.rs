@@ -80,17 +80,13 @@ pub(crate) fn reserve(database: &Path, suffix: &str) -> Result<()> {
     let made = File::options().write(true).create_new(true).open(&path);
     match made {
         Ok(file) => {
-            // As SQLite makes them, for all who may open the store to be able to open it.
-            let like = std::fs::metadata(database);
-            let done = like.and_then(|like| {
-                let own = file.metadata()?;
-                if (own.uid(), own.gid()) != (like.uid(), like.gid()) {
-                    // Only root can. SQLite does not mind either.
-                    let _ = std::os::unix::fs::fchown(&file, Some(like.uid()), Some(like.gid()));
-                }
-                file.set_permissions(like.permissions())
-            });
-            done.map_err(|source| DbError::StorePath { path, source })
+            // As SQLite makes them, for all who may open the store to be able to open it. It
+            // does not mind either if it may not, or if the filesystem has no such thing.
+            if let Ok(like) = std::fs::metadata(database) {
+                let _ = std::os::unix::fs::fchown(&file, Some(like.uid()), Some(like.gid()));
+                let _ = file.set_permissions(like.permissions());
+            }
+            Ok(())
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             if may_be_sqlites(&path, suffix) {

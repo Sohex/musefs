@@ -146,7 +146,7 @@ fn is_audio(tail: &[u8], file_len: u64, start: u64, end: u64) -> Extent<bool> {
         .take_while(|b| tag.last() == Some(b))
         .count();
     let last = (audio.len() - padding).max(start + 4);
-    let ends_within = || (last..audio.len()).any(|end| frame::runs_through(&audio[..end], start));
+    let ends_within = || frame::runs_to(audio, start, last..=audio.len() - 1);
     Extent::Complete(!reads_as_text(tag) || ends_within())
 }
 

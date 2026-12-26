@@ -462,6 +462,7 @@ not have, the scan refuses it, and says why.
 - `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
 - `musefs-format/src/mp3/trailer.rs::a_tag_that_a_frame_runs_through_is_audio_whatever_is_behind_the_frame`
 - `musefs-format/src/mp4/tests.rs::the_number_of_samples_does_not_say_how_long_pcm_is`
+- `musefs-format/src/mp4/tests.rs::nor_how_long_adpcm_is_that_is_counted_by_sample`
 
 ## The commands
 

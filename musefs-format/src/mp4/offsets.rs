@@ -142,8 +142,9 @@ pub(super) fn saio_tables(moov: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
 /// or less, as ADPCM does. The sample description says how much, if it is of a version that
 /// has room for it, or of PCM ([`framing`]). If not, only the start of each chunk is checked.
 ///
-/// How many samples there are says nothing of PCM: players go by its description too, and
-/// play each chunk in full. Of anything else they play no more than have a size.
+/// How many samples there are says nothing of those, nor of any that last one tick each and
+/// have such a description: players go by that, and play each chunk in full. Of anything
+/// else they play no more than have a size.
 fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     let table = |kind| child_payloads(stbl, kind).first().copied();
     let sizes = match (table(b"stsz"), table(b"stz2")) {
@@ -163,8 +164,13 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     let runs = entries(table(b"stsc")?, 12)?;
     let runs: Vec<_> = runs.as_chunks::<12>().0.iter().map(run).collect();
     let framing = table(b"stsd").and_then(framing);
-    let pcm = framing.and_then(|(frames, bytes)| (frames == 1).then_some(bytes));
-    let has_samples = sizes.count > 0 || pcm.is_some() && chunks.len() > 0;
+    // `stts`: a count of entries, and of each how many samples last how long.
+    let by_tick = table(b"stts").is_some_and(|stts| {
+        read_u32_be(stts, 4).is_ok_and(|n| n == 1) && read_u32_be(stts, 12).is_ok_and(|n| n == 1)
+    });
+    let in_full = framing
+        .filter(|(frames, _)| *frames == 1 || by_tick || matches!(sizes.each, Each::Alike(1)));
+    let has_samples = sizes.count > 0 || in_full.is_some() && chunks.len() > 0;
     if has_samples && !are_in_order(&runs) {
         return None;
     }
@@ -178,7 +184,9 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
             next_run = runs.next();
         }
         let samples = per_chunk.min(sizes.count - sample);
-        let whole = pcm.map_or(Some(0), |bytes| per_chunk.checked_mul(bytes));
+        let whole = in_full.map_or(Some(0), |(frames, bytes)| {
+            (per_chunk / frames).checked_mul(bytes)
+        });
         if samples == 0 && whole == Some(0) {
             continue;
         }
@@ -228,7 +236,13 @@ fn framing(stsd: &[u8]) -> Option<(u64, u64)> {
     let at = |place: usize| read_u32_be(stsd, ENTRY + place).ok();
     let stated = match stsd.get(ENTRY + 16..ENTRY + 18)? {
         [0, 1] => at(36).zip(at(44)),
-        [0, 2] => at(68).zip(at(64)),
+        // The fields for all have fixed values here.
+        [0, 2] => {
+            return at(68)
+                .zip(at(64))
+                .filter(|(samples, bytes)| *samples > 0 && *bytes > 0)
+                .map(|(samples, bytes)| (samples.into(), bytes.into()));
+        }
         _ => None,
     };
     if let Some((samples, bytes)) = stated.filter(|(samples, bytes)| *samples > 0 && *bytes > 0) {

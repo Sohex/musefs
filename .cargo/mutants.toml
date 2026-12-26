@@ -357,10 +357,10 @@ exclude_re = [
     # description-anchored against `cargo fmt` line drift.
     'replace < with <= in read_segments_into',
 
-    # mp3 frame runs_through `at < before` -> `<=`: `before` is where a tag starts, with
+    # mp3 frame runs_to and free_runs_through `at < before` -> `<=`: `before` is where a tag starts, with
     # `T`, `I` or `3`, and no frame header does. Equivalent.
     # guard: count=2
-    'replace < with <= in (free_)?runs_through',
+    'replace < with <= in (runs_to|free_runs_through)',
 
     # wav read_without_audio `want > file_len` -> `>=`: a file that ends where the header of
     # its form does has no chunks, and is `NotWav` either way. Equivalent.

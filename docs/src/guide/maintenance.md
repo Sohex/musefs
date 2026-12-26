@@ -259,10 +259,15 @@ on what the upgrade does. `migrate` looks for these first, and refuses the store
 finds one:
 
 ```text
-musefs: refusing to upgrade library.db: it holds something that is not musefs's, and that the upgrade would lose: table my_notes (unexpected). If it is yours, copy what you need of it and drop it, then run `musefs migrate` again. Nothing has been changed
+musefs: refusing to upgrade library.db: it holds something that is not musefs's, and that the upgrade would lose: table my_notes (unexpected). If that is yours, copy what you need of it and drop just that, then run `musefs migrate` again. Nothing has been changed
 ```
 
 musefs 1.x does not open such a store either.
+
+A table of musefs's own can also be defined in another way than musefs does it, as with a
+foreign key more. What the upgrade does could then delete rows, so `migrate` refuses that too.
+**Do not drop such a table**: it holds what is in the store. Put its definition back instead.
+A store that musefs 0.x made is refused like this as well. Scan your music into a new store.
 
 ### Rows the new schema refuses
 
