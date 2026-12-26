@@ -978,8 +978,13 @@ fn a_vanished_folder_is_named_by_its_highest_empty_ancestor() {
     std::fs::write(root.join("artist/album/cover.jpg"), b"x").unwrap();
     std::fs::create_dir(root.join("artist/emptied")).unwrap();
     let named = |path: &str, below: &str| {
-        super::vanished_folder(&root.join(path), &root.join(below), &mut HashMap::new())
-            .map(|(dir, needs)| (dir.strip_prefix(root).unwrap().to_path_buf(), needs.flags()))
+        super::vanished_folder(
+            &root.join(path),
+            &root.join(below),
+            &HashSet::new(),
+            &mut HashMap::new(),
+        )
+        .map(|(dir, needs)| (dir.strip_prefix(root).unwrap().to_path_buf(), needs.flags()))
     };
     let both = "--recursive --confirm";
     assert_eq!(named("mount/a/b/t.flac", ""), Some(("mount".into(), both)));
@@ -1011,13 +1016,23 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let (_, needs) =
-        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    let (_, needs) = super::vanished_folder(
+        &empty.join("a.flac"),
+        dir.path(),
+        &HashSet::new(),
+        &mut HashMap::new(),
+    )
+    .unwrap();
     assert!(needs.confirmed, "{needs:?}");
     assert_eq!(needs.folder, super::FolderState::Empty);
     std::fs::write(empty.join(".DS_Store"), b"x").unwrap();
-    let (_, needs) =
-        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    let (_, needs) = super::vanished_folder(
+        &empty.join("a.flac"),
+        dir.path(),
+        &HashSet::new(),
+        &mut HashMap::new(),
+    )
+    .unwrap();
     assert!(needs.confirmed, "{needs:?}");
     assert_eq!(
         needs.folder.to_string(),
@@ -1032,7 +1047,12 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
     };
     set(0o300);
     let listable = std::fs::read_dir(&locked).is_ok();
-    let found = super::vanished_folder(&locked.join("gone.flac"), dir.path(), &mut HashMap::new());
+    let found = super::vanished_folder(
+        &locked.join("gone.flac"),
+        dir.path(),
+        &HashSet::new(),
+        &mut HashMap::new(),
+    );
     set(0o700);
     if listable {
         return; // root lists it anyway

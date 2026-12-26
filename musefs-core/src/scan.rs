@@ -3500,8 +3500,9 @@ impl std::fmt::Display for FolderState {
 
 /// What there is of `dir`, or `None` if it has something in it that shows its storage is
 /// there. A hidden file does not: macOS leaves a `.DS_Store` in a drive's folder when the
-/// drive goes.
-fn folder_state(dir: &Path) -> Option<FolderState> {
+/// drive goes. But music has names like `...And Justice for All` too, and those of them that
+/// a stored file is at are in `dotted`.
+fn folder_state(dir: &Path, dotted: &HashSet<PathBuf>) -> Option<FolderState> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(FolderState::Gone),
@@ -3510,7 +3511,7 @@ fn folder_state(dir: &Path) -> Option<FolderState> {
     let mut state = FolderState::Empty;
     for entry in entries {
         match entry {
-            Ok(entry) if entry.file_name().as_encoded_bytes().starts_with(b".") => {
+            Ok(entry) if is_dotted(&entry.file_name()) && !dotted.contains(&entry.path()) => {
                 state = FolderState::OnlyHidden;
             }
             Ok(_) => return None,
@@ -3518,6 +3519,10 @@ fn folder_state(dir: &Path) -> Option<FolderState> {
         }
     }
     Some(state)
+}
+
+fn is_dotted(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
 }
 
 impl PruneNeeds {
@@ -3538,12 +3543,13 @@ impl PruneNeeds {
 /// every folder below it, and what deleting the track then needs. `None` when the
 /// folder `path` is in has something in it.
 ///
-/// `seen` remembers the folders already looked at. One that cannot be listed
+/// `dotted` is for [`folder_state`], and `seen` remembers the folders already looked at. One that cannot be listed
 /// has not shown that the storage is there, so it takes the same word for it as an
 /// empty one.
 fn vanished_folder(
     path: &Path,
     root: &Path,
+    dotted: &HashSet<PathBuf>,
     seen: &mut HashMap<PathBuf, Option<FolderState>>,
 ) -> Option<(PathBuf, PruneNeeds)> {
     let (path_of, folder) = path
@@ -3551,7 +3557,8 @@ fn vanished_folder(
         .skip(1)
         .take_while(|dir| dir.starts_with(root))
         .map_while(|dir| {
-            let state = *(seen.entry(dir.to_path_buf())).or_insert_with(|| folder_state(dir));
+            let state =
+                *(seen.entry(dir.to_path_buf())).or_insert_with(|| folder_state(dir, dotted));
             Some((dir, state?))
         })
         .last()?;
@@ -3875,6 +3882,7 @@ fn revalidate_pass<M>(
             .filter(|target| target.is_dir())
             .map(|target| (target.as_path(), 0))
             .collect();
+        let mut dotted = HashSet::new();
         for track in rows {
             let path = &track.backing_path;
             if !path.starts_with(root) || before.pruned.contains(path) {
@@ -3887,6 +3895,9 @@ fn revalidate_pass<M>(
                 for dir in path.ancestors() {
                     if let Some(there) = nested.get_mut(dir) {
                         *there += 1;
+                    }
+                    if dir.file_name().is_some_and(is_dotted) && path.exists() {
+                        dotted.insert(dir.to_path_buf());
                     }
                 }
             }
@@ -3920,7 +3931,7 @@ fn revalidate_pass<M>(
                 kept.add(target.to_path_buf(), needs);
                 return false;
             }
-            if let Some((folder, needs)) = vanished_folder(path, root, &mut seen)
+            if let Some((folder, needs)) = vanished_folder(path, root, &dotted, &mut seen)
                 && !needs.met_by(opts)
             {
                 kept.add(folder, needs);

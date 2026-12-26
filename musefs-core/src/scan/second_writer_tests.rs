@@ -499,6 +499,34 @@ fn a_preview_goes_on_from_one_that_was_refused() {
     assert_eq!(previewed, real);
 }
 
+/// An album whose name begins with a dot shows that its drive is there only if its song can
+/// be seen.
+#[test]
+fn a_dotted_album_that_cannot_be_read_shows_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = Library::with(&["a/...b/1", "a/c", "d"]);
+    let album = lib.root.join("a/...b");
+    let mode = |mode| {
+        std::fs::set_permissions(&album, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::remove_file(lib.path("a/c")).unwrap();
+    mode(0o000);
+    if lib.path("a/...b/1").exists() {
+        mode(0o755);
+        return; // root reads everything
+    }
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let locked = revalidate_with(&lib.db, &lib.root, &opts);
+    mode(0o755);
+    let locked = locked.unwrap();
+    assert_eq!((locked.pruned, locked.kept), (0, 1));
+    let open = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!((open.pruned, open.kept), (1, 0));
+}
+
 /// The table that `prune_missing` is held to as well.
 #[test]
 fn a_prune_deletes_what_the_shared_table_says() {

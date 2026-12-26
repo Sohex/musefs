@@ -1054,7 +1054,9 @@ see the [Release notes](release-notes.md).
   a dry run over roots that links connect counts each update once.
 
 - **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
-  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted.
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted. A name
+  that begins with a dot still counts if a stored file is there, as in
+  `...And Justice for All`.
 
 - **`revalidate --prune` of single files no longer reads the whole store for each one**,
   as `beet musefs --revalidate` with a query gives them. It looks for unused pictures

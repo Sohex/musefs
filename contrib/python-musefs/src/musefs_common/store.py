@@ -266,22 +266,37 @@ def _backing_is_gone(track_id, path, unreadable):
 _GONE_TOO = "gone too"
 
 
-def _vanished_folder(path):
+def _dotted(paths):
+    """The files among ``paths`` that are there and the folders they are in, as far as the
+    names begin with a dot. That is not only for hidden files: there is music with names
+    like ``...And Justice for All``."""
+    found = set()
+    for path in paths:
+        if os.sep + "." not in path or not os.path.exists(path):
+            continue
+        while path != os.path.dirname(path):
+            if os.path.basename(path).startswith("."):
+                found.add(path)
+            path = os.path.dirname(path)
+    return found
+
+
+def _vanished_folder(path, dotted):
     """``(highest, state, own_is_gone)`` where the folder of ``path`` is missing or
     empty, or cannot be listed, else None. ``highest`` is the highest folder of which
     that holds along with all below it, and ``state`` says which it is.
 
     A hidden file does not show that the storage is there: macOS leaves a ``.DS_Store``
-    in a drive's folder when the drive goes."""
+    in a drive's folder when the drive goes. What is in ``dotted`` is not one."""
     highest = None
     folder = os.path.dirname(path)
     while folder != os.path.dirname(folder):
         try:
             with os.scandir(folder) as entries:
-                names = [entry.name for entry in entries]
-            if not all(name.startswith(".") for name in names):
+                found = [(entry.name, entry.path) for entry in entries]
+            if not all(name.startswith(".") and at not in dotted for name, at in found):
                 break
-            hidden = " but for hidden files" if names else ""
+            hidden = " but for hidden files" if found else ""
             state = f"empty{hidden}, as when a drive is not mounted"
         except FileNotFoundError:
             state = _GONE_TOO
@@ -304,12 +319,12 @@ def _is_absent(path):
     return False
 
 
-def _kept_with_its_folder(path, folders, recursive, confirm):
+def _kept_with_its_folder(path, dotted, folders, recursive, confirm):
     """Why a pass over every track keeps the one at ``path``, whose file is gone, or
     None if it does not. ``folders`` remembers what was found of each folder."""
     own = os.path.dirname(path)
     if own not in folders:
-        folders[own] = _vanished_folder(path)
+        folders[own] = _vanished_folder(path, dotted)
     if folders[own] is None:
         return None
     highest, state, own_is_gone = folders[own]
@@ -375,11 +390,13 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     if track_ids is None:
         # After every path was looked at, and with another look after the folder: a
         # drive that comes or goes meanwhile then shows in one or the other.
+        gone_ids = {row[0] for row in gone}
+        dotted = _dotted(path_value(row[1]) for row in rows if row[0] not in gone_ids)
         folders = {}
         known = []
         for row in gone:
             track_id, path = row[0], path_value(row[1])
-            why = _kept_with_its_folder(path, folders, recursive, confirm)
+            why = _kept_with_its_folder(path, dotted, folders, recursive, confirm)
             if why is None:
                 if _backing_is_gone(track_id, path, unreadable):
                     known.append(row)

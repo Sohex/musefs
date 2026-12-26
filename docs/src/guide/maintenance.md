@@ -60,7 +60,8 @@ it. Anything more takes a flag of its own:
 `--confirm` says that you have checked the storage is there. An empty folder needs it
 because that is what an unmounted drive leaves behind, and a folder that cannot be
 listed needs it because nothing shows what is in it. Hidden files, whose names begin with
-a dot, do not count as something: macOS leaves a `.DS_Store` in such a folder.
+a dot, do not count as something: macOS leaves a `.DS_Store` in such a folder. An album
+or song with such a name does, like `...And Justice for All`, if the store has it.
 
 A target under which no stored track has its file needs `--confirm` too, whatever is
 left there. Without it that is an error, which exits `1` and prunes nothing under that
