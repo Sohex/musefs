@@ -2844,7 +2844,12 @@ fn arrival_hash(unit: &Unit) -> Option<String> {
 /// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
 /// is one that has moved. It takes as long as reading the file, so it is done before the
 /// batch keeps every other writer from the store (#876).
-fn hash_arrival(db: &Db, unit: &mut Unit, strictness: MatchStrictness) -> Result<()> {
+fn hash_arrival(
+    db: &Db,
+    unit: &mut Unit,
+    strictness: MatchStrictness,
+    is_excluded: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
     let Some(fingerprint) = unit.fingerprint.as_deref() else {
         return Ok(());
     };
@@ -2854,6 +2859,7 @@ fn hash_arrival(db: &Db, unit: &mut Unit, strictness: MatchStrictness) -> Result
     }
     if let [gone] = &missing(store.tracks_by_fingerprint(fingerprint)?)[..]
         && needs_hash(strictness, gone)
+        && !is_excluded(&gone.backing_path)
     {
         unit.arrival = Arrival::Hashed(arrival_hash(unit));
     }
@@ -2869,6 +2875,7 @@ fn ingest_unit(
     unit: Unit,
     strictness: MatchStrictness,
     policy: WritePolicy,
+    is_excluded: &dyn Fn(&Path) -> bool,
 ) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
     #[cfg(test)]
@@ -2917,7 +2924,17 @@ fn ingest_unit(
         let candidates = missing(w.tracks_by_fingerprint(fp)?);
         #[cfg(test)]
         fire_hook(&AFTER_MISSING_HOOK);
-        if candidates.len() == 1 {
+        // One that is excluded counts among them: leaving it out makes none of the others the
+        // one that has moved.
+        if let [gone] = &candidates[..]
+            && is_excluded(&gone.backing_path)
+        {
+            log::warn!(
+                "{} may be {}, moved, but the track of that is excluded; inserting fresh",
+                unit.abs_path.display(),
+                gone.backing_path.display(),
+            );
+        } else if candidates.len() == 1 {
             let cand = &candidates[0];
             // Worked out before the batch took the store ([`hash_arrival`]), unless
             // something in it, or just before it, has made this a candidate since. A file
@@ -3125,6 +3142,7 @@ fn scan_directory_in(
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
     let mut stats = run_pipeline(
         Some(db),
+        root,
         files,
         opts,
         if opts.force {
@@ -3199,8 +3217,10 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// Without a `writer` nothing is written, and `scanned` counts the files that would
 /// have been. Checksums are computed all the same: a file that cannot be hashed counts
 /// as failed, and a preview has to count what the pass would.
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     writer: Option<&Db>,
+    root: &Path,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
@@ -3216,6 +3236,7 @@ fn run_pipeline(
     let window = opts.window;
     let tier = opts.checksum;
     let strictness = opts.strictness;
+    let is_excluded = |path: &Path| opts.exclude.protects(path, root);
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));
     let failed = Arc::new(AtomicU64::new(0));
@@ -3349,92 +3370,94 @@ fn run_pipeline(
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
     // Write a batch in one transaction. Returns the files that have to be hashed first.
-    let mut store =
-        |batch: &mut Vec<Unit>, scanned: &mut u64, finished: &mut u64| -> Result<Vec<Unit>> {
-            let mut bw = writer.map(Db::bulk_writer).transpose()?;
-            // Budget weights are released only after commit, and ingest_unit consumes
-            // the Probed — capture each unit's weight before the move (#68).
-            let mut released = 0u64;
-            // `Ingested` reports committed files, so buffer the paths and emit only
-            // after `bw.commit()` succeeds — a failed commit aborts the scan without
-            // having advanced the progress bar past unpersisted files.
-            let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
-            let mut unhashed = Vec::new();
-            for mut unit in batch.drain(..) {
-                let weight = unit.weight;
-                let partial = unit.partial.take();
-                let abs_path = unit.abs_path.clone();
-                // One savepoint per file. A constraint the scanner cannot pre-check
-                // is discovered here, with the rest of the batch's rows already in
-                // the transaction, so the offending file's writes have to be undone
-                // without taking the batch down with them (#662).
-                let written = match &mut bw {
-                    Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
-                    None => Ok(Ingested::Written),
-                };
-                match written {
-                    // It keeps its place in the budget, and the line to log of it.
-                    Ok(Ingested::Unhashed(mut unit)) => {
-                        unit.partial = partial;
-                        unhashed.push(*unit);
-                        continue;
-                    }
-                    Ok(what) => committed.push((abs_path, partial, what)),
-                    // The store refused this file's rows, and only this file's: the
-                    // savepoint has rolled them back, so the batch is still
-                    // committable. Count it like any other per-file failure and
-                    // name the constraint, so a file musefs will not store is
-                    // visible rather than quietly missing from the mount (#284).
-                    Err(e) if is_store_rejection(&e) => {
-                        failures.record(
-                            SkipReason::Rejected,
-                            format_args!(
-                                "skipping {}: the store rejected its rows: {e}",
-                                abs_path.display()
-                            ),
-                        );
-                        failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // Anything else says the run itself cannot proceed (a corrupt,
-                    // full, read-only or I/O-failing store), so it stays fatal —
-                    // but it must say which file it died on, since issue #644 was
-                    // reported as an unattributed `CHECK constraint failed`.
-                    Err(e) => {
-                        log::error!("aborting scan while ingesting {}: {e}", abs_path.display());
-                        return Err(e);
-                    }
+    let mut store = |batch: &mut Vec<Unit>,
+                     scanned: &mut u64,
+                     finished: &mut u64|
+     -> Result<Vec<Unit>> {
+        let mut bw = writer.map(Db::bulk_writer).transpose()?;
+        // Budget weights are released only after commit, and ingest_unit consumes
+        // the Probed — capture each unit's weight before the move (#68).
+        let mut released = 0u64;
+        // `Ingested` reports committed files, so buffer the paths and emit only
+        // after `bw.commit()` succeeds — a failed commit aborts the scan without
+        // having advanced the progress bar past unpersisted files.
+        let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
+        let mut unhashed = Vec::new();
+        for mut unit in batch.drain(..) {
+            let weight = unit.weight;
+            let partial = unit.partial.take();
+            let abs_path = unit.abs_path.clone();
+            // One savepoint per file. A constraint the scanner cannot pre-check
+            // is discovered here, with the rest of the batch's rows already in
+            // the transaction, so the offending file's writes have to be undone
+            // without taking the batch down with them (#662).
+            let written = match &mut bw {
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy, &is_excluded)),
+                None => Ok(Ingested::Written),
+            };
+            match written {
+                // It keeps its place in the budget, and the line to log of it.
+                Ok(Ingested::Unhashed(mut unit)) => {
+                    unit.partial = partial;
+                    unhashed.push(*unit);
+                    continue;
                 }
-                released += weight;
-            }
-            if let Some(bw) = bw {
-                bw.commit()?;
-            }
-            for (abs_path, partial, what) in committed {
-                *finished += 1;
-                let done = *finished;
-                let event = if matches!(what, Ingested::Left) {
-                    left += 1;
-                    ScanProgress::Left { done, total }
-                } else {
-                    if let Some(line) = partial {
-                        failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
-                    }
-                    *scanned += 1;
-                    ScanProgress::Ingested {
-                        done,
-                        total,
-                        path: &abs_path,
-                    }
-                };
-                if let Some(p) = progress {
-                    p.emit(event);
+                Ok(what) => committed.push((abs_path, partial, what)),
+                // The store refused this file's rows, and only this file's: the
+                // savepoint has rolled them back, so the batch is still
+                // committable. Count it like any other per-file failure and
+                // name the constraint, so a file musefs will not store is
+                // visible rather than quietly missing from the mount (#284).
+                Err(e) if is_store_rejection(&e) => {
+                    failures.record(
+                        SkipReason::Rejected,
+                        format_args!(
+                            "skipping {}: the store rejected its rows: {e}",
+                            abs_path.display()
+                        ),
+                    );
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+                // Anything else says the run itself cannot proceed (a corrupt,
+                // full, read-only or I/O-failing store), so it stays fatal —
+                // but it must say which file it died on, since issue #644 was
+                // reported as an unattributed `CHECK constraint failed`.
+                Err(e) => {
+                    log::error!("aborting scan while ingesting {}: {e}", abs_path.display());
+                    return Err(e);
                 }
             }
-            // Coalesce into one wakeup: the commit frees the whole batch, so a single
-            // release avoids waking every blocked producer once per committed file.
-            budget.release(released);
-            Ok(unhashed)
-        };
+            released += weight;
+        }
+        if let Some(bw) = bw {
+            bw.commit()?;
+        }
+        for (abs_path, partial, what) in committed {
+            *finished += 1;
+            let done = *finished;
+            let event = if matches!(what, Ingested::Left) {
+                left += 1;
+                ScanProgress::Left { done, total }
+            } else {
+                if let Some(line) = partial {
+                    failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+                }
+                *scanned += 1;
+                ScanProgress::Ingested {
+                    done,
+                    total,
+                    path: &abs_path,
+                }
+            };
+            if let Some(p) = progress {
+                p.emit(event);
+            }
+        }
+        // Coalesce into one wakeup: the commit frees the whole batch, so a single
+        // release avoids waking every blocked producer once per committed file.
+        budget.release(released);
+        Ok(unhashed)
+    };
     let mut flush = |batch: &mut Vec<Unit>,
                      batch_bytes: &mut u64,
                      scanned: &mut u64,
@@ -3442,7 +3465,7 @@ fn run_pipeline(
      -> Result<()> {
         if let Some(db) = writer {
             for unit in &mut *batch {
-                hash_arrival(db, unit, strictness)?;
+                hash_arrival(db, unit, strictness, &is_excluded)?;
             }
         }
         // Once more at most: what comes back unhashed is hashed then.
@@ -3962,6 +3985,7 @@ fn revalidate_pass<M>(
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
+        root,
         changed,
         opts,
         WritePolicy::StructuralOnly,

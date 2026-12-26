@@ -47,14 +47,15 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return true;
     };
-    if !meta.is_file() {
+    // Under another name too it is somebody's copy, or no file of SQLite's at all. And it is
+    // not opened to see which: this process may have locks on it, as it would on a store, and
+    // closing it again would drop them.
+    if !meta.is_file() || meta.nlink() > 1 {
         return false;
     }
-    let only_name = meta.nlink() <= 1;
     if suffix == "-shm" {
-        // Not opened: closing it again would drop the locks that this process may have on
-        // it through SQLite. It grows by 4096 bytes at a time, from the 3 it begins with.
-        return only_name && (meta.len() == 3 || meta.len().is_multiple_of(4096));
+        // Not opened either, as this is where SQLite has its locks. It grows by 4096 bytes at a time, from the 3 it begins with.
+        return meta.len() == 3 || meta.len().is_multiple_of(4096);
     }
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|file| file.take(32).read_to_end(&mut head));
@@ -70,13 +71,14 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
     } else {
         (head.starts_with(&JOURNAL_MAGIC), 12)
     };
-    is_ours || (only_name && head.iter().take(blank).all(|b| *b == 0))
+    is_ours || head.iter().take(blank).all(|b| *b == 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Db, PendingMigration};
+    use rusqlite::Connection;
 
     /// Puts something that is the first file, or like it, where the second is.
     type Put<'a> = &'a dyn Fn(&Path, &Path);
@@ -92,6 +94,36 @@ mod tests {
             Db::open_readonly(path).err().and_then(refusal),
             PendingMigration::open(path).err().and_then(refusal),
         ]
+    }
+
+    /// Whoever made the link has a copy, and SQLite would write over it. Nor can it be opened
+    /// to see: it may be a file on which this process has locks, which closing it would drop.
+    #[test]
+    fn one_of_sqlites_that_has_another_name_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let [store, other] = ["s.db", "other.db"].map(|name| dir.path().join(name));
+        drop(Db::open(&store).unwrap());
+        for (suffix, magic) in [("-wal", &WAL_MAGIC[0][..]), ("-journal", &JOURNAL_MAGIC)] {
+            let side = side_file(&store, suffix);
+            std::fs::write(&side, [magic, &[0; 64]].concat()).unwrap();
+            assert!(may_be_sqlites(&side, suffix));
+            std::fs::hard_link(&side, dir.path().join("copy")).unwrap();
+            assert_eq!(refusals(&store), vec![Some(side.clone()); 3], "{suffix}");
+            std::fs::remove_file(dir.path().join("copy")).unwrap();
+            std::fs::remove_file(side).unwrap();
+        }
+
+        let holder = Connection::open(&other).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        std::fs::hard_link(&other, side_file(&store, "-wal")).unwrap();
+        assert!(refusals(&store).iter().all(Option::is_some));
+        if let Ok(locks) = std::fs::read_to_string("/proc/locks") {
+            let held = format!(":{} ", std::fs::metadata(&other).unwrap().ino());
+            assert!(locks.lines().any(|line| line.contains(&held)), "{locks}");
+        }
+        drop(holder);
     }
 
     #[test]

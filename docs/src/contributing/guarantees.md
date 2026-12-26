@@ -43,6 +43,7 @@ owner or attributes.
 - `musefs/tests/originals.rs::whatever_musefs_does_the_originals_stay_as_they_are`: every
   command, every way to serve, and everything that would change a file tried through the
   mount. The filesystem is the judge: the ctime of no file may move.
+- `musefs/tests/cli_process.rs::a_store_is_where_db_says_whatever_its_name`
 - `musefs/tests/originals.rs::a_song_that_is_linked_where_sqlite_writes_stays_as_it_is`: with
   every command, and `contrib/python-musefs/tests/test_side_files.py::test_a_file_that_is_not_sqlites_is_left_alone`
   for the plugins.
@@ -214,6 +215,7 @@ files move or drives come back.
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
 - `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
+- `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
   a table of cases, with something else writing between the look and the delete.
 - `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:
@@ -467,7 +469,7 @@ right, it refuses.
 
 **Limits**
 
-- What `--exclude` names is not looked at, so nothing in it is a failure.
+- What `--exclude` names is not read, so nothing in it is a failure.
 - A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
   file is stored without the tags or pictures that could not be read, and says so.
 - A refusal is no failure of a plugin's sync as a whole. It says which files it left out.

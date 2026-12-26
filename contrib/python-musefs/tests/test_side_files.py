@@ -64,5 +64,35 @@ def test_sqlites_own_files_are_no_obstacle(tmp_path):
     for name in ("s.db", "crashed.db", "new.db"):
         connect(str(tmp_path / name)).close()
     connect(os.fsencode(tmp_path / "s.db")).close()
-    connect(":memory:").close()
     first.close()
+
+
+def test_a_database_in_memory_has_no_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ":memory:-wal").write_bytes(b"fLaC")
+    for name in (":memory:", b":memory:"):
+        connect(name).close()
+    assert [path.name for path in tmp_path.iterdir()] == [":memory:-wal"]
+
+
+def test_a_name_is_that_of_a_file(tmp_path, monkeypatch):
+    # Some builds of SQLite would take it for a URI, of m.db.
+    monkeypatch.chdir(tmp_path)
+    _store("./file:m.db").close()
+    connect("file:m.db").close()
+    assert [path.name for path in tmp_path.iterdir()] == ["file:m.db"]
+    (tmp_path / "file:m.db-wal").write_bytes(b"fLaC" * 10)
+    with pytest.raises(ForeignSideFile):
+        connect("file:m.db")
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+def test_one_of_sqlites_that_has_another_name_is_not_opened(tmp_path, suffix):
+    # Closing it would drop the locks that this process may have on it.
+    _store(tmp_path / "s.db").close()
+    side = tmp_path / f"s.db{suffix}"
+    magic = b"\x37\x7f\x06\x82" if suffix == "-wal" else bytes.fromhex("d9d505f920a163d7")
+    side.write_bytes(magic + bytes(64))
+    os.link(side, tmp_path / "copy")
+    with pytest.raises(ForeignSideFile):
+        connect(str(tmp_path / "s.db"))

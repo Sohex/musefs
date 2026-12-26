@@ -162,11 +162,17 @@ pub struct Db<M = ReadWrite> {
     _mode: PhantomData<M>,
 }
 
+/// `path` as SQLite takes for a path, whatever it is: `:memory:` or `file:x.db` would be
+/// something else to it, and [`side_files::check`] have looked in the wrong place.
+pub(crate) fn literal(path: &Path) -> PathBuf {
+    Path::new(".").join(path)
+}
+
 impl Db<ReadWrite> {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Db> {
         let p = path.as_ref().to_path_buf();
         side_files::check(&p)?;
-        let mut conn = Connection::open(&p)?;
+        let mut conn = Connection::open(literal(&p))?;
         Self::configure(&mut conn, true)?;
         Ok(Db {
             conn,
@@ -233,7 +239,8 @@ impl Db<ReadOnly> {
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Db<ReadOnly>> {
         let p = path.as_ref().to_path_buf();
         side_files::check(&p)?;
-        let conn = Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn =
+            Connection::open_with_flags(literal(&p), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // No configure()/migrate and no foreign_keys pragma: the schema already
         // exists and no writes are possible on a read-only connection.
         conn.busy_timeout(Duration::from_secs(5))?;

@@ -19,8 +19,8 @@ fn pages(dir: &Path, found: &mut Vec<PathBuf>) {
 }
 
 /// The commands of a line of shell, as words. Knows quotes, comments, and what stands
-/// between two commands; that is all the docs use.
-fn commands(line: &str) -> Vec<Vec<String>> {
+/// between two commands; that is all the docs use. `None` if a quote does not end.
+fn commands(line: &str) -> Option<Vec<Vec<String>>> {
     let mut commands = vec![vec![]];
     let mut word: Option<String> = None;
     let mut quote = None;
@@ -42,7 +42,16 @@ fn commands(line: &str) -> Vec<Vec<String>> {
         }
     }
     commands.last_mut().unwrap().extend(word);
-    commands
+    quote.is_none().then_some(commands)
+}
+
+#[test]
+fn a_quote_has_to_end() {
+    let quoted = commands("musefs a 'b \"c' \"d 'e\" && ls # it's").unwrap();
+    assert_eq!(quoted[0], ["musefs", "a", "b \"c", "d 'e"]);
+    for open in ["musefs 'a b", "musefs \"a 'b'", "musefs a'"] {
+        assert!(commands(open).is_none(), "{open}");
+    }
 }
 
 #[test]
@@ -59,7 +68,11 @@ fn every_command_in_the_docs_is_one_that_musefs_accepts() {
                 // The other blocks have output, or files.
                 in_block = line == "```bash";
             } else if in_block {
-                for words in commands(line) {
+                let Some(commands) = commands(line) else {
+                    wrong.push(format!("{}: {line}\na quote does not end", file.display()));
+                    continue;
+                };
+                for words in commands {
                     let is_set = |word: &&String| word.contains('=') || *word == "sudo";
                     let words: Vec<&String> = words.iter().skip_while(is_set).collect();
                     let name = words.first().and_then(|word| word.rsplit('/').next());

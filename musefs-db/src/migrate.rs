@@ -235,7 +235,7 @@ impl PendingMigration {
         // says the same thing the paragraph above does and cannot drift if
         // rusqlite's default gains a flag.
         let conn = Connection::open_with_flags(
-            &path,
+            crate::literal(&path),
             OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;

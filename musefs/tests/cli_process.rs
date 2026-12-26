@@ -1876,7 +1876,91 @@ fn an_exclusion_that_cannot_be_meant_changes_nothing() {
         assert_eq!(code, Some(1), "{args:?}: {said}");
         assert!(said.contains("is a target, but"), "{args:?}: {said}");
     }
-    // Asked for by itself, though it has a name that is left out below it.
-    assert_eq!(library.run(&["scan", x, "--exclude", "x"]).0, Some(0));
+    // By its own name too: `scan * --exclude x`, say.
+    for args in [
+        &["scan", x, "--exclude", "x"][..],
+        &["scan", "b.flac", "--exclude", "*.flac"],
+        &["revalidate", "b.flac", "--exclude", "b.*"],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // But not by that of a folder above it.
+    assert_eq!(library.run(&["scan", x, "--exclude", "music"]).0, Some(0));
     assert_eq!(library.tracks(), ["x/a.flac"]);
+}
+
+/// A file that is found elsewhere takes its track along, but not one that is left out.
+#[test]
+fn a_track_that_is_excluded_does_not_move_to_another_file() {
+    let moves = ["new/a.flac", "usb/a.flac"];
+    let stays = ["new/a.flac"];
+    for (target, exclude, wanted) in [
+        (".", "usb", &moves[..]),
+        (".", "./usb", &moves),
+        // Beside the target, so that only a scan of more would read it.
+        ("new", "usb", &moves),
+        ("new", "./usb", &moves),
+        (".", "other", &stays),
+        ("new", "music", &stays),
+    ] {
+        let library = Excluding::new(&["usb/a.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::create_dir(library.root.join("new")).unwrap();
+        std::fs::rename(
+            library.root.join("usb/a.flac"),
+            library.root.join("new/a.flac"),
+        )
+        .unwrap();
+        let (code, said) = library.run(&["scan", target, "--exclude", exclude]);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), wanted, "{target} {exclude}: {said}");
+        assert_eq!(
+            said.contains("the track of that is excluded"),
+            wanted.len() == 2,
+            "{said}"
+        );
+    }
+}
+
+/// SQLite has names that are none of a file, and `--db` takes a path.
+#[test]
+fn a_store_is_where_db_says_whatever_its_name() {
+    let library = Excluding::new(&["a.flac"]);
+    let run = |db: &str| {
+        let mut command = musefs();
+        command.args(["scan", ".", "--db", db]);
+        let out = command.current_dir(&library.root).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    for db in [":memory:", "file:m.db", "file:m.db?mode=memory"] {
+        assert_eq!(run(db).0, Some(0), "{db}");
+        assert_eq!(
+            tracks_below(&library.root.join(db), &library.root),
+            ["a.flac"]
+        );
+        // What SQLite would write over is looked for beside it there as well.
+        let side = library.root.join(format!("{db}-wal"));
+        std::fs::hard_link(library.root.join("a.flac"), &side).unwrap();
+        let (code, said) = run(db);
+        assert_eq!(code, Some(1), "{db}");
+        assert!(said.contains("would destroy"), "{db}: {said}");
+        std::fs::remove_file(side).unwrap();
+    }
+    assert!(!library.root.join("m.db").exists());
+}
+
+#[test]
+fn a_snapshot_is_where_it_was_asked_for_whatever_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let before = user_version(&db);
+    let mut command = musefs();
+    command.args(["migrate", "--yes", "--snapshot", "file:old.db", "--db"]);
+    let out = command.arg(&db).current_dir(dir.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(user_version(&dir.path().join("file:old.db")), before);
+    assert!(!dir.path().join("old.db").exists());
 }

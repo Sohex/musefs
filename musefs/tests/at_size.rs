@@ -184,11 +184,12 @@ fn times(n: usize) -> Vec<(&'static str, Duration)> {
         step(what, 0, &args, None, &store);
     }
     let mount = Mounted::new(&store, &["--template", "$title", "--poll-interval-ms", "0"]);
+    // The last one gets a name that none had.
+    let renamed = format!("{}.flac", clashing_name("long", n + 1));
+    let renamed = mount.path().join(renamed);
+    assert!(!renamed.exists());
     let start = Instant::now();
-    clash(&mut Connection::open(&store).unwrap(), "long", 1);
-    let renamed = mount
-        .path()
-        .join(format!("{}.flac", clashing_name("long", 1)));
+    clash(&mut Connection::open(&store).unwrap(), "long", 2);
     while !renamed.exists() {
         assert!(start.elapsed() < Duration::from_secs(300), "no refresh");
         std::thread::sleep(Duration::from_millis(2));

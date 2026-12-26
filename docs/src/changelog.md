@@ -18,7 +18,7 @@ see the [Release notes](release-notes.md).
 
 - **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
   name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
-  it are neither updated nor pruned. [More in the guide](guide/scanning.md#leaving-folders-out).
+  it are neither updated nor pruned, nor moved to another file. [More in the guide](guide/scanning.md#leaving-folders-out).
 
 - **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
   hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
@@ -1008,7 +1008,11 @@ see the [Release notes](release-notes.md).
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
   names alone. If one was a hard link to a song, any command wrote over the song, `mount`
   included. Now musefs and the plugins do not open a store beside a file with such a name
-  that is not SQLite's, and say which one it is.
+  that is not SQLite's, or has another name too, and say which one it is.
+
+- **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
+  wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.
+  Both are now files of just that name.
 
 - **A `scan` or `revalidate` that could not read all of the library exits with `2`.** With a
   folder that it may not read, a followed link that leads nowhere, or a file that changed

@@ -124,19 +124,18 @@ def _may_be_sqlites(path, suffix):
         meta = os.lstat(path)
     except OSError:
         return True
-    if not stat.S_ISREG(meta.st_mode):
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink > 1:
         return False
-    only_name = meta.st_nlink <= 1
     if suffix == "-shm":
         # Not opened: closing it would drop the locks this process has on it.
-        return only_name and (meta.st_size == 3 or meta.st_size % 4096 == 0)
+        return meta.st_size == 3 or meta.st_size % 4096 == 0
     try:
         with open(path, "rb") as file:
             head = file.read(32)
     except OSError:
         return True  # SQLite cannot open it either, and says so.
     magic, blank = (_WAL_MAGIC, 32) if suffix == "-wal" else (_JOURNAL_MAGIC, 12)
-    return head.startswith(magic) or (only_name and not any(head[:blank]))
+    return head.startswith(magic) or not any(head[:blank])
 
 
 def _check_side_files(db_path):
@@ -151,7 +150,10 @@ def _check_side_files(db_path):
 def connect(db_path):
     """Open the musefs DB with a busy timeout and foreign keys enabled. Raises
     ``ForeignSideFile`` rather than let SQLite destroy a file that is not its own."""
-    _check_side_files(db_path)
+    if os.fsencode(db_path) != b":memory:":
+        # Some builds of SQLite take `file:x.db` for a URI. Behind a folder it is a path.
+        db_path = os.path.join(os.curdir, os.fsdecode(db_path))
+        _check_side_files(db_path)
     conn = sqlite3.connect(db_path)
     # 5s busy timeout so a brief write doesn't fail while the FUSE mount reads.
     conn.execute("PRAGMA busy_timeout = 5000")

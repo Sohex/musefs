@@ -147,7 +147,10 @@ drive, scan that one, and you need no `--exclude`.
 
 It is about what this run reads. Tracks that are in the store already stay there, and in the
 mount. [`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and
-neither updates nor prunes such tracks. Give both the same. With `-v`, a line says how much
+neither updates nor prunes such tracks. Give both the same. Nor does a track that is left out
+move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
+as a new one with the tags in the file. To keep the tags you gave it, run that scan without
+`--exclude`. With `-v`, a line says how much
 each one left out. A target that is itself left out is an error.
 
 ### Files musefs does not serve

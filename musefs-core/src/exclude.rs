@@ -68,9 +68,18 @@ impl Exclusions {
         })
     }
 
+    /// Whether the track of `path`, which is anywhere in the store, is to stay as it is in a
+    /// scan of `root`. Of the folders above it, those that are above `root` too do not count.
+    pub(crate) fn protects(&self, path: &Path, root: &Path) -> bool {
+        let shared = path.ancestors().find(|folder| root.starts_with(folder));
+        self.find(path, shared.unwrap_or(root)).is_some()
+    }
+
     /// Refuse a target that is left out, which cannot be what is meant.
     pub(crate) fn check_target(&self, target: &Path, root: &Path) -> Result<()> {
-        self.find(target, root).map_or(Ok(()), |n| {
+        // The name of the root itself counts for this.
+        let above = root.parent().filter(|_| target == root).unwrap_or(root);
+        self.find(target, above).map_or(Ok(()), |n| {
             Err(CoreError::ExcludedTarget {
                 target: target.to_path_buf(),
                 exclude: self.0[n].given.clone(),
@@ -271,5 +280,28 @@ mod tests {
             "excluded /no/music/x=0, y=2"
         );
         assert!(Exclusions::default().summary(&[]).is_none());
+    }
+
+    #[test]
+    fn a_track_beside_the_target_is_protected_by_the_folders_they_do_not_share() {
+        let root = Path::new("/mnt/usb/music");
+        for (given, path, wanted) in [
+            ("new", "/mnt/usb/music/new/a.flac", true),
+            ("new", "/mnt/usb/new/a.flac", true),
+            ("/mnt/usb/new", "/mnt/usb/new/a.flac", true),
+            ("/mnt/usb/new", "/mnt/usb/newer/a.flac", false),
+            ("srv", "/srv/a.flac", true),
+            // The target has these above it as well.
+            ("usb", "/mnt/usb/music/a.flac", false),
+            ("usb", "/mnt/usb/other/a.flac", false),
+            ("music", "/mnt/usb/music/a.flac", false),
+        ] {
+            let exclusions = Exclusions::new(&[given.into()]).unwrap();
+            assert_eq!(
+                exclusions.protects(Path::new(path), root),
+                wanted,
+                "{given} {path}"
+            );
+        }
     }
 }
