@@ -102,7 +102,7 @@ struct Chunk {
     list: Option<[u8; 4]>,
 }
 
-/// Most chunks looked at. Real files have a dozen, and a file of nothing but chunk
+/// Most chunks a file may have. Real files have a dozen, and a file of nothing but chunk
 /// headers would have half a billion.
 const MAX_CHUNKS: usize = 1 << 16;
 
@@ -121,7 +121,8 @@ fn chunks_from<R: Read + Seek>(
     let mut out = Vec::new();
     let mut pos = start;
     let ceiling = form_end.min(file_len);
-    while out.len() < MAX_CHUNKS && ceiling.saturating_sub(pos) >= 8 {
+    // One more than is allowed shows that there are too many.
+    while out.len() <= MAX_CHUNKS && ceiling.saturating_sub(pos) >= 8 {
         // The header, and the type of a `LIST` behind it.
         let mut head = [0; 12];
         let len = usize_from((file_len - pos).min(12));
@@ -235,7 +236,7 @@ const EMPTY_DATA: FormatError =
 /// players take the first and some the last, and one of no length is what a recorder
 /// leaves that never came to fill it in, which players read to the end of the file.
 fn data_bounds(chunks: &[Chunk], form_end: u64, file_len: u64) -> Result<WavBounds> {
-    if form_end > file_len || chunks.len() == MAX_CHUNKS {
+    if form_end > file_len || chunks.len() > MAX_CHUNKS {
         return Err(FormatError::Malformed);
     }
     let named = |id| chunks.iter().filter(move |chunk| &chunk.id == id);
@@ -1702,17 +1703,16 @@ mod tests {
 
     #[test]
     fn a_file_of_nothing_but_chunk_headers_ends() {
-        let filler: Vec<_> = (0..=MAX_CHUNKS).map(|_| (b"junk", vec![])).collect();
+        let filler: Vec<_> = (0..MAX_CHUNKS).map(|_| (b"junk", vec![])).collect();
         let few = [
             vec![(b"fmt ", fmt_pcm()), (b"data", vec![1; 4])],
             filler[..9].to_vec(),
         ];
         assert!(locate_audio(&wav(&few.concat())).is_ok());
-        let many = [vec![(b"fmt ", fmt_pcm()), (b"data", vec![1; 4])], filler];
-        assert_eq!(
-            locate_audio(&wav(&many.concat())),
-            Err(FormatError::Malformed)
-        );
+        let most = [few[0].clone(), filler[..MAX_CHUNKS - 2].to_vec()].concat();
+        assert!(locate_audio(&wav(&most)).is_ok());
+        let many = [&most[..], &filler[..1]].concat();
+        assert_eq!(locate_audio(&wav(&many)), Err(FormatError::Malformed));
     }
 
     /// A front-only RIFF/WAVE buffer: `fmt ` (16 bytes) plus a `data` chunk header

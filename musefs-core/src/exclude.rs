@@ -76,11 +76,35 @@ impl Exclusions {
         self.find(path, shared.unwrap_or(root)).is_some()
     }
 
+    /// Refuse a target that is left out, as it is given or as what it leads to. A scan does so
+    /// itself. This is to know it of several before the first is read.
+    pub fn check(&self, target: &Path) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        self.check_name(target)?;
+        // Why one cannot be resolved is for its scan to say.
+        std::fs::canonicalize(target).map_or(Ok(()), |real| self.check_target(&real, &real))
+    }
+
+    /// Refuse a target whose own name, as it is given, is left out. It may be a link, and then
+    /// the file or folder that it leads to is of another name.
+    pub(crate) fn check_name(&self, target: &Path) -> Result<()> {
+        let name = target.file_name().map(Path::new);
+        name.map_or(Ok(()), |name| {
+            self.refuse(target, self.find(name, Path::new("")))
+        })
+    }
+
     /// Refuse a target that is left out, which cannot be what is meant.
     pub(crate) fn check_target(&self, target: &Path, root: &Path) -> Result<()> {
         // The name of the root itself counts for this.
         let above = root.parent().filter(|_| target == root).unwrap_or(root);
-        self.find(target, above).map_or(Ok(()), |n| {
+        self.refuse(target, self.find(target, above))
+    }
+
+    fn refuse(&self, target: &Path, by: Option<usize>) -> Result<()> {
+        by.map_or(Ok(()), |n| {
             Err(CoreError::ExcludedTarget {
                 target: target.to_path_buf(),
                 exclude: self.0[n].given.clone(),
@@ -422,6 +446,39 @@ mod tests {
         let [root, below] = ["/no/music", "/no/music/a"].map(Path::new);
         assert!(exclusions.check_target(root, root).is_err());
         assert!(exclusions.check_target(below, root).is_ok());
+    }
+
+    #[test]
+    fn a_link_that_is_left_out_by_its_own_name_is_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("skip.flac");
+        std::fs::write(dir.path().join("a.flac"), "").unwrap();
+        symlink("a.flac", &link).unwrap();
+        let db = musefs_db::Db::open_in_memory().unwrap();
+        let opts = crate::ScanOptions {
+            exclude: Exclusions::new(&["skip.*".into()]).unwrap(),
+            ..Default::default()
+        };
+        let refused = [
+            crate::scan_directory_with(&db, &link, &opts).err(),
+            crate::revalidate_with(&db, &link, &opts).err(),
+        ];
+        for refused in refused {
+            let said = refused.unwrap().to_string();
+            assert!(said.contains("skip.flac is a target"), "{said}");
+        }
+        let file = dir.path().join("a.flac");
+        assert!(crate::scan_directory_with(&db, &file, &opts).is_ok());
+
+        for (exclude, target, wanted) in [
+            ("skip.*", &link, false),
+            ("a.*", &link, false),
+            ("skip.*", &file, true),
+            ("skip.*", &dir.path().join("gone"), true),
+        ] {
+            let exclusions = Exclusions::new(&[exclude.into()]).unwrap();
+            assert_eq!(exclusions.check(target).is_ok(), wanted, "{exclude}");
+        }
     }
 
     #[test]

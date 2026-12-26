@@ -11,6 +11,7 @@ import pytest
 from musefs_common import ScanError, connect, replace_tags, tags_for_track
 from musefs_common.schema import SCHEMA_SQL
 
+from musefs_lidarr import cli_sync
 from musefs_lidarr.api import LidarrClient
 from musefs_lidarr.cli_import import run as run_import
 from musefs_lidarr.cli_sync import run as run_sync
@@ -589,12 +590,14 @@ def test_all_deletes_nothing_for_a_file_that_another_artist_has(db_path, tmp_pat
 
 
 @pytest.mark.parametrize("turn", ["before", "after"])
-@pytest.mark.parametrize("other", ["has it", "is gone", "does not answer"])
+@pytest.mark.parametrize("other", ["has it", "gets it later", "is gone", "does not answer"])
 def test_all_keeps_the_row_of_a_file_that_another_artist_has(
     db_path, tmp_path, make_track, turn, other
 ):
     """One file was the first artist's and is another's now. The first one's upgrade took its
     row, and without a scan nothing made another."""
+    if (turn, other) == ("before", "gets it later"):
+        pytest.skip("it is not asked before")
     first, second = (1, 2) if turn == "before" else (2, 1)
     conn = connect(db_path)
     paths = {name: tmp_path / f"{name}.flac" for name in ("shared", "new")}
@@ -617,8 +620,13 @@ def test_all_keeps_the_row_of_a_file_that_another_artist_has(
     conn.commit()
     has = {first: "new", second: "shared"}
 
+    asked = []
+
     def track_files(*, artist_id):
-        if artist_id == second and other != "has it":
+        asked.append(artist_id)
+        if other == "gets it later" and artist_id == second and asked.count(second) == 1:
+            return []
+        if artist_id == second and other in ("is gone", "does not answer"):
             status = 404 if other == "is gone" else 500
             raise LidarrApiError(f"HTTP {status}", status=status)
         path = str(tmp_path / f"{has[artist_id]}.flac")
@@ -639,6 +647,29 @@ def test_all_keeps_the_row_of_a_file_that_another_artist_has(
     left = conn.execute("SELECT COUNT(*) FROM tracks WHERE id = ?", (ids["shared"],)).fetchone()
     conn.close()
     assert left == (0 if other == "is gone" else 1,)
+
+
+def test_all_asks_for_the_files_of_others_again_before_that_is_long_ago(monkeypatch):
+    """Lidarr can have given one a file since. But to ask for them all takes a while itself."""
+    now = 0
+    monkeypatch.setattr(cli_sync, "monotonic", lambda: now)
+    client = Artists(3)
+    has = client.track_files
+
+    def slowly(*, artist_id):
+        nonlocal now
+        now += 2
+        return has(artist_id=artist_id)
+
+    client.track_files = slowly
+    files = cli_sync._Files(client, [1, 2, 3])
+    assert files.of_others(2) == {"/m/1.flac", "/m/3.flac"}
+    now += 59
+    assert files.of_others(1) == {"/m/2.flac", "/m/3.flac"}
+    assert client.asked == [1, 2, 3]
+    now += 1
+    has = lambda *, artist_id: [{"path": "/m/new.flac"}]
+    assert files.of_others(1) == {"/m/new.flac"}
 
 
 @pytest.mark.parametrize("made", ["not there", "empty"])

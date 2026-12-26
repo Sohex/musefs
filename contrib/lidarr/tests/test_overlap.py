@@ -207,6 +207,9 @@ class Client:
         )
 
 
+PREFLIGHT = "--skip-lidarr-preflight"
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
     rng = random.Random(seed)
@@ -226,7 +229,11 @@ def test_the_store_ends_as_lidarr_has_it(seed, tmp_path, capsys):
 
         def sync():
             try:
-                run(["--skip-lidarr-preflight", *argv], env, client_factory=lambda _: client)
+                code = run([PREFLIGHT, *argv], env, client_factory=lambda _: client)
+                # The album can be deleted while its own sync waits. Lidarr answers 404 then,
+                # as it does if its address is wrong, and that is no success.
+                album = event.get("Lidarr_Album_Id")
+                assert code == 0 or (album and int(album) not in lidarr.albums), event or argv
             except Exception as exc:  # noqa: BLE001
                 raised.append(exc)
 

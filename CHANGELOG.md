@@ -574,7 +574,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **A disk error while scanning an M4A** is reported as one, as for the other formats, and no
   longer as an `unparseable` file. And an MP3 or Ogg file that is cut short while a scan reads
-  it is read again, not reported as a disk error.
+  it counts as changed while it was read, not as a disk error. The next scan reads it.
 
 - **Tags behind the audio of a WAV over 64 MiB are read.** A scan now seeks past the audio
   of a WAV of any size. Before, it read up to 64 MiB of each.

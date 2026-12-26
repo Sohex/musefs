@@ -44,18 +44,24 @@ def _split_old_list(raw, own, mapped):
     in ``own`` or in ``mapped``, and they were sorted, without any twice."""
     names = raw.split(",")
     lengths = {1} | {key.count(",") + 1 for key in mapped}
-    found = []
-
-    def split(start, keys):
-        if start == len(names):
-            found.append(keys)
-        for end in (start + n for n in lengths if start + n <= len(names)):
+    # For each place in the list, the keys that can end there: in how many ways, of which more
+    # than two are two, and with which key before.
+    ends = [{} for _ in range(len(names) + 1)]
+    ends[0][""] = 1, None
+    for start, before in enumerate(ends):
+        for end in (start + n for n in lengths if before and start + n <= len(names)):
             key = ",".join(names[start:end])
-            if len(found) < 2 and (key in own or key in mapped) and (not keys or keys[-1] < key):
-                split(end, [*keys, key])
-
-    split(0, [])
-    return found[0] if len(found) == 1 else None
+            fits = [last for last in before if start == 0 or last < key]
+            if fits and (key in own or key in mapped):
+                ends[end][key] = min(2, sum(before[last][0] for last in fits)), fits[0]
+    if sum(ways for ways, _ in ends[-1].values()) != 1:
+        return None
+    keys, end = [], len(names)
+    (key,) = ends[-1]
+    while end:
+        keys.append(key)
+        end, key = end - key.count(",") - 1, ends[end][key][1]
+    return keys[::-1]
 
 
 def _old_keys(item):

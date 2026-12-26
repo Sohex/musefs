@@ -1800,6 +1800,32 @@ fn what_is_excluded_is_not_scanned() {
         std::fs::remove_file(&library.db).unwrap();
     }
 
+    // A target goes by both its names too, and none is read if one is left out.
+    symlink(
+        library.root.join("x/d.flac"),
+        library.root.join("skip.flac"),
+    )
+    .unwrap();
+    symlink(library.root.join("x"), library.root.join("skip")).unwrap();
+    for command in ["scan", "revalidate"] {
+        for (target, exclude) in [
+            ("skip.flac", "skip.flac"),
+            ("skip.flac", "d.flac"),
+            ("skip.flac", "./x"),
+            ("skip", "skip"),
+            ("skip/", "s*p"),
+            ("skip", "x"),
+        ] {
+            let (code, said) = library.run(&[command, ".", target, "--exclude", exclude]);
+            assert_eq!(code, Some(1), "{command} {target} {exclude}: {said}");
+            assert!(said.contains("is a target, but --exclude"), "{said}");
+            assert!(
+                !library.db.exists() || library.tracks().is_empty(),
+                "{said}"
+            );
+        }
+    }
+
     let (_, said) = library.run(&["-v", "scan", ".", "--exclude", "new", "--exclude", "./gone"]);
     assert!(said.contains("excluded new=2, ./gone=0"), "{said}");
     assert!(said.contains("--exclude ./gone: there is no"), "{said}");

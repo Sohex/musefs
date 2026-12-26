@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 from functools import partial
+from time import monotonic
 
 from musefs_common import ScanError, SchemaMismatch, realpath_key
 
@@ -79,27 +80,32 @@ def _unclaimed(paths: list[str], artist_id: int, claimed: dict[str, int]) -> lis
 
 
 class _Files:
-    """The real paths of the files that Lidarr has for each artist, as far as it was asked."""
+    """The real paths of the files that Lidarr has for each artist, for a sync of one not to
+    delete the row of another's."""
 
     def __init__(self, client, artists: list[int]) -> None:
         self.client, self.artists = client, artists
         self.known: dict[int, set[str]] = {}
+        self.good_until = 0.0
 
-    def had(self, artist_id: int, paths: list[str]) -> None:
-        self.known[artist_id] = {realpath_key(path) for path in paths}
+    def _of(self, artist_id: int) -> set[str]:
+        try:
+            files = self.client.track_files(artist_id=artist_id)
+        except LidarrApiError as exc:
+            if not exc.gone:
+                raise
+            return set()
+        return {realpath_key(track_file["path"]) for track_file in files}
 
     def of_others(self, artist_id: int) -> set[str]:
-        """Those of every artist but this one. An artist that had no turn yet is asked for,
-        once."""
-        for other in self.artists:
-            if other != artist_id and other not in self.known:
-                try:
-                    files = self.client.track_files(artist_id=other)
-                except LidarrApiError as exc:
-                    if not exc.gone:
-                        raise
-                    files = []
-                self.had(other, [track_file["path"] for track_file in files])
+        """Those of every artist but this one. Lidarr can have given one a file since it was
+        asked, so all are asked for again once that is ten times as long ago as it took: a
+        first ``--all`` can have something to delete for each artist."""
+        start = monotonic()
+        if start >= self.good_until:
+            self.known = {artist: self._of(artist) for artist in self.artists}
+            end = monotonic()
+            self.good_until = end + 10 * (end - start)
         return set().union(*(self.known[a] for a in self.known if a != artist_id))
 
 
@@ -119,7 +125,6 @@ def _sync_all(client, config, sync_runner) -> int:
         try:
             with store_lock(config.db_path):
                 payloads = collect_artist_payloads(client=client, artist_id=artist_id)
-                files.had(artist_id, payloads.paths)
                 event = LidarrEvent(
                     event_type=EventType.ALBUM_DOWNLOAD,
                     raw_type="ManualAll",

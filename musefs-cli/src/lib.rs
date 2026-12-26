@@ -401,8 +401,12 @@ pub struct MigrateArgs {
 
 /// What `--exclude` names. Asked before anything else is done, so that a mistake in it
 /// leaves neither a new store behind nor an upgrade without its revalidate.
-fn exclusions(given: &[PathBuf]) -> Result<Exclusions> {
+fn exclusions(given: &[PathBuf], targets: &[PathBuf]) -> Result<Exclusions> {
     let exclude = Exclusions::new(given)?;
+    // All of them before any is read.
+    for target in targets {
+        exclude.check(target)?;
+    }
     exclude.warn_of_missing();
     Ok(exclude)
 }
@@ -447,7 +451,7 @@ pub fn run_scan(
     match_mode: MatchMode,
     exclude: &[PathBuf],
 ) -> Result<u64> {
-    let exclude = exclusions(exclude)?;
+    let exclude = exclusions(exclude, targets)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
@@ -577,7 +581,7 @@ pub fn run_revalidate(
     checksum: ChecksumMode,
     exclude: &[PathBuf],
 ) -> Result<u64> {
-    let exclude = exclusions(exclude)?;
+    let exclude = exclusions(exclude, targets)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
@@ -647,7 +651,7 @@ pub fn run_prune_preview(
     checksum: ChecksumMode,
     exclude: &[PathBuf],
 ) -> Result<u64> {
-    let exclude = exclusions(exclude)?;
+    let exclude = exclusions(exclude, &[])?;
     anyhow::ensure!(
         db_path.exists(),
         "database does not exist: {}",

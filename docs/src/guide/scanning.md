@@ -31,8 +31,8 @@ under the path it resolves to.
 `scan` (with or without `--force`) shows a live progress indicator: on an
 interactive terminal, a discovery spinner followed by a determinate bar
 (position, percent, ETA, current file); on a non-interactive stderr (piped or
-logged), throttled `processed N/M (P%)` lines, and if none has come for ten seconds
-one that says it is still working. `--quiet` (`-q`) suppresses the
+logged), throttled `processed N/M (P%)` lines, and one that says it is still
+working if none has come for ten seconds, or as soon as the file it is at is done if that takes longer. `--quiet` (`-q`) suppresses the
 progress indicator and the per-target summary, for scripting; scan failures
 still surface on stderr (raise detail with `-v`/`-vv`, or `RUST_LOG=info`).
 Anything logged during the scan (skip warnings, per-file
@@ -152,7 +152,8 @@ neither updates nor prunes such tracks. Give both the same. Nor does a track tha
 move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
 as a new one with the tags in the file. To keep the tags you gave it, run that scan without
 `--exclude`. With `-v`, a line says how much
-each one left out. A target that is itself left out is an error.
+each one left out. A target that is itself left out is an error, and so is a link to one, or one
+whose own name is left out.
 
 ### Files musefs does not serve
 

@@ -1,4 +1,6 @@
+import itertools
 import json
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -202,3 +204,32 @@ def test_the_tags_that_an_older_version_made_of_a_list_are_removed():
     records, _ = _core.build_records([it], fields={}, stats=SyncStats(), write_path=False)
     assert records[0].pairs == [("musicbrainz_artistid", "1"), ("musicbrainz_artistid", "2")]
     assert records[0].delete_keys == ["mb_artistids"]
+
+
+def test_an_old_list_takes_no_longer_the_more_ways_there_are_to_read_its_start():
+    names = [f"x{n:04}" for n in range(3000)]
+    pairs = [",".join(pair) for pair in zip(names, names[1:])]
+    it = _item()
+    it["musefs_managed"] = ",".join(names)
+    assert _core.read_managed(it, {key: key for key in names}) == (names, True)
+    fields = {key: key for key in [*names, *pairs]}
+    assert _core.read_managed(it, fields) == ([], False)
+    it["musefs_managed"] = ",".join([*names, "y"])
+    assert _core.read_managed(it, fields) == ([], False)
+
+
+def test_an_old_list_is_read_as_by_trying_every_way():
+    rng = random.Random(0)
+    for _ in range(3000):
+        mapped = {",".join(rng.choices("abc", k=rng.randint(1, 3))) for _ in range(3)}
+        own = set(rng.choices("abc", k=2))
+        raw = ",".join(rng.choices("abc", k=rng.randint(1, 6)))
+        names = raw.split(",")
+        ways = []
+        for cuts in itertools.product([False, True], repeat=len(names) - 1):
+            keys = [names[0]]
+            for cut, name in zip(cuts, names[1:]):
+                keys = [*keys, name] if cut else [*keys[:-1], f"{keys[-1]},{name}"]
+            if keys == sorted(set(keys)) and set(keys) <= own | mapped:
+                ways.append(keys)
+        assert _core._split_old_list(raw, own, mapped) == (ways[0] if len(ways) == 1 else None)

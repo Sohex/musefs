@@ -1424,8 +1424,8 @@ fn probe_file(
     fire_after_s1();
 
     let probed = match probe_body(path, &file, s1.size, window) {
-        // It ends sooner than it says, or than it did a moment ago, for which the s2 check
-        // below has it read again. Either way the disk is not at fault.
+        // It ends sooner than it says, or than it did a moment ago, which the s2 check below
+        // tells apart. Either way the disk is not at fault.
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             ProbeBody::Failed(skipped(path, &e.to_string()))
         }
@@ -3087,6 +3087,7 @@ fn scan_directory_in(
     // too: the walk resolves each link it follows and yields the resolved path
     // (#766), so a link's target decides its eligibility here exactly as it
     // does for a link passed as the root.
+    opts.exclude.check_name(root)?;
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
     opts.exclude.check_target(root, root)?;
@@ -3827,6 +3828,7 @@ fn revalidate_pass<M>(
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
+    opts.exclude.check_name(root)?;
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
     for target in std::iter::once(&canon).chain(&opts.nested) {
