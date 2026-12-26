@@ -1659,3 +1659,46 @@ fn retired_fast_and_strict_are_refused() {
         "a refused scan must not have created the store"
     );
 }
+
+/// What is in a folder that cannot be read is not in the mount, so the run was not complete.
+#[test]
+fn a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = (dir.path().join("music"), dir.path().join("m.db"));
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let song = make_flac(&["TITLE=T"], &[0xAA; 30]);
+    std::fs::write(root.join("a.flac"), &song).unwrap();
+    std::fs::write(locked.join("b.flac"), &song).unwrap();
+    let codes = |extra: &[&str]| {
+        let scan = [&["scan"][..], extra].concat();
+        let revalidate = [&["revalidate"][..], extra].concat();
+        let prune = [&["revalidate", "--prune"][..], extra].concat();
+        let preview = [&["revalidate", "--prune", "--dry-run"][..], extra].concat();
+        [scan, revalidate, prune, preview].map(|args| {
+            let mut command = musefs();
+            command.args(args).arg(&root).arg("--db").arg(&db);
+            let out = command.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), said.contains("not readable"))
+        })
+    };
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    // Root reads it all the same.
+    if std::fs::read_dir(&locked).is_err() {
+        assert_eq!(codes(&[]), [(Some(2), true); 4]);
+    }
+    mode(0o755);
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+
+    let link = root.join("link");
+    symlink("nowhere", &link).unwrap();
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(2), true); 4]);
+    // What it leads to has been read.
+    std::fs::remove_file(&link).unwrap();
+    symlink(&root, &link).unwrap();
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(0), false); 4]);
+}

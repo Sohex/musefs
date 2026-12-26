@@ -52,7 +52,10 @@ Its own breakdown by reason is logged at end of scan too — `failed 38:
 unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is visible
 without `-v`; a further `walk errors N: unreadable=9, symlink=3` line accounts
 for directories and entries the walk itself could not read (those are counted in
-neither `skipped` nor `failed`, since no file was ever queued for them).
+neither `skipped` nor `failed`, since no file was ever queued for them). The run's last
+line has their number too, and the run [exits with `2`](troubleshooting.md#exit-codes).
+`symlink-cycle` counts links to a folder that has been walked already. Nothing is left out
+for those.
 
 The reasons are:
 
@@ -72,7 +75,8 @@ quietly missing its tags. `rejected` and `panicked` are worth reporting: unlike
 anticipate.
 
 A file that changes while it is being read is in none of these counts. It is
-logged and nothing is stored; the next scan picks it up.
+logged and nothing is stored; the next scan picks it up. The last line says how many
+there were, and the run exits with `2`.
 
 A file whose tags or pictures could only be read in part is stored without the parts
 that could not, and is not a failure. The scan logs a line saying what is missing, and
@@ -97,7 +101,8 @@ front of an [MP3](../formats/mp3.md#where-the-tags-are), and tags appended to an
 [M4A](../formats/m4a.md#lossy-edges), are stepped over unread. None of them is
 served.
 
-If any file fails (`failed Y` with `Y > 0`), `scan` exits **2** even though the
+If any file fails (`failed Y` with `Y > 0`), changes while it is read, or is in a folder
+that musefs may not read, `scan` exits **2** even though the
 batch otherwise completes and the parseable files are ingested — so a pipeline
 like `musefs scan … && musefs mount …` stops on a partial or total ingest
 failure rather than mounting an incomplete library. A successful scan exits `0`;

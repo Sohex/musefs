@@ -32,13 +32,22 @@ owner or attributes.
   files as they are set up to ([beets](../integrations/beets.md#never-writing-to-your-backing-audio-files),
   [Lidarr](../integrations/lidarr.md), Picard when you save).
 - With hard links, as `musefs-lidarr-import` makes on request, a program that writes to one
-  name changes the other.
+  name changes the other. musefs itself writes only to the store, and to the files that
+  SQLite keeps beside it, for which SQLite goes by the name alone (`library.db-wal`,
+  `-shm` and `-journal`). If something else has such a name, a link to a song say, neither
+  musefs nor a plugin opens the store. A program that opens it without them has no such
+  check.
 
 **Tests**
 
 - `musefs/tests/originals.rs::whatever_musefs_does_the_originals_stay_as_they_are`: every
   command, every way to serve, and everything that would change a file tried through the
   mount. The filesystem is the judge: the ctime of no file may move.
+- `musefs/tests/originals.rs::a_song_that_is_linked_where_sqlite_writes_stays_as_it_is`: with
+  every command, and `contrib/python-musefs/tests/test_side_files.py::test_a_file_that_is_not_sqlites_is_left_alone`
+  for the plugins.
+- `musefs/tests/migrate_killed.rs::a_kill_leaves_a_store_or_a_snapshot_that_is_whole`: what
+  SQLite itself leaves there does not keep the store shut.
 - `musefs-fuse/tests/read_consistency.rs::write_ops_are_refused_on_read_only_mount`
 
 ## The mount
@@ -442,7 +451,7 @@ changed.
 
 - `musefs/tests/at_size.rs::no_command_takes_out_of_proportion_long_on_a_larger_library`:
   1,000 files and 8,000, a quarter of them without tags, which all get one name, and a
-  quarter in one folder.
+  quarter in one folder. Then with names that differ only in case, or in what is cut off.
 - `contrib/beets/tests/test_at_size.py::test_no_command_takes_out_of_proportion_long_on_a_larger_library`
 - `contrib/lidarr/tests/test_at_size.py::test_no_sync_takes_out_of_proportion_long_on_a_larger_library`:
   and the sync of one album does not grow with the library.
@@ -457,7 +466,8 @@ right, it refuses.
 
 **Limits**
 
-- A `scan` counts files that are no audio as `skipped`, and exits with 0.
+- A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
+  file is stored without the tags or pictures that could not be read, and says so.
 - A refusal is no failure of a plugin's sync as a whole. It says which files it left out.
 - The tests fill the disk by limiting how large a file may grow. A disk that says it has
   written what it has not fools musefs too.
@@ -467,6 +477,7 @@ right, it refuses.
 - `musefs/tests/failures.rs::success_on_a_disk_that_fills_up_means_that_all_was_done`:
   every command that writes, with a little more room each time until all of it fits.
 - `musefs/tests/cli_process.rs::scan_with_a_failing_file_exits_two`
+- `musefs/tests/cli_process.rs::a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2`
 - `musefs/tests/cli_process.rs::a_prune_reports_the_folders_it_kept_and_exits_2`
 - `musefs/tests/cli_process.rs::a_current_store_that_cannot_be_opened_is_an_error`
 - `musefs-cli/tests/migrate.rs::an_explicit_revalidate_exits_two_until_no_track_is_owed_one`

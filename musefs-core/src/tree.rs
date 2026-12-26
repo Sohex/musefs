@@ -237,8 +237,10 @@ pub struct VirtualTree {
     /// so fresh and re-rendered folded trees compare equal.
     folded_children: ImHashMap<u64, ImHashMap<Name, u64>>,
     track_to_inode: ImHashMap<i64, u64>,
-    /// `folder -> rendered name -> rank`: every rank below is known to be taken, so that
-    /// a name which thousands of tracks render to is not probed from the start for each.
+    /// `folder -> name that is tried first -> rank`: every rank below is known to be taken,
+    /// so that thousands of tracks which want the same names do not each probe them from the
+    /// start. The key is the first name tried with a rank of as many digits, so names that
+    /// differ only in case, or behind what is cut off, share it: see `disambiguate`.
     /// Adding a name frees none, and removing one from a folder forgets the folder. Empty
     /// but while tracks are put in.
     ranks_taken: HashMap<u64, HashMap<Name, u32>>,
@@ -537,16 +539,23 @@ impl VirtualTree {
         if !self.taken(dir, name) {
             return name.to_string();
         }
-        let known = self.ranks_taken.get(&dir).and_then(|names| names.get(name));
-        for k in known.copied().unwrap_or(2).. {
-            let candidate = suffix_candidate(name, k);
-            if !self.taken(dir, &candidate) {
-                let names = self.ranks_taken.entry(dir).or_default();
-                names.insert(Name::from(name), k);
-                return candidate;
+        // Two names that lead to the same candidate for one rank do so for every rank of as
+        // many digits, since that is what decides how much of a long name is cut off.
+        for (first, end) in (0..9).map(|digits| (10u32.pow(digits).max(2), 10u32.pow(digits + 1))) {
+            let family = Name::from(self.rendered_key(&suffix_candidate(name, first)));
+            let known = self.ranks_taken.get(&dir).and_then(|f| f.get(&family));
+            for k in known.copied().unwrap_or(first)..end {
+                let candidate = suffix_candidate(name, k);
+                if !self.taken(dir, &candidate) {
+                    let families = self.ranks_taken.entry(dir).or_default();
+                    families.insert(family, k);
+                    return candidate;
+                }
             }
+            let families = self.ranks_taken.entry(dir).or_default();
+            families.insert(family, end);
         }
-        unreachable!("an unoccupied candidate rank always exists")
+        unreachable!("no folder holds a billion names")
     }
 
     /// Mirror a child insertion into the folded index (no-op unless folding).
@@ -643,38 +652,22 @@ impl VirtualTree {
     /// Cheap rename-relevance gate for the child of `dir` whose current key is
     /// `name` and pre-disambiguation name is `rendered`: true if perturbing that
     /// child (removal, or a dir's introducing-id change) could rename any sibling
-    /// in a fresh build. O(log)-probe based on the fresh-build invariant: a
-    /// non-empty collision group always occupies its base key, with no free
-    /// candidate rank below an occupied member. False positives only cost a
-    /// redundant subtree rebuild; false negatives would break equivalence.
+    /// in a fresh build. Based on the fresh-build invariant: a non-empty collision
+    /// group always occupies its base key. False positives only cost a redundant
+    /// subtree rebuild; false negatives would break equivalence.
     fn collision_gate(&self, dir: u64, name: &str, rendered: &str) -> bool {
         // A suffixed member, or a literal name shaped like one (it may be the key
         // a pushed group member reclaims), is always rename-relevant.
         if name != rendered || is_suffix_shaped(name) {
             return true;
         }
-        let Some(kids) = self.children.get(&dir) else {
-            return false;
-        };
         // `name == rendered`: this child owns its base key. Rename-relevant iff
-        // some other child (file or dir) shares the rendered name — probe the
-        // generated candidate keys until the first free rank.
-        for k in 2u32.. {
-            let candidate = suffix_candidate(rendered, k);
-            match kids.get(candidate.as_str()) {
-                None => return false,
-                Some(c) => {
-                    if self
-                        .nodes
-                        .get(c)
-                        .is_some_and(|n| &*n.rendered_name == rendered)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        unreachable!("probe terminates at the first free candidate rank")
+        // some other child (file or dir) shares the rendered name. The first or
+        // the second of the group is another one, however many there are.
+        self.rendered_children
+            .get(&dir)
+            .and_then(|groups| groups.get(self.rendered_key(rendered).as_ref()))
+            .is_some_and(|group| group.keys().any(|other| **other != *name))
     }
 
     /// All track ids referenced by file nodes (used to prune stale cache entries).
@@ -1220,7 +1213,7 @@ fn truncate_component(name: &str, preserve_ext: bool) -> Cow<'_, str> {
 
 /// The rank-`k` disambiguated candidate for `name` (k >= 2): ` (k)` appended to
 /// the stem, before any extension. Single source of the suffix format —
-/// `disambiguate` generates with it and `collision_gate` probes with it.
+/// `disambiguate` generates with it.
 fn suffix_candidate(name: &str, k: u32) -> String {
     let (stem, ext) = split_suffix_parts(name);
     let suffix = format!(" ({k})");
@@ -1373,6 +1366,86 @@ mod tests {
     /// Names that many tracks render to, among tracks whose own name looks like a rank.
     /// Each gets the first rank that is free, also after one was taken out. What they are to
     /// get is written out, so that it owes nothing to how the tree works it out.
+    /// The more digits a rank has, the more is cut off a long name. So two of them can want
+    /// the same names from the first rank, from 10 or from 100 on, or never.
+    #[test]
+    fn long_names_get_the_first_free_rank() {
+        for fold in [false, true] {
+            let mut alloc = InodeAllocator::new(fold);
+            let mut tree = VirtualTree::build_with_ci(&[], &mut alloc, fold);
+            let mut taken = std::collections::HashSet::new();
+            let tails = [
+                "a",
+                "ba",
+                "aaaa",
+                "baaa",
+                "aaaaa",
+                "baaaa",
+                "caaaa",
+                "aaaaaa",
+                "baaaaa",
+                "aaaaaaaaa",
+                "baaaaaaaa",
+                "AAAA",
+            ];
+            for id in 0..900 {
+                let tail = tails[id % tails.len()];
+                let stem = format!("{}{tail}", "x".repeat(250 - tail.len()));
+                let ranked = (2..).map(|rank| {
+                    let rank = format!(" ({rank}).flac");
+                    format!("{}{rank}", &stem[..255 - rank.len()])
+                });
+                let first = format!("{stem}.flac");
+                let mut wanted = std::iter::once(first.clone()).chain(ranked);
+                let as_compared = |name: &str| {
+                    if fold {
+                        name.to_lowercase()
+                    } else {
+                        name.into()
+                    }
+                };
+                let wanted = wanted.find(|name| taken.insert(as_compared(name))).unwrap();
+                let id = i64::try_from(id).unwrap();
+                tree.insert_file(id, &format!("D/{first}").into(), &mut alloc);
+                let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
+                assert_eq!(*node.name, *wanted, "track {id}, fold: {fold}");
+            }
+        }
+    }
+
+    /// Names that clash with many others, though none is the same as another, or few are.
+    #[test]
+    fn a_change_among_names_that_clash_matches_a_new_tree() {
+        let case = |i: i64| {
+            let letter = |(bit, c): (usize, char)| {
+                if i >> bit & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            };
+            "abc".chars().enumerate().map(letter).collect::<String>()
+        };
+        let long = |i: i64| format!("{}{}", "x".repeat(247), 100 + i / 2);
+        let names: [&dyn Fn(i64) -> String; 2] = [&case, &long];
+        for (name, fold) in names.into_iter().zip([true, false]) {
+            let path = |i: i64| format!("D/{}.flac", name(i)).into();
+            let all: Vec<(i64, RenderedPath)> = (0..8).map(|i| (i, path(i))).collect();
+            for gone in 0..8 {
+                let mut alloc = InodeAllocator::new(fold);
+                let mut tree = VirtualTree::build_with_ci(&all, &mut alloc, fold);
+                let mut left = all.clone();
+                left.remove(usize::try_from(gone).unwrap());
+                let states: std::collections::HashMap<i64, TrackRenderState> =
+                    left.iter().map(|(id, path)| (*id, trs(path))).collect();
+                tree.apply_changes(&states, &[], &[], &[gone], &mut alloc)
+                    .unwrap();
+                let wanted = VirtualTree::build_with_ci(&left, &mut alloc.clone(), fold);
+                assert_eq!(paths_of(&tree), paths_of(&wanted), "without {gone}");
+            }
+        }
+    }
+
     #[test]
     fn a_name_gets_the_first_free_rank() {
         // (the name, what it gets, what it gets where case is folded). The Greek ones are one

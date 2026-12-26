@@ -1,9 +1,10 @@
 //! Every `musefs …` that the docs tell people to run is one that musefs accepts. What it
 //! then does, and how long that takes, is for `musefs/tests/{at_size,cli_process}.rs`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use clap::CommandFactory;
 use musefs_cli::Cli;
 
 fn pages(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -66,7 +67,7 @@ fn every_command_in_the_docs_is_one_that_musefs_accepts() {
                         continue;
                     }
                     checked += 1;
-                    if let Err(e) = Cli::command().try_get_matches_from(&words) {
+                    if let Err(e) = common::parse_from::<Cli>(words) {
                         wrong.push(format!("{}: {line}\n{e}", file.display()));
                     }
                 }

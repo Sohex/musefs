@@ -214,7 +214,11 @@ pub struct ScanStats {
     /// Files skipped because a track already exists at that path.
     pub already_present: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// Per-extension tally of files skipped during the directory walk because their
@@ -295,8 +299,10 @@ enum SkipReason {
     Raced,
     /// A directory or directory entry the walk could not read or classify.
     WalkUnreadable,
-    /// A symlink the walk could not resolve, or one closing a cycle.
+    /// A symlink the walk could not resolve.
     WalkSymlink,
+    /// A symlink to a folder that the walk has been to: nothing is left out for it.
+    WalkCycle,
     /// Not a file passed over but part of one: it is stored without the tags or
     /// pictures that could not be read (#815, #816).
     PartialMetadata,
@@ -305,7 +311,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 11] = [
+    const ALL: [SkipReason; 12] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -316,6 +322,7 @@ impl SkipReason {
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
         SkipReason::PartialMetadata,
     ];
 
@@ -334,7 +341,11 @@ impl SkipReason {
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
     /// queued for them, so they are neither `skipped` (the unsupported-extension
     /// tally) nor `failed` (a probe or ingest that ran and lost).
-    const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
+    const WALK: [SkipReason; 3] = [
+        SkipReason::WalkUnreadable,
+        SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
+    ];
 
     /// Counted in no `ScanStats` field either: the file itself was stored.
     const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
@@ -351,6 +362,7 @@ impl SkipReason {
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::WalkCycle => "symlink-cycle",
             SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
@@ -451,6 +463,11 @@ impl FailureTally {
     /// was clean.
     fn walk_summary(&self) -> Option<String> {
         self.summary("walk errors", &SkipReason::WALK)
+    }
+
+    /// How much the walk could not read: see [`ScanStats::unread`].
+    fn unread(&self) -> u64 {
+        self.count(SkipReason::WalkUnreadable) + self.count(SkipReason::WalkSymlink)
     }
 
     /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
@@ -561,7 +578,11 @@ pub struct RevalidateStats {
     /// missing or empty too. See [`revalidate_with`].
     pub kept: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// A track a prune would delete: see [`preview_prune`].
@@ -863,7 +884,7 @@ fn descend(
     };
     if !visited.insert(dir_key(&meta)) {
         tally.failures.record(
-            SkipReason::WalkSymlink,
+            SkipReason::WalkCycle,
             format_args!("skipping symlink cycle at {}", path.display()),
         );
         return Ok(());
@@ -3508,6 +3529,7 @@ fn run_pipeline(
         already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
+        unread: failures.unread(),
     };
     // Every `failed` increment must be paired with a `failures.record`, or the
     // breakdown would silently understate the number it exists to explain.
@@ -3551,6 +3573,7 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
         already_present: 0,
         failed: 0,
         raced: 0,
+        unread: 0,
     };
     for path in files {
         let bytes = std::fs::read(&path)?;
@@ -4035,6 +4058,7 @@ fn revalidate_pass<M>(
         kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
+        unread: failures.unread(),
     };
     Ok((stats, pruned))
 }

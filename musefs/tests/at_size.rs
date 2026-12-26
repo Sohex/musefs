@@ -75,6 +75,42 @@ fn old_store(path: &Path, files: &[PathBuf]) {
     tx.commit().unwrap();
 }
 
+/// The title of the `i`th track, for all to clash: they differ only in case, or in what is
+/// cut off to make room for a rank. Of the long ones, two each are the same, as otherwise
+/// every one of them would get its name as it is.
+fn clashing_name(kind: &str, i: usize) -> String {
+    if kind == "long" {
+        return format!("{}{:04x}", "x".repeat(246), i / 2);
+    }
+    let letters = "abcdefghijklmnopqrst".chars().enumerate();
+    let letter = |(bit, c): (usize, char)| match i >> bit & 1 {
+        1 => c.to_ascii_uppercase(),
+        _ => c,
+    };
+    letters.map(letter).collect()
+}
+
+fn clash(conn: &mut Connection, kind: &str, shift: usize) {
+    let tx = conn.transaction().unwrap();
+    let ids: Vec<i64> = tx
+        .prepare("SELECT id FROM tracks ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tx.execute("DELETE FROM tags WHERE key = 'title'", [])
+        .unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?1, 'title', ?2, 0)",
+            (id, clashing_name(kind, i + shift)),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
 /// What each step took, on a library of `n` files.
 fn times(n: usize) -> Vec<(&'static str, Duration)> {
     let dir = tempfile::tempdir().unwrap();
@@ -135,6 +171,31 @@ fn times(n: usize) -> Vec<(&'static str, Duration)> {
     let refreshed = start.elapsed();
     drop((mount, conn));
 
+    // Names that are not the same, but get in each other's way all the same.
+    let clashing = [
+        ("mount, names by case", "--case-insensitive=true", "case"),
+        ("mount, long names", "--case-insensitive=false", "long"),
+    ];
+    for (what, flag, kind) in clashing {
+        let mut conn = Connection::open(&store).unwrap();
+        clash(&mut conn, kind, 0);
+        drop(conn);
+        let args = ["mount", "--dry-run", flag, "--template", "$title"];
+        step(what, 0, &args, None, &store);
+    }
+    let mount = Mounted::new(&store, &["--template", "$title", "--poll-interval-ms", "0"]);
+    let start = Instant::now();
+    clash(&mut Connection::open(&store).unwrap(), "long", 1);
+    let renamed = mount
+        .path()
+        .join(format!("{}.flac", clashing_name("long", 1)));
+    while !renamed.exists() {
+        assert!(start.elapsed() < Duration::from_secs(300), "no refresh");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let clashed = start.elapsed();
+    drop(mount);
+
     // Moved, every file of it, and found again.
     let moved = library.with_file_name("moved");
     std::fs::rename(&library, &moved).unwrap();
@@ -164,6 +225,7 @@ fn times(n: usize) -> Vec<(&'static str, Duration)> {
         ("mount", mounted),
         ("list it all", walked),
         ("refresh", refreshed),
+        ("refresh, long names", clashed),
     ]);
     times
 }

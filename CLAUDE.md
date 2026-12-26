@@ -71,7 +71,7 @@ Consult these before exploring by hand; they are kept current.
   test suite**, `shellcheck`/`yamllint` over tracked shell/YAML files, and ruff
   over the Python paths — a commit with red tests is always rejected, so TDD
   plans need each commit green. The cargo gate is skipped for docs-only commits
-  (every staged path under `docs/` or a `*.md` file); the shell/YAML legs skip
+  (every staged path under `docs/` or a `*.md` file), but for the test of the commands they show; the shell/YAML legs skip
   when their tool is absent.
 - The `fuzz/` crate is outside the workspace: format-layer API changes can
   break it silently — `cargo +nightly fuzz build` to check

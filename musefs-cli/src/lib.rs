@@ -383,13 +383,31 @@ pub struct MigrateArgs {
     pub jobs: usize,
 }
 
+/// What a run could not read, for its last line, if there was any: it is why the run exits
+/// with 2 where nothing failed.
+struct Unread(u64, u64);
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(unread, raced) = self;
+        if *unread > 0 {
+            write!(f, ", {unread} folder(s) or link(s) not readable")?;
+        }
+        if *raced > 0 {
+            write!(f, ", {raced} changed while being read")?;
+        }
+        Ok(())
+    }
+}
+
 /// Open (creating/migrating) the DB at `db_path` once, then scan each target in
 /// `targets` (a file or a directory; directories recurse). With `quiet`,
 /// suppress the per-target summary on stdout. Fails fast:
 /// the first failing target aborts the batch; targets already scanned stay
 /// committed (ingest is an idempotent upsert).
 ///
-/// Returns the total per-file `failed` count across all targets. Per-file
+/// Returns how much it left undone across all targets: files that failed or changed
+/// while they were read, and what the walk could not read. Per-file
 /// failures (an unparseable/uningestible entry) do not abort the batch — only a
 /// hard `Err` does — so the caller inspects the returned count to signal partial
 /// or total ingest failure via the process exit code (#554).
@@ -414,24 +432,25 @@ pub fn run_scan(
     opts.checksum = checksum.into();
     opts.strictness = match_mode.into();
     opts.force = force;
-    let mut total_failed = 0u64;
+    let mut undone = 0u64;
     for target in targets {
         reporter.start_target();
         let start = Instant::now();
         let stats = musefs_core::scan_directory_with(&db, target, &opts)
             .with_context(|| format!("scanning {}", target.display()))?;
-        total_failed += stats.failed;
+        undone += stats.failed + stats.raced + stats.unread;
         if !quiet {
             // Suspended like a log record: the bar is still ticking between
             // targets, and an un-lifted frame would swallow the summary line.
             progress::suspend(|| {
                 println!(
-                    "scanned {}: {} file(s), {} already present, skipped {}, failed {} in {}",
+                    "scanned {}: {} file(s), {} already present, skipped {}, failed {}{} in {}",
                     target.display(),
                     stats.scanned,
                     stats.already_present,
                     stats.skipped,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             });
@@ -439,7 +458,7 @@ pub fn run_scan(
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
-    Ok(total_failed)
+    Ok(undone)
 }
 
 /// The warning `mount`, `scan` and `revalidate` print while tracks still await
@@ -514,8 +533,9 @@ fn outermost(targets: &[PathBuf], looked: impl Fn()) -> Vec<(&PathBuf, Vec<PathB
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
-/// Returns how many files and tracks it left undone: those that failed, and those a
-/// prune kept because their folder is gone too.
+/// Returns how much it left undone: files that failed or changed while they were read,
+/// what the walk could not read, and tracks that a prune kept because their folder is
+/// gone too.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::fn_params_excessive_bools)] // one per CLI toggle
 pub fn run_revalidate(
@@ -557,16 +577,17 @@ pub fn run_revalidate(
             }
             stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.kept;
+        undone += stats.failed + stats.raced + stats.unread + stats.kept;
         if !quiet {
             progress::suspend(|| {
                 println!(
-                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed in {}",
+                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed{} in {}",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
                     stats.pruned,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             });
@@ -626,7 +647,7 @@ pub fn run_prune_preview(
             }
             preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.kept;
+        undone += stats.failed + stats.raced + stats.unread + stats.kept;
         progress::suspend(|| {
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
@@ -634,12 +655,13 @@ pub fn run_prune_preview(
             if !quiet {
                 println!(
                     "dry run of {}: {} would be updated, {} unchanged, {} would be pruned, \
-                     {} failed in {}; nothing was written",
+                     {} failed{} in {}; nothing was written",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
                     stats.pruned,
                     stats.failed,
+                    Unread(stats.unread, stats.raced),
                     HumanDuration(start.elapsed()),
                 );
             }
@@ -1196,7 +1218,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
     let owed = Db::open(&args.db)?.count_tracks_awaiting_revalidate()?;
     if failed > 0 || owed > 0 {
         println!(
-            "the store is upgraded, but the revalidate counted {failed} failed file(s) and left \
+            "the store is upgraded, but the revalidate left {failed} file(s) or folder(s) undone and \
              {owed} track(s) not re-probed; this run exits 2. If their files are gone for good, \
              `musefs revalidate {} --db {} --prune` removes them, with --recursive if \
              their folders are gone too, and --confirm if it was all of them.",
@@ -1819,7 +1841,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             )?;
             // Per-file ingest failures are not a hard error (they don't abort the
             // batch), but a pipeline like `scan && mount` needs a machine-detectable
-            // signal that not everything ingested. Exit 2 marks any per-file failure
+            // signal that not everything ingested. Exit 2 marks anything left undone
             // (partial or total); it overlaps clap's usage-error code, but only ever
             // fires after a successful parse + run (#554).
             Ok(if failed > 0 {
@@ -1887,7 +1909,26 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_args;
+
+#[cfg(test)]
 mod tests {
+    /// What a run left undone makes it exit with 2, so its last line says so too.
+    #[test]
+    fn the_last_line_says_what_was_not_read() {
+        let said = |unread, raced| super::Unread(unread, raced).to_string();
+        assert_eq!(said(0, 0), "");
+        assert_eq!(said(2, 0), ", 2 folder(s) or link(s) not readable");
+        assert_eq!(said(0, 1), ", 1 changed while being read");
+        assert_eq!(
+            said(1, 3),
+            ", 1 folder(s) or link(s) not readable, 3 changed while being read"
+        );
+    }
+
+    use super::test_args::parse_from;
+
     use super::*;
 
     /// #705: the warning names the count and the command while any track lacks
@@ -2009,7 +2050,6 @@ mod tests {
     /// out. The boundary is exact: the same run with that room completes.
     #[test]
     fn migrate_refuses_up_front_when_a_filesystem_is_short() {
-        use clap::Parser;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.db");
         musefs_db::seed_store_at_version(&db, musefs_db::LATEST_VERSION - 1).unwrap();
@@ -2190,8 +2230,7 @@ mod tests {
 
     #[test]
     fn migrate_command_parses_its_flags() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "migrate",
             "--db",
@@ -2224,8 +2263,7 @@ mod tests {
     /// scripted run silently do work nobody asked for.
     #[test]
     fn migrate_offers_default_to_unset_not_false() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "migrate", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "migrate", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Migrate(args) => {
                 assert_eq!(args.vacuum, None);
@@ -2244,9 +2282,8 @@ mod tests {
     /// quietly honoured.
     #[test]
     fn migrate_rejects_repair_alongside_no_snapshot() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from([
+            parse_from::<Cli>([
                 "musefs",
                 "migrate",
                 "--db",
@@ -2258,16 +2295,15 @@ mod tests {
         );
         // Either alone is fine.
         for flag in ["--repair", "--no-snapshot"] {
-            Cli::try_parse_from(["musefs", "migrate", "--db", "/tmp/x.db", flag])
+            parse_from::<Cli>(["musefs", "migrate", "--db", "/tmp/x.db", flag])
                 .unwrap_or_else(|e| panic!("{flag} alone must parse: {e}"));
         }
     }
 
     #[test]
     fn migrate_rejects_a_named_snapshot_alongside_no_snapshot() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from([
+            parse_from::<Cli>([
                 "musefs",
                 "migrate",
                 "--db",
@@ -2282,8 +2318,7 @@ mod tests {
 
     #[test]
     fn read_ahead_budget_flag_maps_to_mount_config() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2331,8 +2366,7 @@ mod tests {
 
     #[test]
     fn read_ahead_budget_zero_disables() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2351,9 +2385,8 @@ mod tests {
 
     #[test]
     fn read_ahead_prefetch_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2362,7 +2395,7 @@ mod tests {
             "Phase-2 prefetch must default off"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--read-ahead-prefetch"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--read-ahead-prefetch"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2374,9 +2407,8 @@ mod tests {
 
     #[test]
     fn trust_backing_mtime_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2385,7 +2417,7 @@ mod tests {
             "the getattr re-stat must stay the default"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--trust-backing-mtime"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--trust-backing-mtime"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2397,9 +2429,8 @@ mod tests {
 
     #[test]
     fn skip_on_missing_defaults_off_and_opts_in() {
-        use clap::Parser;
         let base = ["musefs", "mount", "/mnt", "--db", "/tmp/x.db"];
-        let off = Cli::try_parse_from(base).unwrap();
+        let off = parse_from::<Cli>(base).unwrap();
         let Command::Mount(args) = off.command else {
             panic!("expected Mount");
         };
@@ -2408,7 +2439,7 @@ mod tests {
             "skip-on-missing must default off"
         );
 
-        let on = Cli::try_parse_from(base.iter().chain(["--skip-on-missing"].iter())).unwrap();
+        let on = parse_from::<Cli>(base.iter().chain(["--skip-on-missing"].iter())).unwrap();
         let Command::Mount(args) = on.command else {
             panic!("expected Mount");
         };
@@ -2417,8 +2448,7 @@ mod tests {
 
     #[test]
     fn scan_command_parses_jobs_flag() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db", "--jobs", "3"])
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db", "--jobs", "3"])
             .unwrap();
         match cli.command {
             Command::Scan { jobs, targets, .. } => {
@@ -2434,8 +2464,7 @@ mod tests {
 
     #[test]
     fn scan_command_quiet_flag_defaults_off_and_parses() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan { quiet, .. } => assert!(!quiet),
             Command::Mount(..) => panic!("expected Scan"),
@@ -2445,7 +2474,7 @@ mod tests {
         }
         for arg in ["--quiet", "-q"] {
             let cli =
-                Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db", arg]).unwrap();
+                parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db", arg]).unwrap();
             match cli.command {
                 Command::Scan { quiet, .. } => assert!(quiet),
                 Command::Mount(..) => panic!("expected Scan"),
@@ -2458,8 +2487,7 @@ mod tests {
 
     #[test]
     fn scan_command_parses_follow_symlinks_flag() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "scan",
             "/m",
@@ -2481,8 +2509,7 @@ mod tests {
 
     #[test]
     fn scan_command_follow_symlinks_defaults_off() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan {
                 follow_symlinks, ..
@@ -2496,9 +2523,8 @@ mod tests {
 
     #[test]
     fn scan_command_parses_multiple_paths() {
-        use clap::Parser;
         let cli =
-            Cli::try_parse_from(["musefs", "scan", "/a", "/b", "/c", "--db", "/tmp/x.db"]).unwrap();
+            parse_from::<Cli>(["musefs", "scan", "/a", "/b", "/c", "--db", "/tmp/x.db"]).unwrap();
         match cli.command {
             Command::Scan { targets, .. } => {
                 assert_eq!(
@@ -2519,8 +2545,7 @@ mod tests {
 
     #[test]
     fn scan_accepts_force() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/d", "--force"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/d", "--force"]).unwrap();
         let Command::Scan { force, .. } = cli.command else {
             panic!("expected Scan");
         };
@@ -2529,15 +2554,12 @@ mod tests {
 
     #[test]
     fn revalidate_subcommand_parses_with_prune() {
-        use clap::Parser;
         let cli =
-            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
+            parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", "--prune"]).unwrap();
         // One widens what `--prune` deletes and one lists it: neither asks for anything
         // alone.
         for flag in ["--recursive", "--confirm", "--dry-run"] {
-            assert!(
-                Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err()
-            );
+            assert!(parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", flag]).is_err());
         }
         let Command::Revalidate { prune, targets, .. } = cli.command else {
             panic!("expected Revalidate");
@@ -2548,22 +2570,19 @@ mod tests {
 
     #[test]
     fn scan_rejects_prune() {
-        use clap::Parser;
-        assert!(Cli::try_parse_from(["musefs", "scan", "/m", "--db", "/d", "--prune"]).is_err());
+        assert!(parse_from::<Cli>(["musefs", "scan", "/m", "--db", "/d", "--prune"]).is_err());
     }
 
     #[test]
     fn revalidate_rejects_force() {
-        use clap::Parser;
         assert!(
-            Cli::try_parse_from(["musefs", "revalidate", "/m", "--db", "/d", "--force"]).is_err()
+            parse_from::<Cli>(["musefs", "revalidate", "/m", "--db", "/d", "--force"]).is_err()
         );
     }
 
     #[test]
     fn mount_args_parse_into_configs() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt/muse",
@@ -2602,11 +2621,10 @@ mod tests {
 
     #[test]
     fn workers_flag_maps_through_with_auto_default() {
-        use clap::Parser;
         let parse = |extra: &[&str]| {
             let mut argv = vec!["musefs", "mount", "/mnt/muse", "--db", "/tmp/x.db"];
             argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).unwrap();
+            let cli = parse_from::<Cli>(argv).unwrap();
             let Command::Mount(args) = cli.command else {
                 panic!("expected Mount");
             };
@@ -2619,11 +2637,10 @@ mod tests {
 
     #[test]
     fn keep_cache_flag_forms() {
-        use clap::Parser;
         let parse = |extra: &[&str]| {
             let mut argv = vec!["musefs", "mount", "/mnt/muse", "--db", "/tmp/x.db"];
             argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).unwrap();
+            let cli = parse_from::<Cli>(argv).unwrap();
             let Command::Mount(args) = cli.command else {
                 panic!("expected Mount");
             };
@@ -2640,8 +2657,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_defaults_to_os() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2651,7 +2667,6 @@ mod tests {
 
     #[test]
     fn case_insensitive_is_overridable() {
-        use clap::Parser;
         // The boolish set (1/0, yes/no, on/off, t/f) parses, not just true/false.
         for (val, want) in [
             ("true", true),
@@ -2663,7 +2678,7 @@ mod tests {
             ("on", true),
             ("off", false),
         ] {
-            let cli = Cli::try_parse_from([
+            let cli = parse_from::<Cli>([
                 "musefs",
                 "mount",
                 "/mnt",
@@ -2704,8 +2719,7 @@ mod tests {
 
     #[test]
     fn owner_and_modes_flow_into_fuse_config() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2733,8 +2747,7 @@ mod tests {
 
     #[test]
     fn owner_flags_default_to_process_identity() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2762,9 +2775,8 @@ mod tests {
 
     #[test]
     fn owner_or_group_auto_enables_allow_other() {
-        use clap::Parser;
         for arg in [["--owner", "0"], ["--group", "0"]] {
-            let cli = Cli::try_parse_from([
+            let cli = parse_from::<Cli>([
                 "musefs",
                 "mount",
                 "/mnt",
@@ -2784,8 +2796,7 @@ mod tests {
 
     #[test]
     fn allow_other_defaults_off_without_owner_group() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount");
         };
@@ -2795,8 +2806,7 @@ mod tests {
 
     #[test]
     fn expose_metrics_defaults_off() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "mount", "/mnt", "--db", "/tmp/x.db"]).unwrap();
         let Command::Mount(args) = cli.command else {
             panic!("expected Mount")
         };
@@ -2815,8 +2825,7 @@ mod tests {
 
     #[test]
     fn explicit_allow_other_flag_enables_it() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "mount",
             "/mnt",
@@ -2834,8 +2843,7 @@ mod tests {
 
     #[test]
     fn vacuum_command_parses_db_path() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["musefs", "vacuum", "--db", "/tmp/x.db"]).unwrap();
+        let cli = parse_from::<Cli>(["musefs", "vacuum", "--db", "/tmp/x.db"]).unwrap();
         let Command::Vacuum { db } = cli.command else {
             panic!("expected Vacuum");
         };

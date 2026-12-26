@@ -1,3 +1,5 @@
+mod common;
+
 use clap::Parser;
 use musefs_cli::{Cli, Command, MountArgs};
 
@@ -153,7 +155,7 @@ fn scan_help_lists_m4b_format() {
 
 #[test]
 fn dry_run_does_not_require_a_mountpoint() {
-    let cli = Cli::try_parse_from(["musefs", "mount", "--db", "/tmp/m.db", "--dry-run"])
+    let cli = common::parse_from::<Cli>(["musefs", "mount", "--db", "/tmp/m.db", "--dry-run"])
         .expect("dry-run should parse without a mountpoint");
     match cli.command {
         Command::Mount(args) => {
@@ -167,14 +169,14 @@ fn dry_run_does_not_require_a_mountpoint() {
 
 #[test]
 fn mount_without_dry_run_still_requires_a_mountpoint() {
-    let err = Cli::try_parse_from(["musefs", "mount", "--db", "/tmp/m.db"])
+    let err = common::parse_from::<Cli>(["musefs", "mount", "--db", "/tmp/m.db"])
         .expect_err("a real mount must demand a mountpoint");
     assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 }
 
 #[test]
 fn boolish_mount_flags_work_as_bare_switches() {
-    let cli = Cli::try_parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -400,7 +402,7 @@ fn fallback_value_may_contain_equals_and_last_duplicate_wins() {
 
 #[test]
 fn fallback_without_equals_is_rejected() {
-    let err = Cli::try_parse_from([
+    let err = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",

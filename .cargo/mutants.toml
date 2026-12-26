@@ -115,11 +115,11 @@ exclude_re = [
     # shim, like the metrics counters above. (Was in `probe_body` before #651 moved
     # the message out of the log call and into this helper.)
     # guard: op=">" fn="unparseable" rows=3
-'musefs-core/src/scan\.rs:1666:31:',
+'musefs-core/src/scan\.rs:1687:31:',
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3173:46:',
+'musefs-core/src/scan\.rs:3194:46:',
     # probe_body's FLAC tail-read predicate
     # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
     # every .flac, and every other file that opens with an ID3v2 tag, pay the
@@ -131,7 +131,7 @@ exclude_re = [
     # (`scan_bytes_read`), which lives behind the `metrics` feature the in-diff
     # gate does not build — the same class as the batching-cadence entries below.
     # guard: op="&&" fn="probe_body" rows=1
-'musefs-core/src/scan\.rs:1604:41:',
+'musefs-core/src/scan\.rs:1625:41:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
@@ -144,30 +144,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3351:26:',
+'musefs-core/src/scan\.rs:3372:26:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3446:33:',
+'musefs-core/src/scan\.rs:3467:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3446:48:',
+'musefs-core/src/scan\.rs:3467:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3446:63:',
+'musefs-core/src/scan\.rs:3467:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3460:37:',
+'musefs-core/src/scan\.rs:3481:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3462:41:',
+'musefs-core/src/scan\.rs:3483:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3462:56:',
+'musefs-core/src/scan\.rs:3483:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3462:71:',
+'musefs-core/src/scan\.rs:3483:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3447:21:',
+'musefs-core/src/scan\.rs:3468:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3463:29:',
+'musefs-core/src/scan\.rs:3484:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -189,9 +189,9 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:3846:29:',
+'musefs-core/src/scan\.rs:3869:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:4036:29: replace \+ with -',
+'musefs-core/src/scan\.rs:4059:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -540,17 +540,15 @@ exclude_re = [
     # allocation bomb, plus equivalent boundary/capacity mutants. The 9 genuinely
     # killable survivors the same campaign found got TESTS instead of exclusions.
 
-    # VirtualTree::disambiguate candidate search assumes each ` (k)`-ranked
-    # candidate is a distinct, eventually-free key. Forcing `taken` always-true, or
-    # dropping the `!` that selects the free branch, spins the search forever
-    # (TIMEOUT-only) — the suffix_candidate / ancestor_in family. The
-    # `taken -> false` sibling IS caught and stays in scope.
+    # VirtualTree::disambiguate looks for a rank that is free, up to a billion. With
+    # `taken` always true there is none, and without the `!` it looks for one that is
+    # taken: neither ends in any time (TIMEOUT-only). The `taken -> false` sibling IS
+    # caught and stays in scope.
     'replace VirtualTree::taken -> bool with true',
-    # The `!` at col 16 (not the sibling at col 12, which IS caught); pinned by
-    # column like the ingest_unit `delete !` above. `delete` has no operator, so a
-    # line:col guard can't apply — column-anchored count instead.
+    # The `!` at col 20 (not the sibling at col 12, which IS caught). `delete` has no
+    # operator, so a line:col guard can't apply — column-anchored count instead.
     # guard: count=1
-    'musefs-core/src/tree\.rs:\d+:16: delete ! in VirtualTree::disambiguate',
+    'musefs-core/src/tree\.rs:\d+:20: delete ! in VirtualTree::disambiguate',
     # fold (case-fold) and join_path (node-path builder) const-returns: hang-class,
     # the InodeAllocator::key precedent. A constant fold/path collapses every node
     # onto one key, so path_of's `while cur != ROOT` walk self-loops forever. Real

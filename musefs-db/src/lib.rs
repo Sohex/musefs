@@ -17,6 +17,7 @@ pub use migrate::{DuplicatePath, PendingMigration, Rejections, TableRejections};
 #[cfg(any(test, feature = "test-support"))]
 pub use schema::seed_store_at_version;
 pub use schema::{LATEST_VERSION, PendingStep};
+mod side_files;
 mod structural;
 mod tags;
 mod tracks;
@@ -164,6 +165,7 @@ pub struct Db<M = ReadWrite> {
 impl Db<ReadWrite> {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Db> {
         let p = path.as_ref().to_path_buf();
+        side_files::check(&p)?;
         let mut conn = Connection::open(&p)?;
         Self::configure(&mut conn, true)?;
         Ok(Db {
@@ -230,6 +232,7 @@ impl Db<ReadOnly> {
     /// a strictly read-only DB directory will make this fail.
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Db<ReadOnly>> {
         let p = path.as_ref().to_path_buf();
+        side_files::check(&p)?;
         let conn = Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // No configure()/migrate and no foreign_keys pragma: the schema already
         // exists and no writes are possible on a read-only connection.

@@ -257,3 +257,57 @@ fn whatever_musefs_does_the_originals_stay_as_they_are() {
         &[],
     );
 }
+
+/// SQLite goes by the name of the files it keeps beside the store. One that is a hard link to
+/// a song would be written over, whatever the command.
+#[test]
+fn a_song_that_is_linked_where_sqlite_writes_stays_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("music");
+    std::fs::create_dir(&library).unwrap();
+    let song = library.join("a.flac");
+    std::fs::write(&song, common::make_flac(&["TITLE=A"], &vec![7; 20_000])).unwrap();
+    let (store, old) = (dir.path().join("s.db"), dir.path().join("old.db"));
+    let nowhere = dir.path().join("mnt");
+    std::fs::create_dir(&nowhere).unwrap();
+    let run = |args: &[&str], on: Option<&Path>, store: &Path| {
+        let mut command = musefs();
+        command.args(args).args(on).arg("--db").arg(store);
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said)
+    };
+    assert_eq!(run(&["scan"], Some(&library), &store).0, Some(0));
+    musefs_db::seed_store_at_version(&old, musefs_db::LATEST_VERSION - 1).unwrap();
+    let commands: [(&[&str], Option<&Path>, &Path); 9] = [
+        (&["scan"], Some(&library), &store),
+        (&["scan", "--force"], Some(&library), &store),
+        (&["revalidate"], Some(&library), &store),
+        (&["revalidate", "--prune"], Some(&library), &store),
+        (
+            &["revalidate", "--prune", "--dry-run"],
+            Some(&library),
+            &store,
+        ),
+        (&["vacuum"], None, &store),
+        (&["mount", "--dry-run"], None, &store),
+        (&["mount"], Some(&nowhere), &store),
+        (&["migrate", "--yes"], None, &old),
+    ];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        for (args, on, store) in commands {
+            let side = PathBuf::from(format!("{}{suffix}", store.display()));
+            let _ = std::fs::remove_file(&side);
+            std::fs::hard_link(&song, &side).unwrap();
+            let before = state(&library);
+            let (code, said) = run(args, on, store);
+            assert_eq!(code, Some(1), "{suffix} {args:?}: {said}");
+            assert!(said.contains(side.to_str().unwrap()), "{args:?}: {said}");
+            assert!(before == state(&library), "{suffix} {args:?}");
+            std::fs::remove_file(&side).unwrap();
+        }
+    }
+    for (args, on, store) in &commands[..7] {
+        assert_eq!(run(args, *on, store).0, Some(0), "{args:?}");
+    }
+}
