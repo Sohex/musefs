@@ -2957,7 +2957,7 @@ mod tests {
     #[test]
     fn a_panicking_task_strands_no_db_connection() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("guard.db");
+        let path = dir.path().canonicalize().unwrap().join("guard.db");
         musefs_db::Db::open(&path).unwrap(); // create + migrate (writer, sets WAL)
         let db = Arc::new(musefs_core::DbPool::new(musefs_db::Db::open(&path).unwrap()).unwrap());
         let pool = ThreadPool::new(1);

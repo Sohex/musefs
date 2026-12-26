@@ -1818,7 +1818,7 @@ mod migration_logging_tests {
     #[test]
     fn the_warning_names_the_store_path() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("library.db");
+        let path = dir.path().canonicalize().unwrap().join("library.db");
         {
             let conn = Connection::open(&path).unwrap();
             store_at_v1(&conn);

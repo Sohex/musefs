@@ -897,11 +897,12 @@ fn two_paths_differing_only_in_invalid_utf8_stay_two_tracks() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().canonicalize().unwrap();
     // `bad\x80name.flac` and `bad\x81name.flac`: distinct byte strings, and
     // both render as the same `bad<U+FFFD>name.flac` once converted lossily.
-    let a = dir.path().join(OsStr::from_bytes(b"bad\x80name.flac"));
-    let b = dir.path().join(OsStr::from_bytes(b"bad\x81name.flac"));
+    let a = dir.join(OsStr::from_bytes(b"bad\x80name.flac"));
+    let b = dir.join(OsStr::from_bytes(b"bad\x81name.flac"));
     assert_ne!(a, b);
 
     // Not every filesystem will host such a name. APFS and HFS+ enforce valid
@@ -926,7 +927,7 @@ fn two_paths_differing_only_in_invalid_utf8_stay_two_tracks() {
     common::write_flac(&b, &["TITLE=B"], &[0xBB; 512]);
 
     let db = Db::open_in_memory().unwrap();
-    let stats = scan_directory(&db, dir.path()).unwrap();
+    let stats = scan_directory(&db, &dir).unwrap();
     assert_eq!(stats.scanned, 2, "both files must be stored: {stats:?}");
     assert_eq!(stats.failed, 0, "{stats:?}");
 

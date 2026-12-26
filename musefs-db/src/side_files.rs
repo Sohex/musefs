@@ -275,16 +275,17 @@ mod tests {
     /// to see: it may be a file on which this process has locks, which closing it would drop.
     #[test]
     fn one_of_sqlites_that_has_another_name_is_not_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let [store, other] = ["s.db", "other.db"].map(|name| dir.path().join(name));
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
+        let [store, other] = ["s.db", "other.db"].map(|name| dir.join(name));
         drop(Db::open(&store).unwrap());
         for (suffix, magic) in [("-wal", &WAL_MAGIC[0][..]), ("-journal", &JOURNAL_MAGIC)] {
             let side = side_file(&store, suffix);
             std::fs::write(&side, [magic, &[0; 64]].concat()).unwrap();
             assert!(may_be_sqlites(&side, suffix));
-            std::fs::hard_link(&side, dir.path().join("copy")).unwrap();
+            std::fs::hard_link(&side, dir.join("copy")).unwrap();
             assert_eq!(refusals(&store), vec![Some(side.clone()); 3], "{suffix}");
-            std::fs::remove_file(dir.path().join("copy")).unwrap();
+            std::fs::remove_file(dir.join("copy")).unwrap();
             std::fs::remove_file(side).unwrap();
         }
 
@@ -309,8 +310,9 @@ mod tests {
     #[test]
     fn a_database_that_is_called_like_a_side_file_keeps_its_locks() {
         for suffix in SIDE_FILES {
-            let dir = tempfile::tempdir().unwrap();
-            let store = dir.path().join("s.db");
+            let folder = tempfile::tempdir().unwrap();
+            let dir = folder.path().canonicalize().unwrap();
+            let store = dir.join("s.db");
             let other = side_file(&store, suffix);
             let holder = Connection::open(&other).unwrap();
             holder.execute_batch("CREATE TABLE t (x)").unwrap();
@@ -390,13 +392,14 @@ mod tests {
         ];
         for suffix in SIDE_FILES {
             for (way, content, put) in ways {
-                let dir = tempfile::tempdir().unwrap();
-                let (store, original) = (dir.path().join("s.db"), dir.path().join("a.flac"));
+                let folder = tempfile::tempdir().unwrap();
+                let dir = folder.path().canonicalize().unwrap();
+                let (store, original) = (dir.join("s.db"), dir.join("a.flac"));
                 drop(Db::open(&store).unwrap());
                 std::fs::write(&original, content).unwrap();
                 let side = side_file(&store, suffix);
                 put(&original, &side);
-                let linked = dir.path().join("linked.db");
+                let linked = dir.join("linked.db");
                 std::os::unix::fs::symlink("s.db", &linked).unwrap();
                 for path in [&store, &linked] {
                     let wanted = vec![Some(side.clone()); 3];

@@ -262,13 +262,14 @@ fn whatever_musefs_does_the_originals_stay_as_they_are() {
 /// a song would be written over, whatever the command.
 #[test]
 fn a_song_that_is_linked_where_sqlite_writes_stays_as_it_is() {
-    let dir = tempfile::tempdir().unwrap();
-    let library = dir.path().join("music");
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path().canonicalize().unwrap();
+    let library = dir.join("music");
     std::fs::create_dir(&library).unwrap();
     let song = library.join("a.flac");
     std::fs::write(&song, common::make_flac(&["TITLE=A"], &vec![7; 20_000])).unwrap();
-    let (store, old) = (dir.path().join("s.db"), dir.path().join("old.db"));
-    let nowhere = dir.path().join("mnt");
+    let (store, old) = (dir.join("s.db"), dir.join("old.db"));
+    let nowhere = dir.join("mnt");
     std::fs::create_dir(&nowhere).unwrap();
     let run = |args: &[&str], on: Option<&Path>, store: &Path| {
         let mut command = musefs();
