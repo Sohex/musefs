@@ -98,6 +98,11 @@ either axis rebuilds. The `getattr` size cache compares `content_version` and
 the stamp for the same reason; it needs no path comparison of its own, because
 it re-stats the live path and holds no locator anything opens
 ([#679](https://github.com/Sohex/musefs/issues/679)).
+The cache is in four parts, each with a quarter of the budget, on any number of CPUs. A
+layout larger than that is built for each `open`. The largest are those of long M4As: the
+index of ten hours takes about 6 MiB, of the 16 that a part has by default. If several programs open a file at
+once, its layout is built once, and the others wait for it
+([#865](https://github.com/Sohex/musefs/issues/865)). If that fails, each tries for itself.
 Independently of the cache, **every**
 resolve re-stats the backing file and errors with `BackingChanged` if its
 size, mtime, ctime, or inode drifted from the scanned values, so a silently replaced
@@ -331,6 +336,12 @@ data behind a `warn` that is easy to lose in a scan of ten thousand files, and
 it did not cover text tags at all — an over-cap `tags.value` reached the DB
 `CHECK` and aborted the entire scan with an error naming neither the file nor
 the limit (#644).
+
+What `--exclude` names is left out before anything else is asked of it (`exclude.rs`), so a
+folder that cannot be read raises no error. A followed link is left out by its own name and by
+what it leads to. A prune asks the same of each stored path, since there may be nothing left to
+walk. An excluded track whose file is gone is not retargeted, and still counts as a candidate for
+a file that has moved: leaving it out must not make an ambiguous match a sure one.
 
 Symlinks are **not followed by default**: a symlinked file or directory is
 logged (`RUST_LOG=debug`) and skipped, which keeps the walk immune to

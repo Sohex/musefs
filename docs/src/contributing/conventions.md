@@ -65,6 +65,29 @@
   applied by any open. See
   [the store](../architecture/store.md#transparent-and-gated-migrations).
 
+## Conventions for data
+
+Most of what the reviews before 2.0.0 found broke one of these
+([#861](https://github.com/Sohex/musefs/issues/861)):
+
+- **Look again once the lock is held.** What was read before the write transaction may have
+  changed since. Compare the row, and the file if that is what it is about, inside of it.
+- **Stronger evidence outranks weaker.** A full hash that differs settles it, whatever the
+  fingerprint or the stamp say. So does a fingerprint that differs from an equal stamp.
+- **Unclear evidence keeps the data.** A drive that is not there looks like a folder that
+  was deleted. Keep the row, say so, and take a flag from whoever knows better. A warning
+  in the docs is no safeguard.
+- **Never delete by name alone.** That a file is called what ours are called does not make
+  it ours. Neither does a path make a track one that the caller asked about.
+- **That a row or a file is there does not show that the last step worked.** Pass a failure
+  on to whatever relies on the step, for each file.
+- **Nothing that can block runs on the dispatch thread.** That includes `close`, and the
+  drop of something that holds a file.
+- **Pass no destructive setting on to a subprocess.** `MUSEFS_PRUNE` is meant for what the
+  user runs, not for what a plugin starts.
+- **Mind what is done for each track.** If it looks at its folder or at the other tracks of
+  the same name, the whole takes the square of their number.
+
 ## Adding a format
 
 1. Implement probe + `synthesize_layout` in `musefs-format` (mirror an

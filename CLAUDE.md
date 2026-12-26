@@ -24,6 +24,16 @@ audio bytes are never copied. Read
 [architecture/serving.md](docs/src/architecture/serving.md#the-segment-model) before touching
 read/synthesis paths.
 
+## What musefs promises
+
+[Guarantees](docs/src/contributing/guarantees.md) lists each promise with its limits and
+the tests that prove it. A review, of your own work too, begins with: which of these does
+the change touch, and how else could they break? Sweep for other ways to break the same
+promise, not only for the same code elsewhere. A new promise, in the docs or in a flag's
+help, gets an entry there and a test whose judge shares no code with what it checks. The
+[conventions for data](docs/src/contributing/conventions.md#conventions-for-data) are what
+broke most often.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is
@@ -61,7 +71,7 @@ Consult these before exploring by hand; they are kept current.
   test suite**, `shellcheck`/`yamllint` over tracked shell/YAML files, and ruff
   over the Python paths — a commit with red tests is always rejected, so TDD
   plans need each commit green. The cargo gate is skipped for docs-only commits
-  (every staged path under `docs/` or a `*.md` file); the shell/YAML legs skip
+  (every staged path under `docs/` or a `*.md` file), but for the test of the commands they show; the shell/YAML legs skip
   when their tool is absent.
 - The `fuzz/` crate is outside the workspace: format-layer API changes can
   break it silently — `cargo +nightly fuzz build` to check

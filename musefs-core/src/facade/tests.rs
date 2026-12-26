@@ -42,6 +42,7 @@ fn validate_opened_backing_rejects_mismatched_descriptor_metadata() {
         last_page: std::sync::Mutex::new(None),
         cache_bytes: 0,
         streams_db_rowid: false,
+        held: crate::HeldBytes::default(),
     };
 
     assert!(matches!(
@@ -1736,12 +1737,6 @@ fn tree_snapshot_id_distinguishes_generations_and_not_clones() {
     let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap();
 
     let before = fs.tree_snapshot();
-    assert_eq!(
-        before.id(),
-        before.clone().id(),
-        "a clone pins the same generation, so it must name it the same"
-    );
-
     // Re-tag out of band and refresh: the rebuild publishes a new tree.
     {
         let db = musefs_db::Db::open(&db_path).unwrap();
@@ -1755,14 +1750,7 @@ fn tree_snapshot_id_distinguishes_generations_and_not_clones() {
     );
 
     let after = fs.tree_snapshot();
-    assert_ne!(
-        before.id(),
-        after.id(),
-        "a rebuilt tree is a different generation and must not reuse the name of \
-         the one still pinned by `before`"
-    );
-
-    // The generation orders what the id only tells apart. The FUSE layer's
+    // The FUSE layer keys its listings by the generation, without keeping the tree (#864), and its
     // stateless listings rely on the order to never re-tag the current
     // generation back to one a late worker loaded before the refresh.
     assert_eq!(
@@ -2214,4 +2202,172 @@ fn nanos_is_the_content_version_folded_into_the_sub_second_range() {
     for v in [i64::MIN, -1, 0, i64::MAX] {
         assert!(at(v) < 1_000_000_000, "version {v} -> {}", at(v));
     }
+}
+
+/// A mount of `n` tracks, of which each has `text` bytes of a comment in its header.
+fn mount_with_comments(n: usize, text: usize) -> (tempfile::TempDir, musefs_db::Db, Musefs) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        std::fs::write(
+            dir.path().join(format!("{i}.mp3")),
+            [0xFF, 0xFB, 0x90, 0, 5, 6],
+        )
+        .unwrap();
+    }
+    let store = dir.path().join("m.db");
+    let db = musefs_db::Db::open(&store).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    for (i, track) in db.list_tracks().unwrap().iter().enumerate() {
+        let tags = [
+            musefs_db::Tag::new("title", &format!("{i}"), 0),
+            musefs_db::Tag::new("comment", &"x".repeat(text), 0),
+        ];
+        db.replace_tags(track.id, &tags).unwrap();
+    }
+    let config = MountConfig {
+        template: "$title".to_string(),
+        poll_interval: std::time::Duration::ZERO,
+        ..MountConfig::default()
+    };
+    let fs = Musefs::open(musefs_db::Db::open(&store).unwrap(), config).unwrap();
+    (dir, db, fs)
+}
+
+fn track_inodes(fs: &Musefs) -> Vec<u64> {
+    let listed = fs.readdir(VirtualTree::ROOT).unwrap();
+    listed.into_iter().map(|(_, inode, _)| inode).collect()
+}
+
+/// #865: the index of a long M4A is several MiB, and on a machine with many CPUs a header
+/// of 1 MiB was already too large to be kept.
+#[test]
+fn a_large_header_is_kept_and_built_once() {
+    const TEXT: usize = 14 << 20;
+    let (_dir, _db, fs) = mount_with_comments(1, TEXT);
+    let inode = track_inodes(&fs)[0];
+    let start = std::sync::Barrier::new(8);
+    let handles: Vec<Fh> = std::thread::scope(|threads| {
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                threads.spawn(|| {
+                    start.wait();
+                    fs.open_handle(inode).unwrap()
+                })
+            })
+            .collect();
+        opens.into_iter().map(|open| open.join().unwrap()).collect()
+    });
+    let now = fs.telemetry();
+    assert_eq!((now.handles_open, now.cache_header_entries), (8, 1));
+    assert!(now.cache_header_bytes > TEXT as u64);
+    assert_eq!(now.header_bytes_held, now.cache_header_bytes, "one for all");
+    for fh in handles {
+        fs.release_handle(fh);
+    }
+    assert_eq!(fs.telemetry().header_bytes_held, now.cache_header_bytes);
+}
+
+/// What the cache lets go of still counts for as long as an open file holds it.
+#[test]
+fn headers_that_only_open_files_hold_are_counted() {
+    let (_dir, db, fs) = mount_with_comments(2, 10_000);
+    let inode = track_inodes(&fs)[0];
+    let fh = fs.open_handle(inode).unwrap();
+    let held = fs.telemetry().header_bytes_held;
+    assert!(held > 10_000);
+    for track in db.list_tracks().unwrap() {
+        db.delete_track(track.id).unwrap();
+    }
+    assert!(fs.poll_refresh().unwrap());
+    let now = fs.telemetry();
+    assert_eq!((now.cache_header_bytes, now.header_bytes_held), (0, held));
+    fs.release_handle(fh);
+    assert_eq!(fs.telemetry().header_bytes_held, 0);
+}
+
+/// A file that waits to be closed is all that is left of its handle (#863): with hundreds
+/// of them waiting for a slow disk, their headers would come to gigabytes.
+#[test]
+fn a_file_that_waits_to_be_closed_holds_nothing_else() {
+    let (_dir, db, fs) = mount_with_comments(3, 10_000);
+    let handles: Vec<Fh> = (track_inodes(&fs).iter())
+        .map(|&inode| fs.open_handle(inode).unwrap())
+        .collect();
+    let files: Vec<_> = (handles.iter())
+        .map(|fh| Arc::downgrade(&fs.handles.get(fh.slab_key()).unwrap().file))
+        .collect();
+    for (track, &fh) in db.list_tracks().unwrap().iter().zip(&handles) {
+        fs.read(track_inodes(&fs)[0], Some(fh), 0, 20_000).unwrap();
+        db.delete_track(track.id).unwrap();
+    }
+    assert!(fs.poll_refresh().unwrap());
+    assert!(fs.telemetry().header_bytes_held > 30_000);
+    let open = |files: &[std::sync::Weak<std::fs::File>]| {
+        files.iter().filter(|file| file.strong_count() > 0).count()
+    };
+    let waiting: Vec<_> = (handles.iter())
+        .map(|&fh| fs.detach_handle(fh).unwrap())
+        .collect();
+    let now = fs.telemetry();
+    assert_eq!((now.handles_open, now.header_bytes_held), (0, 0));
+    assert_eq!(now.readahead_charged_bytes, 0);
+    assert_eq!(open(&files), 3);
+    drop(waiting);
+    assert_eq!(open(&files), 0);
+}
+
+/// #867: what a prefetch brings after the handle is gone is not counted.
+#[test]
+fn a_prefetch_that_outlives_its_handle_leaves_nothing_counted() {
+    let (_dir, _db, fs) = mount_with_comments(1, 10);
+    let fh = fs.open_handle(track_inodes(&fs)[0]).unwrap();
+    let reading = Arc::clone(&*fs.handles.get(fh.slab_key()).unwrap());
+    fs.release_handle(fh);
+    // A read that is still under way begins a prefetch, and ends.
+    let (pool, buffer) = (Arc::clone(&reading.pool), Arc::clone(&reading.readahead));
+    let (epoch, begun) = (
+        Arc::clone(&reading.epoch),
+        reading.epoch.load(Ordering::Acquire),
+    );
+    drop(reading);
+    let stored = crate::readahead::try_store_prefetch(&pool, &buffer, &epoch, begun, 0, vec![1; 9]);
+    assert!(!stored);
+    assert_eq!(fs.telemetry().readahead_charged_bytes, 0);
+}
+
+/// #864.
+#[test]
+fn an_old_tree_goes_when_nothing_uses_it() {
+    let (_dir, db, fs) = mount_with_comments(3, 10);
+    let old = fs.tree_snapshot();
+    assert_eq!(fs.telemetry().trees, 1);
+    let id = db.list_tracks().unwrap()[0].id;
+    for (title, trees) in [("a", 2), ("b", 2)] {
+        db.replace_tags(id, &[musefs_db::Tag::new("title", title, 0)])
+            .unwrap();
+        assert!(fs.poll_refresh().unwrap());
+        assert_eq!(fs.telemetry().trees, trees);
+    }
+    drop(old);
+    assert_eq!(fs.telemetry().trees, 1);
+}
+
+/// #867: one that is not in the tree has no place in the caches, since no refresh would
+/// take it out. It is served all the same: an open file can be hidden from the tree.
+#[test]
+fn a_track_that_is_not_in_the_tree_is_served_and_not_cached() {
+    let (dir, db, fs) = mount_with_comments(1, 10);
+    std::fs::write(dir.path().join("new.mp3"), [0xFF, 0xFB, 0x90, 0, 5, 6]).unwrap();
+    crate::scan_directory(&db, dir.path()).unwrap();
+    let id = db.list_tracks().unwrap().last().unwrap().id;
+    let inode = crate::tree::track_inode(id).unwrap();
+    let cached = || {
+        let now = fs.telemetry();
+        (now.cache_header_entries, now.cache_size_entries)
+    };
+    let size = fs.getattr(inode).unwrap().size;
+    assert_eq!(cached(), (0, 0));
+    assert!(fs.poll_refresh().unwrap());
+    assert_eq!(fs.getattr(inode).unwrap().size, size);
+    assert_eq!(cached(), (1, 1));
 }

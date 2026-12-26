@@ -69,6 +69,14 @@ pub enum DbError {
         field: &'static str,
         expected: &'static str,
     },
+    /// SQLite would write over the file at `path`, or delete it, for its name alone.
+    #[error(
+        "opening the store would destroy {}: it has the name of a file that SQLite keeps \
+         beside the store, but is something else, or a link. Move it away. If it is a link \
+         to such a file of a store in use, stop what uses the store first",
+        path.display()
+    )]
+    ForeignSideFile { path: std::path::PathBuf },
     /// Two `tracks` rows name one backing path, once as text and once as bytes,
     /// and both carry tags or art links. The 2.0.0 upgrade gives a path one row,
     /// and keeping either would drop what the other carries, so the repair
