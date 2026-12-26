@@ -154,6 +154,8 @@ def test_a_test_behind_a_feature_needs_a_job_that_turns_it_on(repo):
         ("cargo test -p crate-a --doc -- --ignored", False),
         ("X=1 cargo test -p crate-a -- --ignored", True),
         ("echo cargo test --workspace -- --ignored", False),
+        ("! cargo test --workspace -- --ignored", False),
+        ("if cargo test --workspace -- --ignored", False),
     ],
 )
 def test_which_commands_run_an_ignored_integration_test(command, covers):
@@ -172,6 +174,8 @@ def test_which_commands_run_an_ignored_integration_test(command, covers):
         ("pip install pytest contrib/x", False),
         ("python -m pip install pytest contrib/x", False),
         ("echo python -m pytest contrib/x", False),
+        ("! pytest contrib/x", False),
+        ("if python -m pytest contrib/x", False),
         ("grep -m pytest contrib/x", False),
         ("pytest --collect-only contrib/x", False),
         ("sudo", False),
@@ -198,7 +202,11 @@ def test_a_commented_out_command_runs_nothing(repo):
         ("on:\n  pull_request:\n", "    continue-on-error: true\n", False),
         ("on:\n  pull_request:\n", "    continue-on-error: false\n", True),
         ("on:\n  pull_request:\n", "    continue-on-error: ${{ true }}\n", False),
+        ("on:\n  pull_request:\n", "    continue-on-error: ${{ true && false }}\n", True),
         ("on:\n  pull_request:\n", "    if: false\n", False),
+        ("on:\n  pull_request:\n", "    if: false # for now\n", False),
+        ("on:\n  pull_request:\n", "    if: ${{ false || true }}\n", True),
+        ("on:\n  pull_request:\n", "    if: false || true\n", True),
         ("on:\n  pull_request:\n", "    if: ${{ false }}\n", False),
         ("on:\n  pull_request:\n", "    if: github.event_name != 'push'\n", True),
     ],
@@ -243,13 +251,21 @@ def test_a_script_counts_when_a_job_calls_it(repo):
 
 
 def test_commands_on_one_line_are_taken_apart():
-    line = "cargo test -p a&&cargo test -p b -- --ignored; pytest x/y | tee log"
+    line = "cargo test -p a&&cargo test -p b -- --ignored; (pytest x/y); tee log"
     assert g.split_commands(line) == [
         ["cargo", "test", "-p", "a"],
         ["cargo", "test", "-p", "b", "--", "--ignored"],
         ["pytest", "x/y"],
         ["tee", "log"],
     ]
+
+
+@pytest.mark.parametrize("after", ["|| true", "||true", "| tee log", "|& tee log", "& wait"])
+def test_a_command_whose_failure_is_passed_over_is_left_out(after):
+    commands = g.split_commands(f"cargo test -p a && cargo test -p b {after}; cargo test -p c")
+    assert ["cargo", "test", "-p", "a"] in commands
+    assert ["cargo", "test", "-p", "b"] not in commands
+    assert ["cargo", "test", "-p", "c"] in commands
 
 
 @pytest.mark.parametrize(

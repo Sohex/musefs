@@ -10,8 +10,9 @@ A job runs a test if one of its `cargo test` or `pytest` commands covers it: the
 folder, the feature its file needs, and `--ignored` for a test that is `#[ignore]`d. Only
 jobs that can turn a pull request red count, so neither a scheduled workflow does, nor a
 job or step with `continue-on-error` or `if: false`. A command has to be what the line
-runs: `echo cargo test` runs nothing. What a job filters by name or skips at run time is
-not looked at.
+runs, and its failure has to count: `echo cargo test` runs nothing, and `! cargo test` and
+`cargo test || true` cannot fail for a test that does. What a job filters by name or skips
+at run time is not looked at.
 """
 
 from __future__ import annotations
@@ -141,17 +142,29 @@ def _counts_for_nothing(block: str, indent: int) -> bool:
     """Whether a job or a step is turned off, or can fail without consequence."""
     # The first key of a step stands behind its dash.
     block = re.sub(r"^      - ", "        ", block)
-    off = r"(continue-on-error:\s*(\$\{\{\s*)?true|if:\s*(\$\{\{\s*)?false)\b"
-    return re.search(rf"^ {{{indent}}}{off}", block, re.MULTILINE) is not None
+    # Only the bare literal. What a longer expression comes to is not worked out here.
+    return any(
+        re.search(
+            rf"^ {{{indent}}}{key}:[ ]*({value}|\$\{{\{{\s*{value}\s*\}}\}})[ ]*(#.*)?$",
+            block,
+            re.MULTILINE,
+        )
+        for key, value in (("continue-on-error", "true"), ("if", "false"))
+    )
 
 
 def split_commands(line: str) -> list[list[str]]:
-    """The commands on a shell line, as words, parted at `&&`, `;`, `|` and the like."""
+    """The commands on a shell line, as words, parted at `&&`, `;`, `|` and the like.
+
+    One before a `||`, a `|` or a single `&` is left out: the line goes on when it fails.
+    """
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     commands: list[list[str]] = [[]]
     for word in lexer:
         if set(word) <= set("&|;()"):
+            if "|" in word or word == "&":
+                commands.pop()
             commands.append([])
         else:
             commands[-1].append(word)
@@ -183,7 +196,7 @@ def workflow_commands(root: Path) -> list[list[str]]:
 def without_prefix(words: list[str]) -> list[str]:
     """A command without what can stand before it: `sudo env X=1 cargo` is `cargo`."""
     for at, word in enumerate(words):
-        if not re.match(r"\w+=", word) and word not in ("sudo", "env", "time", "if", "!"):
+        if not re.match(r"\w+=", word) and word not in ("sudo", "env", "time"):
             return words[at:]
     return []
 

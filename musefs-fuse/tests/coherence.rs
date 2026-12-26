@@ -628,6 +628,9 @@ impl World {
                 match (&want, got) {
                     (Ok(want), Ok(got)) => {
                         let from = usize::try_from(from).unwrap();
+                        if got.is_empty() && from < want.len() {
+                            return Err(format!("{who}, at {from}: nothing, before the end"));
+                        }
                         let to = if whole {
                             want.len()
                         } else {

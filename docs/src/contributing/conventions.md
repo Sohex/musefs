@@ -79,9 +79,10 @@
    (in `reader.rs`) fails instead; it only sees its own list of variants, so
    add the new one there once the arm exists.
 3. Extend the store's `CHECK (format IN (...))` on `tracks`. It lives in the
-   latest migration's table definition, so it takes a new migration in
-   `musefs-db/src/schema.rs` (see *Schema migrations* above), then a
-   regenerated and re-vendored Python schema mirror
+   latest migration's table definition in `musefs-db/src/schema.rs`. If a release
+   has that migration, this takes a new one; if none has yet, edit it in place
+   (see *Schema migrations* above). Then regenerate and re-vendor the Python
+   schema mirror
    ([Python plugins](plugins.md#python-plugins-contrib)).
 4. Extend the test surface: a `fuzz_check::fixtures::<fmt>()` minimal file,
    a `fuzz/fuzz_targets/<fmt>.rs` target with a seed in `generate_seeds`, a
