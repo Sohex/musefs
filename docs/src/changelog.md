@@ -1091,9 +1091,10 @@ see the [Release notes](release-notes.md).
     cut short while it reported is finished by the next one. The tree was changed by then,
     so comparing again found nothing, and names that were gone stayed in the kernel's cache.
   - A handle kept the file it had opened when the row was given another. Where inodes are
-    recorded, its reads failed until it was closed. Where they are not, a file that replaced
-    another with the same size and times was taken for it, and the old one's audio was
-    served behind the new header. The handle now opens the file that the row describes.
+    recorded its reads fail until it is closed, as they should. Where they are not, a file
+    that replaced another with the same size and times was taken for it, and the old one's
+    audio was served behind the new header. The handle now compares the file it has open
+    with the one that the row names, and fails if they are two.
   - The incremental refresh could leave a wrong name in the tree, in two ways, until a full
     rebuild. A track that was listed as `X (2)` for a collision and retagged to be called
     that was taken not to have moved. And a rank that two new tracks got for colliding with

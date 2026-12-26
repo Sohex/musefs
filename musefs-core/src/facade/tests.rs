@@ -440,11 +440,11 @@ fn a_rebuild_that_heals_reports_every_track() {
     assert_eq!(reported(&fs), [Invalidation::File { inode: file_inode }]);
 }
 
-/// #837, case 3, and a file that was replaced: one that the stamp does not show, because
-/// the clock is too coarse and no inode is kept. The handle served the file it had open,
-/// behind the header of the new one.
+/// #837, case 3, and a file that was replaced, where the stamp does not show it because the
+/// clock is too coarse and no inode is kept. The handle served the file it had open, behind
+/// the header of the new one. It may go on only with the file that the row describes.
 #[test]
-fn a_handle_goes_over_to_the_file_that_the_row_describes() {
+fn a_handle_fails_once_its_file_is_not_the_one_that_the_row_describes() {
     let (dir, fs, file_inode, now) = mount_over_one_mp3();
     let fh = fs.open_handle(file_inode).unwrap();
     let h = Arc::clone(&*fs.handles.get(fh.slab_key()).unwrap());
@@ -464,41 +464,49 @@ fn a_handle_goes_over_to_the_file_that_the_row_describes() {
         row.backing_path = path.to_path_buf();
         Arc::new(row)
     };
-    let new = std::fs::read(&now).unwrap();
-    for (what, held, drifted, kept) in [
-        ("the same", row(["f", "h"], &now), false, true),
-        ("another fingerprint", row(["e", "h"], &now), false, false),
-        ("another hash", row(["f", "e"], &now), false, false),
-        ("another path", row(["f", "h"], &before), false, false),
-        ("seen to have changed", row(["f", "h"], &now), true, false),
+    for (what, held, drifted) in [
+        ("nothing", row(["f", "h"], &now), false),
+        ("the fingerprint", row(["e", "h"], &now), false),
+        ("the hash", row(["f", "e"], &now), false),
+        ("the path", row(["f", "h"], &before), false),
+        ("what a read found", row(["f", "h"], &now), true),
     ] {
-        let was_open = Arc::new(HeldBacking {
-            file: Arc::new(std::fs::File::open(&before).unwrap()),
-            readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(1 << 20))),
-            registered: AtomicBool::new(false),
-            epoch: Arc::default(),
-            prefetched_upto: AtomicU64::new(0),
-            pool: Arc::clone(&fs.readahead_pool),
-        });
-        h.layout.store(Arc::new(HeldLayout {
-            generation: 0,
-            resolved: held,
-            backing: Arc::clone(&was_open),
-        }));
-        let taken_up = h.publish(0, row(["f", "h"], &now), drifted).unwrap();
-        assert_eq!(Arc::ptr_eq(&taken_up.backing, &was_open), kept, "{what}");
-        if !kept {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut &*taken_up.backing.file, &mut bytes).unwrap();
-            assert_eq!(bytes, new, "{what}");
+        for (replaced, open) in [(true, &before), (false, &now)] {
+            let was_open = Arc::new(HeldBacking {
+                file: Arc::new(std::fs::File::open(open).unwrap()),
+                readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(1 << 20))),
+                registered: AtomicBool::new(false),
+                epoch: Arc::default(),
+                prefetched_upto: AtomicU64::new(0),
+                pool: Arc::clone(&fs.readahead_pool),
+            });
+            h.layout.store(Arc::new(HeldLayout {
+                generation: 0,
+                resolved: Arc::clone(&held),
+                backing: Arc::clone(&was_open),
+            }));
+            let published = h.publish(1, row(["f", "h"], &now), drifted);
+            if what == "nothing" {
+                assert!(Arc::ptr_eq(&published.unwrap().backing, &was_open));
+            } else if replaced {
+                assert!(
+                    matches!(published, Err(CoreError::BackingChanged(_))),
+                    "{what} differs"
+                );
+                assert_eq!(h.layout.load().generation, 0, "and it is asked again");
+            } else {
+                let layout = published.unwrap();
+                assert!(!Arc::ptr_eq(&layout.backing, &was_open), "{what} differs");
+            }
         }
     }
 }
 
-/// A file that takes the place of another is served through a handle from before that,
-/// once the store has it. Before 2.0.0 the handle went on failing.
+/// A file that takes the place of another is not served through a handle from before that,
+/// also not once the store has it: a program that is copying the file would get half of
+/// each. A new handle serves it.
 #[test]
-fn a_handle_serves_the_file_that_replaced_its_own_once_it_is_scanned() {
+fn a_handle_does_not_go_over_to_the_file_that_replaced_its_own() {
     let (dir, fs, file_inode, backing) = mount_over_one_mp3();
     let fh = fs.open_handle(file_inode).unwrap();
     fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
@@ -514,8 +522,13 @@ fn a_handle_serves_the_file_that_replaced_its_own_once_it_is_scanned() {
     assert!(fs.poll_refresh().unwrap());
     let fresh = read(None).unwrap();
     assert!(fresh.ends_with(&[7; 100]));
-    assert_eq!(read(Some(fh)).unwrap(), fresh);
+    for _ in 0..2 {
+        assert!(matches!(read(Some(fh)), Err(CoreError::BackingChanged(_))));
+    }
     fs.release_handle(fh);
+    let second = fs.open_handle(file_inode).unwrap();
+    assert_eq!(read(Some(second)).unwrap(), fresh);
+    fs.release_handle(second);
     assert_eq!(fs.pool_charged(), 0);
 }
 

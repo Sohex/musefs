@@ -179,10 +179,11 @@ back into the cache with nothing left to drop them. The layout and the generatio
 resolved in are one value, so a read that began before the refresh cannot put its old
 layout under the new generation. The open file belongs to that value too. If the row names
 another path, stamp or checksum than the one the file was opened for, the file at the path
-is opened and checked as for a new handle, and what was read ahead of the old one goes with
-it. The stamp alone cannot tell that a file was replaced where no inode is recorded. So a
-file that is held open goes over to the one that replaced its original, once a scan has
-recorded that; until then its reads fail. The generation in
+is opened and checked as for a new handle, and compared with the one that is open. If it is
+the same file, the handle goes on with it, without what was read ahead. If it is another,
+the handle fails until it is closed, since a program that is copying the file would get
+half of each. The stamp alone cannot tell that where no inode is recorded, but two open
+files can be told apart on any filesystem. The generation in
 `musefs_refresh_generation` is another counter, which moves when the refresh is over.
 
 Everything a refresh has to report goes into a queue before the new tree is published, and

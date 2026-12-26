@@ -555,9 +555,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A name that is gone disappears with the refresh, not when its cache time runs out.
   - A file that is open when `--skip-on-missing` hides its track can be read to its end,
     and no longer fails with "No such file".
-  - A file that was open while its original was replaced failed to read until it was closed,
-    or, on a filesystem without lasting inodes, could go on giving the old audio. It now
-    goes over to the new file once a scan has recorded it.
+  - On a filesystem without lasting inodes, a file that was open while its original was
+    replaced could go on giving the old audio behind the new tags. Reading it now fails
+    until it is opened again, as it does elsewhere.
   - A file could keep a wrong name until the next full rebuild, if a track was retagged to a
     name such as `X (2)` that the mount had already given out to tell two tracks apart.
   - If the change log was emptied from outside twice in a row, the second change was

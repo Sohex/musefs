@@ -61,8 +61,8 @@ store upgrade is one-way without the snapshot `migrate` takes.
     opened as, even if two tracks trade names, and what the kernel had cached of the old
     version is dropped with and without `--keep-cache` ([#778], [#836], [#838], [#839],
     [#866]);
-  - a file that is open while its original is replaced goes over to the new one once a scan
-    has recorded it, instead of failing until it is closed;
+  - a file that is open while its original is replaced never gives the old audio behind the
+    new tags: reading it fails until it is opened again, now on every filesystem;
   - on FreeBSD, `--keep-cache` is off by default, because the kernel there can go on
     serving a changed file's old bytes. That makes repeated and small reads slower
     ([FreeBSD](guide/installation.md#freebsd));

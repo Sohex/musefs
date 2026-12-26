@@ -342,16 +342,22 @@ impl Handle {
     /// Publish a freshly resolved layout for this handle's reads, resolved in
     /// `generation`.
     ///
-    /// The open file goes on being used only if the row still says what it said of it: the
-    /// same path, stamp and checksums. Otherwise the file at the path is opened, as for a
-    /// new handle. The old one may be a file that was replaced since, and its stamp cannot
-    /// always tell: where a filesystem keeps no inodes none is recorded, and two files can
-    /// agree on everything else. It may also be the same file rewritten in place, and then
-    /// what was read ahead of it is old ([#837], [#830]). A retag changes none of the
-    /// three, and keeps the file and its windows.
+    /// The open file goes on being used as it is only if the row still says what it said of
+    /// it: the same path, stamp and checksums. A retag changes none of the three, and keeps
+    /// the file and what was read ahead of it. Otherwise the file at the path is opened and
+    /// checked, as for a new handle, and the two are compared:
+    ///
+    /// - If they are one file, it was rewritten in place, moved, or only looked at again.
+    ///   The handle goes on with it, and without the windows, which are old ([#837],
+    ///   [#830]).
+    /// - If another file has taken its place, the handle fails until it is closed. To go
+    ///   over to the new one would give a program that is copying the file the first half of
+    ///   one and the second half of the other. The stamp cannot always tell that this
+    ///   happened: where a filesystem keeps no inodes none is recorded, and two files can
+    ///   agree on everything else. Two files that are both open can always be told apart.
     ///
     /// `drifted` says that a read has just found the open file to be another than its
-    /// layout describes. It is then opened again whatever the row says.
+    /// layout describes, so it is compared whatever the row says.
     ///
     /// `!=` rather than `matches_live`, since neither side is a live stat.
     ///
@@ -370,7 +376,13 @@ impl Handle {
             || held.checksums != fresh.checksums
             || held.backing_path != fresh.backing_path
         {
-            HeldBacking::open(&fresh, &layout.backing.pool)?
+            let now = HeldBacking::open(&fresh, &layout.backing.pool)?;
+            let same = is_same_file(&layout.backing.file, &now.file)
+                .map_err(|e| CoreError::backing_io(&fresh.backing_path, e))?;
+            if !same {
+                return Err(CoreError::BackingChanged(fresh.backing_path.clone()));
+            }
+            now
         } else {
             Arc::clone(&layout.backing)
         };
@@ -445,6 +457,15 @@ pub(crate) fn set_after_backing_read_hook(f: impl FnMut() + 'static) {
 #[cfg(test)]
 pub(crate) fn clear_after_backing_read_hook() {
     AFTER_BACKING_READ.with(|h| *h.borrow_mut() = None);
+}
+
+/// Whether two open files are one. While a file is open its inode is not given to another,
+/// also where inodes mean nothing after a remount. A filesystem that has no numbers at all
+/// reports 0, which is no answer, and counts as a no.
+fn is_same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    Ok(a.ino() != 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 fn validate_opened_backing(file: &std::fs::File, resolved: &ResolvedFile) -> Result<()> {
@@ -1017,8 +1038,8 @@ impl Musefs {
                     // Read-ahead bytes were acquired by an earlier read whose own
                     // check covered them. A later change moves ctime, so every read
                     // after it fails too — until the row is restamped to match, and
-                    // `Handle::publish` then opens the file anew, with no windows.
-                    // The drift outranks whatever
+                    // `Handle::publish` then drops what was read ahead. The drift
+                    // outranks whatever
                     // the read reported, since a rewrite can surface as a short read
                     // first. Resolving again then decides: it fails, and so does
                     // this read, unless ctime is all that moved and it vouches for

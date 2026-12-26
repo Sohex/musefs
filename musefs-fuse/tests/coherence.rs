@@ -139,6 +139,9 @@ struct HeldFile {
     file: File,
     id: i64,
     opened_as: String,
+    /// The backing file was replaced or the track deleted since, so a read may fail.
+    /// It still may not return anything but the right bytes.
+    may_fail: bool,
 }
 
 struct HeldDir {
@@ -475,7 +478,9 @@ impl World {
         let beside = t.file.with_extension("new");
         std::fs::write(&beside, flac(t.owner, t.writing)).unwrap();
         std::fs::rename(&beside, &t.file).unwrap();
+        let id = t.id;
         self.revalidate();
+        self.allow_failure(id);
     }
 
     fn delete_and_add(&mut self, n: usize, label: &str) {
@@ -483,6 +488,7 @@ impl World {
         let gone = self.tracks[n].id;
         std::fs::remove_file(&self.tracks[n].file).unwrap();
         self.db.delete_track(gone).unwrap();
+        self.allow_failure(gone);
         let owner = self.next_owner;
         self.next_owner += 1;
         let file = self.library.join(format!("t{owner}.flac"));
@@ -499,6 +505,12 @@ impl World {
             self.tracks[n].title = self.fresh("Title");
         }
         write_tags(&self.db, &self.tracks[n]);
+    }
+
+    fn allow_failure(&mut self, id: i64) {
+        for held in self.held.iter_mut().filter(|h| h.id == id) {
+            held.may_fail = true;
+        }
     }
 
     /// Commit some edits and see the refresh through, with readers running all along.
@@ -626,6 +638,7 @@ impl World {
                             return Err(format!("{who}, at {from}: {}", difference(&got, due)));
                         }
                     }
+                    (Ok(_), Err(_)) if held.may_fail => {}
                     (Ok(_), Err(e)) => return Err(format!("{who}, at {from}: {e}")),
                     (Err(_), Ok(got)) if !got.is_empty() => {
                         return Err(format!("{who}: still served, though the track is gone"));
@@ -664,7 +677,21 @@ impl World {
             for name in names {
                 let at = self.mount.join(&name);
                 let meta = std::fs::metadata(&at).map_err(|e| format!("{name}: {e}"))?;
-                let got = File::open(&at).and_then(|f| read_all(&f));
+                let read = || File::open(&at).and_then(|f| read_all(&f));
+                let mut got = read();
+                // On FreeBSD a process that has the file open gets that same handle
+                // again, which must fail if the backing file was replaced. It has to be
+                // over once the old handle is closed.
+                if cfg!(target_os = "freebsd") && got.is_err() {
+                    let of_it = |held: &HeldFile| {
+                        held.may_fail
+                            && truth.core.lookup_track_inode_for_test(held.id) == Some(ino)
+                    };
+                    if self.held.iter().any(of_it) {
+                        self.held.retain(|held| !of_it(held));
+                        got = read();
+                    }
+                }
                 let got = got.map_err(|e| format!("{name}: {e}"))?;
                 if got != want {
                     return Err(format!("{name}: {}", difference(&got, &want)));
@@ -735,7 +762,7 @@ impl World {
     /// Let go of some handles and take others.
     fn reopen_some(&mut self, truth: &Truth) {
         for n in (0..self.held.len()).rev() {
-            if truth.track(self.held[n].id).is_err() || self.rng.one_in(4) {
+            if self.held[n].may_fail || self.rng.one_in(4) {
                 self.held.swap_remove(n);
             }
         }
@@ -751,6 +778,7 @@ impl World {
                 file: File::open(self.mount.join(path)).unwrap(),
                 id,
                 opened_as: path.clone(),
+                may_fail: false,
             });
         }
         for n in (0..self.held_dirs.len()).rev() {

@@ -53,8 +53,9 @@ cached too, with `--keep-cache` and without.
 - The order of events that this rests on is that of the Linux kernel. The tests run on
   FreeBSD too. On macOS nothing tests it on a real mount.
 - On FreeBSD it does not hold with `--keep-cache`, which is off by default there, nor for a
-  file that is mapped into memory. A name or a size can be late by the cache time
-  ([why](../guide/installation.md#freebsd)).
+  file that is mapped into memory. A name or a size can be late by the cache time. A
+  program that has a file open while its original is replaced gets an I/O error when it
+  opens it again, until it has closed it ([why](../guide/installation.md#freebsd)).
 
 **Tests**
 
@@ -74,7 +75,7 @@ cached too, with `--keep-cache` and without.
 - `musefs-core/tests/facade.rs::a_change_to_a_hidden_track_is_reported_by_a_full_rebuild`
 - `musefs-core/src/facade/tests.rs::an_old_layout_that_is_published_late_is_resolved_again`
 - `musefs-core/src/facade/tests.rs::a_rebuild_that_heals_reports_every_track`
-- `musefs-core/src/facade/tests.rs::a_handle_goes_over_to_the_file_that_the_row_describes`
+- `musefs-core/src/facade/tests.rs::a_handle_fails_once_its_file_is_not_the_one_that_the_row_describes`
 - `musefs-core/tests/facade.rs::a_report_of_a_refresh_that_is_cut_short_is_finished`
 - `musefs-core/tests/facade.rs::a_report_of_a_full_rebuild_that_is_cut_short_is_finished`
 - `musefs-core/tests/facade.rs::a_hidden_track_keeps_its_inode_whatever_its_id`
