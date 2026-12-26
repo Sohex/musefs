@@ -245,6 +245,7 @@ dozens of jobs that each wait for the disk, and a player waits for a read:
 Closing a file can wait for its disk too: on NFS, for one. Closes have a thread of their
 own ([#863](https://github.com/Sohex/musefs/issues/863)), for the dispatch thread would
 hold up the whole mount. With more than 256 of them waiting, further ones go to the pool.
+Only the file itself waits: the header and the read-ahead of its handle are freed at once.
 
 Store refreshes run on a lane of their own, a single thread, so a metadata
 backlog never delays freshness and a refresh never runs in place on the

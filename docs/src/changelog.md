@@ -1002,7 +1002,8 @@ see the [Release notes](release-notes.md).
 
 - **A scan reads a moved file before it locks the store, not after**
   ([#876](https://github.com/Sohex/musefs/issues/876)). Other programs that write to the store had to wait for as
-  long as that took.
+  long as that took. And a file that changes while the scan goes on no longer gets the track, and the
+  edited tags, of the one that moved.
 
 - **The header of a long M4A is kept in memory on machines with many CPUs**
   ([#865](https://github.com/Sohex/musefs/issues/865)). With 32 of them it was built again for every open. And if

@@ -363,9 +363,11 @@ impl Drop for Handle {
     }
 }
 
-/// What [`Musefs::detach_handle`] took out of the table, to be dropped.
+/// The backing file of a handle that [`Musefs::detach_handle`] took out of the table, to be
+/// dropped. Nothing else of the handle is in it, for it may have to wait: a header can take
+/// megabytes, and hundreds of files can be waiting to be closed.
 #[must_use = "dropping it here closes the file here"]
-pub struct DetachedHandle(#[expect(dead_code, reason = "held to be dropped")] Arc<Handle>);
+pub struct DetachedHandle(#[expect(dead_code, reason = "held to be dropped")] Arc<std::fs::File>);
 
 /// An owned view of an open handle's backing fd, for FUSE passthrough
 /// registration. Holds its own `Arc<Handle>`, so the fd outlives a concurrent
@@ -1179,9 +1181,9 @@ impl Musefs {
         drop(self.detach_handle(fh));
     }
 
-    /// Take an open handle out of the table. `fh` means nothing after this. Dropping what
-    /// this returns closes the backing file, unless a read still has it, and on some
-    /// filesystems that takes a while (#863).
+    /// Take an open handle out of the table, and free what it held in memory. `fh` means
+    /// nothing after this. Dropping what this returns closes the backing file, unless a read
+    /// still has it, and on some filesystems that takes a while (#863).
     pub fn detach_handle(&self, fh: Fh) -> Option<DetachedHandle> {
         let key = fh.slab_key();
         let handle = Arc::clone(&*self.handles.get(key)?);
@@ -1193,7 +1195,7 @@ impl Musefs {
         if self.handles.remove(key) {
             self.handles_open.fetch_sub(1, Ordering::Relaxed);
         }
-        Some(DetachedHandle(handle))
+        Some(DetachedHandle(Arc::clone(&handle.file)))
     }
 
     /// Test accessor: are the Phase-2 prefetch worker threads running?

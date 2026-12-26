@@ -128,9 +128,12 @@ mod imp {
             PassthroughState
         }
 
-        // Mirrors the Linux signature (which uses `self`); the stub doesn't.
+        // Mirrors the Linux signature (which uses `self`); the stub doesn't. There is never
+        // a registration to take.
         #[allow(clippy::unused_self)]
-        pub fn take(&self, _fh: u64) {}
+        pub fn take(&self, _fh: u64) -> Option<std::convert::Infallible> {
+            None
+        }
 
         /// No passthrough off Linux; telemetry is absent.
         #[allow(clippy::unused_self)]

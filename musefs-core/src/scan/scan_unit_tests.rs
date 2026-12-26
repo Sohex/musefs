@@ -1220,21 +1220,23 @@ fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
 }
 
 /// Looking at all the candidates can take a while. What is true of the two files after that
-/// is what counts, whether or not there is a hash to compare.
+/// is what counts, whether or not there is a hash to compare: a store can also lose the one
+/// that it had, once this file was hashed for it.
 #[test]
-fn a_file_that_comes_back_while_others_are_looked_at_keeps_its_track() {
-    for strictness in [MatchStrictness::Auto, MatchStrictness::Fast] {
+fn a_track_moves_only_between_the_files_that_were_looked_at() {
+    for strictness in [
+        MatchStrictness::Auto,
+        MatchStrictness::Fast,
+        MatchStrictness::Strict,
+    ] {
         for what in ["nothing", "gone.flac", "new.flac"] {
-            for hashed in [false, true] {
-                // With no hash, nothing is known of a file but what the probe saw.
-                if what == "new.flac" && !hashed {
-                    continue;
-                }
+            for (hashed, stored) in [(true, true), (true, false), (false, false)] {
                 let dir = tempfile::tempdir().unwrap();
                 let (db, id, mut unit) = moved_file(dir.path());
                 if hashed {
                     unit.arrival = Arrival::Hashed(Some(DIGITS_HASH.to_owned()));
-                } else {
+                }
+                if !stored {
                     let print = unit.fingerprint.clone().unwrap();
                     db.set_track_checksums(id, ChecksumWrite::Set(&print), ChecksumWrite::Clear)
                         .unwrap();
@@ -1243,41 +1245,53 @@ fn a_file_that_comes_back_while_others_are_looked_at_keeps_its_track() {
                 set_hook(&AFTER_MISSING_HOOK, move || {
                     std::fs::write(&path, b"another song").unwrap();
                 });
-                ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+                let done = ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+                assert!(matches!(done, Ingested::Written));
                 let moved = db.get_track(id).unwrap().unwrap().backing_path == new;
-                // Fast takes the fingerprint's word for it, and compares no hash.
-                let fast = matches!(strictness, MatchStrictness::Fast);
-                let expected = what == "nothing" || (what == "new.flac" && fast);
-                assert_eq!(moved, expected, "{strictness:?}, {what}, hashed: {hashed}");
+                // Strict is not content with a fingerprint.
+                let enough = stored || !matches!(strictness, MatchStrictness::Strict);
+                assert_eq!(
+                    moved,
+                    what == "nothing" && enough,
+                    "{strictness:?}, {what}, hashed: {hashed}, stored: {stored}"
+                );
             }
         }
     }
 }
 
-/// What was no candidate before the batch is hashed in it, if that is what it takes. If the
-/// file that was gone is back by then, it keeps its track.
+/// What was no candidate before the batch is not hashed in it, which would keep every other
+/// writer waiting (#876). It is handed back, with nothing written.
 #[test]
-fn a_file_that_nobody_has_hashed_is_hashed_in_the_batch() {
-    for (strictness, comes_back) in [
+fn a_file_that_nobody_has_hashed_is_handed_back() {
+    for (strictness, probed) in [
         (MatchStrictness::Auto, false),
         (MatchStrictness::Strict, false),
         (MatchStrictness::Auto, true),
         (MatchStrictness::Fast, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (db, id, unit) = moved_file(dir.path());
-        let (new, gone) = (unit.abs_path.clone(), dir.path().join("gone.flac"));
-        set_hook(&DURING_FULL_HASH_HOOK, move || {
-            if comes_back {
-                std::fs::write(&gone, b"0123456789").unwrap();
-            }
-        });
-        ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+        let (db, id, mut unit) = moved_file(dir.path());
+        unit.content_hash = probed.then(|| DIGITS_HASH.to_owned());
+        let new = unit.abs_path.clone();
+        set_hook(&DURING_FULL_HASH_HOOK, || panic!("hashed in the batch"));
+        let mut done = ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
         clear_hook(&DURING_FULL_HASH_HOOK);
+        let fast = matches!(strictness, MatchStrictness::Fast);
+        if let Ingested::Unhashed(mut unit) = done {
+            assert!(!fast && !probed);
+            assert_ne!(db.get_track(id).unwrap().unwrap().backing_path, new);
+            assert_eq!(db.list_tracks().unwrap().len(), 1);
+            unit.arrival = Arrival::Hashed(arrival_hash(&unit));
+            done = ingest_unit(&db, *unit, strictness, WritePolicy::Add).unwrap();
+        } else {
+            assert!(fast || probed);
+        }
+        assert!(matches!(done, Ingested::Written));
         let track = db.get_track(id).unwrap().unwrap();
-        assert_eq!(track.backing_path == new, !comes_back, "{strictness:?}");
+        assert_eq!(track.backing_path, new, "{strictness:?}");
         // Fast does not read it, and so has no hash to vouch for.
-        let hash = (strictness != MatchStrictness::Fast).then_some(DIGITS_HASH);
+        let hash = (!fast).then_some(DIGITS_HASH);
         assert_eq!(track.content_hash.as_deref(), hash, "{strictness:?}");
     }
 }
@@ -1285,8 +1299,8 @@ fn a_file_that_nobody_has_hashed_is_hashed_in_the_batch() {
 // Exercises the `&Db` retarget path: an orphan (backing file gone) with a unique
 // fingerprint match must be retargeted in place, not duplicated. Auto with a
 // candidate that has no content_hash needs no full-file read, so neither path
-// need exist on disk except the orphan's, which must NOT (so it passes the
-// copy-vs-move filter). Kills `&Db track_exists_at -> Ok(true)`,
+// is read: the orphan's must not exist (so it passes the copy-vs-move filter),
+// and the other must be as the probe saw it. Kills `&Db track_exists_at -> Ok(true)`,
 // `tracks_by_fingerprint -> Ok(vec![])`, and `retarget_track -> Ok(())`.
 #[test]
 fn ingest_unit_db_path_retargets_orphan() {
@@ -1308,20 +1322,24 @@ fn ingest_unit_db_path_retargets_orphan() {
     db.set_track_checksums(id, ChecksumWrite::Set(&fp), ChecksumWrite::Keep)
         .unwrap();
 
-    let new_path = "/moved/here.flac";
-    let unit = unit_with(new_path, Some(fp.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let new_path = dir.path().join("here.flac");
+    std::fs::write(&new_path, b"0123456789").unwrap();
+    let mut unit = unit_with(new_path.to_str().unwrap(), Some(fp.clone()));
+    let stamp = BackingStamp::from_metadata(&std::fs::metadata(&new_path).unwrap());
+    unit.stamp = stamp;
     ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full).unwrap();
 
     let tracks = db.list_tracks().unwrap();
     assert_eq!(tracks.len(), 1, "orphan retargeted, not duplicated");
     assert_eq!(tracks[0].id, id, "retarget keeps the id");
-    assert_eq!(tracks[0].backing_path, std::path::PathBuf::from(new_path));
+    assert_eq!(tracks[0].backing_path, new_path);
     // Retarget must refresh the stamp + audio bounds too, not just the path — the
     // orphan was inserted with mtime/ctime 0 and audio_length 10, so a path-only
     // regression would leave these stale.
     assert_eq!(tracks[0].backing_size, 10);
-    assert_eq!(tracks[0].backing_mtime_ns, 1);
-    assert_eq!(tracks[0].backing_ctime_ns, 2);
+    assert_eq!(tracks[0].backing_mtime_ns, stamp.mtime_ns);
+    assert_eq!(tracks[0].backing_ctime_ns, stamp.ctime_ns);
     assert_eq!(tracks[0].bounds.audio_offset(), 0);
     assert_eq!(tracks[0].bounds.audio_length(), 0);
     assert_eq!(tracks[0].fingerprint.as_deref(), Some(fp.as_str()));

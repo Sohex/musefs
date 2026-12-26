@@ -2285,6 +2285,37 @@ fn headers_that_only_open_files_hold_are_counted() {
     assert_eq!(fs.telemetry().header_bytes_held, 0);
 }
 
+/// A file that waits to be closed is all that is left of its handle (#863): with hundreds
+/// of them waiting for a slow disk, their headers would come to gigabytes.
+#[test]
+fn a_file_that_waits_to_be_closed_holds_nothing_else() {
+    let (_dir, db, fs) = mount_with_comments(3, 10_000);
+    let handles: Vec<Fh> = (track_inodes(&fs).iter())
+        .map(|&inode| fs.open_handle(inode).unwrap())
+        .collect();
+    let files: Vec<_> = (handles.iter())
+        .map(|fh| Arc::downgrade(&fs.handles.get(fh.slab_key()).unwrap().file))
+        .collect();
+    for (track, &fh) in db.list_tracks().unwrap().iter().zip(&handles) {
+        fs.read(track_inodes(&fs)[0], Some(fh), 0, 20_000).unwrap();
+        db.delete_track(track.id).unwrap();
+    }
+    assert!(fs.poll_refresh().unwrap());
+    assert!(fs.telemetry().header_bytes_held > 30_000);
+    let open = |files: &[std::sync::Weak<std::fs::File>]| {
+        files.iter().filter(|file| file.strong_count() > 0).count()
+    };
+    let waiting: Vec<_> = (handles.iter())
+        .map(|&fh| fs.detach_handle(fh).unwrap())
+        .collect();
+    let now = fs.telemetry();
+    assert_eq!((now.handles_open, now.header_bytes_held), (0, 0));
+    assert_eq!(now.readahead_charged_bytes, 0);
+    assert_eq!(open(&files), 3);
+    drop(waiting);
+    assert_eq!(open(&files), 0);
+}
+
 /// #867: what a prefetch brings after the handle is gone is not counted.
 #[test]
 fn a_prefetch_that_outlives_its_handle_leaves_nothing_counted() {

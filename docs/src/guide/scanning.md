@@ -170,6 +170,8 @@ before a moved file is retargeted:
 - **`strict`** — require a full-hash match; if the matched candidate has no
   stored `content_hash`, refuse the retarget and insert a fresh row instead.
 
+With any of them, a file that has changed since the scan read it gets a track of its own.
+
 **Upgrading from musefs 1.3.0 or earlier.** Every command other than
 `migrate` refuses a 1.3.0 store until `musefs migrate --db library.db` upgrades it (see
 [Maintenance](maintenance.md#upgrading-the-store-musefs-migrate)). That upgrade
