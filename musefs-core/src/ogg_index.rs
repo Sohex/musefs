@@ -1631,7 +1631,7 @@ mod tests {
         std::fs::write(&path, &stored).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let len = stored.len() as u64;
-        assert!(cold_read(&file, 0, len).unwrap() == want);
+        assert!(cold_read(&file, 0, len).unwrap() == want, "other bytes");
         // In the gap, with the damaged page in reach and the valid one not.
         let at = damaged as u64 + MAX_OGG_PAGE_BYTES;
         assert!(cold_read(&file, at, len).is_err());

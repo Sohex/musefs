@@ -124,10 +124,10 @@ fn row_to_track(r: &Row) -> Result<Track> {
 /// insert and id-read are one statement). Runs on `conn` so `Db<ReadWrite>` and
 /// `BulkWriter` share one body.
 ///
-/// `updated_at` moves only when a column this writes differs from the stored
-/// one (#757). A synthesized file's served second follows it, so stamping it on
-/// every re-probe made a revalidate over unchanged files look like a change to
-/// every size-plus-mtime consumer.
+/// `updated_at` is not touched on a row that exists: the triggers move it along with
+/// `content_version`. A synthesized file's served second follows it, so stamping it on
+/// a re-probe that found nothing new made a revalidate look like a change to every
+/// size-plus-mtime consumer (#757).
 ///
 /// The checksums are written by the same statement, under the same
 /// [`ChecksumWrite`] intents as [`set_track_checksums_in`], and that is not a
@@ -158,18 +158,7 @@ pub(crate) fn upsert_track_in(
             backing_ctime_ns=excluded.backing_ctime_ns,
             backing_ino=excluded.backing_ino,
             fingerprint  = CASE WHEN ?9  THEN ?10 ELSE fingerprint  END,
-            content_hash = CASE WHEN ?11 THEN ?12 ELSE content_hash END,
-            updated_at=CASE
-                WHEN format <> excluded.format
-                  OR audio_offset <> excluded.audio_offset
-                  OR audio_length <> excluded.audio_length
-                  OR backing_size <> excluded.backing_size
-                  OR backing_mtime_ns <> excluded.backing_mtime_ns
-                  OR backing_ctime_ns <> excluded.backing_ctime_ns
-                  OR backing_ino <> excluded.backing_ino
-                THEN CAST(strftime('%s','now') AS INTEGER)
-                ELSE updated_at
-            END
+            content_hash = CASE WHEN ?11 THEN ?12 ELSE content_hash END
          RETURNING id",
         params![
             crate::models::path_to_col(&t.backing_path),
@@ -258,8 +247,7 @@ pub(crate) fn retarget_track_in(
             audio_offset     = ?7,
             audio_length     = ?8,
             fingerprint      = CASE WHEN ?9  THEN ?10 ELSE fingerprint  END,
-            content_hash     = CASE WHEN ?11 THEN ?12 ELSE content_hash END,
-            updated_at       = CAST(strftime('%s','now') AS INTEGER)
+            content_hash     = CASE WHEN ?11 THEN ?12 ELSE content_hash END
          WHERE id = ?1",
         params![
             id,
@@ -579,8 +567,8 @@ impl Db<ReadWrite> {
     /// thus its tags/art/structural blocks). Checksum args carry the same
     /// [`ChecksumWrite`] intent as `set_track_checksums`: a retarget that could
     /// not confirm the new file's full hash passes `Clear`, never `Keep`, so
-    /// the row cannot keep the departed file's hash. `updated_at` is refreshed;
-    /// `content_version` is left to the geometry trigger, which bumps only if
+    /// the row cannot keep the departed file's hash. `content_version` and
+    /// `updated_at` are left to the geometry trigger, which moves them only if
     /// something the served bytes depend on changed. A rename within a
     /// filesystem preserves both mtime and inode, so it does not bump; a move
     /// that was really a copy gets a fresh inode and does, which is the case
@@ -622,7 +610,7 @@ impl Db<ReadWrite> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_format_for_test(&self, id: i64, fmt: Format) -> Result<()> {
         self.conn.execute(
-            "UPDATE tracks SET format = ?1, updated_at = CAST(strftime('%s','now') AS INTEGER) WHERE id = ?2",
+            "UPDATE tracks SET format = ?1 WHERE id = ?2",
             params![fmt.as_str(), id],
         )?;
         Ok(())

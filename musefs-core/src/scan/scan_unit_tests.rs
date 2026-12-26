@@ -221,6 +221,7 @@ fn payload_weight_sums_all_buffered_payloads() {
     };
     let probed = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -238,6 +239,7 @@ fn payload_weight_sums_all_buffered_payloads() {
     // Empty → 0, distinguishes the →1 constant (which ignores the input).
     let empty = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -552,6 +554,7 @@ fn progress_reaches_the_total_when_files_fail() {
 fn clone_probed(p: &Probed) -> Probed {
     Probed {
         skipped: p.skipped.clone(),
+        own_header: p.own_header,
         format: p.format,
         audio_offset: p.audio_offset,
         audio_length: p.audio_length,
@@ -566,6 +569,7 @@ fn clone_probed(p: &Probed) -> Probed {
 fn fingerprint_is_deterministic_and_sensitive_to_content() {
     let p1 = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 100,
@@ -601,6 +605,14 @@ fn fingerprint_is_deterministic_and_sensitive_to_content() {
         fingerprint_of(&p4, audio),
         "tag change => fp change"
     );
+
+    // What a served header copies from the file's own (#837).
+    let mut p5 = clone_probed(&p1);
+    p5.own_header = Some(own_header(&[b"fmt "]));
+    let mut p6 = clone_probed(&p1);
+    p6.own_header = Some(own_header(&[b"fact"]));
+    assert_ne!(fingerprint_of(&p1, audio), fingerprint_of(&p5, audio));
+    assert_ne!(fingerprint_of(&p5, audio), fingerprint_of(&p6, audio));
 
     // The #691 half: two files agreeing on every parsed field still differ if
     // their sampled audio differs.
@@ -640,6 +652,7 @@ fn audio_sample_reads_three_bounded_windows() {
     std::fs::write(&path, &bytes).unwrap();
     let p = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 16,
         audio_length: len as u64,
@@ -763,6 +776,52 @@ fn records_same_bytes_needs_every_field_to_agree() {
         assert!(
             !records_same_bytes(&unit, Some(&t)),
             "a differing {label} must not read as the same content"
+        );
+    }
+}
+
+/// #837: a checksum this pass computed outranks a stamp that agrees. A row whose
+/// fingerprint it contradicts is of other bytes, and so is its full hash, which must
+/// be cleared and not kept beside a fingerprint it does not belong to.
+#[test]
+fn records_same_bytes_believes_a_checksum_over_the_stamp() {
+    let [a, b] = ["a", "b"].map(|c| Some(c.repeat(64)));
+    let db = Db::open_in_memory().unwrap();
+    let mut unit = unit_with("/m/c.flac", None);
+    let id = db
+        .upsert_track(&NewTrack {
+            backing_path: unit.abs_path.clone(),
+            format: Format::Flac,
+            audio_offset: 0,
+            audio_length: 0,
+            backing_size: unit.stamp.size,
+            backing_mtime_ns: unit.stamp.mtime_ns,
+            backing_ctime_ns: unit.stamp.ctime_ns,
+            backing_ino: unit.stamp.ino,
+        })
+        .unwrap();
+    let mut row = db.get_track(id).unwrap().unwrap();
+    for (what, stored, computed, same) in [
+        ("equal", &a, &a, true),
+        ("differing", &a, &b, false),
+        ("not computed now", &a, &None, true),
+        ("not computed before", &None, &a, true),
+        ("never computed", &None, &None, true),
+    ] {
+        (row.fingerprint, row.content_hash) = (stored.clone(), None);
+        (unit.fingerprint, unit.content_hash) = (computed.clone(), None);
+        assert_eq!(
+            records_same_bytes(&unit, Some(&row)),
+            same,
+            "fingerprint {what}"
+        );
+
+        (row.fingerprint, row.content_hash) = (a.clone(), stored.clone());
+        (unit.fingerprint, unit.content_hash) = (a.clone(), computed.clone());
+        assert_eq!(
+            records_same_bytes(&unit, Some(&row)),
+            same,
+            "full hash {what}"
         );
     }
 }
@@ -960,6 +1019,7 @@ fn checksum_tier_defaults_to_fingerprint() {
 fn empty_probed() -> Probed {
     Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1110,6 +1170,7 @@ fn refresh_structural_into_restores_the_files_picture_metadata_through_a_db() {
     };
     let probed = |mime: &str, depth: u32| Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1164,6 +1225,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
     };
     let seeded = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1197,6 +1259,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
 
     let changed = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 12,
@@ -1284,6 +1347,7 @@ fn fingerprint_changes_with_picture_description() {
     };
     let base = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 100,
@@ -1432,6 +1496,7 @@ fn a_checksum_that_cannot_be_produced_fails_the_file() {
         .unwrap();
     let probed = Probed {
         skipped: Skipped::default(),
+        own_header: None,
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 4096,

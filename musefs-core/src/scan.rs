@@ -883,6 +883,31 @@ pub(crate) struct Probed {
     structural_blocks: Vec<(String, Vec<u8>)>,
     /// The tags and pictures that could not be read, and so are not among these.
     skipped: Skipped,
+    /// A digest of the file's own header, where serving copies from it; see
+    /// [`own_header`].
+    own_header: Option<[u8; 32]>,
+}
+
+/// The digest of what a served header copies from the file's own: a WAV's `fmt ` and
+/// `fact`, an Ogg's stream headers, an M4A's `ftyp` and `moov`. None of it is a tag, and
+/// none of it is audio, so without this the fingerprint said nothing about it: a WAV
+/// given another sample rate kept the one it had (#837).
+///
+/// FLAC's equivalent is among the structural blocks, and an MP3 has none, since its
+/// first frame counts as audio.
+fn own_header(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
+/// The bytes of `prefix` that come before the audio.
+fn before_audio(prefix: &[u8], audio_offset: u64) -> &[u8] {
+    prefix.get(..usize_from(audio_offset)).unwrap_or(prefix)
 }
 
 /// Assemble a WAV [`Probed`] from located audio bounds, reading tags and pictures
@@ -914,6 +939,7 @@ fn wav_probed(prefix: &[u8], bounds: &wav::WavBounds) -> Probed {
         binary_tags,
         structural_blocks: Vec::new(),
         skipped,
+        own_header: Some(own_header(&[before_audio(prefix, bounds.audio_offset)])),
     }
 }
 
@@ -932,6 +958,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         binary_tags: metadata.binary_tags,
         structural_blocks: Vec::new(),
         skipped: metadata.skipped,
+        own_header: None,
     }
 }
 
@@ -966,6 +993,7 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         binary_tags,
         structural_blocks,
         skipped,
+        own_header: None,
     }
 }
 
@@ -993,6 +1021,7 @@ fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length:
         binary_tags: Vec::new(),
         structural_blocks: Vec::new(),
         skipped,
+        own_header: Some(own_header(&[before_audio(prefix, audio_offset)])),
     }
 }
 
@@ -1051,6 +1080,7 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
         Some(mp3_probed(bytes, bytes, bytes.len() as u64, &bounds))
     } else if has_ext(path, "m4a") || has_ext(path, "m4b") {
         let bounds = mp4::locate_audio(bytes).ok()?;
+        let scan = mp4::read_structure(bytes).ok()?;
         let (pictures, art_drops) = mp4::read_pictures_reporting(bytes, MAX_ART_BYTES);
         let (tags, skipped) = mp4::read_tags_reporting(bytes);
         let (binary_tags, bin_drops) = mp4::read_binary_tags_reporting(bytes, MAX_BINARY_TAG_BYTES);
@@ -1070,6 +1100,7 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             binary_tags,
             structural_blocks: Vec::new(),
             skipped,
+            own_header: Some(own_header(&[&scan.ftyp, &scan.moov])),
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
@@ -1366,8 +1397,11 @@ fn probe_file_caught(
 /// across such a change: the fingerprint covers the audio bounds, the tags, the
 /// art and samples of the audio, so an equal one means the stored layout still
 /// fits the file. A rewrite between the samples, at the same size and with its
-/// mtime put back, passes here as it does there. A row with no fingerprint has
-/// nothing to be checked against.
+/// mtime put back, passes here. That is so for a row with a full hash as well, which a
+/// revalidate would hold to it: this runs while something waits to open or list the
+/// file, and one `chmod -R` would have every listing read the library from end to end.
+/// The next `revalidate --checksum full` finds such a rewrite. A row with no
+/// fingerprint has nothing to be checked against.
 pub(crate) fn same_content(
     track: &musefs_db::Track,
     row_stamp: &BackingStamp,
@@ -1446,6 +1480,7 @@ fn probe_body(
             binary_tags,
             structural_blocks: Vec::new(),
             skipped,
+            own_header: Some(own_header(&[&scan.ftyp, &scan.moov])),
         }));
     }
 
@@ -2464,6 +2499,11 @@ fn is_store_rejection(e: &crate::error::CoreError) -> bool {
 /// — widened with the parsed geometry, so a re-parse that moves the audio
 /// region also counts as new content.
 ///
+/// A checksum outranks all of that, when this pass computed one of a kind the row has:
+/// two that differ are two different files, whatever the stamp says. Where timestamps
+/// are coarse and inode numbers are not kept, a rewrite can leave the stamp as it was,
+/// and a full hash then stayed beside a fingerprint that contradicted it (#837).
+///
 /// A `false` here is what turns an uncomputed checksum into `Clear` rather than
 /// `Keep`: a pass below the `full` tier must not leave the previous bytes'
 /// `content_hash` sitting beside the new ones (#689).
@@ -2491,7 +2531,15 @@ fn records_same_bytes(unit: &Unit, existing: Option<&musefs_db::Track>) -> bool 
             && t.format == unit.probed.format
             && t.bounds.audio_offset() == unit.probed.audio_offset
             && t.bounds.audio_length() == unit.probed.audio_length
+            && !contradicts(t.fingerprint.as_deref(), unit.fingerprint.as_deref())
+            && !contradicts(t.content_hash.as_deref(), unit.content_hash.as_deref())
     })
+}
+
+/// Whether two checksums of one kind belong to different bytes. One that was never
+/// computed says nothing either way.
+fn contradicts(stored: Option<&str>, computed: Option<&str>) -> bool {
+    matches!((stored, computed), (Some(stored), Some(computed)) if stored != computed)
 }
 
 /// Decide how to ingest one probed unit: retarget a relocated row when a unique
@@ -3788,6 +3836,9 @@ pub(crate) fn fingerprint_of(p: &Probed, audio_sample: &[u8]) -> String {
     for (kind, body) in &p.structural_blocks {
         feed(&mut h, kind.as_bytes());
         feed(&mut h, body);
+    }
+    if let Some(digest) = &p.own_header {
+        feed(&mut h, digest);
     }
     feed(&mut h, audio_sample);
     format!("{:x}", base16ct::HexDisplay(&h.finalize()))

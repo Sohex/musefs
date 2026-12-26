@@ -77,6 +77,33 @@ invalid formats, orphaned/oversized art, stale binary-tag handles, content-versi
 mismatch) via the `musefs-db` `fuzzing`-gated `with_raw_conn`, plus binary-tag
 streaming and distinct Opus/Vorbis/OggFLAC fixtures.
 
+### Cache coherence on a real mount
+
+`musefs-fuse/tests/coherence.rs` mounts a small library and takes it through random edits:
+retags, names that change hands, folders that move, files that are rewritten, replaced,
+added and deleted. Files stay open throughout, and are read while the refresh runs. After
+each refresh, everything the mount serves is compared with a second musefs on the same
+store that has no kernel in front of it. It runs with `--keep-cache` and without, on one
+worker, on a mount that folds case, with a change log that is emptied, and with tracks
+that `--skip-on-missing` hides.
+
+```bash
+cargo test -p musefs-fuse --test coherence -- --ignored           # the fixed seeds
+MUSEFS_COHERENCE_SEED=7 MUSEFS_COHERENCE_STEPS=200 cargo test -p musefs-fuse --test coherence -- --ignored
+```
+
+Pull requests run the fixed seeds, in the `e2e` job. `harnesses.yml` runs random ones for
+half an hour every week. A failure prints its seed and what led up to it. Add the seed to
+`SEEDS` along with the fix, with enough steps to get to the one that failed.
+
+Anything that changes what the mount caches, or what a refresh reports, belongs in this
+harness. If you extend it, mind what it touches while it waits. A listing renews what the
+kernel holds, and two of the faults it was built for
+([#838](https://github.com/Sohex/musefs/issues/838),
+[#839](https://github.com/Sohex/musefs/issues/839)) could not be seen by a test that set
+off the refresh that way. The header of the file has the rest of the rules. To see that a
+new check works, break the code it covers, and watch it fail.
+
 ### Independent-reader interop (mutagen)
 
 Asserts that an independent ecosystem reader sees the tags musefs

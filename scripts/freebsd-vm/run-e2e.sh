@@ -27,4 +27,4 @@ cargo test --workspace
 # fidelity). Passthrough-specific e2e (the `metrics`-gated tests) are Linux-only
 # and intentionally NOT run here: FreeBSD has no kernel passthrough, so
 # StructureOnly falls back to daemon serving (verified by the standard suite).
-cargo test -p musefs-fuse -- --ignored
+cargo test -p musefs-fuse --no-fail-fast -- --ignored

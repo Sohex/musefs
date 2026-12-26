@@ -8,17 +8,16 @@
 //! used to hold it, `open` of that name would reach the wrong track for as long
 //! as the entry is cached.
 //!
-//! It cannot, because of how the virtual tree numbers nodes: an inode is keyed by
-//! the rendered path and never reissued once retired. A name that moves between
-//! tracks keeps its inode, which then resolves to whichever track holds the name
-//! now, so the old listing's pairs are the new generation's own. This drives the
-//! case that would break that, a name taken from one track by another, and
-//! compares the mount that re-read its old listing with one that did not.
+//! An inode stays with its track (#836), so the old listing does pair the name with
+//! the wrong one. What prevents the harm is that an entry the current tree does not
+//! have goes out with no lifetime (#866), so the kernel asks again at the next use.
+//! This drives a name taken from one track by another, and compares the mount that
+//! re-read its old listing with one that did not.
 //!
 //! Both mounts must also serve the name's new track the moment the refresh
-//! completes, attrs and bytes, with the kernel keeping its page cache across
-//! opens (`--keep-cache`): a refresh invalidates every inode whose track changes
-//! (#778), so nothing is left waiting for the attr TTL to pass.
+//! completes, inode, attrs and bytes, with the kernel keeping its page cache across
+//! opens (`--keep-cache`): a refresh has the kernel drop every name that changed
+//! hands, so nothing is left waiting for the TTL to pass.
 //!
 //! Run with:
 //!   cargo test -p musefs-fuse --test held_dir_refresh -- --ignored --nocapture
@@ -109,7 +108,7 @@ struct Outcome {
     before: Served,
     /// `X.flac` on the held mount right after the refresh (and the re-read).
     right_after: Served,
-    /// `X (2).flac`'s inode on the held mount right after the refresh.
+    /// The inode of `X (2).flac`, the track that lost the name, right after the refresh.
     displaced_ino: u64,
     /// `X.flac` on a mount of the same store that never saw the old generation.
     reference: Served,
@@ -243,26 +242,16 @@ fn a_held_directory_reread_after_a_refresh_cannot_point_a_name_at_another_track(
         "precondition: X.flac moved to the other track across the refresh"
     );
 
-    // The name keeps its inode, and the track that lost it gets a new one: the
-    // path-keyed numbering that makes the old listing's pairs the new ones.
-    assert_eq!(
-        reread.right_after.ino, reread.before.ino,
-        "X.flac must keep its inode across the refresh"
-    );
-    assert_ne!(
-        reread.displaced_ino, reread.before.ino,
-        "the displaced track must not keep X.flac's inode under its new name"
-    );
-
-    // The moment the refresh completes, X.flac serves the track that holds the
-    // name now, attrs and bytes, on both mounts, although the held mount's TTL
-    // outlasts the test: the refresh invalidated the inode it handed to another
-    // track (#778), so neither the old listing nor the kernel's cached attrs and
-    // pages can keep the previous track behind it.
+    // The moment the refresh completes, X.flac is the track that holds the name now,
+    // on both mounts, although the held mount's TTL outlasts the test. An inode is
+    // made from the track's id, so the reference mount has the same one.
     for (label, outcome) in [("reread", &reread), ("control", &control)] {
         assert_eq!(
-            (outcome.right_after.size, &outcome.right_after.bytes),
-            (outcome.reference.size, &outcome.reference.bytes),
+            outcome.displaced_ino, outcome.before.ino,
+            "{label}: the displaced track must keep its inode under its new name"
+        );
+        assert_eq!(
+            outcome.right_after, outcome.reference,
             "{label}: right after the refresh X.flac must serve the track that holds the name now"
         );
     }

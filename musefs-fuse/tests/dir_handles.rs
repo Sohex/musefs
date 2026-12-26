@@ -155,9 +155,11 @@ fn over_cap_opendir_still_lists_every_directory() {
         CAP as u64,
         "CAP here must track MAX_DIR_HANDLES in src/lib.rs"
     );
+    // On FreeBSD every folder is listed without a handle, so there is nothing to pin.
+    let has_handles = !cfg!(target_os = "freebsd");
     assert_eq!(
         metric(&saturated, "musefs_dir_handles"),
-        CAP as u64,
+        if has_handles { CAP as u64 } else { 0 },
         "the held fds must have pinned the whole table"
     );
     let before = metric(&saturated, "musefs_dir_handle_rejections_total");
@@ -171,8 +173,9 @@ fn over_cap_opendir_still_lists_every_directory() {
     );
 
     let after = read_metrics(root);
-    assert!(
+    assert_eq!(
         metric(&after, "musefs_dir_handle_rejections_total") > before,
+        has_handles,
         "the degraded path must be visible in musefs_dir_handle_rejections_total (#626)"
     );
 

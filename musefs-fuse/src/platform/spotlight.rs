@@ -17,10 +17,8 @@ const ROOT_INO: u64 = 1;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MARKER_NAME: &str = musefs_core::SPOTLIGHT_MARKER_NAME;
 
-/// Reserved sentinel inode for the marker. `InodeAllocator` starts at 2 and only
-/// ever increments with no upper bound, so `u64::MAX` is unreachable in practice
-/// and cannot collide with a real node. (A fixed "high" constant would NOT be
-/// safe — there is no allocator ceiling to sit above.)
+/// Reserved inode for the marker, at the top of the space. A file's inode is odd and
+/// stays below 2^63, and a folder's is even and counted up from 2, so neither gets here.
 pub const MARKER_INO: u64 = u64::MAX;
 
 /// The marker's attributes: a zero-byte, read-only regular file owned by the

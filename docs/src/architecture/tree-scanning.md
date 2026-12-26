@@ -9,7 +9,8 @@ bytes change?"*. The DB triggers increment it on any input the database can see 
 synthesized bytes: tag and `track_art` edits, `art`-row deletes that orphan a
 reference, scanner-owned geometry changes (`format`, audio bounds, backing
 size/nanosecond-mtime and, from v4, the inode — including the one-time fill of
-an inode not yet recorded), and FLAC structural-block changes. It is
+an inode not yet recorded — and a checksum that differs from the stored one of its
+kind), and FLAC structural-block changes. It is
 therefore a superset key — the one input it cannot cover is an on-disk backing
 change with no DB write, which `resolve` (and, since #279, a size-cache
 `getattr` hit) catches by re-statting the backing file and degrading to
@@ -107,14 +108,17 @@ serves it if its fingerprint is the stored one
 ([#830](https://github.com/Sohex/musefs/issues/830)). That is the proof
 `revalidate` keeps `content_version` by, with the same limit: audio rewritten
 between the fingerprint's samples, at the same size and with its mtime put back,
-passes. The answer is held in the cached entry and the row is not written. A row
+passes. A row that has a full hash is still checked by its fingerprint here, because the
+check runs while something waits to open or list the file: after a `chmod -R`, one
+listing would otherwise read the whole library. `revalidate --checksum full` does hold
+the file to its full hash. The answer is held in the cached entry and the row is not written. A row
 with no fingerprint (`--checksum=none`) is refused. The per-handle read path
 re-stats the held descriptor on every read it serves too — after acquiring the
 bytes, so a rewrite that lands mid-read fails that read — and this guarantee
 holds on the hot path and not only through `resolve()`.
 
 It covers the reads that reach musefs, which is not every read. With
-`--keep-cache`, on by default, a read the kernel can satisfy from its page cache
+`--keep-cache`, on by default except on FreeBSD, a read the kernel can satisfy from its page cache
 never becomes a FUSE request, so no re-stat runs for it. An in-place rewrite of a
 backing file behind a file that is already open and cached is therefore not seen
 by those cached reads. The next open resolves the file again, and fails with `EIO`
@@ -146,21 +150,48 @@ counter.
 commit anything?"*. `Musefs::poll_refresh` compares it to the last seen
 value; on a change it consults the `track_changes` ring and applies an
 **incremental, O(changed)** rebuild: only the affected tracks' tree entries
-are re-rendered, exactly the removed tracks' cache entries are dropped, and
-every inode whose served file changed is reported to the FUSE layer: the inode
-of a track whose `content_version` rose, the old inode of a track that moved or
-was removed, and any inode the refresh hands to another track. A name keeps its
-inode across refreshes, because inodes are keyed by the disambiguated path, so a
-refresh that changes which track wins a name collision leaves the name's inode
-serving a different track
-([#778](https://github.com/Sohex/musefs/issues/778)). The incremental rebuild
-finds those by checking only the tracks it re-inserted into the tree, the
-changed ones and every member of a collision group it rebuilt, so it stays
-O(changed); a full rebuild checks every track. Any
-poll whose changelog names a track advances the refresh generation — not only
-one that changed a render key — because an open handle caches its resolved
-layout, backing path and stamp included, until that generation moves. If
-the mount slept past the ring's capacity, the ring was truncated, or a
+are re-rendered, exactly the removed tracks' cache entries are dropped, and the FUSE
+layer is told what a kernel may have cached that is no longer true (`Invalidation`):
+
+- a **file** whose track has a new `content_version`, or is gone;
+- a **name** that is gone, or leads to another file or folder than it did. When a refresh
+  changes which track wins a name collision, `X.flac` is one of those, and neither file
+  is, since each track keeps its own inode and bytes
+  ([#836](https://github.com/Sohex/musefs/issues/836)).
+
+The incremental rebuild finds the names by checking only the tracks it re-inserted into
+the tree, the changed ones and every member of a collision group it rebuilt, so it stays
+O(changed); a full rebuild checks every track. Whether a track has moved goes by its
+rendered path, not by the names it is listed under. A track `X` that is listed as `X (2)`
+for a collision and is retagged to be called that keeps its name, but others now collide
+with it. A track that `skip_on_missing` hides is
+reported too when it changes or is deleted, since it may be open from before it was
+hidden. Such a file can still be read, and `getattr` answers for its inode, which names
+the track, although no name leads there.
+
+An open handle caches its resolved layout, backing path and stamp included, until the
+layout generation moves, which any poll whose changelog names a track makes it do — not
+only one that changed a render key. The generation moves after the new tree is out and
+**before** anything is reported
+([#838](https://github.com/Sohex/musefs/issues/838)). A page that the kernel drops can be
+read again at once, and if the handle still had the old layout, the old bytes would go
+back into the cache with nothing left to drop them. The layout and the generation it was
+resolved in are one value, so a read that began before the refresh cannot put its old
+layout under the new generation. The open file belongs to that value too. If the row names
+another path, stamp or checksum than the one the file was opened for, the file at the path
+is opened and checked as for a new handle, and compared with the one that is open. If it is
+the same file, the handle goes on with it, without what was read ahead. If it is another,
+the handle fails until it is closed, since a program that is copying the file would get
+half of each. The stamp alone cannot tell that where no inode is recorded, but two open
+files can be told apart on any filesystem. The generation in
+`musefs_refresh_generation` is another counter, which moves when the refresh is over.
+
+Everything a refresh has to report goes into a queue before the new tree is published, and
+leaves it when the FUSE layer has passed it on. A refresh that is cut short in between by a
+panic has changed the tree already, so the next one would find nothing to compare. It
+finishes the queue first.
+
+If the mount slept past the ring's capacity, the ring is empty, or a
 changelog row past the watermark carries a non-integer `track_id` (possible only
 in a store written with its constraints off,
 [#760](https://github.com/Sohex/musefs/issues/760)), it
@@ -171,10 +202,32 @@ successful rebuild; failures arm a retry backoff.
 The FUSE layer fires `poll_refresh` on metadata ops (`lookup`, `readdir`,
 …) off the dispatch thread, so external edits appear **without remounting**.
 Polling is debounced (`--poll-interval-ms`) and rebuilds are single-flighted:
-a metadata-op storm costs at most one rebuild per interval. When mounted with
-`--keep-cache`, the changed-inode notifications drive kernel invalidation
-(`inval_inode`) of both cached attributes and cached pages, so a re-tagged file,
-or a name another track has taken, never serves the previous bytes or size.
+a metadata-op storm costs at most one rebuild per interval. What a refresh reports
+is passed on to the kernel, which drops the cached attributes and pages of a file
+(`inval_inode`) and a cached name (`inval_entry`), with `--keep-cache` and without
+([#839](https://github.com/Sohex/musefs/issues/839)): a file that stays open keeps its
+pages whatever that flag says. So a re-tagged file, or a name another track has taken,
+never serves the previous bytes or size, and a name that is gone does not linger.
+
+FreeBSD's kernel finds the inode of an `inval_inode` through its entry, and ignores the
+notification once the lifetime of that has passed. So there, unless `--keep-cache` is
+given, files are opened with `FOPEN_DIRECT_IO`, a `getattr` reply has no lifetime, and on a
+mount that folds case neither has an entry. It also gives a process that opens a folder
+twice the same handle both times, so a folder is listed there without one, by cookies that
+carry the tree's generation.
+
+No two entries of the tree ever have one inode. The allocator sees to that, and the tree
+checks it for each file and folder it adds: a track that would need an inode in use is left
+out with an `error` in the log. So a mistake there costs a track, and cannot
+put a folder below itself, where every walk up to the root would go on for ever.
+
+Two kinds of entry get no lifetime in the kernel at all, because no notification would
+name them. One is a name looked up in another case than it is listed in, on a
+case-insensitive mount. The other comes from a folder that was opened before a refresh
+and is still being listed: each `readdirplus` entry is checked against the current tree,
+and one that is no longer in it is listed but not cached
+([#866](https://github.com/Sohex/musefs/issues/866)).
+
 That covers changes recorded in the store; a backing file rewritten in
 place writes nothing to the store and raises no notification (see
 [above](#freshness-two-version-counters)).
@@ -218,16 +271,19 @@ and inodes however the flag is set and wherever it runs.
 `mapping.rs` bridges DB tag rows to the format layer's inputs and to template
 fields — ordering and multi-value semantics live there.
 
-Inodes are **stable across rebuilds**: a persistent path→inode allocator
-(`InodeAllocator`) reuses an unchanged rendered path's inode and never
-recycles a retired one, so a descriptor held open across a refresh keeps
-resolving to the same node and a stale FUSE handle can never alias a
-different file. On case-insensitive mounts the key is case-folded, so a
-survivor keeps its inode even when an unrelated deletion flips a merged
-directory's display casing (#305). A path that vanished degrades to
-`ENOENT`, bounded by the entry/attr TTL. (Retired paths are pruned once they outnumber live ones,
-bounding the allocator at twice the live tree; a path that returns after a
-prune gets a fresh inode.)
+Inodes are **stable across rebuilds**, and across remounts for files. A file's inode is
+made from its track's id (`2 × id + 1`), and track ids are never reused, so a file keeps
+its inode when it is renamed, and a file that is held open goes on being the same track
+([#836](https://github.com/Sohex/musefs/issues/836)). Before 2.0.0 an inode belonged to a
+path, and two tracks that traded names traded inodes with them, under whoever had them
+open.
+
+A folder has no track, so its inode, an even number, belongs to its path. `InodeAllocator`
+keeps those, and never gives a retired one to another path. On case-insensitive mounts the
+key is case-folded, so a folder keeps its inode even when an unrelated deletion flips the
+display casing of a merged one (#305). Retired paths are pruned once they outnumber the
+live ones, which bounds the allocator; a folder that returns after that gets a fresh
+inode.
 
 ## Scanning
 

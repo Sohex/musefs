@@ -1,0 +1,45 @@
+name: Harnesses
+
+# Pull requests run the harnesses on fixed seeds, in ci.yml's e2e job. This runs them on
+# random ones. A seed that fails here is printed with what led up to it: add it to the
+# harness's SEEDS along with the fix, with enough steps to get to the one that failed.
+on:
+  schedule:
+    - cron: '0 3 * * 1'  # Mondays 03:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: harnesses-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  coherence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install FUSE
+        run: ./scripts/apt-install.sh fuse3
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Build
+        run: cargo test -p musefs-fuse --test coherence --no-run
+      - name: Random seeds for 30 minutes
+        run: |
+          failed=0
+          SECONDS=0
+          while [ "$SECONDS" -lt 1800 ]; do
+            seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+            echo "== seed $seed"
+            MUSEFS_COHERENCE_SEED="$seed" MUSEFS_COHERENCE_STEPS=60 \
+              cargo test -p musefs-fuse --test coherence -- --ignored || failed=1
+          done
+          exit "$failed"

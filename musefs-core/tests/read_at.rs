@@ -164,6 +164,7 @@ fn read_at_streams_art_image_segments() {
             secs: 0,
             content_version: 0,
         },
+        checksums: [None, None],
         last_page: std::sync::Mutex::new(None),
         cache_bytes: 0,
         // Splicing test: bypass the snapshot/version-recheck path (no real track

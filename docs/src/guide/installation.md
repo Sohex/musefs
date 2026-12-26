@@ -108,11 +108,35 @@ build against the system allocator instead with
 | Platform | FUSE | Kernel passthrough (StructureOnly) | Notes |
 | --- | --- | --- | --- |
 | Linux | Yes (`/dev/fuse` + `fusermount3`, from the `fuse3` package) | Yes (6.9+, falls back to daemon serving otherwise) | Full support. |
-| FreeBSD | Yes (pure-rust `/dev/fuse` backend; `fusefs` kernel module, no libfuse) | No | Full FUSE support. |
+| FreeBSD | Yes (pure-rust `/dev/fuse` backend; `fusefs` kernel module, no libfuse) | No | Full FUSE support. The kernel [caches less](#freebsd). |
 | macOS (FUSE-T) | Best-effort | No | Compiles and runs unit tests with `macos-no-mount`; mounted e2e is not yet validated. |
 
 On platforms without kernel passthrough, `--mode structure-only` still serves
 the original bytes, just through the daemon instead of the kernel.
+
+### FreeBSD
+
+FreeBSD's kernel does not always drop what it has cached of a file when musefs tells it
+that the file has changed: once the lifetime of the file's name has passed
+(`--attr-ttl-ms`, one second by default), it ignores that. So `--keep-cache` is off by
+default there, and the kernel caches no file contents: every read reaches musefs, which
+costs speed on repeated and on small reads.
+
+You can turn it on with `--keep-cache`. A file can then go on being served as it was
+before a re-tag, header and all, for as long as the kernel keeps its pages. That is no
+trouble if the store does not change while the library is mounted. If it does, mount
+again afterwards. A higher `--attr-ttl-ms` makes it less likely.
+
+Two things can be late on FreeBSD whatever the setting. A name or a size can be the one
+from before a refresh for up to `--attr-ttl-ms`, and a file that a program has mapped into
+memory (`mmap`) keeps the pages it has.
+
+A program that opens a file it has open already gets the same handle again. If the
+original was replaced by another file in the meantime, that handle fails with an I/O error,
+as it does everywhere, and on FreeBSD so does opening the file again, until the program
+has closed it. Other programs are not affected.
+
+### Case-folding
 
 Filename **case-folding** is platform-aware: `--case-insensitive <true|false>`
 defaults to `true` on macOS and `false` on Linux/FreeBSD. When enabled,

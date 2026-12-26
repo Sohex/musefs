@@ -914,18 +914,33 @@ END;
 -- about the served bytes changed, but the row's identity now covers a field it
 -- did not, so invalidating once is the conservative call.
 --
+-- So does a checksum that differs from the one of its kind stored before (#837).
+-- Nothing is better evidence of changed bytes: a rewrite can leave every field of the
+-- stamp as it was where timestamps are coarse, and can fall between the samples a
+-- fingerprint takes, which only the full hash then sees. A checksum computed for the
+-- first time has nothing to differ from, and one that is cleared says nothing.
+--
 -- A changed `backing_ctime_ns` bumps too, unless a checksum proves the bytes
--- unchanged: a fingerprint or content hash that was stored before and is stored
--- again unchanged by the same statement. A same-size rewrite that puts its old
--- mtime back (`touch -r`) changes ctime and nothing else a stamp records, and
--- without the bump it kept serving its old `content_version`, so the served
--- mtime held still and a kernel page cache kept what it had. ctime alone cannot
--- decide it, because a chmod moves ctime as well, and bumping for every such
--- re-probe is the served-mtime churn #757 removed. A first fingerprint proves
--- nothing about the bytes before it. A statement that leaves both checksums
--- alone is taken at its word that they still hold, which is what
--- `ChecksumWrite::Keep` means, and why the scanner writes a stamp and its
--- checksums in one statement: a trigger sees only the statement that fired it.
+-- unchanged. A same-size rewrite that puts its old mtime back (`touch -r`) changes
+-- ctime and nothing else a stamp records, and without the bump it kept serving its
+-- old `content_version`, so the served mtime held still and a kernel page cache kept
+-- what it had. ctime alone cannot decide it, because a chmod moves ctime as well, and
+-- bumping for every such re-probe is the served-mtime churn #757 removed.
+--
+-- The proof is the best checksum the row had, stored again unchanged by the same
+-- statement: the content hash if it had one, and the fingerprint if not. A row with a
+-- content hash whose file is only fingerprinted after its ctime moved loses the hash,
+-- and is bumped, once. A first checksum proves nothing about the bytes before it. Nor
+-- does a fingerprint that comes with a first content hash: the scan read the whole file
+-- to be sure, and what it has to compare with only covers the samples, so the row is
+-- bumped, once as well. A
+-- statement that leaves both checksums alone is taken at its word that they still
+-- hold, which is what `ChecksumWrite::Keep` means, and why the scanner writes a stamp
+-- and its checksums in one statement: a trigger sees only the statement that fired it.
+--
+-- `updated_at` moves here, with `content_version`, and no statement sets it: the served
+-- mtime is made of both, so one that moved alone would change the mtime of a file
+-- whose bytes had not. A chmod did that, by way of the upsert's own idea of a change.
 CREATE TRIGGER tracks_geometry_au
 AFTER UPDATE ON tracks
 WHEN NEW.format        <> OLD.format
@@ -934,11 +949,20 @@ WHEN NEW.format        <> OLD.format
   OR NEW.backing_size  <> OLD.backing_size
   OR NEW.backing_mtime_ns <> OLD.backing_mtime_ns
   OR NEW.backing_ino   <> OLD.backing_ino
+  OR (OLD.fingerprint IS NOT NULL AND NEW.fingerprint IS NOT NULL
+      AND NEW.fingerprint <> OLD.fingerprint)
+  OR (OLD.content_hash IS NOT NULL AND NEW.content_hash IS NOT NULL
+      AND NEW.content_hash <> OLD.content_hash)
   OR (NEW.backing_ctime_ns <> OLD.backing_ctime_ns
-      AND NOT (OLD.fingerprint IS NOT NULL AND NEW.fingerprint IS OLD.fingerprint)
-      AND NOT (OLD.content_hash IS NOT NULL AND NEW.content_hash IS OLD.content_hash))
+      AND NOT CASE WHEN OLD.content_hash IS NOT NULL
+                   THEN NEW.content_hash IS OLD.content_hash
+                   ELSE NEW.content_hash IS NULL
+                        AND OLD.fingerprint IS NOT NULL
+                        AND NEW.fingerprint IS OLD.fingerprint END)
 BEGIN
-    UPDATE tracks SET content_version = content_version + 1 WHERE id = NEW.id;
+    UPDATE tracks SET content_version = content_version + 1,
+                      updated_at = CAST(strftime('%s','now') AS INTEGER)
+    WHERE id = NEW.id;
 END;
 
 CREATE TRIGGER tags_ai AFTER INSERT ON tags BEGIN
@@ -981,10 +1005,14 @@ CREATE TRIGGER track_art_ad AFTER DELETE ON track_art BEGIN
 END;
 
 CREATE TRIGGER structural_blocks_ai AFTER INSERT ON structural_blocks BEGIN
-    UPDATE tracks SET content_version = content_version + 1 WHERE id = NEW.track_id;
+    UPDATE tracks SET content_version = content_version + 1,
+                      updated_at = CAST(strftime('%s','now') AS INTEGER)
+    WHERE id = NEW.track_id;
 END;
 CREATE TRIGGER structural_blocks_ad AFTER DELETE ON structural_blocks BEGIN
-    UPDATE tracks SET content_version = content_version + 1 WHERE id = OLD.track_id;
+    UPDATE tracks SET content_version = content_version + 1,
+                      updated_at = CAST(strftime('%s','now') AS INTEGER)
+    WHERE id = OLD.track_id;
 END;
 -- V1 shipped only the two triggers above, reasoning that the owned writer
 -- replaces by DELETE-then-INSERT so no UPDATE path exists, and that the
@@ -1002,7 +1030,8 @@ END;
 -- invalidation stays correct against a writer that drops the refusal through
 -- `writable_schema`.
 CREATE TRIGGER structural_blocks_au AFTER UPDATE ON structural_blocks BEGIN
-    UPDATE tracks SET content_version = content_version + 1
+    UPDATE tracks SET content_version = content_version + 1,
+                      updated_at = CAST(strftime('%s','now') AS INTEGER)
     WHERE id IN (OLD.track_id, NEW.track_id);
 END;
 CREATE TRIGGER structural_blocks_reject_update

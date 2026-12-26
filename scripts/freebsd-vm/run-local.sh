@@ -7,7 +7,12 @@
 # is handed to the VM over a throwaway HTTP server on qemu's user-net gateway
 # (10.0.2.2), then the SAME in-guest scripts CI runs (provision.sh + run-e2e.sh)
 # execute over the console. Everything lives under the gitignored
-# .scratch/freebsd/; rerunning resets the VM from the cached base image.
+# .scratch/freebsd/.
+#
+# provision.sh runs once, into a "golden" image with the packages and the toolchain
+# installed, and each run starts from a throwaway overlay of that. The golden image is
+# made again when provision.sh or the release changes, and after GOLDEN_DAYS, so that the
+# packages and the Rust toolchain do not fall behind those of CI.
 #
 # Host prerequisites (see the FreeBSD e2e section at https://sohex.github.io/musefs/contributing/setup.html#freebsd-e2e):
 #   qemu-system-x86_64, qemu-img, curl, xz, python3
@@ -15,7 +20,8 @@
 #
 # Usage:  sh scripts/freebsd-vm/run-local.sh
 # Env overrides: FREEBSD_REL (default 14.5-RELEASE), VM_MEM (4096), VM_SMP (4),
-#   VM_DISK (30G), HTTP_PORT (18080), RUN_TIMEOUT (2700 seconds).
+#   VM_DISK (30G), HTTP_PORT (18080), RUN_TIMEOUT (2700 seconds), GOLDEN_DAYS (14;
+#   0 makes the golden image again), PROBE (set: only prove that the VM can be driven).
 set -eu
 
 REL="${FREEBSD_REL:-14.5-RELEASE}"
@@ -24,6 +30,7 @@ SMP="${VM_SMP:-4}"
 DISK_SIZE="${VM_DISK:-30G}"
 HTTP_PORT="${HTTP_PORT:-18080}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-2700}"
+GOLDEN_DAYS="${GOLDEN_DAYS:-14}"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$ROOT/scripts/freebsd-vm"
@@ -36,6 +43,8 @@ mkdir -p "$WORK"
 IMG="FreeBSD-$REL-amd64-BASIC-CLOUDINIT-ufs.qcow2"
 URL="https://download.freebsd.org/releases/VM-IMAGES/$REL/amd64/Latest/$IMG.xz"
 BASE="$WORK/base-$REL-cloudinit.qcow2"
+GOLDEN="$WORK/golden.qcow2"
+GOLDEN_KEY="$WORK/golden.key"
 DISK="$WORK/disk.qcow2"
 SOCK="$WORK/serial.sock"
 CONSOLE="$WORK/console.log"
@@ -72,13 +81,7 @@ if [ ! -f "$BASE" ]; then
     unxz -f "$BASE.xz"   # -> $BASE
 fi
 
-# --- 2. Fresh overlay disk each run (cheap reset of the cached base) -------
-# The image's growfs firstboot service expands root to fill this on first boot.
-log "Creating overlay disk ($DISK_SIZE)"
-rm -f "$DISK"
-qemu-img create -f qcow2 -b "$BASE" -F qcow2 "$DISK" "$DISK_SIZE" >/dev/null
-
-# --- 3. Package the repo + serve it on the user-net gateway (10.0.2.2) ------
+# --- 2. Package the repo + serve it on the user-net gateway (10.0.2.2) ------
 log "Packaging repo + starting HTTP server on 127.0.0.1:$HTTP_PORT"
 tar -C "$ROOT" \
     --exclude=./target --exclude=./.git --exclude=./.scratch \
@@ -87,40 +90,90 @@ python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" \
     >/dev/null 2>&1 &
 echo $! > "$HTTP_PIDFILE"
 
-# --- 4. Boot headless, serial on a unix socket -----------------------------
 ACCEL=""
 [ -e /dev/kvm ] && ACCEL="-accel kvm -cpu host"
-rm -f "$SOCK" "$CONSOLE"
-log "Booting VM (headless; serial -> $SOCK, logged to $CONSOLE)"
-# shellcheck disable=SC2086
-qemu-system-x86_64 $ACCEL -m "$MEM" -smp "$SMP" -display none \
-    -drive file="$DISK",if=virtio \
-    -netdev user,id=n0 -device virtio-net,netdev=n0 \
-    -serial unix:"$SOCK",server,nowait -daemonize -pidfile "$PIDFILE"
 
-# --- 5. Drive the whole run over the serial console ------------------------
-# In-guest: wait for DHCP, fetch the repo from the host gateway, unpack, then run
-# the same provision + e2e scripts CI uses. serial-run.py captures the exit code.
-if [ -n "${PROBE:-}" ]; then
-    # Validation mode: just prove serial root login works on this image.
-    GUEST_CMD="id; uname -a; echo PROBE_OK"
-else
-    # No `set -e` and no `exit` here: serial-run.py appends `; echo MUSEFS_RC=$?`
-    # to capture the result, and `set -e`/`exit` would abort the shell before that
-    # marker prints (leaving the driver to hang). The `&&` chain propagates the
-    # first failure into $? instead; a give-up in the fetch loop just `break`s,
-    # leaving the absent tarball to fail the chain.
-    GUEST_CMD="n=0; until fetch -q -o /root/repo.tgz http://10.0.2.2:$HTTP_PORT/repo.tgz; do \
+# boot <disk>: headless, with the serial line on a unix socket.
+boot() {
+    rm -f "$SOCK"
+    log "Booting VM from $(basename "$1") (headless; serial -> $SOCK, logged to $CONSOLE)"
+    # shellcheck disable=SC2086
+    qemu-system-x86_64 $ACCEL -m "$MEM" -smp "$SMP" -display none \
+        -drive file="$1",if=virtio \
+        -netdev user,id=n0 -device virtio-net,netdev=n0 \
+        -serial unix:"$SOCK",server,nowait -daemonize -pidfile "$PIDFILE"
+}
+
+# guest <command>: run it over the serial console, and return its exit code.
+guest() {
+    python3 "$HERE/serial-run.py" "$SOCK" "$CONSOLE" "$RUN_TIMEOUT" "$1"
+}
+
+# Wait for the VM to power itself off, so that its filesystem is clean.
+wait_for_poweroff() {
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    n=0
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+        n=$((n + 1))
+        [ "$n" -gt 180 ] && return 1
+        sleep 1
+    done
+    rm -f "$PIDFILE"
+}
+
+rm -f "$CONSOLE"
+
+# In-guest: wait for DHCP, fetch the repo from the host gateway, unpack.
+# No `set -e` and no `exit` here: serial-run.py appends `; echo MUSEFS_RC=$?`
+# to capture the result, and `set -e`/`exit` would abort the shell before that
+# marker prints (leaving the driver to hang). The `&&` chain propagates the
+# first failure into $? instead; a give-up in the fetch loop just `break`s,
+# leaving the absent tarball to fail the chain.
+FETCH_REPO="n=0; rm -f /root/repo.tgz; until fetch -q -o /root/repo.tgz http://10.0.2.2:$HTTP_PORT/repo.tgz; do \
 n=\$((n+1)); [ \$n -ge 30 ] && { echo REPO_FETCH_FAILED; break; }; sleep 2; done; \
 rm -rf /root/musefs && mkdir -p /root/musefs && tar -xzf /root/repo.tgz -C /root/musefs && \
-cd /root/musefs && sh scripts/freebsd-vm/provision.sh && sh scripts/freebsd-vm/run-e2e.sh"
+cd /root/musefs"
+
+if [ -n "${PROBE:-}" ]; then
+    # Validation mode: just prove serial root login works on this image.
+    BACKING="$BASE"
+    GUEST_CMD="id; uname -a; echo PROBE_OK"
+else
+    BACKING="$GOLDEN"
+    GUEST_CMD="$FETCH_REPO && sh scripts/freebsd-vm/run-e2e.sh"
+
+    # --- 3. Golden image: provisioned once, reused by later runs -----------
+    # The key is written last, so an image that was cut short is never used. The disk's
+    # size is part of it, since growfs runs on the first boot only.
+    key="$REL $DISK_SIZE $(cksum < "$HERE/provision.sh")"
+    if [ ! -f "$GOLDEN" ] || [ "$(cat "$GOLDEN_KEY" 2>/dev/null)" != "$key" ] \
+        || [ "$GOLDEN_DAYS" -eq 0 ] \
+        || [ -n "$(find "$GOLDEN_KEY" -mtime +"$((GOLDEN_DAYS - 1))")" ]; then
+        log "Making the golden image (once per change of provision.sh, or $GOLDEN_DAYS days)"
+        rm -f "$GOLDEN_KEY" "$GOLDEN"
+        qemu-img create -f qcow2 -b "$BASE" -F qcow2 "$GOLDEN" "$DISK_SIZE" >/dev/null
+        boot "$GOLDEN"
+        guest "$FETCH_REPO && sh scripts/freebsd-vm/provision.sh && \
+rm -rf /root/musefs /root/repo.tgz && { (sleep 5; shutdown -p now) & }"
+        wait_for_poweroff || {
+            echo "error: the VM did not power off, so its image may be damaged" >&2
+            exit 1
+        }
+        printf '%s\n' "$key" > "$GOLDEN_KEY"
+    fi
 fi
 
-log "Running provision + e2e over the console (up to ${RUN_TIMEOUT}s)"
+# --- 4. Run in a fresh overlay disk (cheap reset) --------------------------
+log "Creating overlay disk ($DISK_SIZE)"
+rm -f "$DISK"
+qemu-img create -f qcow2 -b "$BACKING" -F qcow2 "$DISK" "$DISK_SIZE" >/dev/null
+boot "$DISK"
+
+log "Running in the guest over the console (up to ${RUN_TIMEOUT}s)"
 set +e
-python3 "$HERE/serial-run.py" "$SOCK" "$CONSOLE" "$RUN_TIMEOUT" "$GUEST_CMD"
+guest "$GUEST_CMD"
 rc=$?
 set -e
 
-log "Done (exit code from e2e: $rc); powering VM off"
+log "Done (exit code from the guest: $rc); powering VM off"
 exit "$rc"

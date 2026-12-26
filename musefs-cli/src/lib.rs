@@ -178,14 +178,18 @@ pub struct MountArgs {
     /// memory-constrained or many-core hosts (see the tuning guide).
     #[arg(long, env = "MUSEFS_WORKERS", default_value_t = 0)]
     pub workers: usize,
-    /// Keep the kernel page cache across opens. On by default: it is the one
-    /// measured storage win (~3× faster repeat-open on HDD/NFS, #432). A change
+    /// Keep the kernel page cache across opens. On by default, except on FreeBSD: it is
+    /// the one measured storage win (~3× faster repeat-open on HDD/NFS, #432). On
+    /// FreeBSD the kernel cannot be relied on to drop the pages of a changed file, so
+    /// with this on, a file can go on being served as it was before a re-tag; without
+    /// it, the kernel caches no file contents there, and every read reaches musefs. A
+    /// change
     /// recorded in the store, such as a re-tag, drops the affected files' cached
     /// pages at the mount's next refresh. A backing file rewritten in place
     /// records nothing, so a file already open can keep reading pages cached
     /// before the rewrite; those reads never reach musefs, which fails the reads
     /// and opens it does see. Disable with `--keep-cache false`.
-    #[arg(long, env = "MUSEFS_KEEP_CACHE", default_value_t = true, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
+    #[arg(long, env = "MUSEFS_KEEP_CACHE", default_value_t = musefs_fuse::KEEP_CACHE_DEFAULT, num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
     pub keep_cache: bool,
     /// Skip the backing re-stat that `getattr` does on a metadata-cache hit,
     /// serving the cached size/mtime instead. Off by default. Worth setting only
@@ -2460,8 +2464,8 @@ mod tests {
         assert_eq!(config.template, "$albumartist/$album/$title");
         assert_eq!(config.default_fallback, "Unknown");
         assert_eq!(config.mode, musefs_core::Mode::Synthesis);
-        // #432: keep-cache defaults on when the flag is absent.
-        assert!(fuse_config.keep_cache);
+        // #432: keep-cache defaults on when the flag is absent, except on FreeBSD.
+        assert_eq!(fuse_config.keep_cache, !cfg!(target_os = "freebsd"));
         assert_eq!(config.case_insensitive, cfg!(target_os = "macos"));
         // ms → Duration.
         assert_eq!(config.poll_interval, std::time::Duration::from_millis(250));
@@ -2501,8 +2505,8 @@ mod tests {
             };
             parse_mount_config(&args).1.keep_cache
         };
-        // Absent → default on (#432).
-        assert!(parse(&[]));
+        // Absent → default on (#432), except on FreeBSD.
+        assert_eq!(parse(&[]), !cfg!(target_os = "freebsd"));
         // Bare flag stays a backward-compatible "on".
         assert!(parse(&["--keep-cache"]));
         // Explicit value opts out / in.
