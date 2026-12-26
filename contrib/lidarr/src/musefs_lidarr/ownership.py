@@ -221,7 +221,7 @@ def read_track(conn, track_id: int) -> Track | None:
 
 
 def note_written(conn, track_id: int) -> None:
-    """Put the digest of the row as it is now in the place that its record kept for it."""
+    """Have the marker say that a sync left the row as it is now."""
     track = read_track(conn, track_id)
     conn.execute(
         "UPDATE tags SET value = ? WHERE track_id = ? AND key = ? AND value = ?",
@@ -229,7 +229,7 @@ def note_written(conn, track_id: int) -> None:
             written_value(track.count, *track.digests()),
             track_id,
             MANAGED_KEY,
-            written_value(track.count),
+            written_value(*track.written),
         ),
     )
 

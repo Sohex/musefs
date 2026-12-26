@@ -2274,12 +2274,12 @@ fn schema_mismatch(key: &(String, String), what: &str) -> crate::error::DbError 
 }
 
 /// Refuse a store of `version` with anything in it that is not musefs's: an object it does
-/// not make, a trigger or an index that is not as it makes it, or a column more.
+/// not make, or one that is not as it makes it.
 ///
-/// An upgrade makes the tables anew, so these would go without a word, and a trigger acts
-/// on what the upgrade does before that. What is missing is let through, since the upgrade
-/// makes that too, or fails. So is the text of a table: the releases before 2.0.0 had
-/// another cap in version 2 than [`MIGRATION_V2`] has now.
+/// An upgrade makes the tables anew, so these would go without a word. Before that, a trigger
+/// acts on what it does, and so does a table: with a foreign key or an `ON CONFLICT` of its
+/// own, what a repair deletes takes other rows along. What is missing is let through, since
+/// the upgrade makes that too, or fails.
 pub(crate) fn check_ours(conn: &Connection, version: i64) -> crate::Result<()> {
     let made = Connection::open_in_memory()?;
     for (target, migration) in (1i64..).zip(MIGRATIONS) {
@@ -2296,6 +2296,17 @@ pub(crate) fn check_ours(conn: &Connection, version: i64) -> crate::Result<()> {
                 if let Some(more) = columns(conn, &key.1)?.iter().find(|c| !ours.contains(c)) {
                     let what = format!("a column {more} is unexpected");
                     return Err(schema_mismatch(key, &what));
+                }
+                // The releases before 2.0.0 had another cap here in version 2.
+                let as_released = |text: &String| {
+                    (version, key.1.as_str()) == (2, "tags")
+                        && text.replacen("<= 16777215)", "<= 262144)", 1) == *sql
+                };
+                if !reference
+                    .get(key)
+                    .is_some_and(|text| text == sql || as_released(text))
+                {
+                    return Err(schema_mismatch(key, "altered"));
                 }
             }
             Some(reference) if reference != sql => return Err(schema_mismatch(key, "altered")),
@@ -5248,6 +5259,22 @@ mod identity_tests {
                 "DROP TRIGGER tags_ad;
                  CREATE TRIGGER tags_ad AFTER DELETE ON tags BEGIN SELECT 1; END",
                 "trigger tags_ad (altered)",
+            ),
+            (
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = rtrim(sql, ')') || ',
+                     FOREIGN KEY (track_id, ordinal) REFERENCES track_art (track_id, ordinal)
+                     ON DELETE CASCADE)' WHERE name = 'tags';
+                 PRAGMA writable_schema = RESET",
+                "table tags (altered)",
+            ),
+            (
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = replace(sql, 'PRIMARY KEY (track_id, ordinal)',
+                     'PRIMARY KEY (track_id, ordinal) ON CONFLICT REPLACE')
+                     WHERE name = 'track_art';
+                 PRAGMA writable_schema = RESET",
+                "table track_art (altered)",
             ),
         ];
         for version in 1..=LATEST_VERSION {

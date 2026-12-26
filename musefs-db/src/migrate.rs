@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::side_files::{SIDE_FILES, side_file};
+use crate::side_files::{self, SIDE_FILES, side_file};
 use crate::{Db, Result, maintenance, schema};
 
 /// The present participle every refusal raised through this module reports.
@@ -207,6 +207,8 @@ impl Findings {
 pub struct PendingMigration {
     conn: Connection,
     path: PathBuf,
+    /// Where that is, which SQLite puts its files beside.
+    database: PathBuf,
     current: i64,
     /// The repair [`PendingMigration::repair`] worked out, for
     /// [`PendingMigration::apply`] to carry out inside the migration.
@@ -230,12 +232,12 @@ impl PendingMigration {
         use rusqlite::OpenFlags;
 
         let path = path.as_ref().to_path_buf();
-        crate::side_files::check(&path)?;
+        let database = side_files::check(&path)?;
         // Spelled as the default minus one flag rather than as a list, so this
         // says the same thing the paragraph above does and cannot drift if
         // rusqlite's default gains a flag.
         let conn = Connection::open_with_flags(
-            crate::literal(&path),
+            &database,
             OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -250,6 +252,7 @@ impl PendingMigration {
         Ok(Self {
             conn,
             path,
+            database,
             current,
             repair: RefCell::new(None),
         })
@@ -973,15 +976,26 @@ impl PendingMigration {
     /// is in, restored whether or not the migration succeeded, so a refused
     /// upgrade leaves the store in the mode it found it in. And the length limit,
     /// which a store past V4's constraints can carry.
+    ///
+    /// Whatever was asked of the user since the store was opened, another program can have put
+    /// a link to a song where SQLite writes next. So each such name is taken first, right
+    /// before the statement that needs it.
     pub fn apply(mut self) -> Result<Db> {
+        side_files::check(&self.database)?;
+        side_files::reserve(&self.database, "-journal")?;
         let _: String = self
             .conn
             .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
         let plan = self.repair.take();
-        let migrated = migrate_with(&mut self.conn, plan.as_ref(), false);
-        let restored = self
-            .conn
-            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
+        let migrated = side_files::reserve(&self.database, "-journal")
+            .and_then(|()| migrate_with(&mut self.conn, plan.as_ref(), false));
+        let restored = ["-journal", "-wal"]
+            .into_iter()
+            .try_for_each(|suffix| side_files::reserve(&self.database, suffix))
+            .and_then(|()| {
+                let set = |r: &rusqlite::Row| r.get::<_, String>(0);
+                Ok(self.conn.query_row("PRAGMA journal_mode = WAL", [], set)?)
+            });
         migrated?;
         restored?;
         schema::validate_identity(&self.conn)?;
@@ -1660,6 +1674,63 @@ mod apply_tests {
         );
         drop(db);
         assert_eq!(journal_mode(&path), "wal");
+    }
+
+    /// The user is asked in between, for as long as they like. Here another program takes one
+    /// of SQLite's names meanwhile, for a song of its own.
+    #[test]
+    fn what_is_put_beside_the_store_after_it_was_opened_is_seen() {
+        use crate::side_files::{SIDE_FILES, side_file};
+        for mode in ["wal", "delete"] {
+            for suffix in SIDE_FILES {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("s.db");
+                store_at_v3_with_art(&path, 16);
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))
+                    .unwrap();
+                let pending = PendingMigration::open(&path).unwrap();
+                pending.claim_exclusive().unwrap();
+                let (song, side) = (dir.path().join("a.flac"), side_file(&path, suffix));
+                std::fs::write(&song, "fLaC".repeat(1000)).unwrap();
+                if std::fs::hard_link(&song, &side).is_err() {
+                    continue; // SQLite has its own there.
+                }
+                let err = pending.apply().unwrap_err();
+                assert!(
+                    matches!(&err, crate::DbError::ForeignSideFile { path } if path.ends_with(side.file_name().unwrap())),
+                    "{mode} {suffix}: {err:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&song).unwrap(),
+                    "fLaC".repeat(1000).as_bytes()
+                );
+                assert_eq!(
+                    std::fs::read(&side).unwrap(),
+                    "fLaC".repeat(1000).as_bytes()
+                );
+                std::fs::remove_file(&side).unwrap();
+                PendingMigration::open(&path).unwrap().apply().unwrap();
+            }
+        }
+    }
+
+    /// Of the names it takes itself, none is left.
+    #[test]
+    fn an_upgrade_leaves_nothing_of_its_own_beside_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        store_at_v3_with_art(&path, 16);
+        for claimed in [false, true] {
+            let pending = PendingMigration::open(&path).unwrap();
+            if claimed {
+                pending.claim_exclusive().unwrap();
+            }
+            drop(pending.apply().unwrap());
+            let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+            assert_eq!(left.len(), 1, "{left:?}");
+        }
     }
 
     /// An upgrade that fails part-way goes back to write-ahead logging too, so a

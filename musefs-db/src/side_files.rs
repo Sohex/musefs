@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -29,23 +29,78 @@ pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Refuse to open the store at `path` beside a file that opening it would destroy.
-pub(crate) fn check(path: &Path) -> Result<()> {
-    // SQLite puts them beside the file that a link leads to.
-    let mut database = path.to_path_buf();
-    for _ in 0..40 {
-        let Ok(target) = std::fs::read_link(&database) else {
-            break;
-        };
-        database = database.parent().unwrap_or(Path::new("")).join(target);
-    }
+/// Refuse to open the store at `path` beside a file that opening it would destroy. Returns
+/// where it is, which is the path to open.
+///
+/// `path` itself is not. SQLite takes `library.db/` and `no such folder/../library.db` for
+/// `library.db`, and the system takes them for nothing, so that whatever is asked of a name
+/// made from one of those is asked of no file.
+pub(crate) fn check(path: &Path) -> Result<PathBuf> {
+    let database = resolve(path).map_err(|source| DbError::StorePath {
+        path: path.to_path_buf(),
+        source,
+    })?;
     for suffix in SIDE_FILES {
         let path = side_file(&database, suffix);
         if !may_be_sqlites(&path, suffix) {
             return Err(DbError::ForeignSideFile { path });
         }
     }
-    Ok(())
+    Ok(database)
+}
+
+/// Where the database is that `path` leads to, or would be. SQLite puts its files beside
+/// that, and not beside a link to it.
+fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    // As many links as Linux follows.
+    for _ in 0..=40 {
+        let name = path.file_name().ok_or(std::io::ErrorKind::IsADirectory)?;
+        let folder = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder,
+            _ => Path::new("."),
+        };
+        let found = folder.canonicalize()?.join(name);
+        match std::fs::read_link(&found) {
+            Ok(target) => path = found.with_file_name("").join(target),
+            // There, and no link; or not there yet.
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+                return Ok(found);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many links"))
+}
+
+/// Have the name of a side file taken by one of SQLite's, or by an empty one that SQLite then
+/// takes for its own, so that nobody can give it to another file before SQLite writes there.
+pub(crate) fn reserve(database: &Path, suffix: &str) -> Result<()> {
+    let path = side_file(database, suffix);
+    let made = File::options().write(true).create_new(true).open(&path);
+    match made {
+        Ok(file) => {
+            // As SQLite makes them, for all who may open the store to be able to open it.
+            let like = std::fs::metadata(database);
+            let done = like.and_then(|like| {
+                let own = file.metadata()?;
+                if (own.uid(), own.gid()) != (like.uid(), like.gid()) {
+                    // Only root can. SQLite does not mind either.
+                    let _ = std::os::unix::fs::fchown(&file, Some(like.uid()), Some(like.gid()));
+                }
+                file.set_permissions(like.permissions())
+            });
+            done.map_err(|source| DbError::StorePath { path, source })
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if may_be_sqlites(&path, suffix) {
+                Ok(())
+            } else {
+                Err(DbError::ForeignSideFile { path })
+            }
+        }
+        Err(source) => Err(DbError::StorePath { path, source }),
+    }
 }
 
 /// The files that are not closed again, each once, and whether it may be SQLite's. While one is
@@ -54,8 +109,10 @@ static LEFT_OPEN: Mutex<BTreeMap<(u64, u64), (File, bool)>> = Mutex::new(BTreeMa
 
 /// Whether the file at `path`, if there is one, is what SQLite left or keeps there.
 fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return true;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // Any other error leaves open what is there.
+        Err(e) => return e.kind() == ErrorKind::NotFound,
     };
     // Under another name too it is somebody's copy, or no file of SQLite's at all. And it is
     // not opened to see which: this process may have locks on it, as it would on a store, and
@@ -122,6 +179,91 @@ mod tests {
             Db::open_readonly(path).err().and_then(refusal),
             PendingMigration::open(path).err().and_then(refusal),
         ]
+    }
+
+    /// SQLite makes `s.db` of each of these. The system does not, so that a look at what is
+    /// beside them found nothing.
+    #[test]
+    fn however_the_path_is_written_what_is_beside_the_store_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let store = dir.join("s.db");
+        let song = dir.join("a.flac");
+        std::fs::write(&song, "fLaC".repeat(1000)).unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::os::unix::fs::symlink("folder/../s.db", dir.join("linked.db")).unwrap();
+        std::os::unix::fs::symlink("s.db/", dir.join("slash.db")).unwrap();
+        let root = dir.to_str().unwrap();
+        let ways = [
+            "s.db/",
+            "s.db//",
+            "s.db/.",
+            "s.db/./",
+            ".//s.db",
+            "folder/../s.db",
+            "folder/../s.db/",
+            "gone/../s.db",
+            "a.flac/../s.db",
+            "s.db/../s.db",
+            "linked.db",
+            "linked.db/",
+            "slash.db",
+        ];
+        for suffix in SIDE_FILES {
+            drop(Db::open(&store).unwrap());
+            let side = side_file(&store, suffix);
+            std::fs::hard_link(&song, &side).unwrap();
+            for way in ways {
+                let path = PathBuf::from(format!("{root}/{way}"));
+                assert!(Db::open(&path).is_err(), "{way}");
+                assert!(Db::open_readonly(&path).is_err(), "{way}");
+                assert!(PendingMigration::open(&path).is_err(), "{way}");
+                assert_eq!(
+                    std::fs::read(&song).unwrap(),
+                    "fLaC".repeat(1000).as_bytes()
+                );
+            }
+            std::fs::remove_file(side).unwrap();
+        }
+        // With nothing in the way, a path that leads there opens it, and one that does not is
+        // named.
+        drop(Db::open(dir.join("s.db/")).unwrap());
+        for way in ["gone/../s.db", "s.db/../s.db", "..", "/", ""] {
+            let path = dir.join("folder").join(way);
+            let path = if way.is_empty() { PathBuf::new() } else { path };
+            match Db::open(&path) {
+                Err(DbError::StorePath { path: named, .. }) => assert_eq!(named, path),
+                other => panic!("{way}: {other:?}"),
+            }
+        }
+        std::os::unix::fs::symlink("round.db", dir.join("round.db")).unwrap();
+        assert!(Db::open(dir.join("round.db")).is_err());
+    }
+
+    #[test]
+    fn a_reserved_name_is_sqlites_or_nobodys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.db");
+        drop(Db::open(&store).unwrap());
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&store, PermissionsExt::from_mode(0o660)).unwrap();
+        let journal = side_file(&store, "-journal");
+        for _ in 0..2 {
+            reserve(&store, "-journal").unwrap();
+            assert_eq!(std::fs::read(&journal).unwrap(), b"");
+            assert_eq!(mode(&journal), 0o660);
+        }
+        std::fs::write(&journal, "fLaC").unwrap();
+        assert!(matches!(
+            reserve(&store, "-journal"),
+            Err(DbError::ForeignSideFile { path }) if path == journal
+        ));
+        assert_eq!(std::fs::read(&journal).unwrap(), b"fLaC");
+        assert!(matches!(
+            reserve(&dir.path().join("gone/s.db"), "-wal"),
+            Err(DbError::StorePath { .. })
+        ));
     }
 
     /// Whoever made the link has a copy, and SQLite would write over it. Nor can it be opened

@@ -361,6 +361,8 @@ binary are importable/on `PATH`.
   An upgrade of one album, or deleting it, takes only that album off the note. The track gets
   another album's tags with the next sync of that. A sync can only know of an album that was
   synced since it got the file, and `--all` asks Lidarr for the files of the others as well.
+  What another tool has changed on the track goes to one new file: that of the last album to
+  leave the download. The other albums' new files get Lidarr's tags.
   An album that goes from Lidarr with its files kept stays on the note, and so does one
   that goes while the sync script is not run. The track then stays too.
 - **One Lidarr to a store.** Two that share a store and have the same album would
@@ -381,7 +383,8 @@ binary are importable/on `PATH`.
   marker. The tag has a second value, with how many of Lidarr's tracks the file has and a
   digest of the tags and pictures as written, and one of what the store says of the pictures
   (MIME type, size, depth and colours). Then there is one for each album that uses the file,
-  with the MusicBrainz ids of the album, its artist and those tracks. Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
+  with the MusicBrainz ids of the album, its artist and those tracks, and whether it has left
+  the file. Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a

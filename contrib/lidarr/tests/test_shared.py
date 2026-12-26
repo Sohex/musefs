@@ -10,19 +10,22 @@ file that no album has or was kept for. With the real ``musefs``.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 
 import pytest
-from musefs_common import connect, merge_tags, path_value, tags_for_track
+from musefs_common import connect, merge_tags, path_value, tags_for_track, track_id_for_path
 from test_overlap import Client, Lidarr
 from test_path_gate import _musefs_bin
 
+from musefs_lidarr import sync
 from musefs_lidarr.cli_sync import run
+from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE
 
 pytestmark = pytest.mark.musefs_bin
 
-SEEDS = [int(s) for s in os.environ.get("MUSEFS_SHARED_SEED", "0 1 2 3 4 5").split()]
+SEEDS = [int(s) for s in os.environ.get("MUSEFS_SHARED_SEED", "0 1 2 3 4 42").split()]
 STEPS = 25
 
 
@@ -282,3 +285,101 @@ def test_the_last_to_use_a_file_has_no_other_whatever_its_tags_say(tmp_path):
     world.import_(2)
     world.check()
     assert not before & set(world.stored())
+
+
+@pytest.mark.parametrize("artist", [False, True])
+def test_an_album_that_has_a_file_no_more_does_not_keep_the_edits_from_the_other(artist, tmp_path):
+    """Its own sync sees that it has the file no more, but another still does."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    (old, _) = sorted(world.files(1))
+    world.share(4, 1)
+    world.import_(4)
+    if artist:  # Lidarr has it, but no file for it, and no event says so
+        files = world.lidarr.files.items()
+        world.lidarr.files = {n: file for n, file in files if file["albumId"] != 4}
+    else:
+        world.lidarr.upgrade(4)
+    world.sync("--all")
+    world.edit(old)
+    world.lidarr.upgrade(1)
+    world.import_(1)
+    assert "edit 1" in {world.stored()[path] for path in world.files(1)}
+    world.delete(4, files=True)
+    world.check()
+
+
+def test_what_was_changed_goes_to_one_other_file_only(tmp_path):
+    """The old one stays for an album that has none in its place, and gets one later."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    (old, _) = sorted(world.files(1))
+    world.share(2, 1)
+    world.import_(2)
+    files = dict(world.lidarr.files)
+    world.lidarr.files = {n: file for n, file in files.items() if file["albumId"] != 2}
+    world.sync("--all")
+    world.edit(old)
+    world.lidarr.upgrade(1)
+    world.import_(1)
+    assert old in world.stored()
+    world.lidarr.upgrade(2)
+    world.import_(2)
+    edited = {path for path, edit in world.stored().items() if edit}
+    assert len(edited) == 1 and edited <= world.files(1)
+    assert old not in world.stored()
+
+
+@pytest.mark.parametrize("tags", ["keep", "replace"])
+def test_a_track_without_the_mark_itself_is_not_the_plugins(tags, tmp_path):
+    world = World(tmp_path, tags)
+    world.sync("--all")
+    old = world.files(2)
+    conn = connect(world.db)
+    conn.execute("DELETE FROM tags WHERE key = ? AND value = ?", (MANAGED_KEY, MANAGED_VALUE))
+    conn.commit()
+    conn.close()
+    world.lidarr.upgrade(2)
+    world.import_(2)
+    assert old <= set(world.stored())
+    world.delete(1, files=True)
+    world.check()
+
+
+@pytest.mark.parametrize("mark", [[[], "x", 1, [], [], False], ["a", None, 1, [], [], False]])
+def test_a_mark_that_no_sync_made_is_passed_over(mark, tmp_path):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    conn = connect(world.db)
+    for path in world.in_use():
+        value = json.dumps(mark, separators=(",", ":"))
+        merge_tags(
+            conn,
+            track_id_for_path(conn, path),
+            [(MANAGED_KEY, MANAGED_VALUE), (MANAGED_KEY, value)],
+            [],
+        )
+    conn.commit()
+    conn.close()
+    world.sync("--all")
+    world.check()
+
+
+def test_a_link_that_leads_elsewhere_within_a_sync_does_not_stop_it(tmp_path, monkeypatch):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    (link, _) = world.lidarr.links[1]
+    ends = [os.path.realpath(path) for path in (link, world.lidarr.links[2][0])]
+    records_for_paths = sync.records_for_paths
+
+    def then_change(**given):
+        found = records_for_paths(**given)
+        link.unlink()
+        link.symlink_to(ends[0])
+        ends.reverse()
+        return found
+
+    monkeypatch.setattr(sync, "records_for_paths", then_change)
+    world.import_(1)
+    world.sync("--all")
+    assert world.in_use() <= set(world.stored())

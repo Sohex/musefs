@@ -42,7 +42,9 @@ owner or attributes.
   musefs nor a plugin opens the store. Nor do they beside any other file that they can tell is
   not SQLite's, by how it begins or, for `-shm`, by its size, since SQLite's locks would be
   lost if they opened it. So a file with no other name can pass for SQLite's: a `-shm` of a
-  multiple of 4096 bytes, or a `-wal` or `-journal` that begins with zeros. A program that opens it without them has no such
+  multiple of 4096 bytes, or a `-wal` or `-journal` that begins with zeros. musefs looks right
+  before SQLite opens the store, and `migrate` again after its question. What gets such a name in
+  the instant between the look and SQLite is not seen. A program that opens it without them has no such
   check.
 
 **Tests**
@@ -54,6 +56,8 @@ owner or attributes.
 - `musefs/tests/originals.rs::a_song_that_is_linked_where_sqlite_writes_stays_as_it_is`: with
   every command, and `contrib/python-musefs/tests/test_side_files.py::test_a_file_that_is_not_sqlites_is_left_alone`
   for the plugins.
+- `musefs-db/src/side_files.rs::however_the_path_is_written_what_is_beside_the_store_is_seen`
+- `musefs-db/src/migrate.rs::what_is_put_beside_the_store_after_it_was_opened_is_seen`
 - `musefs/tests/migrate_killed.rs::a_kill_leaves_a_store_or_a_snapshot_that_is_whole`: what
   SQLite itself leaves there does not keep the store shut.
 - `musefs-fuse/tests/read_consistency.rs::write_ops_are_refused_on_read_only_mount`
@@ -242,8 +246,8 @@ files move or drives come back.
 The store is upgraded whole, with every row it had but those that `--repair` said it would
 delete, or it is as it was, and the version before still opens it. That holds when the
 upgrade fails, when it is killed, and for a store that something other than musefs has
-changed. What someone else added to the store is never lost with the old tables: the
-upgrade is refused. A file under the snapshot's name is a whole copy of the store as it was. No file
+changed. What someone else added to the store, or changed in how its tables are defined, is
+never lost with the old tables: the upgrade is refused. A file under the snapshot's name is a whole copy of the store as it was. No file
 that `migrate` did not make is changed or deleted. A database that is not a musefs store,
 or one of another version, is left as it was by every other command too.
 
@@ -416,6 +420,9 @@ mount can open the new one.
   Lidarr that upgrades, also to files that musefs refuses, renames, deletes and adds again,
   with another tool that edits tags and pictures in between and within a sync, albums that
   have one recording on all their tracks, and the real `musefs`.
+- `contrib/lidarr/tests/test_shared.py::test_an_album_that_has_a_file_no_more_does_not_keep_the_edits_from_the_other`
+- `contrib/lidarr/tests/test_shared.py::test_what_was_changed_goes_to_one_other_file_only`
+- `contrib/lidarr/tests/test_shared.py::test_a_track_without_the_mark_itself_is_not_the_plugins`
 - `contrib/lidarr/tests/test_sync.py::test_a_change_right_after_the_scan_is_kept`
 - `contrib/lidarr/tests/test_sync.py::test_a_track_is_not_taken_for_another_of_the_same_recording`
 - `contrib/lidarr/tests/test_sync.py::test_a_rename_leaves_a_path_that_has_another_track_by_now`
@@ -441,6 +448,8 @@ not have, the scan refuses it, and says why.
 - A FLAC with an ID3v2 tag in front keeps an ID3v1 tag at its end, by chance, in one file of
   65,536. An MP3 whose last frame is cut short can keep one too. It is served where the
   original has it.
+- An MP3 loses its last 128 bytes if they begin with `TAG` by chance, read as text, and the
+  frame around them ends before the file does, with more behind it than one byte repeated.
 - An M4A that gives each sample a size of 1, as QuickTime does for PCM and ADPCM, and does
   not say what they really take, has only the start of each chunk checked.
 - FFmpeg plays big-endian WAVs (RIFX) byte-swapped, the original as well as the served one.
@@ -448,9 +457,11 @@ not have, the scan refuses it, and says why.
 **Tests**
 
 - `musefs-core/tests/decoders.rs::every_decoder_plays_the_served_file_as_it_plays_the_source`:
-  files from real encoders, damaged or made ambiguous in 15 ways, played by FFmpeg,
+  files from real encoders, damaged or made ambiguous in 16 ways, played by FFmpeg,
   `mpg123`, `flac`, `sox`, `faad` and `opusdec`.
 - `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
+- `musefs-format/src/mp3/trailer.rs::a_tag_that_a_frame_runs_through_is_audio_whatever_is_behind_the_frame`
+- `musefs-format/src/mp4/tests.rs::the_number_of_samples_does_not_say_how_long_pcm_is`
 
 ## The commands
 

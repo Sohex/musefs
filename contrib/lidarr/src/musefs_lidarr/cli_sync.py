@@ -59,6 +59,7 @@ def _sync(sync_runner, config, rows_before, event, payloads, **more) -> LidarrSt
         albums_by_id=payloads.albums_by_id,
         artists_by_id=payloads.artists_by_id,
         art_by_album_id=payloads.art_by_album_id,
+        whole_artist=payloads.whole_artist,
         **more,
     )
 
@@ -80,33 +81,36 @@ def _unclaimed(paths: list[str], artist_id: int, claimed: dict[str, int]) -> lis
 
 
 class _Files:
-    """The real paths of the files that Lidarr has for each artist, for a sync of one not to
+    """Which artists Lidarr has each file for, by its real path, for a sync of one not to
     delete the row of another's."""
 
     def __init__(self, client, artists: list[int]) -> None:
         self.client, self.artists = client, artists
-        self.known: dict[int, set[str]] = {}
+        self.known: dict[str, set[int]] = {}
         self.good_until = 0.0
 
-    def _of(self, artist_id: int) -> set[str]:
-        try:
-            files = self.client.track_files(artist_id=artist_id)
-        except LidarrApiError as exc:
-            if not exc.gone:
-                raise
-            return set()
-        return {realpath_key(track_file["path"]) for track_file in files}
+    def _ask(self) -> None:
+        self.known = {}
+        for artist_id in self.artists:
+            try:
+                files = self.client.track_files(artist_id=artist_id)
+            except LidarrApiError as exc:
+                if not exc.gone:
+                    raise
+                continue
+            for track_file in files:
+                self.known.setdefault(realpath_key(track_file["path"]), set()).add(artist_id)
 
-    def of_others(self, artist_id: int) -> set[str]:
-        """Those of every artist but this one. Lidarr can have given one a file since it was
-        asked, so all are asked for again once that is ten times as long ago as it took: a
-        first ``--all`` can have something to delete for each artist."""
+    def of_others(self, artist_id: int, paths: set[str]) -> set[str]:
+        """Those of ``paths`` that an artist but this one has. Lidarr can have given one a file
+        since it was asked, so all are asked for again once that is ten times as long ago as it
+        took: a first ``--all`` can have something to delete for each artist."""
         start = monotonic()
         if start >= self.good_until:
-            self.known = {artist: self._of(artist) for artist in self.artists}
+            self._ask()
             end = monotonic()
             self.good_until = end + 10 * (end - start)
-        return set().union(*(self.known[a] for a in self.known if a != artist_id))
+        return {path for path in paths if self.known.get(path, set()) - {artist_id}}
 
 
 def _sync_all(client, config, sync_runner) -> int:
@@ -130,7 +134,8 @@ def _sync_all(client, config, sync_runner) -> int:
                     raw_type="ManualAll",
                     paths=_unclaimed(payloads.paths, artist_id, claimed),
                 )
-                if payloads.paths:  # to note that it uses those of others, if it has no more
+                # Also with none to write tags to, to note which files its albums use.
+                if payloads.paths or rows_before:
                     others = partial(files.of_others, artist_id)
                     total.add(
                         _sync(

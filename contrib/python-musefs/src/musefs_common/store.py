@@ -124,8 +124,10 @@ def _may_be_sqlites(path, suffix):
     The same rules as ``musefs-db/src/side_files.rs``, which has the reasons."""
     try:
         meta = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False  # which leaves open what is there
     if not stat.S_ISREG(meta.st_mode) or meta.st_nlink > 1:
         return False
     if suffix == "-shm":
@@ -156,21 +158,23 @@ def _may_be_sqlites(path, suffix):
 
 
 def _check_side_files(db_path):
-    """Raise ``ForeignSideFile`` if opening the DB would destroy a file beside it."""
+    """Raise ``ForeignSideFile`` if opening the DB would destroy a file beside it. Returns
+    where it is, for that to be opened: SQLite and the system take ``library.db/`` for
+    different things."""
     # SQLite puts them beside the file that a link leads to.
     database = os.path.realpath(os.fsdecode(db_path))
     for suffix in ("-wal", "-shm", "-journal"):
         if not _may_be_sqlites(database + suffix, suffix):
             raise ForeignSideFile(database + suffix)
+    return database
 
 
 def connect(db_path):
     """Open the musefs DB with a busy timeout and foreign keys enabled. Raises
     ``ForeignSideFile`` rather than let SQLite destroy a file that is not its own."""
     if os.fsencode(db_path) != b":memory:":
-        # Some builds of SQLite take `file:x.db` for a URI. Behind a folder it is a path.
-        db_path = os.path.join(os.curdir, os.fsdecode(db_path))
-        _check_side_files(db_path)
+        # With its folder in front, or some builds of SQLite would take `file:x.db` for a URI.
+        db_path = _check_side_files(db_path)
     conn = sqlite3.connect(db_path)
     # 5s busy timeout so a brief write doesn't fail while the FUSE mount reads.
     conn.execute("PRAGMA busy_timeout = 5000")

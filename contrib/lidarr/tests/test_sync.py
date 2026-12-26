@@ -376,7 +376,7 @@ def test_sync_records_writes_tags(
         MANAGED_KEY: [
             MANAGED_VALUE,
             written,
-            '["release-group-mbid","artist-mbid",1,["recording-mbid"],["track-mbid"]]',
+            '["release-group-mbid","artist-mbid",1,["recording-mbid"],["track-mbid"],false]',
         ],
     }
 

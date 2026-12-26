@@ -651,7 +651,7 @@ pub fn run_prune_preview(
     checksum: ChecksumMode,
     exclude: &[PathBuf],
 ) -> Result<u64> {
-    let exclude = exclusions(exclude, &[])?;
+    let exclude = exclusions(exclude, targets)?;
     anyhow::ensure!(
         db_path.exists(),
         "database does not exist: {}",

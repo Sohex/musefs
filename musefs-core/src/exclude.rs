@@ -22,8 +22,8 @@ struct Exclusion {
 enum What {
     /// Everything of this name, at any depth below the target.
     Name(Vec<Character>),
-    /// This one, resolved.
-    Path(PathBuf),
+    /// This one, as [`resolve`] has it.
+    Path(Vec<PathBuf>),
 }
 
 impl Exclusions {
@@ -41,7 +41,8 @@ impl Exclusions {
     /// Say so of each path that is not there: it may be mistyped, or its drive not mounted.
     pub fn warn_of_missing(&self) {
         for exclusion in &self.0 {
-            if let What::Path(path) = &exclusion.what
+            if let What::Path(paths) = &exclusion.what
+                && let Some(path) = paths.last()
                 && std::fs::symlink_metadata(path).is_err()
             {
                 log::warn!(
@@ -65,7 +66,7 @@ impl Exclusions {
         let names: Vec<Vec<Character>> = below.iter().map(characters).collect();
         self.0.iter().position(|exclusion| match &exclusion.what {
             What::Name(pattern) => names.iter().any(|name| matches(pattern, name)),
-            What::Path(excluded) => path.starts_with(excluded),
+            What::Path(excluded) => excluded.iter().any(|excluded| path.starts_with(excluded)),
         })
     }
 
@@ -156,9 +157,11 @@ impl Exclusion {
 }
 
 /// `path` with the links in it followed, whether or not it is there: the drive it is on may
-/// not be, and what is stored of it is to be left alone all the same. `None` if the links go
-/// round in a circle.
-fn resolve(path: &Path) -> std::io::Result<Option<PathBuf>> {
+/// not be, and what is stored of it is to be left alone all the same. In front of that, each
+/// path on the way there that is a link by now: what is stored can be of a folder that was
+/// there before the link. `None` if the links go round in a circle.
+fn resolve(path: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+    let mut found = Vec::new();
     let mut resolved = PathBuf::from("/");
     let mut ahead = vec![std::path::absolute(path)?];
     let mut links = 0..MOST_LINKS;
@@ -176,6 +179,11 @@ fn resolve(path: &Path) -> std::io::Result<Option<PathBuf>> {
                         if links.next().is_none() {
                             return Ok(None);
                         }
+                        // What is ahead of it is in the order it comes in, from the end.
+                        let folder = std::fs::canonicalize(&resolved).unwrap_or(resolved.clone());
+                        let link = folder.join(name);
+                        let rest = ahead.iter().rev().flat_map(|path| path.components());
+                        found.push(link.components().chain(rest).collect());
                         ahead.push(target);
                     }
                     // There, and no link; or not there.
@@ -204,10 +212,12 @@ fn resolve(path: &Path) -> std::io::Result<Option<PathBuf>> {
     for there in resolved.ancestors() {
         if let Ok(named) = std::fs::canonicalize(there) {
             let rest = resolved.strip_prefix(there).unwrap_or(Path::new(""));
-            return Ok(Some(named.components().chain(rest.components()).collect()));
+            resolved = named.components().chain(rest.components()).collect();
+            break;
         }
     }
-    Ok(Some(resolved))
+    found.push(resolved);
+    Ok(Some(found))
 }
 
 /// As many as Linux follows.
@@ -446,6 +456,45 @@ mod tests {
         let [root, below] = ["/no/music", "/no/music/a"].map(Path::new);
         assert!(exclusions.check_target(root, root).is_err());
         assert!(exclusions.check_target(below, root).is_ok());
+    }
+
+    /// What is stored can be of a folder that a link has taken the place of since.
+    #[test]
+    fn a_path_with_links_in_it_is_left_out_by_each_name_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["music", "drive/usb", "other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        symlink("../drive/usb", root.join("music/usb")).unwrap();
+        symlink(root.join("other"), root.join("drive/usb/deep")).unwrap();
+        symlink("music", root.join("m")).unwrap();
+        for (given, left_out, not) in [
+            (
+                "music/usb",
+                &["music/usb/a", "drive/usb/a"][..],
+                &["music/a", "drive/a", "other/a"][..],
+            ),
+            ("m/usb", &["music/usb/a", "drive/usb/a"], &["music/a"]),
+            (
+                "m/usb/deep/x",
+                &["music/usb/deep/x", "drive/usb/deep/x/a", "other/x"],
+                &["music/usb/a", "drive/usb/deep/a", "other/a"],
+            ),
+            (
+                "m/usb/gone",
+                &["music/usb/gone", "drive/usb/gone"],
+                &["music/usb/a"],
+            ),
+        ] {
+            let exclusions = Exclusions::new(&[root.join(given)]).unwrap();
+            for (paths, wanted) in [(left_out, true), (not, false)] {
+                for path in paths {
+                    let found = exclusions.protects(&root.join(path), &root.join("music"));
+                    assert_eq!(found, wanted, "{given}: {path}");
+                }
+            }
+        }
     }
 
     #[test]

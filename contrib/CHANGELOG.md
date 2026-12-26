@@ -250,6 +250,8 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **Lidarr: `hardlink` mode refuses a symlink that is already there** (musefs #873). It
   passed for a hard link, and the library's file was gone once the download was deleted.
 
+- **`run_scan` takes a file called like an option for a file.** With one called `--prune`, it
+  passed on the option. Files now come last on the command line, after `--`.
 - **`run_scan` accepts `bytes` paths** (musefs #868). It turned one into a list of numbers.
 
 - **`run_scan` no longer passes on `MUSEFS_FORCE` and `MUSEFS_PRUNE`** (musefs #847). Set

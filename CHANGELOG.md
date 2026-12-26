@@ -524,6 +524,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   included. Now musefs and the plugins do not open a store beside a file with such a name
   that has another name too, or that they can tell is not SQLite's, and say which one it is.
   What they can tell has [limits](docs/src/contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
+  `migrate` looks again once you have answered its question.
+
+- **`migrate` refuses a store whose tables someone has altered**, as with a foreign key of
+  their own. It rebuilt them as musefs has them, which could delete rows of other tables.
 
 - **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
   wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.
@@ -559,11 +563,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
   ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether audio
-  frames run through it, however short they are.
+  frames run through it, however short they are and whatever pads the last one.
 
 - **`scan` refuses files whose audio it could not place, instead of serving part of it.**
   These are an M4A whose sample tables point outside its `mdat` box, contradict themselves or are
-  there twice ([#859](https://github.com/Sohex/musefs/issues/859)),
+  there twice, or whose PCM is longer than that box, whatever number of samples it states ([#859](https://github.com/Sohex/musefs/issues/859)),
   an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
   `data` chunks, the second inside or outside the size in its header, or an empty one with audio
   behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count

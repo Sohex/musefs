@@ -64,17 +64,17 @@ def runs(monkeypatch):
 
 def test_run_scan_multiple_targets_one_invocation(runs):
     run_scan("musefs", "/db.sqlite", ["/a.flac", "/b.flac"])
-    assert runs == [["musefs", "scan", "/a.flac", "/b.flac", "--db", "/db.sqlite"]]
+    assert runs == [["musefs", "scan", "--db=/db.sqlite", "--", "/a.flac", "/b.flac"]]
 
 
 def test_run_scan_force_appends_force(runs):
     run_scan("musefs", "/db.sqlite", "/only.flac", force=True)
-    assert runs == [["musefs", "scan", "/only.flac", "--db", "/db.sqlite", "--force"]]
+    assert runs == [["musefs", "scan", "--db=/db.sqlite", "--force", "--", "/only.flac"]]
 
 
 def test_run_scan_revalidate_uses_subcommand_and_prune(runs):
     run_scan("musefs", "/db.sqlite", "/only.flac", revalidate=True, prune=True)
-    assert runs == [["musefs", "revalidate", "/only.flac", "--db", "/db.sqlite", "--prune"]]
+    assert runs == [["musefs", "revalidate", "--db=/db.sqlite", "--prune", "--", "/only.flac"]]
 
 
 def test_run_scan_rejects_incompatible_flags(runs):
@@ -91,11 +91,11 @@ def test_run_scan_rejects_incompatible_flags(runs):
 def test_run_scan_takes_a_path_of_any_kind(runs, path):
     run_scan("musefs", path, path)
     run_scan("musefs", path, [path])
-    assert runs == [["musefs", "scan", "/only.flac", "--db", "/only.flac"]] * 2
+    assert runs == [["musefs", "scan", "--db=/only.flac", "--", "/only.flac"]] * 2
 
 
 def test_run_scan_takes_a_name_that_is_not_text(tmp_path):
-    binary = _fake_binary(tmp_path, f'printf %s "$2" > {_seen(tmp_path)}')
+    binary = _fake_binary(tmp_path, f'printf %s "$4" > {_seen(tmp_path)}')
     run_scan(binary, "/db", b"/m/caf\xe9.flac")
     assert (tmp_path / "seen").read_bytes() == b"/m/caf\xe9.flac"
 
@@ -229,3 +229,11 @@ def test_the_progress_lines_are_those_that_musefs_prints():
     for line in printed:
         line = re.sub(r"\{\w*\}", "7", line).encode()
         assert scan._PROGRESS_LINE.fullmatch(line), line
+
+
+@pytest.mark.parametrize("option", ["--force", "--prune", "-v", "--"])
+def test_a_target_that_is_called_like_an_option_is_a_target(tmp_path, option):
+    binary = _fake_binary(tmp_path, f'printf "%s\\n" "$@" > {_seen(tmp_path)}')
+    run_scan(binary, "--force", [option, "b.flac"])
+    given = (tmp_path / "seen").read_text().splitlines()
+    assert given == ["scan", "--db=--force", "--", option, "b.flac"]

@@ -44,7 +44,9 @@ pub struct Mp3Trailer {
 /// see; [`super::locate_audio_bounded`] keeps only those after the frame sync.
 ///
 /// Audio may hold the very bytes a tag opens with. So where a run of frames ends just where
-/// the tag would, having begun before it, there is no tag (#857).
+/// the tag would, having begun before it, there is no tag (#857). Nor is one of `ID3v1`,
+/// which is told by three bytes alone, where a run ends within it and then only one byte is
+/// repeated, or where the rest does not read as text, unless a run ends where it starts.
 ///
 /// `NeedMore { up_to }` counts back from the end of the file: retry with the
 /// file's last `up_to` bytes, which is always more than `tail` holds. More than
@@ -128,7 +130,35 @@ fn is_audio(tail: &[u8], file_len: u64, start: u64, end: u64) -> Extent<bool> {
         };
     };
     let audio = &tail[usize_from(skip)..usize_from(end - tail_start)];
-    Extent::Complete(frame::runs_through(audio, usize_from(start - from)))
+    let start = usize_from(start - from);
+    if frame::runs_through(audio, start) {
+        return Extent::Complete(true);
+    }
+    let (before, tag) = audio.split_at(start);
+    if !tag.starts_with(b"TAG") || frame::runs_through(before, start) {
+        return Extent::Complete(false);
+    }
+    // What pads the last frame is one byte over and over. A frame can hold such text as well:
+    // an encoder fills up those of a constant bitrate, often with `U`.
+    let padding = tag
+        .iter()
+        .rev()
+        .take_while(|b| tag.last() == Some(b))
+        .count();
+    let last = (audio.len() - padding).max(start + 4);
+    let ends_within = || (last..audio.len()).any(|end| frame::runs_through(&audio[..end], start));
+    Extent::Complete(!reads_as_text(tag) || ends_within())
+}
+
+/// Are the title, artist, album, year and comment of an `ID3v1` tag text, as far as the first
+/// NUL of each? There is no saying in which encoding, but none has control characters. Of
+/// 128 bytes of audio, one in a million or so would pass.
+fn reads_as_text(tag: &[u8]) -> bool {
+    [3..33, 33..63, 63..93, 93..97, 97..127]
+        .into_iter()
+        .filter_map(|field| tag.get(field))
+        .flat_map(|field| field.iter().take_while(|b| **b != 0))
+        .all(|b| *b >= b' ' || b"\t\n\r".contains(b))
 }
 
 #[cfg(test)]
@@ -238,8 +268,9 @@ mod tests {
     fn frames_inside_a_tag_do_not_make_it_audio() {
         // 8 kbit/s at 24 kHz takes 24 bytes.
         let frames = mpeg([0xFF, 0xF3, 0x14, 0], 24, &[]).repeat(2);
-        for front in [200, 40_000] {
-            let mut file = vec![0; front];
+        for front in [1000, 40_000] {
+            let mut file = vec![0; front - 834];
+            file.extend(mpeg([0xFF, 0xFB, 0x90, 0], 417, &[]).repeat(2));
             file.extend(id3v1_trailer());
             let inside = file.len() - frames.len();
             file[inside..].copy_from_slice(&frames);
@@ -310,6 +341,58 @@ mod tests {
         }
     }
 
+    /// The last frame need not end where the file does.
+    #[test]
+    fn a_tag_that_a_frame_runs_through_is_audio_whatever_is_behind_the_frame() {
+        let header = [0xFF, 0xFB, 0x90, 0];
+        let named = |rest: &[u8]| {
+            let mut tag = [&b"TAG"[..], rest].concat();
+            tag.resize(128, 0);
+            tag
+        };
+        let padded = |behind: &[u8]| behind.iter().all(|b| *b == behind[0]);
+        for behind in [&[0][..], &[0; 40], &[0x55], &[0xFF; 3], b"\r\n", &[7; 20]] {
+            for (inside, audio) in [
+                (&[0xAA, 0x01, 0xFF][..], true),
+                (&[0; 1][..], padded(behind)),
+                (b"Title", padded(behind)),
+                (&[b'U'; 125], padded(behind)),
+            ] {
+                let mut last = mpeg(header, 417, &named(inside)[..128 - behind.len()]);
+                last.extend(behind);
+                let file = [mpeg(header, 417, &[]).repeat(3), last].concat();
+                let start = file.len() - 128;
+                assert!(file[start..].starts_with(b"TAG"));
+                let expected = if audio { vec![] } else { vec![id3v1(start)] };
+                assert_eq!(whole(&file).unwrap(), expected, "{behind:?} {inside:?}");
+            }
+        }
+        // Whatever it holds, what frames lead up to and do not run into is a tag.
+        for inside in [&[1, 2, 3][..], &[0], b"Title", "Ti\u{e9}\r\n".as_bytes()] {
+            let file = [mpeg(header, 417, &[]).repeat(3), named(inside)].concat();
+            assert_eq!(whole(&file).unwrap(), vec![id3v1(3 * 417)], "{inside:?}");
+        }
+        // Where none do, as behind one that was cut short, text is one.
+        for (inside, tag) in [(&[1, 2, 3][..], false), (b"Title", true), (&[0], true)] {
+            let mut cut = mpeg(header, 417, &[]).repeat(3);
+            cut.truncate(3 * 417 - 150);
+            let start = cut.len();
+            let file = [cut, named(inside)].concat();
+            let expected = if tag { vec![id3v1(start)] } else { vec![] };
+            assert_eq!(whole(&file).unwrap(), expected, "{inside:?}");
+        }
+        for at in [3, 32, 33, 62, 63, 92, 93, 96, 97, 126] {
+            let mut tag = named(&[b' '; 125]);
+            assert!(reads_as_text(&tag));
+            tag[at] = 0x1F;
+            assert!(!reads_as_text(&tag), "{at}");
+        }
+        // The track number of ID3v1.1, and the genre.
+        let mut tag = named(&[b'a'; 122]);
+        tag[126..].copy_from_slice(&[7, 9]);
+        assert!(reads_as_text(&tag));
+    }
+
     /// Frames can be shorter than a tag, so that several end in what looks like one.
     #[test]
     fn a_tag_that_a_run_of_short_frames_goes_through_is_audio() {
@@ -338,6 +421,11 @@ mod tests {
                 }
                 let last = file.len() - len;
                 file[last + 1] ^= 0x10;
+                // Then the bytes tell: these are no text.
+                assert_eq!(whole(&file).unwrap(), vec![], "{what}");
+                for (at, byte) in file[start + 3..].iter_mut().enumerate() {
+                    *byte = b"ab"[at % 2];
+                }
                 assert_eq!(whole(&file).unwrap(), vec![id3v1(start)], "{what}");
             }
             // A tag of its own behind them is one.

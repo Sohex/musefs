@@ -1807,7 +1807,8 @@ fn what_is_excluded_is_not_scanned() {
     )
     .unwrap();
     symlink(library.root.join("x"), library.root.join("skip")).unwrap();
-    for command in ["scan", "revalidate"] {
+    let dry_run = &["revalidate", "--prune", "--dry-run"][..];
+    for command in [&["scan"][..], &["revalidate"], dry_run] {
         for (target, exclude) in [
             ("skip.flac", "skip.flac"),
             ("skip.flac", "d.flac"),
@@ -1816,8 +1817,9 @@ fn what_is_excluded_is_not_scanned() {
             ("skip/", "s*p"),
             ("skip", "x"),
         ] {
-            let (code, said) = library.run(&[command, ".", target, "--exclude", exclude]);
-            assert_eq!(code, Some(1), "{command} {target} {exclude}: {said}");
+            let (code, said) =
+                library.run(&[command, &[".", target, "--exclude", exclude]].concat());
+            assert_eq!(code, Some(1), "{command:?} {target} {exclude}: {said}");
             assert!(said.contains("is a target, but --exclude"), "{said}");
             assert!(
                 !library.db.exists() || library.tracks().is_empty(),

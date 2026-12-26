@@ -293,6 +293,18 @@ const DAMAGES: &[Damage] = &[
         put(f, end - 128, b"TAG");
     }),
     (
+        "the audio spells TAG, with padding behind it",
+        false,
+        |f, ext, rng| {
+            if ext == "mp3" {
+                let behind = 1 + rng.below(100);
+                let at = f.len() + behind - 128;
+                put(f, at, b"TAG");
+                f.resize(f.len() + behind, 0);
+            }
+        },
+    ),
+    (
         "an ID3v2 tag in front, and the audio spells TAG",
         false,
         |f, ext, _| {

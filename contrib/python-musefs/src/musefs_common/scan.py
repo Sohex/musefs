@@ -122,10 +122,10 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
     """Run musefs for ``target`` (a path or iterable of paths, ``str``, ``bytes`` or
     ``PathLike``).
 
-    - default: ``<binary> scan <targets...> --db <db_path>`` (additive)
-    - ``force``: appends ``--force`` to rescan existing rows from disk
-    - ``revalidate``: ``<binary> revalidate <targets...> --db <db_path>``
-      with ``prune`` appending ``--prune``
+    - default: ``<binary> scan --db=<db_path> -- <targets...>`` (additive)
+    - ``force``: with ``--force``, to rescan existing rows from disk
+    - ``revalidate``: ``<binary> revalidate --db=<db_path> -- <targets...>``,
+      and ``prune`` with ``--prune``
 
     More targets than fit on one command line go to several, one after the other, and the
     result is of them all. Creates the DB if absent and fills the structural columns a
@@ -155,7 +155,7 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
         raise ValueError("run_scan: prune requires revalidate")
     display = targets[0] if len(targets) == 1 else f"{len(targets)} target(s)"
     verb = "revalidate" if revalidate else "scan"
-    options = ["--db", os.fsdecode(db_path)]
+    options = [f"--db={os.fsdecode(db_path)}"]
     if prune:
         options.append("--prune")
     if force:
@@ -163,7 +163,7 @@ def run_scan(binary, db_path, target, *, revalidate=False, force=False, prune=Fa
     returncode, written = 0, []
     for batch in _batches(targets):
         try:
-            code, stderr = _run([binary, verb, *batch, *options], timeout)
+            code, stderr = _run([binary, verb, *options, "--", *batch], timeout)
         except FileNotFoundError as exc:
             raise ScanError("not_found", binary=binary, target=display) from exc
         except subprocess.TimeoutExpired as exc:

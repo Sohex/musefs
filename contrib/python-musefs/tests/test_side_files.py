@@ -41,6 +41,19 @@ def test_a_file_that_is_not_sqlites_is_left_alone(tmp_path, suffix, put, song, n
     assert original.read_bytes() == side.read_bytes() == song
 
 
+@pytest.mark.parametrize("suffix", SUFFIXES)
+@pytest.mark.parametrize("way", ["s.db/", "s.db/.", "gone/../s.db", "a.flac/../s.db", "l.db/"])
+def test_however_the_path_is_written_what_is_beside_the_store_is_seen(tmp_path, suffix, way):
+    _store(tmp_path / "s.db").close()
+    os.symlink("s.db/", tmp_path / "l.db")
+    song = tmp_path / "a.flac"
+    song.write_bytes(b"fLaC" * 1000)
+    os.link(song, tmp_path / f"s.db{suffix}")
+    with pytest.raises(ForeignSideFile):
+        connect(f"{tmp_path}/{way}")
+    assert song.read_bytes() == b"fLaC" * 1000
+
+
 def test_a_journal_that_was_cut_off_is_no_obstacle(tmp_path):
     path = tmp_path / "s.db"
     conn = sqlite3.connect(path)

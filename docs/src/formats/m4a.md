@@ -105,7 +105,9 @@ which it is ([#822](https://github.com/Sohex/musefs/issues/822), [#823](https://
 A damaged file is refused as `unparseable`. That is one that is cut short, and one whose
 sample tables cannot be read or place a sample outside the `mdat` box, in the audio track
 or that of the chapters ([#859](https://github.com/Sohex/musefs/issues/859)). Players read such a
-sample from wherever the table points, which is somewhere else in the served file.
+sample from wherever the table points, which is somewhere else in the served file. Of PCM,
+each chunk has to be in the `mdat` as a whole, whatever number and size of samples the
+`stsz` gives: players take the size from the sample description, and play each chunk to its end.
 
 Players disagree about these, so they are refused as well:
 

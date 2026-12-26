@@ -91,10 +91,10 @@ def test_partial_scan_warns_and_still_syncs(monkeypatch, db_path):
 @pytest.mark.parametrize(
     ("options", "argv"),
     [
-        ({"force": True}, ["scan", "/only.flac", "--db", "/db.sqlite", "--force"]),
+        ({"force": True}, ["scan", "--db=/db.sqlite", "--force", "--", "/only.flac"]),
         (
             {"revalidate": True, "prune": True},
-            ["revalidate", "/only.flac", "--db", "/db.sqlite", "--prune"],
+            ["revalidate", "--db=/db.sqlite", "--prune", "--", "/only.flac"],
         ),
     ],
 )

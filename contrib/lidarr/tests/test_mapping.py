@@ -294,6 +294,22 @@ def test_an_album_with_no_monitored_release_gets_no_release_id(
 
 def test_a_mark_is_read_as_it_was_made_and_nothing_else_is():
     use = Use("group", "artist é", 2, ("r1", "r2"), ("t1",))
-    assert Use.parse(use.mark()) == use
-    for other in ["", "1", written_value(1), "[", "[]", "[1,2,3,4,5]", '["a","b",1,"cd",[]]']:
+    good = use.mark()
+    assert Use.parse(good) == use
+    for other in (
+        ["", "1", written_value(1), "[", "[]", "[1,2,3,4,5,6]", '["a","b",1,"cd",[],false]']
+        + [
+            good.replace(*change)
+            for change in [
+                ('"group"', "[]"),
+                ('"group"', "null"),
+                ('"r1"', "{}"),
+                ('"t1"', "1"),
+                (",2,", ",true,"),
+                (",2,", ',"2",'),
+                ("false", "0"),
+            ]
+        ]
+        + ["[" * 100_000]
+    ):
         assert Use.parse(other) is None, other

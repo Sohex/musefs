@@ -60,10 +60,13 @@ class Use:
     count: int
     recordings: tuple[str, ...]
     tracks: tuple[str, ...]
+    # Whether its last sync no longer had the file, and nothing showed that others took its
+    # place. The track stays for it, but is no longer its own.
+    left: bool = False
 
     def mark(self) -> str:
         return json.dumps(
-            [self.album, self.artist, self.count, self.recordings, self.tracks],
+            [self.album, self.artist, self.count, self.recordings, self.tracks, self.left],
             separators=(",", ":"),
         )
 
@@ -81,11 +84,13 @@ class Use:
         if not mark.startswith("["):
             return None
         try:
-            album, artist, count, recordings, tracks = json.loads(mark)
-            use = cls(album, artist, count, tuple(recordings), tuple(tracks))
-        except (TypeError, ValueError):
+            album, artist, count, recordings, tracks, left = json.loads(mark)
+            use = cls(album, artist, count, tuple(recordings), tuple(tracks), left)
+            texts = (album, artist, *recordings, *tracks)
+            kinds = {*map(type, texts)} <= {str} and (type(count), type(left)) == (int, bool)
+            return use if kinds and use.mark() == mark else None
+        except (TypeError, ValueError, RecursionError):
             return None
-        return use if use.mark() == mark else None
 
 
 def _int(value) -> int | None:
@@ -94,7 +99,7 @@ def _int(value) -> int | None:
 
 def uses_of_files(
     *,
-    track_files: list[dict],
+    files_by_key: dict[str, list[dict]],
     tracks: list[dict],
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
@@ -102,14 +107,13 @@ def uses_of_files(
     """For the real path of each file, the albums that have it, by their ids."""
     tracks_by_file = _tracks_by_file(tracks)
     found: dict[str, dict[str, Use]] = {}
-    for key, files in track_files_by_key(track_files).items():
+    for key, files in files_by_key.items():
         linked: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for file in files:
             album = albums_by_id.get(_int(file.get("albumId"))) or {}
             artist = artists_by_id.get(_int(file.get("artistId"))) or {}
-            artist_id = artist.get("foreignArtistId") or artist.get("mbId")
-            linked[album.get("foreignAlbumId") or "", artist_id or ""] += tracks_by_file.get(
-                int(file["id"]), []
+            linked[album.get("foreignAlbumId") or "", artist_mbid(artist) or ""] += (
+                tracks_by_file.get(int(file["id"]), [])
             )
         found[key] = {
             album: Use(
@@ -167,6 +171,10 @@ def _track_pairs(track: dict) -> list[tuple[str, str]]:
     return pairs
 
 
+def artist_mbid(artist: dict) -> str | None:
+    return artist.get("foreignArtistId") or artist.get("mbId")
+
+
 def _release_mbid(album: dict) -> str | None:
     """The id of the release Lidarr has the album as, the one its tracks are from."""
     for release in album.get("releases") or []:
@@ -184,7 +192,7 @@ def _album_artist_pairs(album: dict, artist: dict) -> list[tuple[str, str]]:
     _append(pairs, "albumartist", artist_name)
     _append(pairs, "album", album.get("title"))
     _append(pairs, "date", _date(album.get("releaseDate")))
-    _append(pairs, "musicbrainz_artistid", artist.get("foreignArtistId") or artist.get("mbId"))
+    _append(pairs, "musicbrainz_artistid", artist_mbid(artist))
     # Lidarr's album is a release group; the tag called "albumid" holds the release.
     _append(pairs, "musicbrainz_albumid", _release_mbid(album))
     _append(pairs, "musicbrainz_releasegroupid", album.get("foreignAlbumId"))
@@ -252,16 +260,20 @@ def records_for_paths(
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
+    files_by_key: dict[str, list[dict]] | None = None,
 ) -> tuple[list[Record], list[SkippedPath]]:
     """Build a store ``Record`` per path; return (records, skipped).
 
     A path is skipped when no track file matches it, or more than one does, or its
     track/album/artist metadata is unavailable. When ``art_by_album_id`` maps the file's album id to
-    an ``ArtImage``, that cover is attached to the record.
+    an ``ArtImage``, that cover is attached to the record. ``files_by_key`` is what
+    ``track_files_by_key`` makes of the files, for a caller that goes by it as well: a link can
+    lead elsewhere the next time.
     """
     art_by_album_id = art_by_album_id or {}
     tracks_by_file = _tracks_by_file(tracks)
-    files_by_key = track_files_by_key(track_files)
+    if files_by_key is None:
+        files_by_key = track_files_by_key(track_files)
     records = []
     skipped = []
     for path in paths:

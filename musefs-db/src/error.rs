@@ -77,6 +77,12 @@ pub enum DbError {
         path.display()
     )]
     ForeignSideFile { path: std::path::PathBuf },
+    /// Where the store is cannot be told from its path, or not what is beside it.
+    #[error("cannot tell what is at {}", path.display())]
+    StorePath {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
     /// Two `tracks` rows name one backing path, once as text and once as bytes,
     /// and both carry tags or art links. The 2.0.0 upgrade gives a path one row,
     /// and keeping either would drop what the other carries, so the repair

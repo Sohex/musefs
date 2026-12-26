@@ -663,13 +663,15 @@ def test_all_asks_for_the_files_of_others_again_before_that_is_long_ago(monkeypa
 
     client.track_files = slowly
     files = cli_sync._Files(client, [1, 2, 3])
-    assert files.of_others(2) == {"/m/1.flac", "/m/3.flac"}
+    paths = {"/m/1.flac", "/m/2.flac", "/m/3.flac", "/m/new.flac"}
+    assert files.of_others(2, paths) == {"/m/1.flac", "/m/3.flac"}
+    assert files.of_others(2, {"/m/2.flac"}) == set()
     now += 59
-    assert files.of_others(1) == {"/m/2.flac", "/m/3.flac"}
+    assert files.of_others(1, paths) == {"/m/2.flac", "/m/3.flac"}
     assert client.asked == [1, 2, 3]
     now += 1
     has = lambda *, artist_id: [{"path": "/m/new.flac"}]
-    assert files.of_others(1) == {"/m/new.flac"}
+    assert files.of_others(1, paths) == {"/m/new.flac"}
 
 
 @pytest.mark.parametrize("made", ["not there", "empty"])

@@ -107,6 +107,11 @@ for one without that look, as nothing that long comes about by chance. At low bi
 an ID3v1 tag, so several may lie in what looks like one. This goes for free-format files as well. They do not state the length of a frame, but all of theirs are
 of one.
 
+Padding can follow the last frame. So there is no ID3v1 tag either if a run ends within the
+supposed one, and only one byte, repeated, comes after. An ID3v1 tag is told by three bytes
+alone. If no run of frames ends where it starts, its title, artist, album, year and comment
+have to read as text too: no control characters before the first NUL of each.
+
 An appended tag has to begin after the audio's frame sync. A footer whose tag
 would start inside the prepended tags, or on the sync itself, describes bytes
 that are not after the audio, so it is not taken as an appended tag.

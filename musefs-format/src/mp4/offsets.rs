@@ -140,7 +140,10 @@ pub(super) fn saio_tables(moov: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
 ///
 /// A size of 1 for each is what QuickTime gives audio whose samples take more, as PCM does,
 /// or less, as ADPCM does. The sample description says how much, if it is of a version that
-/// has room for it ([`framing`]). If not, only the start of each chunk is checked.
+/// has room for it, or of PCM ([`framing`]). If not, only the start of each chunk is checked.
+///
+/// How many samples there are says nothing of PCM: players go by its description too, and
+/// play each chunk in full. Of anything else they play no more than have a size.
 fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
     let table = |kind| child_payloads(stbl, kind).first().copied();
     let sizes = match (table(b"stsz"), table(b"stz2")) {
@@ -159,11 +162,13 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
         .map(be_unsigned);
     let runs = entries(table(b"stsc")?, 12)?;
     let runs: Vec<_> = runs.as_chunks::<12>().0.iter().map(run).collect();
-    if sizes.count > 0 && !are_in_order(&runs) {
+    let framing = table(b"stsd").and_then(framing);
+    let pcm = framing.and_then(|(frames, bytes)| (frames == 1).then_some(bytes));
+    let has_samples = sizes.count > 0 || pcm.is_some() && chunks.len() > 0;
+    if has_samples && !are_in_order(&runs) {
         return None;
     }
     let mut runs = runs.into_iter().map(|[first, samples, _]| (first, samples));
-    let framing = table(b"stsd").and_then(framing);
     let mut next_run = runs.next();
     let mut per_chunk = 0;
     let mut sample = 0;
@@ -173,7 +178,8 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
             next_run = runs.next();
         }
         let samples = per_chunk.min(sizes.count - sample);
-        if samples == 0 {
+        let whole = pcm.map_or(Some(0), |bytes| per_chunk.checked_mul(bytes));
+        if samples == 0 && whole == Some(0) {
             continue;
         }
         let len = match (&sizes.each, framing) {
@@ -181,7 +187,8 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
             (Each::Alike(1), None) => Some(1),
             _ => Some(sizes.of(sample, samples)?),
         };
-        let end = len.and_then(|len| start.checked_add(len));
+        let end = len.max(whole).filter(|_| len.is_some() && whole.is_some());
+        let end = end.and_then(|len| start.checked_add(len));
         if start < mdat.start || end.is_none_or(|end| end > mdat.end) {
             return Some(false);
         }
@@ -210,17 +217,35 @@ fn are_in_order(runs: &[[u64; 3]]) -> bool {
 }
 
 /// How many samples a packet of the track's audio holds, and how many bytes that is for all
-/// channels together. It is in a QuickTime sound description of version 1, after the fields
-/// that every version has.
+/// channels together. It is in a QuickTime sound description of version 1 or 2, after the
+/// fields that every version has. Of PCM the kind says it, with the fields that all have.
 fn framing(stsd: &[u8]) -> Option<(u64, u64)> {
     const ENTRY: usize = 8;
     // With several, `stsc` says which one a chunk goes by.
-    if read_u32_be(stsd, 4).ok()? != 1 || stsd.get(ENTRY + 16..ENTRY + 18)? != [0, 1] {
+    if read_u32_be(stsd, 4).ok()? != 1 {
         return None;
     }
-    let samples = read_u32_be(stsd, ENTRY + 36).ok()?;
-    let bytes = read_u32_be(stsd, ENTRY + 44).ok()?;
-    (samples > 0).then_some((samples.into(), bytes.into()))
+    let at = |place: usize| read_u32_be(stsd, ENTRY + place).ok();
+    let stated = match stsd.get(ENTRY + 16..ENTRY + 18)? {
+        [0, 1] => at(36).zip(at(44)),
+        [0, 2] => at(68).zip(at(64)),
+        _ => None,
+    };
+    if let Some((samples, bytes)) = stated.filter(|(samples, bytes)| *samples > 0 && *bytes > 0) {
+        return Some((samples.into(), bytes.into()));
+    }
+    let channels = be_unsigned(stsd.get(ENTRY + 24..ENTRY + 26)?);
+    let bits = be_unsigned(stsd.get(ENTRY + 26..ENTRY + 28)?);
+    let width = match stsd.get(ENTRY + 4..ENTRY + 8)? {
+        b"ulaw" | b"alaw" => 1,
+        b"in24" => 3,
+        b"in32" | b"fl32" => 4,
+        b"fl64" => 8,
+        b"NONE" | b"raw " | b"twos" | b"sowt" | b"ipcm" | b"fpcm" => bits / 8,
+        _ => return None,
+    };
+    let bytes = channels * width;
+    (bytes > 0).then_some((1, bytes))
 }
 
 /// The entries of a table after its version, flags and count, `width` bytes each.

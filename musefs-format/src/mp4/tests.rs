@@ -4208,6 +4208,70 @@ fn quicktime_samples_of_size_one_take_what_the_description_says() {
     }
 }
 
+/// PCM is played to the end of each chunk, however many samples the file says it has.
+#[test]
+fn the_number_of_samples_does_not_say_how_long_pcm_is() {
+    let stsd = |kind: &[u8; 4], channels: u16, bits: u16| {
+        let mut entry = [0u8; 36];
+        entry[3] = 36;
+        entry[4..8].copy_from_slice(kind);
+        entry[24..26].copy_from_slice(&channels.to_be_bytes());
+        entry[26..28].copy_from_slice(&bits.to_be_bytes());
+        bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat())
+    };
+    // The chunk is of 8 bytes. Each kind with as many samples as fit in it.
+    for (kind, channels, bits, fit) in [
+        (b"sowt", 1, 16, 4),
+        (b"twos", 2, 16, 2),
+        (b"raw ", 1, 8, 8),
+        (b"NONE", 1, 32, 2),
+        (b"ipcm", 1, 32, 2),
+        (b"fpcm", 1, 64, 1),
+        (b"ulaw", 2, 16, 4),
+        (b"alaw", 1, 16, 8),
+        (b"in24", 1, 16, 2),
+        (b"in32", 1, 16, 2),
+        (b"fl32", 2, 16, 1),
+        (b"fl64", 1, 16, 1),
+    ] {
+        let size = u32::from(channels) * 8 / fit.max(1) / u32::from(channels);
+        for sizes in [[size, fit], [size, 1], [size, 0], [0, 0], [1, fit], [1, 0]] {
+            let with = |samples| {
+                let stsc = full(b"stsc", &[1, 1, samples, 1]);
+                with_tables(&[stsd(kind, channels, bits), stsc, full(b"stsz", &sizes)])
+            };
+            let what = format!("{kind:?} {sizes:?}");
+            assert_eq!(with(fit), None, "{what}");
+            assert_eq!(with(fit + 1), Some(OUTSIDE), "{what}");
+        }
+    }
+    // Which chunks there are has to be readable for that.
+    let tables = |stsd| [stsd, full(b"stsc", &[1, 2, 4, 1]), full(b"stsz", &[2, 0])];
+    assert_eq!(with_tables(&tables(stsd(b"sowt", 1, 16))), Some(UNREADABLE));
+    // Of anything else, no more is played than the samples that have a size.
+    for (kind, channels, bits) in [(b"mp4a", 1, 16), (b"sowt", 0, 16), (b"sowt", 1, 0)] {
+        assert_eq!(with_tables(&tables(stsd(kind, channels, bits))), None);
+    }
+    // Version 2 states it for any kind.
+    let v2 = |frames: u32, bytes: u32| {
+        let mut entry = [0u8; 72];
+        entry[3] = 72;
+        entry[4..8].copy_from_slice(b"lpcm");
+        entry[16..18].copy_from_slice(&[0, 2]);
+        entry[64..68].copy_from_slice(&bytes.to_be_bytes());
+        entry[68..].copy_from_slice(&frames.to_be_bytes());
+        let stsd = bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat());
+        with_tables(&[
+            stsd,
+            full(b"stsc", &[1, 1, 3, 1]),
+            full(b"stsz", &[bytes, 1]),
+        ])
+    };
+    assert_eq!(v2(1, 2), None);
+    assert_eq!(v2(1, 3), Some(OUTSIDE));
+    assert_eq!(v2(3, 3), None);
+}
+
 /// A chunk's samples are those after the ones of the chunks before it, and no more than
 /// are left.
 #[test]
