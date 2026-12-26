@@ -406,14 +406,14 @@ def test_hardlink_rename_keeps_a_previous_path_it_cannot_stat(
     old_path = tmp_path / "old.flac"
     key = realpath_key(old_path)
     make_track(key)
-    real_stat = os.stat
+    real_lstat = os.lstat
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if str(path) == key:
             raise PermissionError(13, "Permission denied")
-        return real_stat(path, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
     config = SyncConfig(db_path=db_path, link_mode=LinkMode.HARDLINK, autoscan=False)
     warnings = []
 

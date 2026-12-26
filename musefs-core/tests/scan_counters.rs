@@ -471,6 +471,71 @@ fn follow_symlinks_mirrored_dir_counts_unsupported_file_once() {
     assert_eq!(stats.skipped, 1, "notes.txt is skipped once, not twice");
 }
 
+/// A file with two names that each have a track is one file, and two tracks to update.
+#[test]
+fn follow_symlinks_updates_every_track_of_a_hardlinked_file() {
+    for force in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a.flac", "b.flac", "sub/c.flac"].map(|name| dir.path().join(name));
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(&names[0], flac_minimal(b"AUDIO-SONG")).unwrap();
+        std::fs::hard_link(&names[0], &names[1]).unwrap();
+        std::fs::hard_link(&names[0], &names[2]).unwrap();
+        // The same path again, which is no other track.
+        std::os::unix::fs::symlink(&names[1], dir.path().join("link.flac")).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        scan_directory_with(&db, &names[0], &ScanOptions::default()).unwrap();
+        scan_directory_with(&db, &names[1], &ScanOptions::default()).unwrap();
+        std::fs::write(&names[0], flac_minimal(b"ANOTHER-AND-LONGER-SONG")).unwrap();
+        let size = std::fs::metadata(&names[0]).unwrap().len();
+
+        let mut opts = ScanOptions::default();
+        opts.follow_symlinks = true;
+        opts.force = force;
+        let updated = if force {
+            scan_directory_with(&db, dir.path(), &opts).unwrap().scanned
+        } else {
+            revalidate_with(&db, dir.path(), &opts).unwrap().updated
+        };
+        let sizes: Vec<_> = db
+            .list_tracks()
+            .unwrap()
+            .iter()
+            .map(|track| track.backing_size)
+            .filter(|&stored| stored == size)
+            .collect();
+        // The third name gets none, also where the walk comes by it first.
+        assert_eq!(sizes.len(), 2, "force: {force}");
+        assert_eq!(updated, 2, "force: {force}");
+        assert_eq!(db.list_tracks().unwrap().len(), 2);
+    }
+}
+
+/// A file that has a track gets no second one under a new name, whichever of the names the
+/// folder lists first.
+#[test]
+fn follow_symlinks_adds_no_track_for_another_name_of_a_stored_file() {
+    for stored in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (0..8)
+            .map(|n| dir.path().join(format!("{n}.flac")))
+            .collect();
+        std::fs::write(&names[stored], flac_minimal(b"AUDIO-SONG")).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        scan_directory_with(&db, &names[stored], &ScanOptions::default()).unwrap();
+        for name in names.iter().filter(|name| **name != names[stored]) {
+            std::fs::hard_link(&names[stored], name).unwrap();
+        }
+        let mut opts = ScanOptions::default();
+        opts.follow_symlinks = true;
+        let stats = scan_directory_with(&db, dir.path(), &opts).unwrap();
+        assert_eq!((stats.scanned, stats.already_present), (0, 1), "{stored}");
+        let tracks = db.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1, "{stored}");
+        assert!(tracks[0].backing_path.ends_with(format!("{stored}.flac")));
+    }
+}
+
 /// Two hardlinks to the same inode collapse to a single track under follow: the
 /// `(dev, ino)` dedup keys on inode identity, so hardlinks dedup like symlinks.
 /// Locks in the documented #302 side effect.

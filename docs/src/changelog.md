@@ -1004,12 +1004,82 @@ see the [Release notes](release-notes.md).
   out of a mount carried it, so scanning the copy made its row look like the
   plugin's, and a Lidarr album delete removed it.
 
-- **`revalidate --prune` no longer deletes a track another scan has just moved.** It
-  collected the tracks whose file was gone and then deleted them by id. A scan
-  running at the same time that found the file at its new path had by then given
-  that track the new path, so the delete took a live track and its curated tags.
-  The delete (`Db::delete_track_as_read`) now also requires the path and stamp the
-  prune read.
+- **Scans and prunes keep what another program has just written**
+  ([#841](https://github.com/Sohex/musefs/issues/841),
+  [#842](https://github.com/Sohex/musefs/issues/842)). What to do was decided
+  from a read made earlier, in places minutes earlier, and not looked at again.
+  - A plain `scan` read the known paths once, at the start. A track added since then
+    was overwritten with the file's own tags. Its batches now run under
+    `WritePolicy::Add`, which leaves a row that is there alone and counts it as
+    already present. Its progress event is the new `ScanProgress::Left`.
+  - `revalidate` could insert the row of a track deleted while its file was read. It
+    now updates rows and never inserts one.
+  - Move recovery gave a row to the file at the new path even if the old file had come
+    back during the full hash. It looks at the old path again after the hash.
+  - A prune deleted by id. `Db::delete_track_if` replaces `delete_track`: under the
+    write lock it asks for the reason again, and deletes the row only as it was
+    read, `content_version` and inode included. That is as it was when the pass
+    began, before any file was probed.
+  - `revalidate` and `scan --force` could put the size and offsets of an older file
+    back, if another scan stored a newer one while they waited to write. The mount then
+    refused the file. A scan could also give the track and tags of a moved file to
+    another that had just taken its place, and `scan --force` could write the tags of a
+    file that was no longer there over edited ones. All look at the file again with the
+    lock held, store nothing of one that was replaced, and count it as changed while it
+    was read.
+
+- **`--follow-symlinks` updates every track of a file with several names.** The walk
+  yields a file once by its inode, also where two hard links each have a track from a
+  scan without the flag. `revalidate` and `scan --force` left the others with the old
+  size and offsets. The walk still adds one track for a new file. It adds none for
+  another name of a file that has a track, which it did if the folder listed that name
+  first.
+
+- **A scan no longer aborts with `database is locked`** when something else writes at
+  the wrong moment ([#855](https://github.com/Sohex/musefs/issues/855)). Its
+  batches began with a read in a deferred transaction, which SQLite refuses its first
+  write if another connection has committed since (`SQLITE_BUSY_SNAPSHOT`), without
+  the busy timeout. All transactions of `musefs-db` that write now begin with
+  `BEGIN IMMEDIATE`.
+
+- **`revalidate --prune --follow-symlinks` deletes nothing outside its target**
+  ([#840](https://github.com/Sohex/musefs/issues/840)). The tracks of
+  missing files were held to the target, those of files musefs does not serve were not.
+
+- **`revalidate` takes a target inside another one as covered by it**
+  ([#854](https://github.com/Sohex/musefs/issues/854)), and says so. Taken in
+  turn, the inner one could be refused with "Nothing was deleted" and its tracks
+  deleted with the outer one. The dry run counted its updates twice. The outer target's
+  pass gets the inner ones as `ScanOptions::nested`, and walks those it does not get to
+  by itself, behind a folder that cannot be listed. If an inner folder has none of its
+  stored files left, its tracks are kept and reported unless `--confirm` is given.
+  `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
+  a dry run over roots that links connect counts each update once.
+
+- **`revalidate --prune` does nothing while one of its targets is missing.** It did those
+  named before it. If the missing one was a drive inside one of them, its tracks were
+  deleted with `--recursive`. A target that is a link is resolved once
+  (`ScanOptions::root_resolved`), and no longer again when its turn comes.
+
+- **A FIFO in place of a backing file hangs neither a scan nor a mount.** One that took the
+  file's place between the look at it and the open was waited for, in a scan with the
+  store locked. All backing files are opened by `open_backing` now, which does not wait.
+
+- **A prune does not take a file that it cannot look at for a sign that a drive is
+  there**, nor a folder or a link in its place. A file missing below a folder that has
+  become a link takes `--confirm`, also if that happens during the prune, and a dead link in
+  place of a file keeps its track. With one file gone and all others out of reach, as in a folder without
+  permissions, `revalidate --prune` deleted the track of the first. It is refused now,
+  as when all are gone. `prune_missing` raises `LibraryMissing`.
+
+- **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted. A name
+  that begins with a dot still counts if a stored file is there, as in
+  `...And Justice for All`.
+
+- **`revalidate --prune` of single files no longer reads the whole store for each one**,
+  as `beet musefs --revalidate` with a query gives them. It looks for unused pictures
+  after such a target only if it deleted something.
 
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and

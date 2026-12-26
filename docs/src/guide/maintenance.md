@@ -59,11 +59,42 @@ it. Anything more takes a flag of its own:
 
 `--confirm` says that you have checked the storage is there. An empty folder needs it
 because that is what an unmounted drive leaves behind, and a folder that cannot be
-listed needs it because nothing shows what is in it.
+listed needs it because nothing shows what is in it. Hidden files, whose names begin with
+a dot, do not count as something: macOS leaves a `.DS_Store` in such a folder. An album
+or song with such a name does, like `...And Justice for All`, if the store has it.
+
+If a folder has since been replaced by a link, a file missing from where it leads needs
+`--confirm` as well, since the link says nothing of the drive that the folder was on. And
+a link in place of the file itself keeps the track, also if it leads nowhere: its drive
+may be away. Remove the link if the file is gone for good.
 
 A target under which no stored track has its file needs `--confirm` too, whatever is
 left there. Without it that is an error, which exits `1` and prunes nothing under that
-target. The other targets are still done.
+target. The other targets are still done. A file that musefs cannot look at, because of its
+folder's permissions for example, does not count as there, and neither does a folder or a
+link that has taken its name, or a file behind a link that has taken its folder's. Its own track is never deleted.
+
+If a target does not exist at all, `--prune` exits `1` and does nothing for the others
+either. It could be a drive inside one of them. A target that is
+a link stands for the folder that it leads to when the command begins, also if the link is
+changed before its turn. If that folder itself, or a target inside it, has become a link
+by then, the command stops there and exits `1`.
+
+A target inside another one is covered by it: `revalidate` says so, and does both in one
+pass. The inner one keeps the protection of a target: if it is a folder and none of its
+stored files is there, its tracks are kept without `--confirm`. So name each drive as well
+as the library around it, if a drive can be offline and leave files in its folder.
+
+A prune can run beside scans and plugins. Before it deletes a track it looks at the file
+once more, while nothing else can write to the store. It keeps the track if the file is
+back, or if the track has been tagged, scanned or given another file since the prune of that
+target began.
+Without `--confirm` it also keeps it if a folder above the file has become a link.
+
+It does not look for files that have moved. One that was renamed since the last `scan`
+counts as gone, and its track goes with the tags you gave it, so
+[run `scan` first](#when-to-run-it)
+([#889](https://github.com/Sohex/musefs/issues/889)).
 
 This is clunky, and partly on purpose. Music collections overwhelmingly grow rather
 than shrink, so removing something from the store is rare, and the rough edges help to
@@ -118,6 +149,10 @@ structural data back in sync without disturbing your curated metadata. To pick
 up newly-added files run `scan` (which is additive); to drop rows for deleted
 files add `--prune`. After moving files, run `scan` first so they retarget, then
 `revalidate --prune` — see [Move re-identification](scanning.md#content-checksums-and-move-re-identification).
+Where a file has taken the name of another, as after renumbering an album, that does not
+help: the tags stay with the name
+([#890](https://github.com/Sohex/musefs/issues/890)). Move such files to a new folder and run
+`scan`, and then to where they belong and run it again.
 
 Run it too after replacing the storage under the backing path — a swapped drive,
 or a network or FUSE mount replaced by another — even when the files look the

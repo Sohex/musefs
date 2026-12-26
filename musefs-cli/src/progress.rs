@@ -86,12 +86,17 @@ impl Renderer {
             // file actually ingested: the failure is already named in a `warn`
             // line, and blanking the message would make the bar flicker between
             // a name and nothing on a run with many failures (#655).
-            (Mode::Tty(bar), ScanProgress::Failed { done, .. }) => {
+            (
+                Mode::Tty(bar),
+                ScanProgress::Failed { done, .. } | ScanProgress::Left { done, .. },
+            ) => {
                 bar.set_position(done);
             }
             (
                 Mode::Plain,
-                ScanProgress::Ingested { done, total, .. } | ScanProgress::Failed { done, total },
+                ScanProgress::Ingested { done, total, .. }
+                | ScanProgress::Failed { done, total }
+                | ScanProgress::Left { done, total },
             ) => {
                 let prev = self.prev_done.load(Ordering::Relaxed);
                 if let Some(pct) = next_milestone(prev, done, total) {

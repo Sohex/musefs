@@ -241,14 +241,14 @@ def test_prune_missing_keeps_a_track_it_cannot_stat(db_path, tmp_path, monkeypat
     from musefs_common.store import replace_tags
 
     unstattable = tmp_path / "locked" / "a.flac"
-    real_stat = os.stat
+    real_lstat = os.lstat
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if str(path) == str(unstattable):
             raise PermissionError(13, "Permission denied")
-        return real_stat(path, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
 
     conn = connect(db_path)
     try:
@@ -269,14 +269,14 @@ def test_prune_missing_keeps_a_track_it_cannot_stat(db_path, tmp_path, monkeypat
 def test_prune_missing_scoped_keeps_a_track_it_cannot_stat(db_path, tmp_path, monkeypatch):
     """The scoped path shares the confirmed-absent rule with the full sweep."""
     unstattable = tmp_path / "locked" / "a.flac"
-    real_stat = os.stat
+    real_lstat = os.lstat
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if str(path) == str(unstattable):
             raise OSError(5, "Input/output error")
-        return real_stat(path, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
 
     conn = connect(db_path)
     try:

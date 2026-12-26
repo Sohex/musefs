@@ -9,7 +9,7 @@ use crate::tracks::{
     upsert_track_in,
 };
 use crate::{Db, DbError, ReadWrite, Result};
-use rusqlite::Transaction;
+use rusqlite::{Transaction, TransactionBehavior};
 
 impl Db<ReadWrite> {
     /// Apply the bulk-write pragmas to an open connection. WAL is left untouched
@@ -27,11 +27,25 @@ impl Db<ReadWrite> {
         Self::apply_bulk_pragmas(&self.conn)
     }
 
-    /// Begin a batch transaction. All writes go through the returned handle and
-    /// land atomically on `commit()`.
+    /// Begin a transaction that writes, taking the write lock now (`BEGIN IMMEDIATE`).
+    ///
+    /// Left to begin with a read, a transaction is refused its first write if another
+    /// connection has committed in between (`SQLITE_BUSY_SNAPSHOT`), and the busy timeout
+    /// does not apply to that (#855). With the lock held from the start it waits its turn,
+    /// and what it reads is still so when it writes.
+    pub(crate) fn write_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Begin a batch transaction, which holds the write lock until it is committed or
+    /// dropped. All writes go through the returned handle and land atomically on
+    /// `commit()`.
     pub fn bulk_writer(&self) -> Result<BulkWriter<'_>> {
         Ok(BulkWriter {
-            tx: self.conn.unchecked_transaction()?,
+            tx: self.write_tx()?,
             verified_art: std::collections::HashSet::new(),
         })
     }

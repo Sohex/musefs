@@ -49,6 +49,12 @@ def _is_legacy(conn):
     return getattr(conn, "autocommit", _LEGACY) == _LEGACY
 
 
+def _lock_for_writing(conn):
+    """Have the open transaction take the write lock now, with a write that changes
+    nothing."""
+    conn.execute("DELETE FROM tracks WHERE 0")
+
+
 @contextlib.contextmanager
 def _savepoint(conn, name):
     """Make a DELETE+INSERT block atomic regardless of the connection's
@@ -57,6 +63,9 @@ def _savepoint(conn, name):
     outermost call owns a transaction for the block (commit on success, rollback
     on failure). Nested calls only nest -- they never BEGIN or commit -- so a
     sync_one savepoint may wrap these per-function savepoints safely.
+
+    The write lock is held from the start of the block, so nothing else writes between
+    what the block reads and what it writes.
 
     ``name`` must be a hardcoded SQL identifier (it is interpolated into the SQL,
     so never pass caller-controlled text)."""
@@ -70,6 +79,10 @@ def _savepoint(conn, name):
         conn.execute("BEGIN")
     conn.execute(f"SAVEPOINT {name}")
     try:
+        # A block that began with a read would be refused its first write if another
+        # connection committed in between, whatever the busy timeout, and could act on what
+        # is no longer so.
+        _lock_for_writing(conn)
         yield
     except BaseException:
         try:
@@ -207,27 +220,45 @@ def tags_for_track(conn, track_id):
     return [TagRow(key, value, value_blob) for key, value, value_blob in rows]
 
 
+# What says that a row is still the one that was read: where its file is and what was
+# known of it, and its tags, which move ``content_version``.
+_AS_READ = (
+    "id",
+    "backing_path",
+    "backing_size",
+    "backing_mtime_ns",
+    "backing_ctime_ns",
+    "backing_ino",
+    "content_version",
+)
+
+
 def _rows_to_prune(conn, track_ids):
-    """Yield ``(track_id, backing_path)`` for the rows a prune should consider:
+    """Yield the ``_AS_READ`` columns of the rows a prune should consider:
     every track, or just ``track_ids`` (ids with no row are skipped). A repeated
     id is considered once, in first-seen order, so a caller that passes
     duplicates neither over-counts the prune nor reports one path twice."""
     if track_ids is None:
-        for track_id, raw_path in conn.execute("SELECT id, backing_path FROM tracks"):
-            yield track_id, path_value(raw_path)
+        yield from conn.execute(f"SELECT {', '.join(_AS_READ)} FROM tracks")
         return
     for track_id in dict.fromkeys(track_ids):
-        row = conn.execute("SELECT backing_path FROM tracks WHERE id=?", (track_id,)).fetchone()
-        if row is not None:
-            yield track_id, path_value(row[0])
+        yield from conn.execute(f"SELECT {', '.join(_AS_READ)} FROM tracks WHERE id=?", (track_id,))
+
+
+def _delete_as_read(conn, row):
+    """Delete one of the ``_rows_to_prune``, unless it has changed since: a scan can have
+    pointed it at its moved file, or someone tagged it. Returns how many went."""
+    where = " AND ".join(f"{column} = ?" for column in _AS_READ)
+    return conn.execute(f"DELETE FROM tracks WHERE {where}", tuple(row)).rowcount
 
 
 def _backing_is_gone(track_id, path, unreadable):
-    """True only if ``path`` is confirmed absent. A path that cannot be stat'd
+    """True only if ``path`` is confirmed absent. A link that leads nowhere is not: it can
+    lead to a drive that is not there. A path that cannot be stat'd
     for any other reason is not a deletion: the row is kept and, when
     ``unreadable`` is a list, recorded there as ``(track_id, path, message)``."""
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError as exc:
@@ -239,18 +270,61 @@ def _backing_is_gone(track_id, path, unreadable):
 _GONE_TOO = "gone too"
 
 
-def _vanished_folder(path):
+def _is_there(path, links):
+    """Whether there is a file at ``path`` itself, and not somewhere that a link leads to
+    from there or from a folder above. Stored paths have no links in them, so that would be
+    another place, which says nothing of the storage that the file was on. ``links``
+    remembers which folders are links."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    return _linked_folder(path, links) is None
+
+
+def _linked_folder(path, links):
+    """The highest folder above ``path`` that has become a link, or None."""
+    highest = None
+    folder = os.path.dirname(path)
+    while folder != os.path.dirname(folder):
+        if folder not in links:
+            links[folder] = os.path.islink(folder)
+        if links[folder]:
+            highest = folder
+        folder = os.path.dirname(folder)
+    return highest
+
+
+def _dotted(paths, links):
+    """The files among ``paths`` that are there and the folders they are in, as far as the
+    names begin with a dot. That is not only for hidden files: there is music with names
+    like ``...And Justice for All``."""
+    found = set()
+    for path in paths:
+        if os.sep + "." not in path or not _is_there(path, links):
+            continue
+        while path != os.path.dirname(path):
+            if os.path.basename(path).startswith("."):
+                found.add(path)
+            path = os.path.dirname(path)
+    return found
+
+
+def _vanished_folder(path, dotted):
     """``(highest, state, own_is_gone)`` where the folder of ``path`` is missing or
     empty, or cannot be listed, else None. ``highest`` is the highest folder of which
-    that holds along with all below it, and ``state`` says which it is."""
+    that holds along with all below it, and ``state`` says which it is.
+
+    A hidden file does not show that the storage is there: macOS leaves a ``.DS_Store``
+    in a drive's folder when the drive goes. What is in ``dotted`` is not one."""
     highest = None
     folder = os.path.dirname(path)
     while folder != os.path.dirname(folder):
         try:
             with os.scandir(folder) as entries:
-                if any(True for _ in entries):
-                    break
-            state = "empty, as when a drive is not mounted"
+                found = [(entry.name, entry.path) for entry in entries]
+            if not all(name.startswith(".") and at not in dotted for name, at in found):
+                break
+            hidden = " but for hidden files" if found else ""
+            state = f"empty{hidden}, as when a drive is not mounted"
         except FileNotFoundError:
             state = _GONE_TOO
         except OSError as exc:
@@ -264,7 +338,7 @@ def _vanished_folder(path):
 
 def _is_absent(path):
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError:
@@ -272,12 +346,16 @@ def _is_absent(path):
     return False
 
 
-def _kept_with_its_folder(path, folders, recursive, confirm):
+def _kept_with_its_folder(path, dotted, links, folders, recursive, confirm):
     """Why a pass over every track keeps the one at ``path``, whose file is gone, or
     None if it does not. ``folders`` remembers what was found of each folder."""
     own = os.path.dirname(path)
     if own not in folders:
-        folders[own] = _vanished_folder(path)
+        link = _linked_folder(path, links)
+        if link is None:
+            folders[own] = _vanished_folder(path, dotted)
+        else:
+            folders[own] = link, "a link now, and it is not where that leads", _is_absent(own)
     if folders[own] is None:
         return None
     highest, state, own_is_gone = folders[own]
@@ -301,7 +379,7 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     """Delete track rows whose backing file is confirmed gone; return the count.
 
     "Confirmed" is the whole point: a path counts as missing only when
-    ``os.stat`` raises ``FileNotFoundError``. Every other ``OSError`` -- a
+    ``os.lstat`` raises ``FileNotFoundError``. Every other ``OSError`` -- a
     permission change on a parent directory, a network or removable mount that
     is momentarily unreachable -- means "cannot tell", and the row survives.
     ``ON DELETE CASCADE`` would take that track's plugin-written ``tags`` and
@@ -313,46 +391,70 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     When ``track_ids`` is provided, only those tracks are checked and
     potentially pruned. Otherwise, every track in the database is checked.
 
-    A pass over every track that finds all of them gone deletes nothing and raises
-    ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
+    A pass over every track that finds some gone and none there deletes nothing and
+    raises ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
     way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
     one whose folder is gone, and ``confirm=True`` says the storage has been seen to
-    be there, which deletes where only an empty folder is
-    left, or one that cannot be listed, or nothing at all.
+    be there, which deletes where only an empty folder is left, or one with nothing but
+    hidden files in it, or one that cannot be listed, or a link in its place, or nothing
+    at all.
     Tracks named in ``track_ids`` are the caller's to judge.
+
+    Each file is looked at once more with the write lock held, and a row that has
+    changed since it was read is kept: tagged, restamped, or pointed at another file. So
+    is one with a link in place of a folder above by then, in a pass over every track
+    without ``confirm``.
+    The next prune sees to it.
 
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
     message)`` for each row kept because its path could not be stat'd; a pass
     that pruned nothing can then tell an intact library from an unreachable one.
+
+    Inside a transaction of the caller's, the write lock is taken at the start and held
+    while the files are looked at. Without one, others can write meanwhile.
     """
+    if conn.in_transaction:
+        # A transaction that began with a read is refused its first write if another
+        # connection has committed since, whatever the busy timeout.
+        _lock_for_writing(conn)
     rows = list(_rows_to_prune(conn, track_ids))
-    gone = [
-        (track_id, path_param(path))
-        for track_id, path in rows
-        if _backing_is_gone(track_id, path, unreadable)
-    ]
-    if track_ids is None and gone and len(gone) == len(rows) and not confirm:
-        raise LibraryMissing(len(gone))
+    gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
+    gone_ids = {row[0] for row in gone}
+    others = [path_value(row[1]) for row in rows if row[0] not in gone_ids]
+    links = {}
+    # What is out of reach, or has something else in its place, does not show that the
+    # storage is there.
+    there = (path for path in others if _is_there(path, links))
+    if track_ids is None and gone and not confirm and next(there, None) is None:
+        raise LibraryMissing(len(rows))
     if track_ids is None:
         # After every path was looked at, and with another look after the folder: a
         # drive that comes or goes meanwhile then shows in one or the other.
+        dotted = _dotted(others, links)
         folders = {}
         known = []
-        for track_id, raw in gone:
-            path = path_value(raw)
-            why = _kept_with_its_folder(path, folders, recursive, confirm)
+        for row in gone:
+            track_id, path = row[0], path_value(row[1])
+            why = _kept_with_its_folder(path, dotted, links, folders, recursive, confirm)
             if why is None:
                 if _backing_is_gone(track_id, path, unreadable):
-                    known.append((track_id, raw))
+                    known.append(row)
             elif unreadable is not None:
                 unreadable.append((track_id, path, why))
         gone = known
-    # By path too: a scan can point a row at its moved file while the paths are being
-    # looked at, and the path found gone is then not that row's any more.
-    return sum(
-        conn.execute("DELETE FROM tracks WHERE id = ? AND backing_path = ?", row).rowcount
-        for row in gone
-    )
+    if not gone:
+        return 0
+    whatever_folder = confirm or track_ids is not None
+    # Look again with the write lock held: a file can have come back by now, and a row
+    # can have changed.
+    with _savepoint(conn, "musefs_prune_missing"):
+        return sum(
+            _delete_as_read(conn, row)
+            for row in gone
+            if _backing_is_gone(row[0], path_value(row[1]), unreadable)
+            # The folders too: one can have been replaced by a link since.
+            and (whatever_folder or _linked_folder(path_value(row[1]), {}) is None)
+        )
 
 
 def replace_tags(conn, track_id, pairs):

@@ -98,7 +98,7 @@ fn read_front(path: &Path, n: u64) -> crate::Result<Vec<u8>> {
         });
     }
     crate::metrics::on_open();
-    let mut f = std::fs::File::open(path).map_err(|e| CoreError::backing_io(path, e))?;
+    let mut f = crate::freshness::open_backing(path).map_err(|e| CoreError::backing_io(path, e))?;
     let mut buf = vec![0u8; usize_from(n)];
     f.read_exact(&mut buf)
         .map_err(|e| CoreError::backing_io(path, e))?;
@@ -291,7 +291,7 @@ impl HeaderCache {
                         // to reach it. The resulting layout's leading inline `head` ends
                         // in a deliberately truncated `mdat` header whose payload is the
                         // backing-audio tail.
-                        let mut f = std::fs::File::open(&track.backing_path)
+                        let mut f = crate::freshness::open_backing(&track.backing_path)
                             .map_err(|e| CoreError::backing_io(&track.backing_path, e))?;
                         // `meta` was validated against the tracked size/mtime above,
                         // so reuse it rather than issuing a second fstat.
@@ -472,7 +472,7 @@ pub fn read_at_into<M>(
         // Opens the semi-trusted DB path verbatim — see the trust-boundary note
         // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
         Some(
-            std::fs::File::open(&resolved.backing_path)
+            crate::freshness::open_backing(&resolved.backing_path)
                 .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?,
         )
     } else {

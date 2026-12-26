@@ -353,7 +353,9 @@ so symlink cycles terminate, and by a second file-level `(dev, ino)` set so a
 file reached via both a real path and a symlink is ingested once rather than
 upserting its canonical track row twice. Because that set keys on `(dev, ino)`,
 multiple hardlinks to the same inode are likewise collapsed to a single track
-under `--follow-symlinks`. Broken or looping symlinks are logged and counted as
+under `--follow-symlinks`. Those that have a track of their own already, from a
+scan without the flag, are still each updated by `revalidate` and `scan --force`, and
+another name of a file that has a track gets none of its own (`prefer_tracked`). Broken or looping symlinks are logged and counted as
 `symlink` walk errors without aborting the scan. The `root` argument is always
 followed regardless of the flag; only links encountered during recursion are
 gated.
@@ -398,14 +400,23 @@ list](../guide/scanning.md#files-musefs-does-not-serve)), and garbage-collects
 now-unreferenced art. Storage that is not there must not pass for deleted files, so
 only a gone file whose folder still has something in it is taken for deleted. If the
 folder is gone too the track is kept unless `--recursive` is given; if the highest
-folder that vanished with it is still there but empty, as an unmounted drive's is,
-unless `--confirm` is. When every track under the root is gone the pass fails and
-deletes nothing, unless `--confirm` is given. The files are all looked at before the
+folder that vanished with it is still there but empty, or has only hidden files in it, as
+an unmounted drive's does, unless `--confirm` is. When every track under the root is gone
+the pass fails and deletes nothing, unless `--confirm` is given. A file that cannot be
+looked at, or has a folder or a link in its place, counts neither as gone nor as there.
+One that is missing below a folder that is a link now takes `--confirm`. A folder that was named as
+a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
-pass keeps its tracks. The delete itself requires the row to be as it was read, since
-another scan may have pointed it at a moved file. `--dry-run` (`preview_prune`)
+pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
+the file and the folders above it one last time, and requires the row to be as it was when
+the pass began, since another scan may have pointed it at a moved file or a plugin tagged
+it. A root, or a target inside it, that has become a link by the start of its pass fails
+the pass. `ingest_unit` looks
+at the file again as well, and stores nothing of one that has been replaced since it was
+read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
-would delete. Pruning is scoped to the scanned root, so revalidating one library
+would delete. For several roots, `Previewed` takes along what the ones before would have
+done. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its
 *canonical* backing path, a file scanned via `--follow-symlinks` whose real
 target lives outside the scanned root falls outside the prune scope: if that

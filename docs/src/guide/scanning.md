@@ -70,8 +70,9 @@ quietly missing its tags. `rejected` and `panicked` are worth reporting: unlike
 `oversize`, which names a documented limit, they are shapes musefs did not
 anticipate.
 
-A file that changes while it is being read is in none of these counts. It is
-logged and nothing is stored; the next scan picks it up.
+A file that changes while it is being read, or before what was read of it is stored,
+is in none of these counts. It is logged and nothing is stored; the next scan picks it
+up.
 
 A file whose tags or pictures could only be read in part is stored without the parts
 that could not, and is not a failure. The scan logs a line saying what is missing, and
@@ -205,6 +206,13 @@ mtime in the mount, once, even if a `chmod` was all it was.
 `revalidate` does not read a file again that has the size, mtime, ctime and inode it had and
 all the checksums the tier asks for. `--checksum=full` is therefore no check for bytes that
 went bad on the disk.
+
+**Copies.** A row moves only while its old file is gone, and the scan looks again just
+before it moves the row. A copy of a file that is still there gets a track of its own. If
+the original's drive is offline when you scan the copy, musefs cannot tell that from a
+move: the track goes to the copy, with the tags you edited. Once the drive is back, a
+scan gives the original a new track, with the tags in the file. Bring the drive back
+before you scan if the original is to keep its tags.
 
 Run `scan` after a move and ideally **before** any `revalidate` — `revalidate`
 only refreshes already tracked rows, so a moved file must be re-seeded before

@@ -515,7 +515,7 @@ impl Db<ReadWrite> {
     /// rows; the referenced `art` rows are left for `gc_orphan_art`.
     ///
     /// Test scaffolding, behind `test-support` (#710): a prune has looked at the
-    /// file since it read the row, and goes through [`Self::delete_track_as_read`].
+    /// file since it read the row, and goes through [`Self::delete_track_if`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn delete_track(&self, id: i64) -> Result<()> {
         self.conn
@@ -523,23 +523,33 @@ impl Db<ReadWrite> {
         Ok(())
     }
 
-    /// Delete the row `track` was read from, and what cascades from it, unless it
-    /// has been pointed at another file or restamped since. Returns whether it went.
+    /// Delete the row `track` was read from, and what cascades from it, if `still` says
+    /// so and the row is as it was read. Returns whether it went.
     ///
-    /// Another scan can find a moved file and give this row its new path between
-    /// the read and the delete, and the row's curated tags with it.
-    pub fn delete_track_as_read(&self, track: &Track) -> Result<bool> {
-        let deleted = self.conn.execute(
+    /// `still` is asked with the write lock held: it is the place to look at the file
+    /// again, whose absence was the reason to delete. The row must be unchanged because
+    /// something else may have been at it since. A scan can have found the moved file and
+    /// pointed the row at it, or a person tagged it, which moves `content_version`.
+    pub fn delete_track_if(&self, track: &Track, still: impl FnOnce() -> bool) -> Result<bool> {
+        let tx = self.write_tx()?;
+        if !still() {
+            return Ok(false);
+        }
+        let deleted = tx.execute(
             "DELETE FROM tracks WHERE id = ?1 AND backing_path = ?2
-                AND backing_size = ?3 AND backing_mtime_ns = ?4 AND backing_ctime_ns = ?5",
+                AND backing_size = ?3 AND backing_mtime_ns = ?4 AND backing_ctime_ns = ?5
+                AND backing_ino = ?6 AND content_version = ?7",
             params![
                 track.id,
                 crate::models::path_to_col(&track.backing_path),
                 track.backing_size,
                 track.backing_mtime_ns,
-                track.backing_ctime_ns
+                track.backing_ctime_ns,
+                crate::models::ino_to_col(track.backing_ino),
+                track.content_version
             ],
         )?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 

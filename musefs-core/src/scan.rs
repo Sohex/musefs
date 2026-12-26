@@ -169,12 +169,15 @@ pub enum ScanProgress<'a> {
     },
     /// A dispatched file finished without being committed — it failed to probe
     /// or raced. `done` shares the same 1..=total sequence as [`Self::Ingested`],
-    /// so the two together always reach `total` however many files fail (#655).
+    /// so together they always reach `total` however many files fail (#655).
     ///
     /// There is no `path`: the failure was recorded on a probe worker, and only
     /// the count crosses back to the writer thread a [`ProgressSink`] may be
     /// invoked from. The `warn` line naming the file is the record of *which*.
     Failed { done: u64, total: u64 },
+    /// A file was read and nothing was written for it, because something else had added
+    /// its track by then, or deleted it (#841). `done` is of the same sequence.
+    Left { done: u64, total: u64 },
 }
 
 /// UI-agnostic progress callback for [`ScanOptions`]. Invoked only from the
@@ -539,6 +542,18 @@ struct Refused {
 struct WalkTally<'a> {
     skips: SkipTally,
     failures: &'a FailureTally,
+    /// The directories of [`ScanOptions::nested`] that the walk has not got to.
+    nested: HashSet<PathBuf>,
+    /// Paths left out because the walk has their file by another one.
+    doubles: Vec<Double>,
+}
+
+/// A path that the walk came to and left out, or was asked for and did not come to.
+#[derive(Debug, PartialEq, Eq)]
+struct Double {
+    path: PathBuf,
+    /// Where in the walk's files the one is that it took for the same file.
+    of: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,35 +625,83 @@ fn collect_audio(
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
 ) -> std::io::Result<SkipTally> {
-    collect_audio_with(root, out, follow_symlinks, None, &FailureTally::default())
+    let failures = FailureTally::default();
+    collect_audio_with(root, &[], out, follow_symlinks, None, &failures).map(|(skips, _)| skips)
 }
 
+/// Walk `root`, and those of `nested` that this does not get to. Also returns the paths to
+/// give to [`prefer_tracked`].
 fn collect_audio_with(
     root: &Path,
+    nested: &[PathBuf],
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     progress: Option<&ProgressSink>,
     failures: &FailureTally,
-) -> std::io::Result<SkipTally> {
+) -> std::io::Result<(SkipTally, Vec<Double>)> {
     let mut visited = HashSet::new();
-    let mut files_visited = HashSet::new();
+    let mut files_visited = HashMap::new();
+    let (mut dirs, files): (Vec<_>, Vec<_>) = nested.iter().cloned().partition(|t| t.is_dir());
+    // One inside another comes after it, and may have been walked with it.
+    dirs.sort();
     let mut tally = WalkTally {
         skips: SkipTally::default(),
         failures,
+        nested: dirs.iter().cloned().collect(),
+        // Whatever else is there now is not for opening: a FIFO would never answer.
+        doubles: (files.into_iter())
+            .filter(|path| path.is_file())
+            .map(|path| Double { path, of: None })
+            .collect(),
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
     }
-    collect_audio_inner(
-        root,
-        out,
-        follow_symlinks,
-        &mut visited,
-        &mut files_visited,
-        &mut tally,
-        progress,
-    )?;
-    Ok(tally.skips)
+    for dir in std::iter::once(root).chain(dirs.iter().map(PathBuf::as_path)) {
+        if dir != root && !tally.nested.contains(dir) {
+            continue;
+        }
+        collect_audio_inner(
+            dir,
+            out,
+            follow_symlinks,
+            &mut visited,
+            &mut files_visited,
+            &mut tally,
+            progress,
+        )?;
+    }
+    Ok((tally.skips, tally.doubles))
+}
+
+/// Add those of `doubles` that have a track to `files`, unless they are there already, and
+/// take out the ones without that the walk came to first.
+///
+/// A file with several names is ingested once when links are followed (#302). But where
+/// more than one of them has a track, each is a row of its own to keep up to date. And
+/// where one has, the file is in the store: another name for it is not to get a second
+/// track, whichever of them the folder happens to list first.
+fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>) -> Result<()> {
+    if doubles.is_empty() {
+        return Ok(());
+    }
+    let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
+    let mut stored_otherwise = HashSet::new();
+    for Double { path, of } in doubles {
+        if !is_supported_audio(&path) || db.get_track_by_path(&path)?.is_none() {
+            continue;
+        }
+        if let Some(of) = of
+            && db.get_track_by_path(&files[of])?.is_none()
+        {
+            stored_otherwise.insert(files[of].clone());
+        }
+        if have.insert(path.clone()) {
+            files.push(path);
+        }
+    }
+    files.retain(|path| !stored_otherwise.contains(path));
+    Ok(())
 }
 
 fn collect_audio_inner(
@@ -646,7 +709,7 @@ fn collect_audio_inner(
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     visited: &mut HashSet<(u64, u64)>,
-    files_visited: &mut HashSet<(u64, u64)>,
+    files_visited: &mut HashMap<(u64, u64), usize>,
     tally: &mut WalkTally<'_>,
     progress: Option<&ProgressSink>,
 ) -> std::io::Result<()> {
@@ -655,6 +718,7 @@ fn collect_audio_inner(
     // the symlink arm below and `probe_file` (#534). The top-level root is
     // validated upstream by `scan_directory_with`'s canonicalize, so a genuine
     // bad root is still reported there.
+    tally.nested.remove(root);
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) => {
@@ -699,7 +763,15 @@ fn collect_audio_inner(
             )?;
         } else if ftype.is_file() {
             if is_supported_audio(&path) {
-                push_file(&path, out, follow_symlinks, files_visited, None, progress);
+                push_file(
+                    &path,
+                    out,
+                    follow_symlinks,
+                    files_visited,
+                    &mut tally.doubles,
+                    None,
+                    progress,
+                );
             } else {
                 tally.skips.record(&path);
             }
@@ -744,6 +816,7 @@ fn collect_audio_inner(
                             out,
                             follow_symlinks,
                             files_visited,
+                            &mut tally.doubles,
                             Some(&meta),
                             progress,
                         );
@@ -776,7 +849,7 @@ fn descend(
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     visited: &mut HashSet<(u64, u64)>,
-    files_visited: &mut HashSet<(u64, u64)>,
+    files_visited: &mut HashMap<(u64, u64), usize>,
     tally: &mut WalkTally<'_>,
     progress: Option<&ProgressSink>,
 ) -> std::io::Result<()> {
@@ -837,7 +910,8 @@ fn push_file(
     path: &Path,
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
-    files_visited: &mut HashSet<(u64, u64)>,
+    files_visited: &mut HashMap<(u64, u64), usize>,
+    doubles: &mut Vec<Double>,
     known_meta: Option<&std::fs::Metadata>,
     progress: Option<&ProgressSink>,
 ) {
@@ -854,18 +928,22 @@ fn push_file(
         Some(m) => Some(dir_key(m)),
         None => std::fs::metadata(path).ok().map(|m| dir_key(&m)),
     };
-    match key {
-        Some(k) if !files_visited.insert(k) => {
-            log::debug!("skipping duplicate backing target {}", path.display());
-        }
-        _ => {
-            out.push(path.to_path_buf());
-            if let Some(p) = progress {
-                p.emit(ScanProgress::Discovered {
-                    found: out.len() as u64,
-                });
-            }
-        }
+    if let Some(&of) = key.and_then(|key| files_visited.get(&key)) {
+        log::debug!("skipping duplicate backing target {}", path.display());
+        doubles.push(Double {
+            path: path.to_path_buf(),
+            of: Some(of),
+        });
+        return;
+    }
+    if let Some(key) = key {
+        files_visited.insert(key, out.len());
+    }
+    out.push(path.to_path_buf());
+    if let Some(p) = progress {
+        p.emit(ScanProgress::Discovered {
+            found: out.len() as u64,
+        });
     }
 }
 
@@ -1280,7 +1358,7 @@ fn probe_file(
     tier: ChecksumTier,
     inodes: &InodeKeeping,
 ) -> std::io::Result<ProbeOutcome> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::freshness::open_backing(path)?;
     crate::metrics::on_scan_open();
     let meta = file.metadata()?;
     // Asked once per filesystem per pass: both stats below read this
@@ -1742,10 +1820,33 @@ pub enum MatchStrictness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritePolicy {
     /// Full upsert: track row, checksums, tags, binary tags, structural blocks,
-    /// and art.
+    /// and art. What `scan --force` asks for.
     Full,
-    /// Layer-A-only refresh: track row, checksums, and structural blocks.
+    /// The same for a file that has no track, and nothing for one that has: a plain
+    /// scan. It leaves out the files it knows before it reads any, but a track can be
+    /// added while it reads (#841).
+    Add,
+    /// Layer-A-only refresh: track row, checksums, and structural blocks. Of a track
+    /// that is there: one that was deleted meanwhile is not brought back.
     StructuralOnly,
+}
+
+impl WritePolicy {
+    /// Does it write tags and art?
+    fn writes_metadata(self) -> bool {
+        self != WritePolicy::StructuralOnly
+    }
+}
+
+/// What became of a probed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ingested {
+    Written,
+    /// The [`WritePolicy`] had nothing to write: the track was added, or deleted, by
+    /// something else since the pass began.
+    Left,
+    /// The file is no longer the one that was probed.
+    Raced,
 }
 
 /// Knobs for a scan. `jobs == 0` means "use available parallelism".
@@ -1781,6 +1882,14 @@ pub struct ScanOptions {
     /// track has its file, which otherwise fails as
     /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
     pub prune_confirmed: bool,
+    /// Revalidate only: canonical paths below the root that were asked for by name. The
+    /// walk of the root can miss one, behind a folder that cannot be listed. They are part
+    /// of the same pass, so each track below the root is updated and pruned once.
+    pub nested: Vec<PathBuf>,
+    /// Revalidate only: the root was resolved before, and `nested` along with it. If it
+    /// leads elsewhere by now, the pass fails before it does anything, as it does for one of
+    /// `nested` in any case.
+    pub root_resolved: bool,
 }
 
 impl Default for ScanOptions {
@@ -1797,6 +1906,8 @@ impl Default for ScanOptions {
             prune: false,
             prune_recursive: false,
             prune_confirmed: false,
+            nested: Vec::new(),
+            root_resolved: false,
         }
     }
 }
@@ -2551,8 +2662,32 @@ fn ingest_unit(
     unit: Unit,
     strictness: MatchStrictness,
     policy: WritePolicy,
-) -> Result<()> {
+) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
+    #[cfg(test)]
+    fire_hook(&DURING_INGEST_HOOK);
+    match (policy, &existing) {
+        (WritePolicy::Add, Some(_)) => {
+            log::info!(
+                "kept {}: something else added its track meanwhile",
+                unit.abs_path.display()
+            );
+            return Ok(Ingested::Left);
+        }
+        (WritePolicy::StructuralOnly, None) => {
+            log::info!(
+                "left out {}: its track was deleted meanwhile",
+                unit.abs_path.display()
+            );
+            return Ok(Ingested::Left);
+        }
+        _ => {}
+    }
+    // It can have been a while since the file was read. What was read of one that has been
+    // replaced since is not to be stored, over what another scan has read of the newer one,
+    // over someone's tags, or as a track of its own, which the next scan would pass by. So
+    // this is asked as the last thing before each write.
+    let replaced = || !still_as_probed(&unit.abs_path, unit.stamp);
     // One decision serves both columns and every write path below: `Set` what
     // this pass computed, and for what it did not, `Keep` only where the row's
     // bytes are provably the same ones. Tier alone cannot make that call — it
@@ -2562,31 +2697,28 @@ fn ingest_unit(
     let hash_write = ChecksumWrite::from_computed(unit.content_hash.as_deref(), unchanged);
 
     if policy == WritePolicy::StructuralOnly {
-        return refresh_structural_into(
+        if replaced() {
+            return Ok(Ingested::Raced);
+        }
+        refresh_structural_into(
             w,
             &unit.abs_path,
             unit.stamp,
             unit.probed,
             fp_write,
             hash_write,
-        );
+        )?;
+        return Ok(Ingested::Written);
     }
-    // Known path => ordinary upsert (re-scan of an in-place file).
-    if existing.is_some() {
-        return ingest_into(
-            w,
-            &unit.abs_path,
-            unit.stamp,
-            unit.probed,
-            fp_write,
-            hash_write,
-        );
-    }
-    if let Some(fp) = unit.fingerprint.as_deref() {
+    // A known path is an ordinary upsert, the re-scan of a file in place. For any other,
+    // see whether it is a file that has moved.
+    if existing.is_none()
+        && let Some(fp) = unit.fingerprint.as_deref()
+    {
         let candidates: Vec<musefs_db::Track> = w
             .tracks_by_fingerprint(fp)?
             .into_iter()
-            .filter(|t| match std::fs::metadata(&t.backing_path) {
+            .filter(|t| match std::fs::symlink_metadata(&t.backing_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                 Ok(_) => false,
                 Err(e) => {
@@ -2598,6 +2730,8 @@ fn ingest_unit(
                 }
             })
             .collect();
+        #[cfg(test)]
+        fire_hook(&AFTER_MISSING_HOOK);
         if candidates.len() == 1 {
             let cand = &candidates[0];
             // Does this strictness need a full-hash confirm against this candidate?
@@ -2618,16 +2752,13 @@ fn ingest_unit(
                     // question on torn bytes (#690). Refuse to answer.
                     Ok(None) => {
                         log::warn!(
-                            "hash confirm for {} saw the file change under it; inserting fresh",
+                            "hash confirm for {} saw the file change under it",
                             unit.abs_path.display()
                         );
                         None
                     }
                     Err(e) => {
-                        log::warn!(
-                            "hash confirm failed for {}: {e}; inserting fresh",
-                            unit.abs_path.display()
-                        );
+                        log::warn!("hash confirm failed for {}: {e}", unit.abs_path.display());
                         None
                     }
                 },
@@ -2641,9 +2772,17 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // `existing` is None here (the known-path arm returned above), so
+            // The hash may have taken a while, and a drive can have come back in it. A
+            // file that is there again keeps its track, and this one is a copy (#842).
+            let back = confirmed && !is_gone(&cand.backing_path);
+            // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
-            if confirmed {
+            if confirmed && !back {
+                // One that is no longer what the probe saw is not to get this track's tags,
+                // whatever it is that confirmed it.
+                if replaced() {
+                    return Ok(Ingested::Raced);
+                }
                 w.retarget_track(
                     cand.id,
                     &unit.abs_path,
@@ -2658,9 +2797,15 @@ fn ingest_unit(
                     // nothing either (#689).
                     ChecksumWrite::from_computed(new_hash.as_deref(), false),
                 )?;
-                return Ok(());
+                return Ok(Ingested::Written);
             }
-            if !confirmed {
+            if back {
+                log::warn!(
+                    "{} is back, so {} is a copy of it; inserting fresh",
+                    cand.backing_path.display(),
+                    unit.abs_path.display(),
+                );
+            } else {
                 log::warn!(
                     "fingerprint match for {} not confirmed (strictness {:?}); inserting fresh",
                     unit.abs_path.display(),
@@ -2675,6 +2820,9 @@ fn ingest_unit(
             );
         }
     }
+    if replaced() {
+        return Ok(Ingested::Raced);
+    }
     ingest_into(
         w,
         &unit.abs_path,
@@ -2682,7 +2830,8 @@ fn ingest_unit(
         unit.probed,
         fp_write,
         hash_write,
-    )
+    )?;
+    Ok(Ingested::Written)
 }
 
 /// Upsert a track from a probed backing file through a direct `&Db`. Thin
@@ -2764,13 +2913,16 @@ fn scan_directory_in(
             tally.record(root);
         }
     } else {
-        tally = collect_audio_with(
+        let (skips, doubles) = collect_audio_with(
             root,
+            &[],
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
             &failures,
         )?;
+        tally = skips;
+        prefer_tracked(db, &mut files, doubles)?;
     }
     let mut already_present = 0u64;
     if !opts.force {
@@ -2792,6 +2944,8 @@ fn scan_directory_in(
         files.retain(|path| !existing.contains(path));
         already_present = (before - files.len()) as u64;
     }
+    #[cfg(test)]
+    fire_hook(&AFTER_KNOWN_HOOK);
     if let Some(p) = &opts.progress {
         p.emit(ScanProgress::Walked {
             total: files.len() as u64,
@@ -2802,14 +2956,18 @@ fn scan_directory_in(
         Some(db),
         files,
         opts,
-        WritePolicy::Full,
+        if opts.force {
+            WritePolicy::Full
+        } else {
+            WritePolicy::Add
+        },
         &failures,
         &Arc::default(),
         inodes,
     )?;
     // skipped is tallied during the walk, not the pipeline
     stats.skipped = tally.total;
-    stats.already_present = already_present;
+    stats.already_present += already_present;
     // Per-extension breakdown of the skip count, so a large `skipped` is
     // diagnosable (#341). Log-only: never folded into `stats`/the CLI summary.
     //
@@ -2935,14 +3093,15 @@ fn run_pipeline(
                         // failing a stored track for them would be inventing a
                         // failure. It only restores metadata onto links the file
                         // already supplied (#746), which the store still checks.
-                        if policy == WritePolicy::Full
+                        if policy.writes_metadata()
                             && let Err(e) = check_storable(&abs_path, &probed)
                         {
                             failures.record(SkipReason::Oversize, format_args!("skipping {e}"));
                             failed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        let partial = (policy == WritePolicy::Full)
+                        let partial = policy
+                            .writes_metadata()
                             .then(|| partial_metadata(&abs_path, &probed.skipped))
                             .flatten();
                         let weight = payload_weight(&probed);
@@ -3010,16 +3169,17 @@ fn run_pipeline(
     // (#655): a bar stalled at 93% reads as "this was aborted", which is the
     // wrong story for a scan that completed and is about to report `failed N`.
     let mut finished = 0u64;
+    let mut left = 0u64;
     // Failures already folded into `finished`. Workers tally on their own
     // threads; only the counts cross back here, because a `ProgressSink` may be
     // invoked from the writer and the walk but never from a probe worker.
     let mut failures_seen = 0u64;
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
-    let flush = |batch: &mut Vec<Unit>,
-                 batch_bytes: &mut u64,
-                 scanned: &mut u64,
-                 finished: &mut u64|
+    let mut flush = |batch: &mut Vec<Unit>,
+                     batch_bytes: &mut u64,
+                     scanned: &mut u64,
+                     finished: &mut u64|
      -> Result<()> {
         if batch.is_empty() {
             return Ok(());
@@ -3031,7 +3191,7 @@ fn run_pipeline(
         // `Ingested` reports committed files, so buffer the paths and emit only
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
-        let mut committed: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
         for mut unit in batch.drain(..) {
             released += unit.weight;
             let partial = unit.partial.take();
@@ -3042,10 +3202,17 @@ fn run_pipeline(
             // without taking the batch down with them (#662).
             let written = match &mut bw {
                 Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
-                None => Ok(()),
+                None => Ok(Ingested::Written),
             };
             match written {
-                Ok(()) => committed.push((abs_path, partial)),
+                Ok(Ingested::Raced) => {
+                    failures.record(
+                        SkipReason::Raced,
+                        format_args!("skipping {}: changed since it was read", abs_path.display()),
+                    );
+                    raced.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(what) => committed.push((abs_path, partial, what)),
                 // The store refused this file's rows, and only this file's: the
                 // savepoint has rolled them back, so the batch is still
                 // committable. Count it like any other per-file failure and
@@ -3074,18 +3241,25 @@ fn run_pipeline(
         if let Some(bw) = bw {
             bw.commit()?;
         }
-        for (abs_path, partial) in committed {
-            if let Some(line) = partial {
-                failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
-            }
-            *scanned += 1;
+        for (abs_path, partial, what) in committed {
             *finished += 1;
-            if let Some(p) = progress {
-                p.emit(ScanProgress::Ingested {
-                    done: *finished,
+            let done = *finished;
+            let event = if what == Ingested::Left {
+                left += 1;
+                ScanProgress::Left { done, total }
+            } else {
+                if let Some(line) = partial {
+                    failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+                }
+                *scanned += 1;
+                ScanProgress::Ingested {
+                    done,
                     total,
                     path: &abs_path,
-                });
+                }
+            };
+            if let Some(p) = progress {
+                p.emit(event);
             }
         }
         // Coalesce into one wakeup: the commit frees the whole batch, so a single
@@ -3198,8 +3372,8 @@ fn run_pipeline(
 
     let stats = ScanStats {
         scanned,
-        skipped: 0, // counted at walk time; filled in by scan_directory_with
-        already_present: 0,
+        skipped: 0,            // counted at walk time; filled in by scan_directory_with
+        already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
     };
@@ -3218,8 +3392,8 @@ fn run_pipeline(
     // gone back to stalling short of 100% (#655).
     debug_assert_eq!(
         finished, total,
-        "progress must reach the walked total (scanned {} + failed {} + raced {})",
-        stats.scanned, stats.failed, stats.raced
+        "progress must reach the walked total (scanned {} + left {} + failed {} + raced {})",
+        stats.scanned, left, stats.failed, stats.raced
     );
     Ok(stats)
 }
@@ -3275,12 +3449,14 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// candidate during the skip pass is counted in `failed` (and the file is left
 /// for the next revalidation) rather than re-probed or pruned.
 ///
-/// With `prune`, a root under which every stored track's file is gone fails, and
-/// nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
+/// With `prune`, a root under which stored tracks' files are gone and none is there fails,
+/// and nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
 /// not mounted looks like. A track whose file is gone from a folder that still has
 /// something in it is deleted. One whose folder went too takes `prune_recursive`, and
-/// one below a folder left empty, as an unmounted drive's is, `prune_confirmed`; without
-/// them it is kept, and counted in `kept`.
+/// one below a folder left empty, or with only hidden files, as an unmounted drive's is,
+/// `prune_confirmed`; without them it is kept, and counted in `kept`. So are those of a
+/// folder in [`ScanOptions::nested`] that has none of its stored files left: it is a root
+/// as well, only of a pass it shares.
 ///
 /// With `prune`, a track whose file is present but refused as unsupported
 /// (chained Ogg an older binary stored) is deleted as well, provided the file
@@ -3290,9 +3466,28 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
     revalidate_in(db, root, opts, &Arc::default())
 }
 
-/// Whether `path` is confirmed absent, and not just out of reach.
+/// Whether `path` is confirmed absent, and not just out of reach. A link that leads nowhere
+/// is not: it can lead to a drive that is not there.
 fn is_gone(path: &Path) -> bool {
-    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether there is a file at `path` itself, and not somewhere that a link leads to from
+/// there or from a folder above. Stored paths have no links in them, so that would be
+/// another place, which says nothing of the storage that the file was on. `links` remembers
+/// which folders are links.
+fn is_there(path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && linked_folder(path, links).is_none()
+}
+
+/// The highest folder above `path` that has become a link. That can be the root of the pass,
+/// which was none when the pass began.
+fn linked_folder<'a>(path: &'a Path, links: &mut HashMap<PathBuf, bool>) -> Option<&'a Path> {
+    path.ancestors()
+        .skip(1)
+        .filter(|dir| *(links.entry(dir.to_path_buf())).or_insert_with(|| dir.is_symlink()))
+        .last()
 }
 
 /// What a prune has to be told before it deletes a track whose file is gone.
@@ -3300,11 +3495,67 @@ fn is_gone(path: &Path) -> bool {
 struct PruneNeeds {
     /// `prune_recursive`: the track's folder is gone as well.
     recursive: bool,
-    /// `prune_confirmed`: what is left of its folders is an empty one, or one that
-    /// cannot be listed.
+    /// `prune_confirmed`: nothing shows that the storage is there.
     confirmed: bool,
-    /// Which of the two, for the report.
-    unlistable: bool,
+    /// Why not, or that the folder is gone, for the report.
+    folder: FolderState,
+}
+
+/// What a prune found of a folder whose tracks' files are gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FolderState {
+    #[default]
+    Gone,
+    Empty,
+    /// It has nothing but hidden files in it, which systems leave behind by themselves.
+    OnlyHidden,
+    Unlistable,
+    /// It is a target by itself, and not one stored file is left under it.
+    AllGone,
+    /// It is a link now. What is where that leads does not show that the storage is there.
+    Link,
+}
+
+impl std::fmt::Display for FolderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FolderState::Gone => "gone too",
+            FolderState::Empty => "empty, as when a drive is not mounted",
+            FolderState::OnlyHidden => "empty but for hidden files, as when a drive is not mounted",
+            FolderState::Unlistable => "there but cannot be listed",
+            FolderState::AllGone => {
+                "without any of its stored files, as when a drive is not mounted"
+            }
+            FolderState::Link => "a link now, and they are not where it leads",
+        })
+    }
+}
+
+/// What there is of `dir`, or `None` if it has something in it that shows its storage is
+/// there. A hidden file does not: macOS leaves a `.DS_Store` in a drive's folder when the
+/// drive goes. But music has names like `...And Justice for All` too, and those of them that
+/// a stored file is at are in `dotted`.
+fn folder_state(dir: &Path, dotted: &HashSet<PathBuf>) -> Option<FolderState> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(FolderState::Gone),
+        Err(_) => return Some(FolderState::Unlistable),
+    };
+    let mut state = FolderState::Empty;
+    for entry in entries {
+        match entry {
+            Ok(entry) if is_dotted(&entry.file_name()) && !dotted.contains(&entry.path()) => {
+                state = FolderState::OnlyHidden;
+            }
+            Ok(_) => return None,
+            Err(_) => return Some(FolderState::Unlistable),
+        }
+    }
+    Some(state)
+}
+
+fn is_dotted(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
 }
 
 impl PruneNeeds {
@@ -3325,32 +3576,31 @@ impl PruneNeeds {
 /// every folder below it, and what deleting the track then needs. `None` when the
 /// folder `path` is in has something in it.
 ///
-/// `has_entries` remembers the folders already looked at. One that cannot be listed
+/// `dotted` is for [`folder_state`], and `seen` remembers the folders already looked at. One that cannot be listed
 /// has not shown that the storage is there, so it takes the same word for it as an
 /// empty one.
 fn vanished_folder(
     path: &Path,
     root: &Path,
-    has_entries: &mut HashMap<PathBuf, bool>,
+    dotted: &HashSet<PathBuf>,
+    seen: &mut HashMap<PathBuf, Option<FolderState>>,
 ) -> Option<(PathBuf, PruneNeeds)> {
-    let folder = path
+    let (path_of, folder) = path
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(root))
-        .take_while(|dir| {
-            !*has_entries.entry(dir.to_path_buf()).or_insert_with(|| {
-                std::fs::read_dir(dir)
-                    .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
-            })
+        .map_while(|dir| {
+            let state =
+                *(seen.entry(dir.to_path_buf())).or_insert_with(|| folder_state(dir, dotted));
+            Some((dir, state?))
         })
         .last()?;
-    let confirmed = !is_gone(folder);
     let needs = PruneNeeds {
         recursive: path.parent().is_some_and(is_gone),
-        confirmed,
-        unlistable: confirmed && std::fs::read_dir(folder).is_err(),
+        confirmed: folder != FolderState::Gone,
+        folder,
     };
-    Some((folder.to_path_buf(), needs))
+    Some((path_of.to_path_buf(), needs))
 }
 
 /// The tracks a prune left, counted by the folder [`vanished_folder`] names.
@@ -3382,13 +3632,7 @@ impl Kept {
                     "kept {tracks} track(s) whose files are gone, because {} is {}; if they \
                      were deleted for good, add {}",
                     folder.display(),
-                    if needs.unlistable {
-                        "there but cannot be listed"
-                    } else if needs.confirmed {
-                        "empty, as when a drive is not mounted"
-                    } else {
-                        "gone too"
-                    },
+                    needs.folder,
                     needs.flags()
                 )
             })
@@ -3403,23 +3647,55 @@ impl Kept {
 /// What [`revalidate_with`] would do with `prune` set, whatever `opts` says of it, and
 /// the tracks it would delete, in the order it would. Writes nothing.
 ///
-/// `already` holds the paths of tracks that prunes of other roots would have deleted
-/// before this one, which are taken to be gone from the store.
-///
 /// It is the same pass over the same files, so it takes about as long, fails where the
 /// prune would, and counts in `updated` and `pruned` what would have been. Only what
 /// the store itself would refuse to write is not foreseen.
+///
+/// `before` is what the passes over other roots would have done by then. This one is added
+/// to it.
 pub fn preview_prune<M>(
     db: &Db<M>,
     root: &Path,
     opts: &ScanOptions,
-    already: &BTreeSet<PathBuf>,
+    before: &mut Previewed,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
+    let updated: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let (seen, forward) = (Arc::clone(&updated), opts.progress.clone());
     let opts = ScanOptions {
         prune: true,
+        progress: Some(ProgressSink::new(move |event| {
+            if let ScanProgress::Ingested { path, .. } = event {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(path.to_path_buf());
+            }
+            if let Some(forward) = &forward {
+                forward.emit(event);
+            }
+        })),
         ..opts.clone()
     };
-    revalidate_pass(db, None, root, &opts, &Arc::default(), already)
+    let result = revalidate_pass(db, None, root, &opts, &Arc::default(), before);
+    // A pass that then refuses to prune has stored its updates by that time.
+    before.updated.extend(std::mem::take(
+        &mut *updated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    ));
+    let (stats, pruned) = result?;
+    before
+        .pruned
+        .extend(pruned.iter().map(|track| track.path.clone()));
+    Ok((stats, pruned))
+}
+
+/// What previews of several roots, one after the other, would have changed in the store.
+/// With links followed two roots can lead to one track, and a file that the pass over the
+/// first updates is unchanged to the second.
+#[derive(Debug, Default)]
+pub struct Previewed {
+    updated: BTreeSet<PathBuf>,
+    pruned: BTreeSet<PathBuf>,
 }
 
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
@@ -3430,37 +3706,65 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
-    revalidate_pass(db, Some(db), root, opts, inodes, &BTreeSet::new()).map(|(stats, _)| stats)
+    revalidate_pass(db, Some(db), root, opts, inodes, &Previewed::default()).map(|(stats, _)| stats)
 }
 
 /// One revalidate of `root`, writing through `writer`, or a preview of it without one.
-/// Also returns the tracks pruned.
+/// Also returns the tracks pruned. `before` is for a preview: see [`preview_prune`].
 fn revalidate_pass<M>(
     db: &Db<M>,
     writer: Option<&Db>,
     root: &Path,
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
-    already: &BTreeSet<PathBuf>,
+    before: &Previewed,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
+    let elsewhere = |path: &Path, canon: &Path| {
+        std::io::Error::other(format!(
+            "{} has come to lead to {} meanwhile; nothing was done there",
+            path.display(),
+            canon.display()
+        ))
+    };
+    if opts.root_resolved && canon != root {
+        return Err(elsewhere(root, &canon).into());
+    }
+    // One that is gone is seen to by the prune.
+    for target in &opts.nested {
+        if let Ok(leads_to) = std::fs::canonicalize(target)
+            && leads_to != *target
+        {
+            return Err(elsewhere(target, &leads_to).into());
+        }
+    }
     let root = canon.as_path();
+    // Before the walk, which can take long: the prune keeps what has changed since this. A
+    // file target reads its one row, as in `scan_directory_in`.
+    let single = root.is_file();
+    let rows = if single {
+        db.get_track_by_path(root)?.into_iter().collect()
+    } else {
+        db.list_tracks()?
+    };
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
-    if root.is_file() {
+    if single {
         if is_supported_audio(root) {
             files.push(root.to_path_buf());
         }
     } else {
-        collect_audio_with(
+        let (_, doubles) = collect_audio_with(
             root,
+            &opts.nested,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
             &failures,
         )?;
+        prefer_tracked(db, &mut files, doubles)?;
     }
     if let Some(writer) = writer {
         writer.apply_bulk_pragmas_self()?;
@@ -3471,6 +3775,7 @@ fn revalidate_pass<M>(
     struct Stored {
         stamp: BackingStamp,
         id: i64,
+        content_version: i64,
         format: Format,
         has_fingerprint: bool,
         has_content_hash: bool,
@@ -3478,22 +3783,16 @@ fn revalidate_pass<M>(
         audio_end: u64,
     }
 
-    // Main-thread pre-dispatch skip pass: load each existing row's `Stored`
+    // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    // A file target reads its one row, as in `scan_directory_in`.
-    let single = root.is_file();
-    let rows = if single {
-        db.get_track_by_path(root)?.into_iter().collect()
-    } else {
-        db.list_tracks()?
-    };
     let existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
-        .filter(|t| !already.contains(&t.backing_path))
+        .filter(|t| !before.pruned.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
                 stamp: BackingStamp::from_track(&t),
                 id: t.id,
+                content_version: t.content_version,
                 format: t.format,
                 has_fingerprint: t.fingerprint.is_some(),
                 has_content_hash: t.content_hash.is_some(),
@@ -3519,6 +3818,8 @@ fn revalidate_pass<M>(
     } else {
         db.track_ids_with_structural_blocks()?
     };
+    #[cfg(test)]
+    fire_hook(&AFTER_KNOWN_HOOK);
 
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
@@ -3564,11 +3865,12 @@ fn revalidate_pass<M>(
             // whose stat is malformed.
             let needs_ino = stamp.ino.is_none() && inodes.at_path(&path, &meta);
             let needs_bounds = cut_short_at_the_ceiling(row.format, stamp.size, row.audio_end);
-            if stamp.matches_live(&crate::freshness::BackingStamp::from_metadata(&meta))
-                && !needs_backfill
-                && !needs_checksum
-                && !needs_ino
-                && !needs_bounds
+            if before.updated.contains(&path)
+                || stamp.matches_live(&crate::freshness::BackingStamp::from_metadata(&meta))
+                    && !needs_backfill
+                    && !needs_checksum
+                    && !needs_ino
+                    && !needs_bounds
             {
                 unchanged += 1;
                 continue;
@@ -3595,27 +3897,78 @@ fn revalidate_pass<M>(
         &unsupported,
         inodes,
     )?;
-    let refused = std::mem::take(
+    let mut refused = std::mem::take(
         &mut *unsupported
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    // With links followed the walk leads out of `root`, and a prune does not (#840).
+    refused.retain(|refused| refused.path.starts_with(root));
+
+    // Whether a track is the one that this pass began with. Someone may have tagged it
+    // since, and it is their tags that a prune would take with it, or another scan may
+    // have found its file. A new ctime alone does not count as a new `content_version`.
+    let as_begun = |track: &musefs_db::Track| {
+        if existing.get(&track.backing_path).is_some_and(|read| {
+            (read.id, read.content_version, read.stamp)
+                == (
+                    track.id,
+                    track.content_version,
+                    BackingStamp::from_track(track),
+                )
+        }) {
+            return true;
+        }
+        log::info!(
+            "kept {}: its track has changed meanwhile",
+            track.backing_path.display()
+        );
+        false
+    };
 
     if opts.prune {
+        // One row for a file target here too.
+        let rows = if single {
+            db.get_track_by_path(root)?.into_iter().collect()
+        } else {
+            db.list_tracks()?
+        };
         let mut stored = 0u64;
+        let mut there = 0u64;
         let mut gone = Vec::new();
-        for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) || already.contains(&track.backing_path) {
+        // Each target inside this one, with how many of the tracks below it have a file.
+        // One that is a file has none below it. The disk is not asked which it is: a drive
+        // can have gone since and taken the folder with it.
+        let mut nested: BTreeMap<&Path, u64> = (opts.nested.iter())
+            .map(|target| (target.as_path(), 0))
+            .collect();
+        let mut dotted = HashSet::new();
+        let mut links = HashMap::new();
+        for track in rows {
+            let path = &track.backing_path;
+            if !path.starts_with(root) || before.pruned.contains(path) {
                 continue;
             }
             stored += 1;
-            if is_gone(&track.backing_path) {
+            // What is out of reach, or has something else in its place, is neither. That is
+            // no sign that it was deleted, and none that the storage is there.
+            if is_there(path, &mut links) {
+                there += 1;
+                for dir in path.ancestors() {
+                    if let Some(there) = nested.get_mut(dir) {
+                        *there += 1;
+                    }
+                    if dir.file_name().is_some_and(is_dotted) {
+                        dotted.insert(dir.to_path_buf());
+                    }
+                }
+            } else if is_gone(path) {
                 gone.push(track);
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
         // under it reads as deleted. Before anything is.
-        if stored > 0 && gone.len() as u64 == stored && !opts.prune_confirmed {
+        if !gone.is_empty() && there == 0 && !opts.prune_confirmed {
             return Err(crate::error::CoreError::LibraryMissing {
                 root: root.to_path_buf(),
                 tracks: stored,
@@ -3626,16 +3979,34 @@ fn revalidate_pass<M>(
         // whose folder still has something in it is known to have been deleted. The
         // files were all looked at first, and are again after their folder: a drive
         // that comes or goes meanwhile then shows in one or the other.
-        let mut has_entries = HashMap::new();
+        let mut seen = HashMap::new();
         gone.retain(|track| {
-            if let Some((folder, needs)) =
-                vanished_folder(&track.backing_path, root, &mut has_entries)
+            let path = &track.backing_path;
+            // The refusal above, for a target that shares this pass with one around it.
+            let all_gone = path
+                .ancestors()
+                .skip(1)
+                .filter(|dir| nested.get(dir) == Some(&0));
+            let unproven = (all_gone.last().map(|dir| (dir, FolderState::AllGone)))
+                .or_else(|| Some((linked_folder(path, &mut links)?, FolderState::Link)));
+            if let Some((dir, folder)) = unproven
+                && !opts.prune_confirmed
+            {
+                let needs = PruneNeeds {
+                    recursive: path.parent().is_some_and(is_gone),
+                    confirmed: true,
+                    folder,
+                };
+                kept.add(dir.to_path_buf(), needs);
+                return false;
+            }
+            if let Some((folder, needs)) = vanished_folder(path, root, &dotted, &mut seen)
                 && !needs.met_by(opts)
             {
                 kept.add(folder, needs);
                 return false;
             }
-            is_gone(&track.backing_path)
+            is_gone(path) && as_begun(track)
         });
 
         // A stored file this build refuses to serve — a chained Ogg an older
@@ -3646,14 +4017,23 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        let mut prune = |track: musefs_db::Track, reason: PruneReason| -> Result<()> {
+        // `still` is why the track goes. It is asked again once nothing else can write.
+        let mut prune = |track: musefs_db::Track,
+                         reason: PruneReason,
+                         still: &dyn Fn(&Path) -> bool|
+         -> Result<()> {
             let path = &track.backing_path;
             if let Some(writer) = writer {
-                if !writer.delete_track_as_read(&track)? {
-                    log::info!("kept {}: another scan updated it", path.display());
+                if !writer.delete_track_if(&track, || still(path))? {
+                    log::info!(
+                        "kept {}: its file or its track has changed meanwhile",
+                        path.display()
+                    );
                     return Ok(());
                 }
                 log::info!("pruned {}: {reason}", path.display());
+            } else if !still(path) {
+                return Ok(());
             }
             pruned.push(PrunedTrack {
                 path: track.backing_path,
@@ -3662,25 +4042,30 @@ fn revalidate_pass<M>(
             Ok(())
         };
         for Refused { path, stamp, why } in refused {
-            // The row before the file: a scan that has since stored a new file here
-            // then shows in one or the other.
             let Some(track) = db.get_track_by_path(&path)? else {
                 continue;
             };
-            // The probe recorded `stamp`, so compare the way it recorded it
-            // (#757): with an inode exactly when it holds one, which needs no
-            // second question to the filesystem.
-            let as_refused = std::fs::metadata(&path).is_ok_and(|meta| {
-                BackingStamp::from_metadata(&meta).recordable(stamp.ino.is_some()) == stamp
-            });
-            if as_refused {
-                prune(track, PruneReason::Unsupported(why))?;
+            if !as_begun(&track) {
+                continue;
             }
+            prune(track, PruneReason::Unsupported(why), &|path| {
+                still_as_probed(path, stamp) && is_there(path, &mut HashMap::new())
+            })?;
         }
+        #[cfg(test)]
+        fire_hook(&BEFORE_DELETE_HOOK);
         for track in gone {
-            prune(track, PruneReason::Gone)?;
+            // The folders too: one can have been replaced by a link since.
+            prune(track, PruneReason::Gone, &|path| {
+                is_gone(path)
+                    && (opts.prune_confirmed || linked_folder(path, &mut HashMap::new()).is_none())
+            })?;
         }
-        if let Some(writer) = writer {
+        // That goes through all pictures and links. A plugin gives each file of a query as a
+        // target of its own, so for one it is done only if there can be something new.
+        if let Some(writer) = writer
+            && (!single || !pruned.is_empty())
+        {
             writer.gc_orphan_art()?;
         }
     } else if !refused.is_empty() {
@@ -3888,21 +4273,30 @@ pub(crate) fn full_file_hash(file: &std::fs::File) -> std::io::Result<String> {
 /// equal the stamp the probe committed to; `Ok(None)` means "changed under us,
 /// cannot confirm", which the caller treats as an unconfirmed match (#690).
 fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<String>> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::freshness::open_backing(path)?;
     crate::metrics::on_scan_open();
-    // `expect` is a stamp the probe recorded, so this side records the same way
-    // (#757): where the filesystem's inode numbers are not recorded it holds
-    // none, and a live one would never equal it. Whether it holds one says how
-    // the probe recorded it, so the filesystem need not be asked again.
-    let keeps_inodes = expect.ino.is_some();
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     let hash = full_file_hash(&file)?;
-    if BackingStamp::from_metadata(&file.metadata()?).recordable(keeps_inodes) != expect {
+    if !describes(&file.metadata()?, expect) {
         return Ok(None);
     }
     Ok(Some(hash))
+}
+
+/// Whether `meta` is of the file that the probe stamped with `expect`.
+///
+/// `expect` is a stamp the probe recorded, so this side records the same way
+/// (#757): where the filesystem's inode numbers are not recorded it holds
+/// none, and a live one would never equal it. Whether it holds one says how
+/// the probe recorded it, so the filesystem need not be asked again.
+fn describes(meta: &std::fs::Metadata, expect: BackingStamp) -> bool {
+    BackingStamp::from_metadata(meta).recordable(expect.ino.is_some()) == expect
+}
+
+fn still_as_probed(path: &Path, expect: BackingStamp) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| describes(&meta, expect))
 }
 
 /// Test-only hooks for two windows the barrier tests reach into: a full-file
@@ -3915,6 +4309,14 @@ type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 thread_local! {
     static DURING_FULL_HASH_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     static BEFORE_PRUNE_REFUSED_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// A scan or revalidate has read which tracks there are, and not yet any file.
+    static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked at the row for a file, and is about to write it.
+    static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked for tracks whose files are gone, and is about to choose one.
+    static AFTER_MISSING_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// A prune has looked at every file, and deleted nothing yet.
+    static BEFORE_DELETE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 fn fire_hook(hook: &'static std::thread::LocalKey<TestHook>) {
@@ -3944,5 +4346,7 @@ mod ogg_probe_tests;
 mod refusal_tests;
 #[cfg(test)]
 mod scan_unit_tests;
+#[cfg(test)]
+mod second_writer_tests;
 #[cfg(test)]
 mod wav_probe_tests;

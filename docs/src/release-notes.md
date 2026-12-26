@@ -362,13 +362,18 @@ store refused something" should check for `2` and read the summary.
 **`revalidate --prune` keeps more.** 1.3.0 deleted the track, and its edited tags, of
 every file it did not find, which on a day one drive was not mounted meant all of that
 drive's. Now `--prune` alone deletes a track only when its file is gone from a folder
-that still has something in it. Tracks whose folder is gone or empty are kept and
+that still has something in it, hidden files aside. Tracks whose folder is gone or empty are kept and
 reported, and the run exits `2`; with none of a target's files there it exits `1`. After
 deleting whole folders, run it with `--recursive`. `--confirm` is for when all that is
 left is an empty folder, or nothing: [what a prune
 keeps](guide/maintenance.md#what-a-prune-keeps) lists the cases. A scheduled prune needs
 no change, but now fails on such a day, and after you delete a folder until you run it
 with the flag.
+
+If you give `revalidate` a folder and another folder inside it, it now takes only the
+outer one and says so. Of an inner folder without any of its files it keeps the tracks,
+unless you add `--confirm`. If a target does not exist, a prune does nothing for the
+others either. For drives that come and go, use one command for each.
 
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:
@@ -535,7 +540,8 @@ directly.
     `set_backing_fault`, `set_fault_pread`);
   - `musefs-db`: the `*_for_test` methods on `Db`, `seed_store_at_version`,
     `get_art` and `Art`, `get_art_meta`, `get_track_art`, `tags_grouped`,
-    `read_binary_tag_chunk` and `user_version`;
+    `read_binary_tag_chunk` and `user_version`, and `delete_track` (use
+    `delete_track_if`);
   - `musefs-format`: `ogg::page_test_support`, `ogg::patch_page_header` and
     `mp4::read_binary_tags` (use `read_binary_tags_reporting`);
   - `musefs-fuse`: `spawn` and `spawn_with`.
