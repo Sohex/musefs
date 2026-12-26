@@ -3578,11 +3578,13 @@ mod tests {
         let room = sent.map().capacity();
         assert!((100..=SENT_ATTRS_KEPT).contains(&room), "{room}");
         assert!((0..100).all(|ino| sent.last(ino).is_some()));
-        // Not over and over, for a few.
+        // Not over and over, for a few. A map may count the place of what was removed as
+        // taken, until it is next rebuilt.
         for ino in 0..100 {
             sent.forget(ino);
         }
-        assert_eq!(sent.map().capacity(), room);
+        let left = sent.map().capacity();
+        assert!((room - 100..=room).contains(&left), "{left} of {room}");
     }
 
     /// #867.

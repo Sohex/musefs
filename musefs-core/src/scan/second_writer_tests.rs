@@ -214,6 +214,22 @@ fn a_move_is_not_recognised_once_the_old_file_is_back() {
     assert_eq!(lib.title("moved").as_deref(), Some("embedded"));
 }
 
+/// A store that cannot be written to is no fault of the file at hand: the scan stops, and
+/// says so (#662).
+#[test]
+fn a_store_that_breaks_stops_the_scan() {
+    let lib = Library::with(&["a"]);
+    lib.write("b", 2);
+    lib.write("c", 3);
+    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        other.execute_batch("DROP TABLE structural_blocks").unwrap();
+    });
+    let error = scan_directory(&lib.db, &lib.root).unwrap_err();
+    assert!(error.to_string().contains("structural_blocks"), "{error}");
+    assert_eq!(lib.names(), ["a"]);
+}
+
 /// A file can turn out to have moved only once the scan has the store: the old one went in
 /// that moment. It takes a hash to tell, and others can write while that is worked out
 /// (#876).
