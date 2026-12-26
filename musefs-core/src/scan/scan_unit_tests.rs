@@ -1098,6 +1098,14 @@ fn unit_with(abs_path: &str, fingerprint: Option<String>) -> Unit {
     }
 }
 
+/// The same for a file that is there, as a scan has probed it.
+fn unit_of(path: &Path, fingerprint: Option<String>) -> Unit {
+    std::fs::write(path, b"0123456789").unwrap();
+    let mut unit = unit_with(path.to_str().unwrap(), fingerprint);
+    unit.stamp = BackingStamp::from_metadata(&std::fs::metadata(path).unwrap());
+    unit
+}
+
 // Exercises the `&Db: TrackSink` ingest path: a fresh insert must persist the
 // unit's fingerprint through `Db::upsert_track_with_checksums`, the one
 // statement that writes the row and its checksums together — without the
@@ -1106,7 +1114,8 @@ fn unit_with(abs_path: &str, fingerprint: Option<String>) -> Unit {
 fn ingest_unit_db_path_sets_checksums_on_fresh_insert() {
     let db = Db::open_in_memory().unwrap();
     let fp = "a".repeat(64);
-    let unit = unit_with("/brand/new.flac", Some(fp.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let unit = unit_of(&dir.path().join("new.flac"), Some(fp.clone()));
     ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
         false
     })
@@ -1204,7 +1213,8 @@ fn moved_file(dir: &Path) -> (Db, i64, Unit) {
 const DIGITS_HASH: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
 
 /// A file can change after it was hashed, while the batch hashes others. Then it is not
-/// known to be the one that is gone, whose track keeps its tags for the one that is.
+/// known to be the one that is gone, whose track keeps its tags for the one that is. Nor is
+/// it stored as another, since what was read of it is not true any more.
 #[test]
 fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
     for changes in [false, true] {
@@ -1215,13 +1225,12 @@ fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
         if changes {
             std::fs::write(&new, b"another song").unwrap();
         }
-        ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Add, &|_| {
-            false
-        })
-        .unwrap();
+        let auto = MatchStrictness::Auto;
+        let done = ingest_unit(&db, unit, auto, WritePolicy::Add, &|_| false).unwrap();
+        assert_eq!(matches!(done, Ingested::Raced), changes);
         let track = db.get_track(id).unwrap().unwrap();
         assert_eq!(track.backing_path != new, changes);
-        assert_eq!(db.list_tracks().unwrap().len(), 1 + usize::from(changes));
+        assert_eq!(db.list_tracks().unwrap().len(), 1);
     }
 }
 
@@ -1264,7 +1273,7 @@ fn an_excluded_track_does_not_move_and_is_no_less_a_candidate() {
         ChecksumWrite::Set(DIGITS_HASH),
     )
     .unwrap();
-    let unit = unit_with(new.to_str().unwrap(), Some(print));
+    let unit = unit_of(&new, Some(print));
     ingest_unit(&db, unit, auto, WritePolicy::Add, &is_excluded).unwrap();
     assert_eq!(db.list_tracks().unwrap().len(), 3);
 }
@@ -1297,7 +1306,9 @@ fn a_track_moves_only_between_the_files_that_were_looked_at() {
                 });
                 let done =
                     ingest_unit(&db, unit, strictness, WritePolicy::Add, &|_| false).unwrap();
-                assert!(matches!(done, Ingested::Written));
+                // Nothing is stored of a file that is no longer what was read.
+                assert_eq!(matches!(done, Ingested::Raced), what == "new.flac");
+                assert_eq!(matches!(done, Ingested::Written), what != "new.flac");
                 let moved = db.get_track(id).unwrap().unwrap().backing_path == new;
                 // Strict is not content with a fingerprint.
                 let enough = stored || !matches!(strictness, MatchStrictness::Strict);
@@ -1349,9 +1360,8 @@ fn a_file_that_nobody_has_hashed_is_handed_back() {
 
 // Exercises the `&Db` retarget path: an orphan (backing file gone) with a unique
 // fingerprint match must be retargeted in place, not duplicated. Auto with a
-// candidate that has no content_hash needs no full-file read, so neither path
-// is read: the orphan's must not exist (so it passes the copy-vs-move filter),
-// and the other must be as the probe saw it. Kills `&Db track_exists_at -> Ok(true)`,
+// candidate that has no content_hash needs no full-file read. The orphan's path must
+// NOT exist on disk (so it passes the copy-vs-move filter). Kills `&Db track_exists_at -> Ok(true)`,
 // `tracks_by_fingerprint -> Ok(vec![])`, and `retarget_track -> Ok(())`.
 #[test]
 fn ingest_unit_db_path_retargets_orphan() {
@@ -1375,10 +1385,8 @@ fn ingest_unit_db_path_retargets_orphan() {
 
     let dir = tempfile::tempdir().unwrap();
     let new_path = dir.path().join("here.flac");
-    std::fs::write(&new_path, b"0123456789").unwrap();
-    let mut unit = unit_with(new_path.to_str().unwrap(), Some(fp.clone()));
-    let stamp = BackingStamp::from_metadata(&std::fs::metadata(&new_path).unwrap());
-    unit.stamp = stamp;
+    let unit = unit_of(&new_path, Some(fp.clone()));
+    let stamp = unit.stamp;
     ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
         false
     })
@@ -1437,7 +1445,7 @@ fn ingest_unit_db_path_skips_unstatable_candidate() {
     db.set_track_checksums(id, ChecksumWrite::Set(&fp), ChecksumWrite::Keep)
         .unwrap();
 
-    let unit = unit_with("/fresh/new.flac", Some(fp));
+    let unit = unit_of(&dir.path().join("new.flac"), Some(fp));
     ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
         false
     })
@@ -1867,7 +1875,8 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
         prune: true,
         ..ScanOptions::default()
     };
-    let (preview, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
+    let (preview, tracks) =
+        crate::preview_prune(&db, dir.path(), &opts, &mut crate::Previewed::default()).unwrap();
     assert!(tracks.is_empty());
     assert_eq!((preview.updated, preview.failed), (0, 1), "{preview:?}");
     let pruned = crate::revalidate_with(&db, dir.path(), &opts).unwrap();
@@ -1893,8 +1902,8 @@ fn ingest_unit_db_path_keeps_the_hash_of_unchanged_bytes() {
     let db = Db::open_in_memory().unwrap();
     let fp = "a".repeat(64);
     let hash = "d".repeat(64);
-    let mut unit = unit_with("/exists.flac", Some(fp.clone()));
-    unit.stamp.ino = Some(7);
+    let dir = tempfile::tempdir().unwrap();
+    let unit = unit_of(&dir.path().join("exists.flac"), Some(fp.clone()));
     let id = db
         .upsert_track(&NewTrack {
             backing_path: unit.abs_path.clone(),

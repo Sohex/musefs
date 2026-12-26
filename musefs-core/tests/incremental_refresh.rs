@@ -806,9 +806,9 @@ proptest! {
     fn incremental_equivalent_to_full_under_random_edits(
         ops in proptest::collection::vec(
             prop_oneof![
-                (0usize..8, "[A-B]", "[x-y]").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
+                (0usize..8, "[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
                 (0usize..8).prop_map(Op::Delete),
-                ("[A-B]", "[x-y]").prop_map(|(a, t)| Op::Add(a, t)),
+                ("[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(a, t)| Op::Add(a, t)),
             ], 0..24)
     ) {
         let target = small_corpus(6);
@@ -1100,7 +1100,9 @@ fn a_prune_keeps_the_tracks_of_a_folder_that_vanished() {
     );
 
     opts.prune = true;
-    let (stats, listed) = musefs_core::preview_prune(&db, &root, &opts).unwrap();
+    let (stats, listed) =
+        musefs_core::preview_prune(&db, &root, &opts, &mut musefs_core::Previewed::default())
+            .unwrap();
     assert_eq!((stats.pruned, stats.kept), (1, 3));
     assert_eq!(listed[0].path, files[0]);
 

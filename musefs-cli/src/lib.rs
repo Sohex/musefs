@@ -305,9 +305,9 @@ pub enum Command {
         #[arg(long, requires = "prune")]
         recursive: bool,
         /// With `--prune`, vouch that the storage is there: also delete tracks where
-        /// all that is left is an empty folder, or where no file under the target is
-        /// left. They are kept otherwise, since that is what a drive that is not
-        /// mounted looks like.
+        /// all that is left is an empty folder, or one with only hidden files, or where no
+        /// file under the target is left. They are kept otherwise, since that is what a
+        /// drive that is not mounted looks like.
         #[arg(long, requires = "prune")]
         confirm: bool,
         /// With `--prune`, list the tracks it would delete, and why, and write
@@ -518,20 +518,52 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A target to make a pass over.
+struct Outermost<'a> {
+    /// As it was given.
+    named: &'a PathBuf,
+    /// Where that was found to be, if anywhere.
+    path: Option<PathBuf>,
+    /// The canonical paths of the targets inside it.
+    nested: Vec<PathBuf>,
+}
+
+impl Outermost<'_> {
+    /// Set `opts` up for this one, and return the path to give along. That is the one that
+    /// was compared with the other targets, whatever a link may lead to by now.
+    fn prepare(&mut self, opts: &mut musefs_core::ScanOptions) -> &Path {
+        opts.nested = std::mem::take(&mut self.nested);
+        opts.root_resolved = self.path.is_some();
+        self.path.as_ref().unwrap_or(self.named)
+    }
+}
+
 /// The targets that lie in no other one, each with the canonical paths of those inside it.
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why. `looked` is
+/// A target that cannot be resolved stays, for the pass over it to say why. Not for a
+/// `prune`: it could be a drive inside another target, whose pass would not know to spare
+/// it. Where it would be is not to be guessed either, with links in the way. `looked` is
 /// called for each: a plugin gives thousands, which on a slow disk takes a while.
-fn outermost(targets: &[PathBuf], looked: impl Fn()) -> Vec<(&PathBuf, Vec<PathBuf>)> {
-    let resolved: Vec<Option<PathBuf>> = targets
+fn outermost(targets: &[PathBuf], prune: bool, looked: impl Fn()) -> Result<Vec<Outermost<'_>>> {
+    let resolved = targets
         .iter()
         .map(|target| {
             looked();
-            std::fs::canonicalize(target).ok()
+            match std::fs::canonicalize(target) {
+                Ok(path) => Ok(Some(path)),
+                Err(e) if prune => Err(e).with_context(|| {
+                    format!(
+                        "refusing to prune, and nothing was deleted, because a target cannot be \
+                         reached: {}",
+                        target.display()
+                    )
+                }),
+                Err(_) => Ok(None),
+            }
         })
-        .collect();
+        .collect::<Result<Vec<Option<PathBuf>>>>()?;
     let mut first: HashMap<&Path, usize> = HashMap::new();
     for (n, path) in resolved.iter().enumerate() {
         if let Some(path) = path {
@@ -557,10 +589,14 @@ fn outermost(targets: &[PathBuf], looked: impl Fn()) -> Vec<(&PathBuf, Vec<PathB
             _ => outer.push(n),
         }
     }
-    outer
+    Ok(outer
         .into_iter()
-        .map(|n| (&targets[n], std::mem::take(&mut nested[n])))
-        .collect()
+        .map(|n| Outermost {
+            named: &targets[n],
+            path: resolved[n].clone(),
+            nested: std::mem::take(&mut nested[n]),
+        })
+        .collect())
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
@@ -594,15 +630,16 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets, || reporter.looked());
+    let targets = outermost(targets, prune, || reporter.looked())?;
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
-    for (target, nested) in targets {
-        opts.nested = nested;
+    for mut outermost in targets {
+        let path = outermost.prepare(&mut opts).to_path_buf();
+        let target = outermost.named;
         reporter.start_target();
         let start = Instant::now();
-        let stats = match musefs_core::revalidate_with(&db, target, &opts) {
+        let stats = match musefs_core::revalidate_with(&db, &path, &opts) {
             // One unmounted drive says nothing about the targets after it.
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
@@ -668,15 +705,17 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets, || reporter.looked());
+    let targets = outermost(targets, true, || reporter.looked())?;
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
-    for (target, nested) in targets {
-        opts.nested = nested;
+    let mut before = musefs_core::Previewed::default();
+    for mut outermost in targets {
+        let path = outermost.prepare(&mut opts).to_path_buf();
+        let target = outermost.named;
         reporter.start_target();
         let start = Instant::now();
-        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts) {
+        let (stats, tracks) = match musefs_core::preview_prune(&db, &path, &opts, &mut before) {
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
@@ -1987,18 +2026,18 @@ mod tests {
 
     use super::*;
 
-    /// #705: the warning names the count and the command while any track lacks
-    /// both values a probe writes, and says nothing once none does.
     /// Resolving thousands of targets on a slow disk is not to look like being stuck.
     #[test]
     fn a_revalidate_reports_for_each_target_before_the_first_pass() {
         let looked = std::cell::Cell::new(0);
         let targets = ["/not-there/a", "/not-there/b", "/not-there/b"].map(PathBuf::from);
-        let outer = outermost(&targets, || looked.set(looked.get() + 1));
+        let outer = outermost(&targets, false, || looked.set(looked.get() + 1)).unwrap();
         assert_eq!(looked.get(), 3);
         assert_eq!(outer.len(), 3);
     }
 
+    /// #705: the warning names the count and the command while any track lacks
+    /// both values a probe writes, and says nothing once none does.
     #[test]
     fn the_owed_revalidate_warning_lasts_until_every_track_is_reprobed() {
         let db = Db::open_in_memory().unwrap();

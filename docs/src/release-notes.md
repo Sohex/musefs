@@ -67,6 +67,8 @@ store upgrade is one-way without the snapshot `migrate` takes.
     opened as, even if two tracks trade names, and what the kernel had cached of the old
     version is dropped with and without `--keep-cache` ([#778], [#836], [#838], [#839],
     [#866]);
+  - a file that is open while its original is replaced never gives the old audio behind the
+    new tags: reading it fails until it is opened again, now on every filesystem;
   - on FreeBSD, `--keep-cache` is off by default, because the kernel there can go on
     serving a changed file's old bytes. That makes repeated and small reads slower
     ([FreeBSD](guide/installation.md#freebsd));
@@ -398,7 +400,7 @@ musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
 **`revalidate --prune` keeps more.** 1.3.0 deleted the track, and its edited tags, of
 every file it did not find, which on a day one drive was not mounted meant all of that
 drive's. Now `--prune` alone deletes a track only when its file is gone from a folder
-that still has something in it. Tracks whose folder is gone or empty are kept and
+that still has something in it, hidden files aside. Tracks whose folder is gone or empty are kept and
 reported, and the run exits `2`; with none of a target's files there it exits `1`. After
 deleting whole folders, run it with `--recursive`. `--confirm` is for when all that is
 left is an empty folder, or nothing: [what a prune
@@ -407,7 +409,9 @@ no change, but now fails on such a day, and after you delete a folder until you 
 with the flag.
 
 If you give `revalidate` a folder and another folder inside it, it now takes only the
-outer one and says so. The inner one used to be judged by itself as well.
+outer one and says so. Of an inner folder without any of its files it keeps the tracks,
+unless you add `--confirm`. If a target does not exist, a prune does nothing for the
+others either. For drives that come and go, use one command for each.
 
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:

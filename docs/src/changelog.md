@@ -965,6 +965,9 @@ see the [Release notes](release-notes.md).
   confirmed. `musefs_cli::run_scan` takes a `MatchMode` in place of the two
   booleans.
 
+- `musefs-fuse` no longer exports `MusefsFs`. A session that was made from it by hand lacked
+  the notifier that a refresh reports to, which only `mount_with` installed, so everything
+  that the kernel had cached stayed as it was. `mount` and `mount_with` are the way to mount.
 - **Test scaffolding is no longer published API**
   ([#710](https://github.com/Sohex/musefs/issues/710)).
   `musefs_core::scan_directory_full_oracle`, the `*_for_test` methods on
@@ -1122,13 +1125,22 @@ see the [Release notes](release-notes.md).
     back during the full hash. It looks at the old path again after the hash.
   - A prune deleted by id. `Db::delete_track_if` replaces `delete_track`: under the
     write lock it asks for the reason again, and deletes the row only as it was
-    read, `content_version` and inode included. For a file musefs does not serve, that
-    is as it was read before the file was probed.
+    read, `content_version` and inode included. That is as it was when the pass
+    began, before any file was probed.
+  - `revalidate` and `scan --force` could put the size and offsets of an older file
+    back, if another scan stored a newer one while they waited to write. The mount then
+    refused the file. A scan could also give the track and tags of a moved file to
+    another that had just taken its place, and `scan --force` could write the tags of a
+    file that was no longer there over edited ones. All look at the file again with the
+    lock held, store nothing of one that was replaced, and count it as changed while it
+    was read.
 
 - **`--follow-symlinks` updates every track of a file with several names.** The walk
   yields a file once by its inode, also where two hard links each have a track from a
   scan without the flag. `revalidate` and `scan --force` left the others with the old
-  size and offsets. The walk still adds one track for a new file.
+  size and offsets. The walk still adds one track for a new file. It adds none for
+  another name of a file that has a track, which it did if the folder listed that name
+  first.
 
 - **A scan no longer aborts with `database is locked`** when something else writes at
   the wrong moment ([#855](https://github.com/Sohex/musefs/issues/855)). Its
@@ -1146,8 +1158,35 @@ see the [Release notes](release-notes.md).
   turn, the inner one could be refused with "Nothing was deleted" and its tracks
   deleted with the outer one. The dry run counted its updates twice. The outer target's
   pass gets the inner ones as `ScanOptions::nested`, and walks those it does not get to
-  by itself, behind a folder that cannot be listed.
-  `preview_prune` no longer takes a set of paths to leave out.
+  by itself, behind a folder that cannot be listed. If an inner folder has none of its
+  stored files left, its tracks are kept and reported unless `--confirm` is given.
+  `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
+  a dry run over roots that links connect counts each update once.
+
+- **`revalidate --prune` does nothing while one of its targets is missing.** It did those
+  named before it. If the missing one was a drive inside one of them, its tracks were
+  deleted with `--recursive`. A target that is a link is resolved once
+  (`ScanOptions::root_resolved`), and no longer again when its turn comes.
+
+- **A FIFO in place of a backing file hangs neither a scan nor a mount.** One that took the
+  file's place between the look at it and the open was waited for, in a scan with the
+  store locked. All backing files are opened by `open_backing` now, which does not wait.
+
+- **A prune does not take a file that it cannot look at for a sign that a drive is
+  there**, nor a folder or a link in its place. A file missing below a folder that has
+  become a link takes `--confirm`, also if that happens during the prune, and a dead link in
+  place of a file keeps its track. With one file gone and all others out of reach, as in a folder without
+  permissions, `revalidate --prune` deleted the track of the first. It is refused now,
+  as when all are gone. `prune_missing` raises `LibraryMissing`.
+
+- **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted. A name
+  that begins with a dot still counts if a stored file is there, as in
+  `...And Justice for All`.
+
+- **`revalidate --prune` of single files no longer reads the whole store for each one**,
+  as `beet musefs --revalidate` with a query gives them. It looks for unused pictures
+  after such a target only if it deleted something.
 
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and
@@ -1225,7 +1264,20 @@ see the [Release notes](release-notes.md).
   - Two reads of one handle during a refresh could leave the old layout in place under the
     new generation, to be served until the next refresh. The two are now one value.
   - A rebuild after a refresh that was cut short by a panic reports every track, since the
-    one before it may have recorded changes without reporting them.
+    one before it may have recorded changes without reporting them. And a refresh that was
+    cut short while it reported is finished by the next one. The tree was changed by then,
+    so comparing again found nothing, and names that were gone stayed in the kernel's cache.
+  - A handle kept the file it had opened when the row was given another. Where inodes are
+    recorded its reads fail until it is closed, as they should. Where they are not, a file
+    that replaced another with the same size and times was taken for it, and the old one's
+    audio was served behind the new header. The handle now compares the file it has open
+    with the one that the row names, and fails if they are two.
+  - The incremental refresh could leave a wrong name in the tree, in two ways, until a full
+    rebuild. A track that was listed as `X (2)` for a collision and retagged to be called
+    that was taken not to have moved. And a rank that two new tracks got for colliding with
+    each other could be what a later track was called, which has to make way for it.
+  - A track with an id outside of the range that inodes are made from, which no store hands
+    out by itself, lost its inode when `--skip-on-missing` hid it.
   - A change log that was emptied from outside is a gap whatever the watermark is. After
     one full rebuild over an empty log the watermark was 0, and a second emptying was
     taken for no change.
@@ -1236,7 +1288,9 @@ see the [Release notes](release-notes.md).
   - `tracks_geometry_au` left `content_version` alone when either checksum was unchanged,
     so an equal fingerprint, which samples the audio, outranked a different full hash. It
     now bumps for any checksum that differs from the stored one of its kind, and a changed
-    ctime is excused only by the best checksum the row had.
+    ctime is excused only by the best checksum the row had. A fingerprint does not excuse
+    it when the same scan computes the row's first full hash: that was left out, and a
+    rewrite between the samples went on being served from the kernel's cache.
   - `records_same_bytes` kept a full hash when the stamp agreed, even beside a new
     fingerprint that did not. A later `--checksum full` pass then skipped the row as
     complete.

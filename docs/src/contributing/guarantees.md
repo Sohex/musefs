@@ -66,7 +66,7 @@ owner or attributes.
 
 ### After a refresh, a read gets the file as the store now describes it, or fails
 
-No read mixes the old version of a file with the new. A name leads to the track that has
+No read after it mixes the old version of a file with the new. A name leads to the track that has
 it now, a name that is gone is gone, and a file that was open before the refresh goes on
 being the same track, under whatever name it has, or none if `--skip-on-missing` has
 hidden it. That holds for what the kernel had
@@ -74,17 +74,21 @@ cached too, with `--keep-cache` and without.
 
 **Limits**
 
-- Between a writer's commit and the refresh that picks it up, a read may get either
-  version. The refresh follows the first lookup or listing that reaches musefs once
+- Between a writer's commit and the end of the refresh that picks it up, a read may get
+  either version, and one large read may get part of each: some of its pages can be in the
+  kernel's cache from before, while the rest are read anew. The refresh follows the first lookup or listing that reaches musefs once
   `--poll-interval-ms` has passed.
 - It is about changes that the store records. A backing file that is rewritten is
   noticed when musefs next checks it, which is on every read that reaches musefs, but not
   on one that the kernel answers from its cache.
 - That check goes by size, mtime, ctime and inode, and by the fingerprint if only ctime
   moved. The fingerprint samples the audio. A rewrite that keeps the size, puts the mtime
-  back and falls between the samples is served until a `revalidate`, and one at
-  `--checksum full` is sure to find it
-  ([Freshness](../architecture/tree-scanning.md#freshness-two-version-counters)).
+  back and falls between the samples is served until a `revalidate --checksum full` finds
+  it ([Freshness](../architecture/tree-scanning.md#freshness-two-version-counters)). That
+  pass has to be the first one since the rewrite: one that goes by the fingerprint records
+  the new ctime, and the file then looks unchanged to the next, which does not read a file
+  again whose size, mtime, ctime and inode are the stored ones and that has all its
+  checksums.
 - With kernel passthrough, a `--mode structure-only` file is checked when it is opened,
   and not again.
 - A folder that was opened before the refresh is listed to its end as it was. The names
@@ -116,7 +120,14 @@ cached too, with `--keep-cache` and without.
 - `musefs-core/tests/facade.rs::a_change_to_a_hidden_track_is_reported_by_a_full_rebuild`
 - `musefs-core/src/facade/tests.rs::an_old_layout_that_is_published_late_is_resolved_again`
 - `musefs-core/src/facade/tests.rs::a_rebuild_that_heals_reports_every_track`
+- `musefs-core/src/facade/tests.rs::a_handle_fails_once_its_file_is_not_the_one_that_the_row_describes`
+- `musefs-core/tests/facade.rs::a_report_of_a_refresh_that_is_cut_short_is_finished`
+- `musefs-core/tests/facade.rs::a_report_of_a_full_rebuild_that_is_cut_short_is_finished`
+- `musefs-core/tests/facade.rs::a_hidden_track_keeps_its_inode_whatever_its_id`
+- `musefs-core/src/tree.rs::edits_among_names_that_look_like_ranks_match_a_new_tree`: random
+  changes to the tree, compared with one that is built anew.
 - `musefs-core/tests/checksums.rs::a_full_hash_that_differs_outranks_an_equal_fingerprint`
+- `musefs-core/tests/checksums.rs::a_first_full_hash_finds_what_the_fingerprint_misses`
 - `musefs-core/tests/checksums.rs::a_fingerprint_that_differs_outranks_an_equal_stamp`
 - `musefs-core/tests/checksums.rs::a_header_that_is_copied_when_serving_is_in_the_fingerprint`
 
@@ -134,8 +145,11 @@ every change that the store records, and are not sent back to files that did not
   program that drops those can miss one.
 - "Only then" allows for doubt: where musefs cannot tell whether the bytes changed, the
   mtime moves. That happens once per file on the first `revalidate` after the upgrade to
-  2.0.0, and when the ctime of a file with a full hash moved and the next scan computes
-  only its fingerprint.
+  2.0.0, when the ctime of a file with a full hash moved and the next scan computes
+  only its fingerprint, and when the ctime moved and the next scan computes the first full
+  hash.
+- A program that writes a tag or a picture to the store counts as changing it, also when it
+  writes what was there.
 
 **Tests**
 
@@ -211,6 +225,12 @@ files move or drives come back.
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
 - A copy that is scanned while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
+- A prune takes a renamed file for a deleted one, if no `scan` has come before it
+  ([#889](https://github.com/Sohex/musefs/issues/889)).
+- The tags stay with the name when a file takes the name of another one that has a track, as
+  after renumbering an album ([#890](https://github.com/Sohex/musefs/issues/890)).
+- A drive that is offline and has left files in its folder that are not hidden does not
+  look offline, unless the folder is a target by itself.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
   to `--prune --recursive` ([what a prune keeps](../guide/maintenance.md#what-a-prune-keeps)).
 - The last look at a file comes just before its track is deleted or moved. A file that
@@ -236,9 +256,18 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_revalidate_does_not_bring_back_a_deleted_track`
 - `musefs-core/src/scan/second_writer_tests.rs::a_move_is_not_recognised_once_the_old_file_is_back`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
+- `musefs-core/src/scan/second_writer_tests.rs::a_prune_keeps_a_track_that_was_tagged_since_it_began`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_without_any_of_its_files_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_that_goes_during_the_prune_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_with_only_a_file_out_of_reach_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::what_was_read_of_a_file_replaced_since_is_not_stored`
+- `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_read_gets_no_track`
+- `musefs-core/src/scan/second_writer_tests.rs::a_forced_scan_keeps_the_tags_of_a_file_replaced_since_it_was_read`
 - `musefs-db/tests/tracks.rs::delete_track_if_spares_a_row_changed_since`
 - `musefs-core/src/scan/ogg_probe_tests.rs::revalidate_prune_spares_a_refused_file_whose_track_was_edited_since`
 - `musefs/tests/cli_process.rs::a_target_inside_another_is_covered_by_it`
+- `musefs/tests/cli_process.rs::a_prune_does_nothing_while_a_target_is_missing`
+- `musefs/tests/cli_process.rs::a_prune_does_not_follow_a_target_that_is_led_elsewhere`
 - `musefs/tests/cli_process.rs::a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once`
 
 ### After `musefs migrate`, there is always a store or a snapshot that opens

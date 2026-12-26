@@ -304,7 +304,7 @@ for a custom write loop)
 - `prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False,
   confirm=False)` → count — delete
   tracks whose backing file is *confirmed* gone (every track, or just
-  `track_ids`). Only a `FileNotFoundError` from `os.stat` counts as gone: a path
+  `track_ids`). Only a `FileNotFoundError` from `os.lstat` counts as gone: a path
   that cannot be stat'd for any other reason (a parent directory's permissions,
   an unreachable network or removable mount) keeps its row, because the cascade
   would take that track's plugin-written tags and art with it. Pass a list as
@@ -313,9 +313,10 @@ for a custom write loop)
   look. A pass over every track also keeps, and collects there, one whose folder went
   with its file, because an unmounted drive looks the same: `recursive=True` deletes
   those whose folder is gone, and `confirm=True` those where only an empty folder is
-  left, or one that cannot be listed. One whose folder is gone, and the folder above
-  empty, takes both. A pass that finds all of them gone raises `LibraryMissing` and deletes nothing
-  without `confirm=True`. The flags do what `musefs revalidate`'s
+  left, or one with only hidden files in it, or one that cannot be listed, or a link in
+  its place. One whose
+  folder is gone, and the folder above empty, takes both. A pass that finds some gone
+  and none there raises `LibraryMissing` and deletes nothing without `confirm=True`. The flags do what `musefs revalidate`'s
   [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
   do. Tracks named in `track_ids` are yours to judge, and are not held to this.
   Either way each file is looked at again with the write lock held, and a row that has

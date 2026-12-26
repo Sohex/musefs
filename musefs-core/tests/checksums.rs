@@ -686,6 +686,32 @@ mod rewrites_the_stamp_or_the_samples_miss {
         assert_eq!(after.content_version, before.content_version + 1);
     }
 
+    /// The same where the row never had a full hash. The first one has nothing to differ
+    /// from, and the fingerprint, which is the same, does not say what the file was.
+    #[test]
+    fn a_first_full_hash_finds_what_the_fingerprint_misses() {
+        let lib = scanned("a.flac", ChecksumTier::Fingerprint, |p| {
+            common::write_flac(p, &["TITLE=T"], &colliding_audio(0xAA));
+        });
+        let before = lib.row();
+        let marker =
+            usize::try_from(before.bounds.audio_offset()).unwrap() + AUDIO_SAMPLE_BYTES + 16;
+        lib.rewrite(marker);
+        revalidate_with(&lib.db, &lib.file, &opts(ChecksumTier::Full)).unwrap();
+        let after = lib.row();
+        assert_eq!(after.fingerprint, before.fingerprint, "the samples miss it");
+        assert_eq!(after.content_version, before.content_version + 1);
+
+        // One for a file that has not changed since is not news.
+        let quiet = scanned("b.flac", ChecksumTier::Fingerprint, |p| {
+            common::write_flac(p, &["TITLE=T"], &colliding_audio(0xAA));
+        });
+        let before = quiet.row().content_version;
+        revalidate_with(&quiet.db, &quiet.file, &opts(ChecksumTier::Full)).unwrap();
+        assert!(quiet.row().content_hash.is_some());
+        assert_eq!(quiet.row().content_version, before);
+    }
+
     /// Case 1 below the full tier: the pass cannot tell, and the row knew better before
     /// it, so it does not get to say that nothing changed.
     #[test]

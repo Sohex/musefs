@@ -497,6 +497,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   errors, and the old variables are refused with the value to use instead.
   `musefs_cli::run_scan` takes a `MatchMode` in their place.
 
+- `musefs-fuse` no longer exports `MusefsFs`. A session made from it by hand had no way to
+  tell the kernel of a refresh. Mount with `mount` or `mount_with`.
 - **Test scaffolding is no longer published API**
   ([#710](https://github.com/Sohex/musefs/issues/710),
   [#751](https://github.com/Sohex/musefs/issues/751)), and neither is anything only
@@ -604,7 +606,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wrote later. A plain `scan` could put a file's own tags over the ones a plugin had
   written meanwhile, `revalidate` could bring back a deleted track, and a prune could
   delete a track that had just been moved or tagged, or whose drive had just come
-  back. That goes for the tracks of files musefs does not serve too. Each now decides again with the store locked.
+  back. That goes for the tracks of files musefs does not serve too. `revalidate` could
+  also store the sizes of a file that had been replaced since, and a scan could move a
+  track and its tags to a file that had just taken the place of the moved one. Each now decides again with
+  the store locked.
 
 - **A scan no longer aborts with `database is locked`** when a plugin writes at the
   wrong moment ([#855](https://github.com/Sohex/musefs/issues/855)). It waits its turn.
@@ -616,11 +621,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`revalidate` takes a target inside another one as covered by it**
   ([#854](https://github.com/Sohex/musefs/issues/854)). It could refuse to prune the
   inner one, say that nothing was deleted, and delete its tracks with the outer one. A
-  dry run counted its files twice. Both are now done in one pass.
+  dry run counted its files twice. Both are now done in one pass. If none of the inner
+  one's files is there, its tracks are kept unless you add `--confirm`.
+
+- **`revalidate --prune` does nothing while one of its targets is missing.** It did those
+  named before it, and could delete the tracks of a missing drive that was inside one.
+
+- **A FIFO in place of a music file hangs neither a scan nor a mount.**
+
+- **`revalidate --prune` does not take a file that it cannot look at for a sign that a
+  drive is there.** One file in a folder without permissions was enough.
+
+- **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted.
+
+- **`revalidate --prune` of single files no longer reads the whole store for each one**,
+  as `beet musefs --revalidate` with a query gives them.
 
 - **`--follow-symlinks` updates every track of a file with several names.** Where two
   hard links each had a track, `revalidate` and `scan --force` updated only one of
-  them, and the other was not served once the file had changed.
+  them, and the other was not served once the file had changed. A new name for a file
+  that has a track no longer gets a second one.
 
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** A file named as a target now reads its own row, so a plugin syncing
@@ -660,12 +681,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A name that is gone disappears with the refresh, not when its cache time runs out.
   - A file that is open when `--skip-on-missing` hides its track can be read to its end,
     and no longer fails with "No such file".
+  - On a filesystem without lasting inodes, a file that was open while its original was
+    replaced could go on giving the old audio behind the new tags. Reading it now fails
+    until it is opened again, as it does elsewhere.
+  - A file could keep a wrong name until the next full rebuild, if a track was retagged to a
+    name such as `X (2)` that the mount had already given out to tell two tracks apart.
   - If the change log was emptied from outside twice in a row, the second change was
     missed.
 - **A scan that finds changed bytes always says so**
   ([#837](https://github.com/Sohex/musefs/issues/837)). `revalidate --checksum full` could
   find that a file no longer matched its full hash and leave the mount serving the old
-  bytes, because the fingerprint, which samples the audio, still agreed. A different
+  bytes, because the fingerprint, which samples the audio, still agreed, and so could the
+  first one a file got. A different
   fingerprint beside an unchanged size, mtime and ctime was not acted on either, and left
   the old file's full hash in place. And a WAV, Ogg or M4A whose own header changed, a
   WAV's sample rate for one, kept its fingerprint.

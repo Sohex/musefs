@@ -223,7 +223,7 @@ fn ctime_restamp(t: &NewTrack) -> NewTrack {
 fn a_ctime_only_restamp_bumps_unless_a_checksum_proves_the_bytes_unchanged() {
     use ChecksumWrite::{Clear, Keep, Set};
     let (fp, other, hash) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-    let cases: [(&str, [ChecksumWrite; 2], [ChecksumWrite; 2], bool); 9] = [
+    let cases: [(&str, [ChecksumWrite; 2], [ChecksumWrite; 2], bool); 10] = [
         (
             "a changed fingerprint",
             [Set(&fp), Keep],
@@ -253,6 +253,12 @@ fn a_ctime_only_restamp_bumps_unless_a_checksum_proves_the_bytes_unchanged() {
             [Set(&fp), Keep],
             [Set(&fp), Clear],
             false,
+        ),
+        (
+            "the same fingerprint with a first content hash",
+            [Set(&fp), Keep],
+            [Set(&fp), Set(&hash)],
+            true,
         ),
         (
             "the same content hash",

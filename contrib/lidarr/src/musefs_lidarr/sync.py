@@ -343,8 +343,9 @@ def _as_scanned(config: SyncConfig, records, scanner) -> dict:
 
 
 def _is_gone(path: str, *, warning_printer) -> bool:
+    # Not what a link leads to: that can be on a drive that is not there.
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError as exc:

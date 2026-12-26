@@ -166,7 +166,10 @@ layer is told what a kernel may have cached that is no longer true (`Invalidatio
 
 The incremental rebuild finds the names by checking only the tracks it re-inserted into
 the tree, the changed ones and every member of a collision group it rebuilt, so it stays
-O(changed); a full rebuild checks every track. A track that `skip_on_missing` hides is
+O(changed); a full rebuild checks every track. Whether a track has moved goes by its
+rendered path, not by the names it is listed under. A track `X` that is listed as `X (2)`
+for a collision and is retagged to be called that keeps its name, but others now collide
+with it. A track that `skip_on_missing` hides is
 reported too when it changes or is deleted, since it may be open from before it was
 hidden. Such a file can still be read, and `getattr` answers for its inode, which names
 the track, although no name leads there.
@@ -179,8 +182,19 @@ only one that changed a render key. The generation moves after the new tree is o
 read again at once, and if the handle still had the old layout, the old bytes would go
 back into the cache with nothing left to drop them. The layout and the generation it was
 resolved in are one value, so a read that began before the refresh cannot put its old
-layout under the new generation. The generation in
+layout under the new generation. The open file belongs to that value too. If the row names
+another path, stamp or checksum than the one the file was opened for, the file at the path
+is opened and checked as for a new handle, and compared with the one that is open. If it is
+the same file, the handle goes on with it, without what was read ahead. If it is another,
+the handle fails until it is closed, since a program that is copying the file would get
+half of each. The stamp alone cannot tell that where no inode is recorded, but two open
+files can be told apart on any filesystem. The generation in
 `musefs_refresh_generation` is another counter, which moves when the refresh is over.
+
+Everything a refresh has to report goes into a queue before the new tree is published, and
+leaves it when the FUSE layer has passed it on. A refresh that is cut short in between by a
+panic has changed the tree already, so the next one would find nothing to compare. It
+finishes the queue first.
 
 If the mount slept past the ring's capacity, the ring is empty, or a
 changelog row past the watermark carries a non-integer `track_id` (possible only
@@ -352,7 +366,8 @@ file reached via both a real path and a symlink is ingested once rather than
 upserting its canonical track row twice. Because that set keys on `(dev, ino)`,
 multiple hardlinks to the same inode are likewise collapsed to a single track
 under `--follow-symlinks`. Those that have a track of their own already, from a
-scan without the flag, are still each updated by `revalidate` and `scan --force`. Broken or looping symlinks are logged and counted as
+scan without the flag, are still each updated by `revalidate` and `scan --force`, and
+another name of a file that has a track gets none of its own (`prefer_tracked`). Broken or looping symlinks are logged and counted as
 `symlink` walk errors without aborting the scan. The `root` argument is always
 followed regardless of the flag; only links encountered during recursion are
 gated.
@@ -397,15 +412,23 @@ list](../guide/scanning.md#files-musefs-does-not-serve)), and garbage-collects
 now-unreferenced art. Storage that is not there must not pass for deleted files, so
 only a gone file whose folder still has something in it is taken for deleted. If the
 folder is gone too the track is kept unless `--recursive` is given; if the highest
-folder that vanished with it is still there but empty, as an unmounted drive's is,
-unless `--confirm` is. When every track under the root is gone the pass fails and
-deletes nothing, unless `--confirm` is given. The files are all looked at before the
+folder that vanished with it is still there but empty, or has only hidden files in it, as
+an unmounted drive's does, unless `--confirm` is. When every track under the root is gone
+the pass fails and deletes nothing, unless `--confirm` is given. A file that cannot be
+looked at, or has a folder or a link in its place, counts neither as gone nor as there.
+One that is missing below a folder that is a link now takes `--confirm`. A folder that was named as
+a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
-the file one last time, and requires the row to be as it was read, since another scan may
-have pointed it at a moved file or a plugin tagged it. `--dry-run` (`preview_prune`)
+the file and the folders above it one last time, and requires the row to be as it was when
+the pass began, since another scan may have pointed it at a moved file or a plugin tagged
+it. A root, or a target inside it, that has become a link by the start of its pass fails
+the pass. `ingest_unit` looks
+at the file again as well, and stores nothing of one that has been replaced since it was
+read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
-would delete. Pruning is scoped to the scanned root, so revalidating one library
+would delete. For several roots, `Previewed` takes along what the ones before would have
+done. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its
 *canonical* backing path, a file scanned via `--follow-symlinks` whose real
 target lives outside the scanned root falls outside the prune scope: if that

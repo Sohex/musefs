@@ -1760,7 +1760,10 @@ fn reserve_read_slot(inflight: &Arc<AtomicUsize>, cap: usize) -> Option<ReadSlot
 /// on one thread; blocking ops (read/getattr/lookup-attr) are offloaded to a
 /// bounded worker pool and answered via the `Send` reply objects, so a slow
 /// backing read never stalls the dispatch thread or unrelated metadata ops.
-pub struct MusefsFs {
+///
+/// Private, because it is no use by itself: without the session's notifier, which only
+/// [`mount_with`] and [`spawn_with`] can give it, no refresh would reach the kernel.
+struct MusefsFs {
     core: Arc<Musefs>,
     /// Offloaded ops, behind the metadata admission gate (#694).
     pool: Workers,
@@ -1864,7 +1867,7 @@ impl Drop for MusefsFs {
 }
 
 impl MusefsFs {
-    pub fn new(core: Musefs, config: FuseConfig) -> MusefsFs {
+    fn new(core: Musefs, config: FuseConfig) -> MusefsFs {
         MusefsFs::over(Arc::new(core), config)
     }
 

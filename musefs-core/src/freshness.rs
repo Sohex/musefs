@@ -445,6 +445,36 @@ impl Drop for NoInodes {
     }
 }
 
+/// Open the backing file at `path` for reading, without waiting for anyone. Every backing
+/// file is opened by this.
+///
+/// Something else can have taken its place since it was last looked at. A FIFO would keep
+/// the caller waiting until someone writes to it, and with it whatever lock it holds.
+pub(crate) fn open_backing(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |flags: rustix::fs::OFlags| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits().cast_signed())
+            .open(path)
+    };
+    let file = open(rustix::fs::OFlags::NONBLOCK).or_else(|e| {
+        // Someone has a lease on it, as Samba does for its clients. That is given up for
+        // an open that waits, and only a regular file can have one.
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            open(rustix::fs::OFlags::empty())
+        } else {
+            Err(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    // It was for the open. A filesystem in user space is told of it at each read too.
+    rustix::fs::fcntl_setfl(&file, rustix::fs::OFlags::empty())?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +882,58 @@ mod tests {
         let after_remount = stamp(10, Some(222));
         assert!(!before.matches_live(&after_remount));
         assert!(before.recordable(false).matches_live(&after_remount));
+    }
+
+    #[test]
+    fn what_is_no_regular_file_is_not_opened_as_a_backing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, fifo) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&file, b"abc").unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        for path in [&fifo, dir.path()] {
+            let refused = open_backing(path).unwrap_err();
+            assert_eq!(refused.to_string(), "not a regular file");
+        }
+        let gone = open_backing(&dir.path().join("c")).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
+        let opened = open_backing(&file).unwrap();
+        assert_eq!(std::io::read_to_string(&opened).unwrap(), "abc");
+        let flags = rustix::fs::fcntl_getfl(&opened).unwrap();
+        assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+    }
+
+    /// A client of Samba that has a file open for writing holds a lease on it. The file is
+    /// opened once that is given up, and not reported as one that cannot be.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backing_file_with_a_lease_on_it_is_waited_for() {
+        use std::os::fd::AsRawFd;
+        #[expect(unsafe_code, reason = "nothing safe takes a lease")]
+        fn fcntl(file: &std::fs::File, command: i32, arg: i32) -> i32 {
+            // SAFETY: these commands take an open descriptor and an int.
+            unsafe { libc::fcntl(file.as_raw_fd(), command, arg) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"abc").unwrap();
+        let holder = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        // The default for this one is to be ignored, and for the usual one to end the process.
+        const F_SETSIG: i32 = 10; // not in `libc`
+        assert_eq!(fcntl(&holder, F_SETSIG, libc::SIGURG), 0);
+        if fcntl(&holder, libc::F_SETLEASE, libc::F_WRLCK) != 0 {
+            return; // not on this filesystem
+        }
+        let opener = std::thread::spawn(move || open_backing(&path));
+        // The lease reads as the one it is to become, once someone waits for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fcntl(&holder, libc::F_GETLEASE, 0) == libc::F_WRLCK
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        fcntl(&holder, libc::F_SETLEASE, libc::F_UNLCK);
+        let opened = opener.join().unwrap().unwrap();
+        assert_eq!(std::io::read_to_string(opened).unwrap(), "abc");
     }
 }

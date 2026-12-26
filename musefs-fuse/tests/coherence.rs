@@ -622,37 +622,42 @@ impl World {
             let want = truth.track(held.id);
             let at = self.rng.next() % (AUDIO_LEN as u64);
             let mut part = vec![0u8; 5000];
-            let first = held.file.read_at(&mut part, at);
-            let all = read_all(&held.file);
-            match (&want, first, all) {
-                (Ok(want), Ok(n), Ok(all)) => {
-                    let from = usize::try_from(at).unwrap();
-                    let due = &want[from..want.len().min(from + n)];
-                    if part[..n] != *due {
-                        return Err(format!("{who}, at {at}: {}", difference(&part[..n], due)));
+            let first = held.file.read_at(&mut part, at).map(|n| part[..n].to_vec());
+            // Each by itself: whatever a read returns must be right, also when another fails.
+            for (from, whole, got) in [(at, false, first), (0, true, read_all(&held.file))] {
+                match (&want, got) {
+                    (Ok(want), Ok(got)) => {
+                        let from = usize::try_from(from).unwrap();
+                        if got.is_empty() && from < want.len() {
+                            return Err(format!("{who}, at {from}: nothing, before the end"));
+                        }
+                        let to = if whole {
+                            want.len()
+                        } else {
+                            want.len().min(from + got.len())
+                        };
+                        let due = &want[from..to];
+                        if got != due {
+                            return Err(format!("{who}, at {from}: {}", difference(&got, due)));
+                        }
                     }
-                    if all != *want {
-                        return Err(format!("{who}: {}", difference(&all, want)));
+                    (Ok(_), Err(_)) if held.may_fail => {}
+                    (Ok(_), Err(e)) => return Err(format!("{who}, at {from}: {e}")),
+                    (Err(_), Ok(got)) if !got.is_empty() => {
+                        return Err(format!("{who}: still served, though the track is gone"));
                     }
-                    let size = held
-                        .file
-                        .metadata()
-                        .map_err(|e| format!("{who}: {e}"))?
-                        .len();
-                    if size != want.len() as u64 {
-                        return Err(format!("{who}: size {size}, not {}", want.len()));
-                    }
+                    (Err(_), _) => {}
                 }
-                (Ok(_), first, all) => {
-                    if !held.may_fail {
-                        let why = first.err().or(all.err()).unwrap();
-                        return Err(format!("{who}: {why}"));
-                    }
+            }
+            if let Ok(want) = &want {
+                let size = held
+                    .file
+                    .metadata()
+                    .map_err(|e| format!("{who}: {e}"))?
+                    .len();
+                if size != want.len() as u64 {
+                    return Err(format!("{who}: size {size}, not {}", want.len()));
                 }
-                (Err(_), Ok(_), Ok(all)) if !all.is_empty() => {
-                    return Err(format!("{who}: still served, though the track is gone"));
-                }
-                (Err(_), ..) => {}
             }
         }
         Ok(())

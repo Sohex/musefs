@@ -1672,18 +1672,25 @@ def test_a_rename_keeps_the_row_of_the_old_path(rename, upgrade, why):
 def test_a_rename_keeps_a_row_whose_path_it_cannot_stat(rename, upgrade, monkeypatch):
     """A stat failure on the old path is not a rename: the row survives and the
     operator is told why nothing was pruned (#692)."""
-    real_stat = os.stat
+    real_lstat = os.lstat
 
-    def fake_stat(path, *args, **kwargs):
+    def fake_lstat(path, *args, **kwargs):
         if path == str(rename.old):
             raise PermissionError(13, "Permission denied")
-        return real_stat(path, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
     assert rename.prune() == 0
     assert "old.flac" in upgrade.names()
     assert len(rename.said) == 1
     assert "cannot stat" in rename.said[0]
+
+
+def test_a_rename_keeps_a_row_with_a_dead_link_at_its_path(rename, upgrade):
+    """It can lead to a drive that is not there."""
+    rename.old.symlink_to("/nowhere/at/all")
+    assert rename.prune() == 0
+    assert "old.flac" in upgrade.names()
 
 
 def test_a_rename_leaves_a_store_of_another_schema_alone(rename, upgrade):

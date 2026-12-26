@@ -195,7 +195,8 @@ A few plugins ignore that gate or are redundant in this mode:
   the file on disk) leaves a servable row in place even then — musefs can still serve
   those bytes.
 - **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
-  garbage-collects them.
+  over the library garbage-collects them. Given single files, it does so only if it
+  deletes a track.
 - **Schema version:** the plugin refuses to run if the DB's `user_version`
   differs from the version it targets. The message says which side is behind:
   upgrade the plugin for a store newer than it, or run `musefs migrate` for an
