@@ -373,7 +373,11 @@ def test_sync_records_writes_tags(
         "musicbrainz_albumid": ["release-mbid"],
         "musicbrainz_releasegroupid": ["release-group-mbid"],
         "genre": ["Electronic", "IDM"],
-        MANAGED_KEY: [MANAGED_VALUE, written],
+        MANAGED_KEY: [
+            MANAGED_VALUE,
+            written,
+            '["release-group-mbid","artist-mbid",1,["recording-mbid"],["track-mbid"]]',
+        ],
     }
 
 

@@ -344,7 +344,8 @@ Each file that Lidarr has is in the store with the tags of its own release, or t
 [another tool](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote) has given it since, and no track
 that the plugin wrote is left of a file that Lidarr has replaced, or has deleted along with
 its album. That holds however the syncs overlap, `--all` among them, and `--all` goes through
-a library in a time proportional to its size.
+a library in a time proportional to its size. The track of a file that several albums use
+stays until none of them does.
 
 **Limits**
 
@@ -360,7 +361,13 @@ a library in a time proportional to its size.
 - What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
   store with the next sync of that album.
 - A path that two of Lidarr's track files share is not synced, since there is no telling
-  whose tags it should have ([Notes](../integrations/lidarr.md#notes)).
+  whose tags it should have ([Notes](../integrations/lidarr.md#notes)). Which albums use it
+  is noted all the same.
+- That an album uses the file of another is known from the album's own sync on. If the other
+  is upgraded or deleted before that, the track goes, and that sync adds it again. The
+  changes of another tool are on the upgraded file by then, or lost with the deleted album.
+- The track of a file that several albums used stays if one of them went from Lidarr without
+  the sync script being told.
 - The syncs have to run on one machine
   ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
 
@@ -369,6 +376,13 @@ a library in a time proportional to its size.
 - `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
   Lidarr that upgrades, renames, deletes and adds again, and changes the names of artists,
   without waiting for its syncs, with the real `musefs`.
+- `contrib/lidarr/tests/test_shared.py::test_a_file_stays_as_long_as_an_album_uses_it`: a
+  simulated Lidarr whose albums use each other's downloads, with another tool that edits the
+  tracks in between, and the real `musefs`. It keeps its own account of who uses what.
+- `contrib/lidarr/tests/test_shared.py::test_no_track_is_left_of_a_file_that_was_shared`
+- `contrib/lidarr/tests/test_shared.py::test_all_notes_who_uses_a_file_that_it_does_not_give_its_tags`
+- `contrib/lidarr/tests/test_shared.py::test_what_goes_with_an_artist_is_not_what_another_uses`
+- `contrib/lidarr/tests/test_shared.py::test_an_album_with_another_id_by_now_is_still_the_same`
 - `contrib/lidarr/tests/test_cli.py::test_all_deletes_nothing_for_a_file_that_another_artist_has`
 - `contrib/lidarr/tests/test_sync.py::test_a_file_whose_row_is_of_something_else_replaces_nothing`
 - `contrib/lidarr/tests/test_sync.py::test_a_file_that_two_albums_share_replaces_nothing`

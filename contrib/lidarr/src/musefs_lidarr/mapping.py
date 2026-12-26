@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -29,6 +30,105 @@ def written_value(tracks: int, digest: str = "0" * 64, described: str = "0" * 64
     digest of the tags and pictures that the sync left on it, and one of what the row says of
     those pictures. ``ownership`` puts the digests in once they are written."""
     return f"{tracks} {digest} {described}"
+
+
+# Where a row has the release group Lidarr calls an album. Versions before 2.0.0
+# wrote it as the release's id. MBIDs are unique, so looking in both is safe.
+ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
+
+
+# The recording, and the track on its release.
+IDS = ("musicbrainz_trackid", "musicbrainz_releasetrackid")
+
+
+def release_groups(pairs) -> set[str]:
+    """The albums that the tags are of."""
+    for name in ALBUM_KEYS:
+        if found := {value for key, value in pairs if key == name}:
+            return found
+    return set()
+
+
+@dataclass(frozen=True)
+class Use:
+    """An album that has a file, by its release group, with its artist, and which of its
+    tracks they are: how many, and the ids of those that have one. The marker has a value
+    for each, since with symlinks albums can share a file, and one row (#887)."""
+
+    album: str
+    artist: str
+    count: int
+    recordings: tuple[str, ...]
+    tracks: tuple[str, ...]
+
+    def mark(self) -> str:
+        return json.dumps(
+            [self.album, self.artist, self.count, self.recordings, self.tracks],
+            separators=(",", ":"),
+        )
+
+    def is_same_album(self, other: Use) -> bool:
+        """Whether ``other`` is this album by another id, as Lidarr has it once two release
+        groups are merged, or as another tool wrote it. A track is on one release, and that
+        in one group. Before 2.0.0 its id was in the place of the recording's."""
+        return self.album == other.album or not {*self.tracks}.isdisjoint(
+            other.tracks + other.recordings
+        )
+
+    @classmethod
+    def parse(cls, mark: str) -> Use | None:
+        """What ``mark`` made, or None for another value of the marker."""
+        if not mark.startswith("["):
+            return None
+        try:
+            album, artist, count, recordings, tracks = json.loads(mark)
+            use = cls(album, artist, count, tuple(recordings), tuple(tracks))
+        except (TypeError, ValueError):
+            return None
+        return use if use.mark() == mark else None
+
+
+def _int(value) -> int | None:
+    return None if value is None else int(value)
+
+
+def uses_of_files(
+    *,
+    track_files: list[dict],
+    tracks: list[dict],
+    albums_by_id: dict[int, dict],
+    artists_by_id: dict[int, dict],
+) -> dict[str, dict[str, Use]]:
+    """For the real path of each file, the albums that have it, by their ids."""
+    tracks_by_file = _tracks_by_file(tracks)
+    found: dict[str, dict[str, Use]] = {}
+    for key, files in track_files_by_key(track_files).items():
+        linked: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        for file in files:
+            album = albums_by_id.get(_int(file.get("albumId"))) or {}
+            artist = artists_by_id.get(_int(file.get("artistId"))) or {}
+            artist_id = artist.get("foreignArtistId") or artist.get("mbId")
+            linked[album.get("foreignAlbumId") or "", artist_id or ""] += tracks_by_file.get(
+                int(file["id"]), []
+            )
+        found[key] = {
+            album: Use(
+                album,
+                artist,
+                len(its_tracks),
+                *(
+                    tuple(
+                        value
+                        for track in its_tracks
+                        for key, value in _track_pairs(track)
+                        if key == name
+                    )
+                    for name in IDS
+                ),
+            )
+            for (album, artist), its_tracks in linked.items()
+        }
+    return found
 
 
 def _text(value) -> str | None:

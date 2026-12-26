@@ -5,10 +5,12 @@ from musefs_common.contract import normalize_rows
 from musefs_lidarr import mapping
 from musefs_lidarr.mapping import (
     SkippedPath,
+    Use,
     _album_cover_url,
     build_pairs,
     records_for_paths,
     track_files_by_key,
+    written_value,
 )
 
 
@@ -288,3 +290,10 @@ def test_an_album_with_no_monitored_release_gets_no_release_id(
     keys = [key for key, _ in build_pairs(track={}, album=album, artist=sample_artist)]
     assert "musicbrainz_albumid" not in keys
     assert "musicbrainz_releasegroupid" in keys
+
+
+def test_a_mark_is_read_as_it_was_made_and_nothing_else_is():
+    use = Use("group", "artist é", 2, ("r1", "r2"), ("t1",))
+    assert Use.parse(use.mark()) == use
+    for other in ["", "1", written_value(1), "[", "[]", "[1,2,3,4,5]", '["a","b",1,"cd",[]]']:
+        assert Use.parse(other) is None, other

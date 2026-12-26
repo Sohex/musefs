@@ -130,7 +130,7 @@ def _sync_all(client, config, sync_runner) -> int:
                     raw_type="ManualAll",
                     paths=_unclaimed(payloads.paths, artist_id, claimed),
                 )
-                if event.paths:
+                if payloads.paths:  # to note that it uses those of others, if it has no more
                     others = partial(files.of_others, artist_id)
                     total.add(
                         _sync(

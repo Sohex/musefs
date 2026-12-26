@@ -75,8 +75,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **Lidarr: deleting an album or artist but keeping its files keeps the tracks** (musefs
   #856). They went from the store, with their tags. Deleting the files too still removes them.
 
-- **Lidarr: `musefs_lidarr_managed` has a second value**, which notes what the sync wrote.
-  The first is still `1`.
+- **Lidarr: `musefs_lidarr_managed` has more values**. The second notes what the sync wrote,
+  and then there is one for each album that uses the file. The first is still `1`.
+
+- **Lidarr: a download that several albums use keeps its track until none of them does**
+  (musefs #887). With symlinks, an upgrade of one album, or deleting it, could remove the
+  track that another was using, until that one's next sync.
 
 - **`run_scan`'s `timeout` is for a scan that shows no sign of life** (musefs #868), not
   for one that takes long, and `SCAN_TIMEOUT_SECONDS` is 600 instead of 120. A first scan

@@ -8,16 +8,20 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from musefs_common import (
     MAX_ART_BYTES,
     ScanError,
+    TrackTooLarge,
     connect,
     image_dimensions,
+    merge_tags,
+    path_value,
     replace_tags,
     replace_track_art,
     run_scan,
@@ -26,7 +30,14 @@ from musefs_common import (
 )
 
 from .errors import ConfigError
-from .mapping import MANAGED_KEY, MANAGED_VALUE, written_value
+from .mapping import (
+    IDS,
+    MANAGED_KEY,
+    MANAGED_VALUE,
+    Use,
+    release_groups,
+    written_value,
+)
 from .scanning import scan_present
 
 
@@ -56,7 +67,6 @@ _PER_TRACK = (
     "musicbrainz_trackid",
     "musicbrainz_releasetrackid",
 )
-_IDS = ("musicbrainz_trackid", "musicbrainz_releasetrackid")
 
 CHANGED = "another tool has changed"
 MAYBE_CHANGED = "another tool may have changed"
@@ -100,6 +110,8 @@ class Track:
     pictures: list[Picture]
     marked: bool
     written: tuple[int, str, str] | None
+    uses: dict[str, Use] = field(default_factory=dict)  # by the id of the album
+    noted: bool = False  # whether the marker has them
 
     def digests(self) -> tuple[str, str]:
         """Of its tags and pictures, and of what it says of the pictures. That is apart, since
@@ -112,7 +124,7 @@ class Track:
     @property
     def has_digest(self) -> bool:
         """Whether a sync has noted how it left the row, which none did before 2.0.0."""
-        return self.marked and self.written is not None
+        return self.marked and self.written is not None and bool(self.written[1])
 
     @property
     def as_written(self) -> bool:
@@ -135,10 +147,54 @@ class Track:
         keys = Counter(key for key, _ in self.tags)
         return max(keys[key] for key in _PER_TRACK)
 
+    def as_used_by(self, album: str) -> Track:
+        """The row with the ids that its file has for that album. Its own tags can be those
+        of another that uses the file too, or say no album."""
+        use = self.uses[album]
+        ids = [(name, i) for name, of in zip(IDS, (use.recordings, use.tracks)) for i in of]
+        _, *digests = self.written or (0, "", "")
+        return replace(self, tags=ids, written=(use.count, *digests))
+
     def id_lists(self) -> list[Counter]:
         """Its recordings, and its tracks on their release, if there is one for each of its
         tracks. Which is which depends on the version that wrote them."""
         return [ids for ids in ids_in(self.tags) if ids and sum(ids.values()) == self.count]
+
+
+def _with_uses(track: Track, marks: list[str]) -> Track:
+    """With the albums that use its file, as the marker has them. Before 2.0.0 it had none,
+    and then it is the one that the tags are of. If they are of none, one without an id
+    stands for it, which no sync of another takes away."""
+    if not track.marked:
+        return track
+    uses = [use for use in map(Use.parse, marks) if use]
+    noted = bool(uses)
+    if not noted:
+        artist = next((value for key, value in track.tags if key == "musicbrainz_artistid"), "")
+        ids = [tuple(value for key, value in track.tags if key == name) for name in IDS]
+        albums = release_groups(track.tags) or [""]
+        uses = [Use(album, artist, track.count, *ids) for album in albums]
+    return replace(track, uses={use.album: use for use in uses}, noted=noted)
+
+
+def note_uses(conn, track: Track, uses: dict[str, Use]) -> None:
+    """Have the marker of a row that this plugin wrote say which albums use its file."""
+    marks = [
+        tag.value
+        for tag in tags_for_track(conn, track.id)
+        if tag.key == MANAGED_KEY and tag.value_blob is None
+    ]
+    wanted = [mark for mark in marks if not Use.parse(mark)]
+    wanted += [uses[album].mark() for album in sorted(uses)]
+    if track.marked and wanted != marks:
+        try:
+            merge_tags(conn, track.id, [(MANAGED_KEY, mark) for mark in wanted], [])
+        except TrackTooLarge as exc:  # which is no reason to leave the others
+            print(
+                f"musefs-lidarr-sync: could not note which albums use {path_value(track.path)}: "
+                f"{exc}",
+                file=sys.stderr,
+            )
 
 
 def read_track(conn, track_id: int) -> Track | None:
@@ -153,7 +209,7 @@ def read_track(conn, track_id: int) -> Track | None:
         "FROM track_art JOIN art ON art.id = art_id WHERE track_id = ? ORDER BY ordinal",
         (track_id,),
     )
-    return Track(
+    track = Track(
         id=track_id,
         path=row[0],
         tags=canonical((tag.key, tag.value) for tag in text),
@@ -161,6 +217,7 @@ def read_track(conn, track_id: int) -> Track | None:
         marked=MANAGED_VALUE in marks,
         written=(int(written[1]), written[2], written[3]) if written else None,
     )
+    return _with_uses(track, marks)
 
 
 def note_written(conn, track_id: int) -> None:
@@ -179,7 +236,7 @@ def note_written(conn, track_id: int) -> None:
 
 def ids_in(pairs) -> list[Counter]:
     """The recordings, and the tracks on their release, each with how often it is there."""
-    return [Counter(value for key, value in pairs if key == name) for name in _IDS]
+    return [Counter(value for key, value in pairs if key == name) for name in IDS]
 
 
 def sum_ids(pairs) -> Counter:

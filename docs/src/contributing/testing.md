@@ -29,7 +29,7 @@ A new feature goes into the harness that checks its promise:
 | The schema, `migrate` | `musefs-cli/tests/migrate_safety.rs`, `musefs/tests/{migrate_killed,upgrade_from_release}.rs` |
 | Where the audio of a file is | `musefs-core/tests/decoders.rs` |
 | A command, or a mode of the mount | `musefs/tests/{originals,at_size,failures}.rs` |
-| The Lidarr plugin | `contrib/lidarr/tests/{test_overlap,test_ownership,test_at_size}.py` |
+| The Lidarr plugin | `contrib/lidarr/tests/{test_overlap,test_ownership,test_shared,test_at_size}.py` |
 | The beets plugin | `contrib/beets/tests/{test_foreign_tags,test_at_size}.py` |
 
 [Guarantees](guarantees.md) says what each of them shows.

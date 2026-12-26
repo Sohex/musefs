@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from musefs_common import (
     ArtImage,
@@ -28,11 +29,14 @@ from .errors import ConfigError, LidarrApiError
 from .events import EventType, LidarrEvent
 from .import_link import LinkMode, parse_link_mode
 from .mapping import (
+    ALBUM_KEYS,
     MANAGED_KEY,
     MANAGED_VALUE,
+    Use,
     _album_cover_url,
     _track_pairs,
     records_for_paths,
+    uses_of_files,
     written_value,
 )
 from .ownership import (
@@ -42,6 +46,7 @@ from .ownership import (
     ids_in,
     is_ours,
     matches_file,
+    note_uses,
     note_written,
     parse_tag_mode,
     read_track,
@@ -260,11 +265,23 @@ def sync_records(
         art_by_album_id=art_by_album_id,
     )
     _log_skipped(skipped_paths, warning_printer=warning_printer)
+    uses = uses_of_files(
+        track_files=track_files,
+        tracks=tracks,
+        albums_by_id=albums_by_id,
+        artists_by_id=artists_by_id,
+    )
     keep = config.tags is TagMode.KEEP
     scanned = _as_scanned(config, records, scanner)
 
     stats = LidarrStats(skipped=len(skipped_paths))
     with _writing(config) as conn:
+        # Those of the other albums too, which can still use the file. It is up to their own
+        # syncs to say that they do not.
+        for path, track_id in track_ids_for_paths(conn, list(uses)).items():
+            for album, use in read_track(conn, track_id).uses.items():
+                if not any(now.is_same_album(use) for now in uses[path].values()):
+                    uses[path][album] = use
         to_write = []
         for record in records:
             track_id = track_id_for_path(conn, record.key)
@@ -283,13 +300,16 @@ def sync_records(
                 if why is not None:
                     stats.kept.append((record.key, why))
                     continue
-            to_write.append(record)
+            marks = [(MANAGED_KEY, use.mark()) for _, use in sorted(uses[record.key].items())]
+            to_write.append(replace(record, pairs=record.pairs + marks))
 
         sync_files(conn, to_write, stats=stats)
         refused = {key for key, _ in stats.invalid}
         for record in to_write:
             if record.key not in refused:
                 note_written(conn, track_id_for_path(conn, record.key))
+        for path, track_id in track_ids_for_paths(conn, list(uses)).items():
+            note_uses(conn, read_track(conn, track_id), uses[path])
     _log_invalid(stats.invalid, warning_printer=warning_printer)
     _log_kept(stats.kept, warning_printer=warning_printer)
     return stats
@@ -381,6 +401,7 @@ def _hand_over(conn, old, heir_id: int | None, *, warning_printer) -> bool:
         conn.execute("SAVEPOINT hand_over")
         try:
             carry_over(conn, old, heir.id)
+            note_uses(conn, read_track(conn, heir.id), heir.uses)
         except sqlite3.IntegrityError as exc:
             conn.execute("ROLLBACK TO hand_over")
             why = f"the store does not take them for {path_value(heir.path)}: {exc}"
@@ -520,11 +541,6 @@ def _scan_unclear(config: SyncConfig, paths, scanner) -> dict:
     return {row: found[file] for row, file in unclear.items() if file in found}
 
 
-# Where a row has the release group Lidarr calls an album. Versions before 2.0.0
-# wrote it as the release's id. MBIDs are unique, so looking in both is safe.
-ALBUM_KEYS = ("musicbrainz_releasegroupid", "musicbrainz_albumid")
-
-
 def managed_rows(config: SyncConfig) -> dict[str, dict[int, tuple[bytes, int]]]:
     """The rows this plugin has written, by the id of the album each is of, with the path
     and the version of each, for a sync to take before it asks Lidarr anything; see
@@ -534,6 +550,15 @@ def managed_rows(config: SyncConfig) -> dict[str, dict[int, tuple[bytes, int]]]:
     conn = connect(config.db_path)
     try:
         rows = defaultdict(dict)
+        noted = set()
+        for mark, track_id, path, version in conn.execute(
+            "SELECT value, id, backing_path, content_version FROM tracks "
+            "JOIN tags ON track_id = id WHERE key = ? AND value_blob IS NULL",
+            (MANAGED_KEY,),
+        ):
+            if use := Use.parse(mark):
+                noted.add(track_id)
+                rows[use.album][track_id] = path, version
         for mbid, track_id, path, version in conn.execute(
             "SELECT album.value, id, backing_path, content_version FROM tracks "
             "JOIN tags AS album ON album.track_id = id "
@@ -542,10 +567,22 @@ def managed_rows(config: SyncConfig) -> dict[str, dict[int, tuple[bytes, int]]]:
             "AND album.key IN (?, ?) AND album.value_blob IS NULL",
             (MANAGED_KEY, MANAGED_VALUE, *ALBUM_KEYS),
         ):
-            rows[mbid][track_id] = path, version
+            if track_id not in noted:
+                rows[mbid][track_id] = path, version
         return dict(rows)
     finally:
         conn.close()
+
+
+def _see_again(conn, rows_before, track_ids) -> None:
+    """Have ``rows_before`` as ``managed_rows`` would find these rows now. This sync wrote to
+    them after it asked Lidarr, and ``--all`` goes on to the other artists that use them."""
+    for track_id in track_ids:
+        path, version = conn.execute(
+            "SELECT backing_path, content_version FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        for album in read_track(conn, track_id).uses:
+            rows_before.setdefault(album, {})[track_id] = path, version
 
 
 def _is_as_before(conn, track_id: int, path: bytes, version: int) -> bool:
@@ -577,7 +614,8 @@ def prune_superseded(
     does not say what it replaced, but ``track_files`` is every file it has for
     each album here, so a row goes when all of this holds:
 
-    - this plugin wrote it (``MANAGED_KEY``), for one of these albums;
+    - this plugin wrote it (``MANAGED_KEY``), for one of these albums, and the marker has no
+      other album that uses its file. If it has, only this album is taken from there (#887);
     - its path is not one of the files Lidarr has, for any of them, and not one of
       ``files_of_others``, the real paths of those it has for others. They are asked for only
       if a row may go;
@@ -608,8 +646,6 @@ def prune_superseded(
         return 0  # as nearly always, and what follows looks at every file
     elsewhere = paths & files_of_others()
     paths -= elsewhere
-    if not paths:
-        return 0
     # From all the files at once: two albums can share one, and then it is of neither.
     records, _ = records_for_paths(
         paths=[track_file["path"] for track_file in track_files],
@@ -621,29 +657,49 @@ def prune_superseded(
     )
     scanned = _scan_unclear(config, [(path, path) for path in sorted(paths)], scanner)
 
-    superseded = {}  # one row can be found under two albums, or two ids
+    superseded = {}  # one row can be found under two albums
     with _writing(config) as conn:
-        current = set(track_ids_for_paths(conn, [*album_of, *elsewhere]).values())
+        current = set(track_ids_for_paths(conn, list(album_of)).values())
+        held = set(track_ids_for_paths(conn, list(elsewhere)).values())
         all_usable = _usable(conn, records, stats)
+        as_before = {
+            track_id
+            for rows in before.values()
+            for track_id, seen in rows.items()
+            if track_id not in current and _is_as_before(conn, track_id, *seen)
+        }
         for album_id, rows in before.items():
+            album = albums_by_id[album_id].get("foreignAlbumId")
+            found = [read_track(conn, track_id) for track_id in rows if track_id in as_before]
             left_behind = [
-                read_track(conn, track_id)
-                for track_id, seen in rows.items()
-                if track_id not in current and _is_as_before(conn, track_id, *seen)
+                row.as_used_by(album) if row.noted else row
+                for row in found
+                if not row.noted or album in row.uses
             ]
             usable = {i: r for i, r in all_usable.items() if album_of[r.key] == album_id}
             its_tracks = _tracks_of(album_id, tracks)
             for old in left_behind:
                 if old.id in superseded or not _is_replaced(old, usable, its_tracks):
                     continue
+                row = read_track(conn, old.id)
+                if _still_used(conn, row, lambda use, of=album: use.album == of, warning_printer):
+                    _see_again(conn, rows_before, [old.id])
+                    continue
+                if old.id in held:
+                    continue
                 fresh = scanned.get(path_value(old.path))
                 if (
                     config.tags is TagMode.REPLACE
-                    or any(is_ours(old, record, fresh) for record in usable.values())
+                    or any(is_ours(row, record, fresh) for record in usable.values())
                     or _hand_over(
                         conn,
                         old,
-                        _heir(old, left_behind, usable, its_tracks),
+                        _heir(
+                            old,
+                            [other for other in left_behind if other.id not in held],
+                            usable,
+                            its_tracks,
+                        ),
                         warning_printer=warning_printer,
                     )
                 ):
@@ -657,6 +713,23 @@ def prune_superseded(
             file=sys.stderr,
         )
     return deleted
+
+
+def _still_used(conn, row, is_over, warning_printer) -> bool:
+    """Whether albums use the file of the row besides those for which ``is_over``. Those are
+    taken from its marker then."""
+    rest = {album: use for album, use in row.uses.items() if not is_over(use)}
+    if not row.noted or not rest:
+        return False
+    if len(rest) < len(row.uses):
+        note_uses(conn, row, rest)
+        warning_printer(
+            f"musefs-lidarr-sync: kept store row for {path_value(row.path)}, which another of "
+            "Lidarr's albums uses too. The next sync of that album gives it its tags, unless "
+            "another tool has changed them",
+            file=sys.stderr,
+        )
+    return True
 
 
 def _usable(conn, records, stats: LidarrStats) -> dict:
@@ -674,7 +747,8 @@ def _usable(conn, records, stats: LidarrStats) -> dict:
         # Marked as this file, that is, and not as another album's that shares it.
         if record.key in kept:
             groups = {value for key, value in row.tags if key == ALBUM_KEYS[0]}
-            of_this = not groups or bool(groups & _release_groups(record))
+            groups_now = _release_groups(record)
+            of_this = not groups or bool(groups & groups_now) or set(row.uses) == groups_now
         else:
             groups = {value for key, value in row.tags if key in ALBUM_KEYS}
             of_this = (
@@ -711,7 +785,9 @@ def _heir(old, left_behind, usable, tracks: list[dict]) -> int | None:
     return heirs[0] if len(heirs) == 1 else None
 
 
-def prune_deleted(*, config: SyncConfig, event: LidarrEvent, files_now: list[dict]) -> int:
+def prune_deleted(
+    *, config: SyncConfig, event: LidarrEvent, files_now: list[dict], warning_printer=print
+) -> int:
     """Delete store rows for a Lidarr album/artist deletion, mapped by MusicBrainz id.
 
     Lidarr has deleted its files, which in symlink mode are only links, so this is
@@ -726,7 +802,8 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent, files_now: list[dic
     track's metadata.
 
     ``files_now`` are the files that Lidarr has for that album or artist by now: it can have
-    been added again while this waited for its turn, and those rows stay.
+    been added again while this waited for its turn, and those rows stay. So do those whose
+    file another album uses, by the marker (#887).
 
     The caller guarantees the relevant MBID is present (see ``cli_sync``); an
     album event matches ``ALBUM_KEYS``, an artist event
@@ -739,12 +816,29 @@ def prune_deleted(*, config: SyncConfig, event: LidarrEvent, files_now: list[dic
     else:
         keys, value = ("musicbrainz_artistid",), event.artist_mbid
 
+    def is_over(use: Use) -> bool:
+        return value == (use.album if keys is ALBUM_KEYS else use.artist)
+
     with _writing(config) as conn:
         managed = set(track_ids_by_tag(conn, MANAGED_KEY, MANAGED_VALUE))
         matched = {tid for key in keys for tid in track_ids_by_tag(conn, key, value)}
         paths = [realpath_key(track_file["path"]) for track_file in files_now]
         now = set(track_ids_for_paths(conn, paths).values())
-        return delete_tracks(conn, sorted(matched & managed - now))
+        for track_id, mark in conn.execute(
+            "SELECT track_id, value FROM tags WHERE key = ? AND value_blob IS NULL",
+            (MANAGED_KEY,),
+        ).fetchall():
+            # The marker is right where the tags have another album or artist by now.
+            if (use := Use.parse(mark)) and is_over(use):
+                matched.add(track_id)
+        gone = []
+        for track_id in sorted(matched & managed - now):
+            row = read_track(conn, track_id)
+            if row.noted and not any(map(is_over, row.uses.values())):
+                continue
+            if not _still_used(conn, row, is_over, warning_printer):
+                gone.append(track_id)
+        return delete_tracks(conn, gone)
 
 
 def _int_or_none(value) -> int | None:
@@ -903,6 +997,9 @@ def sync_event_with_payloads(
         **payloads,
     )
     sync_rename_prune(config=config, event=event, stats=stats, scanner=scanner, **payloads)
+    with contextlib.closing(connect(config.db_path)) as conn:
+        paths = [realpath_key(track_file["path"]) for track_file in track_files]
+        _see_again(conn, rows_before, track_ids_for_paths(conn, paths).values())
     prune_superseded(
         config=config,
         rows_before=rows_before,

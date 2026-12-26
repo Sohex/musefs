@@ -104,6 +104,11 @@ jobs:
           MUSEFS_OVERLAP_SEED="$(od -An -v -w4 -N800 -tu4 /dev/urandom | tr -s ' \n' ' ')"
           export MUSEFS_OVERLAP_SEED
           python -m pytest contrib/lidarr/tests/test_overlap.py
+      - name: 100 random runs of Lidarr albums that share files
+        run: |
+          MUSEFS_SHARED_SEED="$(od -An -v -w4 -N200 -tu4 /dev/urandom | tr -s ' \n' ' ')"
+          export MUSEFS_SHARED_SEED
+          python -m pytest contrib/lidarr/tests/test_shared.py
       - name: 200 random runs of Lidarr beside another tool
         run: |
           MUSEFS_OWNERSHIP_SEED="$(od -An -v -w4 -N200 -tu4 /dev/urandom | tr -s ' \n' ' ')"

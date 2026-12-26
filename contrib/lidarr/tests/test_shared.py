@@ -1,0 +1,284 @@
+"""A file that several of Lidarr's albums use stays in the store as long as one does (#887).
+
+A Lidarr whose albums get a download of their own or that of another album, one after the
+other or at once, are deleted with their files or without, and are added again, with another
+tool that edits the tracks in between. After each change only the album it was about is
+synced. Then each file that Lidarr has must have its track, whichever album that sync was
+of, and each edit must be on some track. Once all albums were synced, no track is left of a
+file that no album has or was kept for. With the real ``musefs``.
+``MUSEFS_SHARED_SEED`` has the seeds to run, with spaces between."""
+
+from __future__ import annotations
+
+import os
+import random
+
+import pytest
+from musefs_common import connect, merge_tags, path_value, tags_for_track
+from test_overlap import Client, Lidarr
+from test_path_gate import _musefs_bin
+
+from musefs_lidarr.cli_sync import run
+
+pytestmark = pytest.mark.musefs_bin
+
+SEEDS = [int(s) for s in os.environ.get("MUSEFS_SHARED_SEED", "0 1 2 3 4 5").split()]
+STEPS = 25
+
+
+class World:
+    def __init__(self, tmp_path, tags):
+        self.lidarr = Lidarr(tmp_path)
+        self.db, self.tags, self.edits = str(tmp_path / "musefs.db"), tags, 0
+        self.edited = set()  # the edits that a track has to have
+        self.users = {}  # the albums that have each file, or were the last to
+        self.kept = set()  # the files of albums that went from Lidarr, and they did not
+
+    def sync(self, *argv, **event):
+        env = {
+            "MUSEFS_DB": self.db,
+            "MUSEFS_BIN": str(_musefs_bin()),
+            "MUSEFS_LIDARR_URL": "http://lidarr.local",
+            "MUSEFS_LIDARR_API_KEY": "secret",
+            "MUSEFS_LIDARR_TAGS": self.tags,
+            **event,
+        }
+        client = Client(self.lidarr, 0)
+        client._answer = lambda make: make()
+        argv = ["--skip-lidarr-preflight", *argv]
+        assert run(argv, env, client_factory=lambda _: client) == 0
+
+    def files(self, album):
+        files = [file for file in self.lidarr.files.values() if file["albumId"] == album]
+        return {os.path.realpath(file["path"]) for file in files}
+
+    def in_use(self):
+        return {path for album in self.lidarr.albums for path in self.files(album)}
+
+    def import_(self, album):
+        added = "|".join(map(str, self.lidarr.links[album]))
+        self.sync(
+            Lidarr_EventType="AlbumDownload", Lidarr_AddedTrackPaths=added, **self.ids(album)
+        )
+
+    def ids(self, album):
+        of = self.lidarr.albums[album]
+        return {
+            "Lidarr_Album_Id": str(album),
+            "Lidarr_Album_MBId": of["foreignAlbumId"],
+            "Lidarr_Artist_Id": str(of["artistId"]),
+        }
+
+    def share(self, album, other):
+        """The album's tracks are those of the other's downloads now."""
+        theirs = [os.path.realpath(link) for link in self.lidarr.links[other]]
+        self.lidarr.upgrade(album)
+        for link, path in zip(self.lidarr.links[album], theirs):
+            link.unlink()
+            link.symlink_to(path)
+
+    def delete(self, album, *, files):
+        event = self.ids(album)
+        if files:
+            self.lidarr.delete(album)
+        else:
+            self.kept |= self.files(album)
+            del self.lidarr.albums[album]
+            rest = self.lidarr.files.items()
+            self.lidarr.files = {n: file for n, file in rest if file["albumId"] != album}
+        event["Lidarr_Artist_DeletedFiles"] = str(files)
+        self.sync(Lidarr_EventType="AlbumDeleted", **event)
+
+    def only_of(self, album):
+        """The files that go with the album: those it has, and those it was the last to have,
+        whose tracks stay if nothing shows that others took their place."""
+        mbid = self.lidarr.albums[album]["foreignAlbumId"]
+        others = {path for one in self.lidarr.albums if one != album for path in self.files(one)}
+        return {path for path, last in self.users.items() if mbid in last} - self.kept - others
+
+    def lose_edits_of(self, paths):
+        """A track that goes with its files takes its edit along, as the docs say."""
+        stored = self.stored()
+        self.edited -= {stored.get(path) for path in paths}
+
+    def stored(self):
+        """The path of each track, and its edit, if it has one."""
+        conn = connect(self.db)
+        try:
+            rows = conn.execute("SELECT id, backing_path FROM tracks").fetchall()
+            tags = {
+                path_value(path): {tag.key: tag.value for tag in tags_for_track(conn, track_id)}
+                for track_id, path in rows
+            }
+        finally:
+            conn.close()
+        return {path: of.get("mood") for path, of in tags.items()}
+
+    def edit(self, path, key="mood"):
+        self.edits += 1
+        before = self.stored()[path]
+        conn = connect(self.db)
+        try:
+            (track_id,) = conn.execute(
+                "SELECT id FROM tracks WHERE backing_path = ?", (os.fsencode(path),)
+            ).fetchone()
+            merge_tags(conn, track_id, [(key, f"edit {self.edits}")], [])
+            conn.commit()
+        finally:
+            conn.close()
+        if key == "mood":
+            self.edited.discard(before)
+            self.edited.add(f"edit {self.edits}")
+
+    def check(self):
+        now = {}
+        for album, of in self.lidarr.albums.items():
+            for path in self.files(album):
+                now.setdefault(path, set()).add(of["foreignAlbumId"])
+        self.users.update(now)
+        stored = self.stored()
+        assert self.in_use() - set(stored) == set(), "gone from the store"
+        assert self.kept - set(stored) == set(), "gone, though the files were kept"
+        if self.tags == "keep":
+            assert self.edited <= set(stored.values()), "an edit is lost"
+        else:
+            self.edited &= set(stored.values())
+
+
+@pytest.mark.parametrize("tags", ["keep", "replace"])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_file_stays_as_long_as_an_album_uses_it(seed, tags, tmp_path):
+    rng = random.Random(seed)
+    world = World(tmp_path, tags)
+    lidarr = world.lidarr
+    world.sync("--all")
+    world.check()
+    done = []
+    steps = ["share"] * 4 + ["upgrade"] * 4 + ["edit"] * 4 + ["delete", "keep", "again", "all"]
+    for _ in range(STEPS):
+        what, album = rng.choice(steps), rng.choice(sorted(lidarr.albums))
+        other = rng.choice(sorted(lidarr.albums))
+        done.append((what, album, other))
+        if what == "share" and other != album:
+            world.share(album, other)
+            world.import_(album)
+        elif what == "upgrade":
+            lidarr.upgrade(album)
+            world.import_(album)
+        elif what == "edit":
+            world.edit(rng.choice(sorted(world.files(album))))
+        elif what in ("delete", "keep") and len(lidarr.albums) > 3:
+            if what == "delete":
+                world.lose_edits_of(world.only_of(album))
+            world.delete(album, files=what == "delete")
+        elif what == "again":
+            event, alone = world.ids(album), world.only_of(album)
+            again = lidarr.add_again(album, lidarr.delete(album))
+            world.import_(again)
+            world.lose_edits_of(alone)
+            world.sync(Lidarr_EventType="AlbumDeleted", Lidarr_Artist_DeletedFiles="True", **event)
+        elif what == "all":
+            world.sync("--all")
+        try:
+            world.check()
+        except AssertionError:
+            print(*done, sep="\n")
+            raise
+
+
+def test_no_track_is_left_of_a_file_that_was_shared(tmp_path):
+    """Two albums use one file, and get their own one after the other."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    # Of one artist and of two, and each has one recording on all its tracks or several.
+    for album, other in [(1, 4), (1, 2), (2, 3), (4, 5)]:
+        world.share(album, other)
+        world.import_(album)
+        for one in (other, album):
+            world.lidarr.upgrade(one)
+            world.import_(one)
+            world.check()
+    world.sync("--all")
+    left = set(world.stored()) - world.in_use()
+    assert left == set()
+
+
+@pytest.mark.parametrize("other", [4, 2, 5])  # of the same artist, and of another
+def test_all_notes_who_uses_a_file_that_it_does_not_give_its_tags(other, tmp_path):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    world.share(other, 1)
+    if other == 5:  # and it is all that this other has
+        world.delete(2, files=True)
+    world.sync("--all")
+    world.lidarr.upgrade(1)
+    world.import_(1)
+    world.check()
+
+
+def test_what_goes_with_an_artist_is_not_what_another_uses(tmp_path):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    world.share(2, 1)
+    world.import_(2)
+    gone = world.files(4)
+    event = {"Lidarr_Artist_MBId": "artist-2", "Lidarr_Artist_DeletedFiles": "True"}
+    for album in (1, 4):
+        world.lidarr.delete(album)
+    world.sync(Lidarr_EventType="ArtistDeleted", Lidarr_Artist_Id="2", **event)
+    world.check()
+    assert not gone & set(world.stored())
+
+
+@pytest.mark.parametrize("change", ["Lidarr", "another tool"])
+def test_an_album_with_another_id_by_now_is_still_the_same(change, tmp_path):
+    """MusicBrainz merges release groups, and another tool can write what it likes."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    old = world.files(1)
+    if change == "Lidarr":
+        world.lidarr.albums[1]["foreignAlbumId"] = "group-11"
+    else:
+        for path in old:
+            world.edit(path, "musicbrainz_releasegroupid")
+    world.import_(1)
+    world.lidarr.upgrade(1)
+    world.import_(1)
+    world.check()
+    assert not old & set(world.stored())
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_one_all_is_enough_for_artists_that_shared_a_file(both, tmp_path):
+    """What it writes to the track in one artist's turn is no reason to leave it in that of
+    the other."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    shared = world.files(1)
+    world.share(2, 1)
+    world.import_(2)
+    world.lidarr.upgrade(2)
+    if both:
+        world.lidarr.upgrade(1)
+    world.sync("--all")
+    world.check()
+    if not both:
+        world.lidarr.upgrade(1)
+        world.import_(1)
+    assert not shared & set(world.stored())
+
+
+def test_the_last_to_use_a_file_has_no_other_whatever_its_tags_say(tmp_path):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    before = world.files(2)
+    for path in world.files(1):
+        world.edit(path)
+    world.share(2, 1)
+    world.import_(2)
+    assert before <= set(world.stored()), "the other track is that of album 1"
+    world.lidarr.upgrade(1)
+    world.import_(1)
+    world.import_(2)
+    world.check()
+    assert not before & set(world.stored())

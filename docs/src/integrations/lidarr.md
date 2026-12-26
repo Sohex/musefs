@@ -202,7 +202,8 @@ Lidarr asks whether to delete the files too.
 - **If you delete them**, the tracks that the plugin wrote go from the store, those that
   another tool has changed since among them. With symlinks, Lidarr deletes only the links:
   the downloads stay, and a `musefs scan` of their folder adds them again, with the tags in
-  the files.
+  the files. A track whose download another album in Lidarr uses too stays
+  ([Notes](#notes)).
 
 ## Tags it writes
 
@@ -222,7 +223,7 @@ no value for is left out.
 | `musicbrainz_albumid` | the release Lidarr has selected for the album |
 | `musicbrainz_releasegroupid` | the release group, which is what Lidarr calls an album |
 | `musicbrainz_artistid` | the artist |
-| `musefs_lidarr_managed` | two values; see *Ownership marker* under [Notes](#notes) |
+| `musefs_lidarr_managed` | three values or more; see *Ownership marker* under [Notes](#notes) |
 
 The MusicBrainz tags have the names Picard and beets use, where
 `musicbrainz_trackid` is the recording and not the track.
@@ -348,14 +349,20 @@ binary are importable/on `PATH`.
 - **An upgrade replaces the old track.** With symlinks the upgrade is a new
   download with a track of its own, so the sync removes the old download's: a row
   this plugin wrote, for the same album, that is not a file Lidarr has now, and
-  whose tracks are all on files it does have. `--all` asks for the files of every artist
-  before it removes one. The sync after an import knows only those of the album
-  ([#887](https://github.com/Sohex/musefs/issues/887)). The mount has to be able to open those
+  whose tracks are all on files it does have. The mount has to be able to open those
   files, and their rows in the store have to be of those tracks: an upgrade to one that
   musefs refuses leaves the old track. The download itself is not touched, but a later
   `musefs scan` over the downloads directory adds it back as a
   track of its own if it is still there. With hardlinks the new file takes the old
   one's name, and its track.
+- **A download that several albums use keeps its track** until none of them does. That can
+  happen with symlinks. The store has one track for it, with the tags of the album that was
+  synced last, or those another tool gave it. Each track notes which albums use its file.
+  An upgrade of one album, or deleting it, takes only that album off the note. The track gets
+  another album's tags with the next sync of that. A sync can only know of an album that was
+  synced since it got the file, and `--all` asks Lidarr for the files of the others as well.
+  An album that goes from Lidarr with its files kept stays on the note, and so does one
+  that goes while the sync script is not run. The track then stays too.
 - **One Lidarr to a store.** Two that share a store and have the same album would
   remove each other's tracks, on an upgrade as on an album delete. Give each its own
   store. If you need two to share one,
@@ -373,7 +380,8 @@ binary are importable/on `PATH`.
   `musefs_lidarr_managed=1` tag, and the sync only removes rows carrying that
   marker. The tag has a second value, with how many of Lidarr's tracks the file has and a
   digest of the tags and pictures as written, and one of what the store says of the pictures
-  (MIME type, size, depth and colours). Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
+  (MIME type, size, depth and colours). Then there is one for each album that uses the file,
+  with the MusicBrainz ids of the album, its artist and those tracks. Without the marker, a `musicbrainz_releasegroupid` the *scanner* seeded from a file's
   own native tags is indistinguishable from one Lidarr wrote, so an unrelated
   Lidarr delete could drop an unmanaged track's metadata. The marker is a normal
   text tag, so it **does appear in served files** (e.g. as a
