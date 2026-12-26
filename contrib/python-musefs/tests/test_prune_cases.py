@@ -3,6 +3,7 @@
 differ."""
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -25,6 +26,7 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
         (root / name).write_bytes(b"audio")
 
     conn = connect(db_path)
+    locked = [root / name for name in case.get("locked", [])]
     try:
         for name in case["files"]:
             write(name)
@@ -40,6 +42,11 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
             (root / name).mkdir()
         for name in case.get("leftover", []):
             write(name)
+
+        for folder in locked:
+            folder.chmod(0o000)
+            if os.access(folder, os.R_OK):
+                pytest.skip("root reads everything")
 
         def another_program():
             other = connect(db_path)
@@ -84,4 +91,6 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
         left = sorted(str(Path(path_value(raw)).relative_to(root)) for (raw,) in rows)
         assert left == case["left"]
     finally:
+        for folder in locked:
+            folder.chmod(0o700)
         conn.close()

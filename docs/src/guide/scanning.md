@@ -70,8 +70,9 @@ quietly missing its tags. `rejected` and `panicked` are worth reporting: unlike
 `oversize`, which names a documented limit, they are shapes musefs did not
 anticipate.
 
-A file that changes while it is being read is in none of these counts. It is
-logged and nothing is stored; the next scan picks it up.
+A file that changes while it is being read, or before what was read of it is stored,
+is in none of these counts. It is logged and nothing is stored; the next scan picks it
+up.
 
 A file whose tags or pictures could only be read in part is stored without the parts
 that could not, and is not a failure. The scan logs a line saying what is missing, and

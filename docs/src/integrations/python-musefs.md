@@ -284,8 +284,8 @@ for a custom write loop)
   with its file, because an unmounted drive looks the same: `recursive=True` deletes
   those whose folder is gone, and `confirm=True` those where only an empty folder is
   left, or one with only hidden files in it, or one that cannot be listed. One whose
-  folder is gone, and the folder above empty, takes both. A pass that finds all of them
-  gone raises `LibraryMissing` and deletes nothing without `confirm=True`. The flags do what `musefs revalidate`'s
+  folder is gone, and the folder above empty, takes both. A pass that finds some gone
+  and none there raises `LibraryMissing` and deletes nothing without `confirm=True`. The flags do what `musefs revalidate`'s
   [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
   do. Tracks named in `track_ids` are yours to judge, and are not held to this.
   Either way each file is looked at again with the write lock held, and a row that has

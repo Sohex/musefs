@@ -2678,13 +2678,10 @@ fn ingest_unit(
         }
         _ => {}
     }
-    // Another scan can have read a newer file and stored it while this one waited for its
-    // turn, and this must not put the older one back. With the store locked no other can
-    // come in between. A row with this very stamp has nothing to lose, and saves the look.
-    if let Some(row) = &existing
-        && BackingStamp::from_track(row) != unit.stamp
-        && !still_as_probed(&unit.abs_path, unit.stamp)
-    {
+    // It can have been a while since the file was read. What was read of one that has been
+    // replaced since is not to be stored, over what another scan has read of the newer one,
+    // over someone's tags, or as a track of its own, which the next scan would pass by.
+    if !still_as_probed(&unit.abs_path, unit.stamp) {
         return Ok(Ingested::Raced);
     }
     // One decision serves both columns and every write path below: `Set` what
@@ -2726,6 +2723,8 @@ fn ingest_unit(
                 }
             })
             .collect();
+        #[cfg(test)]
+        fire_hook(&AFTER_MISSING_HOOK);
         if candidates.len() == 1 {
             let cand = &candidates[0];
             // Does this strictness need a full-hash confirm against this candidate?
@@ -2769,8 +2768,15 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // The hash may have taken a while, and a drive can have come back in it. A
-            // file that is there again keeps its track, and this one is a copy (#842).
+            // All of that can have taken a while, the look at the other candidates too. So
+            // both files are looked at again, as the last thing before the move. One that is
+            // no longer what the probe saw is not to get this track's tags, whatever it is
+            // that confirmed it.
+            if !still_as_probed(&unit.abs_path, unit.stamp) {
+                return Ok(Ingested::Raced);
+            }
+            // And a drive can have come back. A file that is there again keeps its track,
+            // and this one is a copy (#842).
             let back = confirmed && !is_gone(&cand.backing_path);
             // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
@@ -3438,8 +3444,8 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// candidate during the skip pass is counted in `failed` (and the file is left
 /// for the next revalidation) rather than re-probed or pruned.
 ///
-/// With `prune`, a root under which every stored track's file is gone fails, and
-/// nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
+/// With `prune`, a root under which stored tracks' files are gone and none is there fails,
+/// and nothing is deleted, unless `prune_confirmed` is set: that is what a library that is
 /// not mounted looks like. A track whose file is gone from a folder that still has
 /// something in it is deleted. One whose folder went too takes `prune_recursive`, and
 /// one below a folder left empty, or with only hidden files, as an unmounted drive's is,
@@ -3854,10 +3860,16 @@ fn revalidate_pass<M>(
     refused.retain(|refused| refused.path.starts_with(root));
 
     // Whether a track is the one that this pass began with. Someone may have tagged it
-    // since, and it is their tags that a prune would take with it.
+    // since, and it is their tags that a prune would take with it, or another scan may
+    // have found its file. A new ctime alone does not count as a new `content_version`.
     let as_begun = |track: &musefs_db::Track| {
         if existing.get(&track.backing_path).is_some_and(|read| {
-            (read.id, read.content_version) == (track.id, track.content_version)
+            (read.id, read.content_version, read.stamp)
+                == (
+                    track.id,
+                    track.content_version,
+                    BackingStamp::from_track(track),
+                )
         }) {
             return true;
         }
@@ -3876,10 +3888,12 @@ fn revalidate_pass<M>(
             db.list_tracks()?
         };
         let mut stored = 0u64;
+        let mut there = 0u64;
         let mut gone = Vec::new();
-        // Each folder that is a target by itself, with how many of its tracks have a file.
+        // Each target inside this one, with how many of the tracks below it have a file.
+        // One that is a file has none below it. The disk is not asked which it is: a drive
+        // can have gone since and taken the folder with it.
         let mut nested: BTreeMap<&Path, u64> = (opts.nested.iter())
-            .filter(|target| target.is_dir())
             .map(|target| (target.as_path(), 0))
             .collect();
         let mut dotted = HashSet::new();
@@ -3889,22 +3903,27 @@ fn revalidate_pass<M>(
                 continue;
             }
             stored += 1;
-            if is_gone(path) {
-                gone.push(track);
-            } else {
-                for dir in path.ancestors() {
-                    if let Some(there) = nested.get_mut(dir) {
-                        *there += 1;
-                    }
-                    if dir.file_name().is_some_and(is_dotted) && path.exists() {
-                        dotted.insert(dir.to_path_buf());
+            match std::fs::metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(track),
+                // Out of reach. That is no sign that it was deleted, and none that the
+                // storage is there.
+                Err(_) => {}
+                Ok(_) => {
+                    there += 1;
+                    for dir in path.ancestors() {
+                        if let Some(there) = nested.get_mut(dir) {
+                            *there += 1;
+                        }
+                        if dir.file_name().is_some_and(is_dotted) {
+                            dotted.insert(dir.to_path_buf());
+                        }
                     }
                 }
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
         // under it reads as deleted. Before anything is.
-        if stored > 0 && gone.len() as u64 == stored && !opts.prune_confirmed {
+        if !gone.is_empty() && there == 0 && !opts.prune_confirmed {
             return Err(crate::error::CoreError::LibraryMissing {
                 root: root.to_path_buf(),
                 tracks: stored,
@@ -3919,7 +3938,10 @@ fn revalidate_pass<M>(
         gone.retain(|track| {
             let path = &track.backing_path;
             // The refusal above, for a target that shares this pass with one around it.
-            let all_gone = path.ancestors().filter(|dir| nested.get(dir) == Some(&0));
+            let all_gone = path
+                .ancestors()
+                .skip(1)
+                .filter(|dir| nested.get(dir) == Some(&0));
             if let Some(target) = all_gone.last()
                 && !opts.prune_confirmed
             {
@@ -4240,6 +4262,8 @@ thread_local! {
     static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked at the row for a file, and is about to write it.
     static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// The writer has looked for tracks whose files are gone, and is about to choose one.
+    static AFTER_MISSING_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// A prune has looked at every file, and deleted nothing yet.
     static BEFORE_DELETE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }

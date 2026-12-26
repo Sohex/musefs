@@ -1022,8 +1022,11 @@ see the [Release notes](release-notes.md).
     began, before any file was probed.
   - `revalidate` and `scan --force` could put the size and offsets of an older file
     back, if another scan stored a newer one while they waited to write. The mount then
-    refused the file. They look at the file again with the lock held, store nothing of
-    one that was replaced, and count it as changed while it was read.
+    refused the file. A scan could also give the track and tags of a moved file to
+    another that had just taken its place, and `scan --force` could write the tags of a
+    file that was no longer there over edited ones. All look at the file again with the
+    lock held, store nothing of one that was replaced, and count it as changed while it
+    was read.
 
 - **`--follow-symlinks` updates every track of a file with several names.** The walk
   yields a file once by its inode, also where two hard links each have a track from a
@@ -1052,6 +1055,11 @@ see the [Release notes](release-notes.md).
   stored files left, its tracks are kept and reported unless `--confirm` is given.
   `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
   a dry run over roots that links connect counts each update once.
+
+- **A prune does not take a file that it cannot look at for a sign that a drive is
+  there.** With one file gone and all others out of reach, as in a folder without
+  permissions, `revalidate --prune` deleted the track of the first. It is refused now,
+  as when all are gone. `prune_missing` raises `LibraryMissing`.
 
 - **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
   `.DS_Store` left in a drive's folder was enough for its tracks to be deleted. A name

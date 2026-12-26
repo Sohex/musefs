@@ -520,7 +520,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   written meanwhile, `revalidate` could bring back a deleted track, and a prune could
   delete a track that had just been moved or tagged, or whose drive had just come
   back. That goes for the tracks of files musefs does not serve too. `revalidate` could
-  also store the sizes of a file that had been replaced since. Each now decides again with
+  also store the sizes of a file that had been replaced since, and a scan could move a
+  track and its tags to a file that had just taken the place of the moved one. Each now decides again with
   the store locked.
 
 - **A scan no longer aborts with `database is locked`** when a plugin writes at the
@@ -535,6 +536,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inner one, say that nothing was deleted, and delete its tracks with the outer one. A
   dry run counted its files twice. Both are now done in one pass. If none of the inner
   one's files is there, its tracks are kept unless you add `--confirm`.
+
+- **`revalidate --prune` does not take a file that it cannot look at for a sign that a
+  drive is there.** One file in a folder without permissions was enough.
 
 - **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
   `.DS_Store` left in a drive's folder was enough for its tracks to be deleted.

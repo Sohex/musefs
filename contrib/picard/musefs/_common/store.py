@@ -363,8 +363,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     When ``track_ids`` is provided, only those tracks are checked and
     potentially pruned. Otherwise, every track in the database is checked.
 
-    A pass over every track that finds all of them gone deletes nothing and raises
-    ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
+    A pass over every track that finds some gone and none there deletes nothing and
+    raises ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
     way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
     one whose folder is gone, and ``confirm=True`` says the storage has been seen to
     be there, which deletes where only an empty folder is left, or one with nothing but
@@ -388,13 +388,15 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
         _lock_for_writing(conn)
     rows = list(_rows_to_prune(conn, track_ids))
     gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
-    if track_ids is None and gone and len(gone) == len(rows) and not confirm:
-        raise LibraryMissing(len(gone))
+    gone_ids = {row[0] for row in gone}
+    others = [path_value(row[1]) for row in rows if row[0] not in gone_ids]
+    # A file that is out of reach does not show that the storage is there.
+    if track_ids is None and gone and not confirm and not any(map(os.path.exists, others)):
+        raise LibraryMissing(len(rows))
     if track_ids is None:
         # After every path was looked at, and with another look after the folder: a
         # drive that comes or goes meanwhile then shows in one or the other.
-        gone_ids = {row[0] for row in gone}
-        dotted = _dotted(path_value(row[1]) for row in rows if row[0] not in gone_ids)
+        dotted = _dotted(others)
         folders = {}
         known = []
         for row in gone:

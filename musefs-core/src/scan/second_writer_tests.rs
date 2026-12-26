@@ -238,6 +238,99 @@ fn what_was_read_of_a_file_replaced_since_is_not_stored() {
     }
 }
 
+/// The file that a track moves to, or that a new track is for, is looked at again as well,
+/// whenever it is that it was replaced. The track of the other file keeps its own tags.
+#[test]
+fn a_file_replaced_since_it_was_read_gets_no_track() {
+    for (hook, moved, full) in [
+        (&DURING_INGEST_HOOK, false, false),
+        (&DURING_INGEST_HOOK, true, false),
+        (&AFTER_MISSING_HOOK, true, false),
+        (&DURING_FULL_HASH_HOOK, true, true),
+    ] {
+        let lib = Library::new();
+        lib.write("a", 1);
+        let first = ScanOptions {
+            checksum: [ChecksumTier::Fingerprint, ChecksumTier::Full][usize::from(full)],
+            ..ScanOptions::default()
+        };
+        scan_directory_with(&lib.db, &lib.root, &first).unwrap();
+        retitle(&lib.db, &lib.path("a"), "curated");
+        let before = lib.db.list_tracks().unwrap();
+        if moved {
+            std::fs::rename(lib.path("a"), lib.path("b")).unwrap();
+        } else {
+            lib.write("b", 2);
+        }
+        let path = lib.path("b");
+        set_hook(hook, move || {
+            std::fs::write(&path, [&flac(8)[..], &[0; 100]].concat()).unwrap();
+        });
+        let stats = scan_directory_with(&lib.db, &lib.root, &ScanOptions::default()).unwrap();
+        clear_hook(hook);
+        assert_eq!((stats.scanned, stats.raced), (0, 1), "{moved}, {full}");
+        assert_eq!(lib.db.list_tracks().unwrap(), before);
+        assert_eq!(lib.title("a").as_deref(), Some("curated"));
+        // The next scan finds what is there now, and that is another song.
+        assert_eq!(scan_directory(&lib.db, &lib.root).unwrap().scanned, 1);
+        assert_eq!(lib.names(), ["a", "b"]);
+        assert_eq!(lib.title("b").as_deref(), Some("embedded"));
+    }
+}
+
+/// `scan --force` reads a file that has not changed too, and it can do so until the tags
+/// that it read are written.
+#[test]
+fn a_forced_scan_keeps_the_tags_of_a_file_replaced_since_it_was_read() {
+    let lib = Library::with(&["a"]);
+    retitle(&lib.db, &lib.path("a"), "curated");
+    let (path, before) = (lib.path("a"), lib.db.list_tracks().unwrap());
+    set_hook(&DURING_INGEST_HOOK, move || {
+        std::fs::write(&path, [&flac(8)[..], &[0; 100]].concat()).unwrap();
+    });
+    let opts = ScanOptions {
+        force: true,
+        ..ScanOptions::default()
+    };
+    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+    clear_hook(&DURING_INGEST_HOOK);
+    assert_eq!((stats.scanned, stats.raced), (0, 1));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+    assert_eq!(lib.title("a").as_deref(), Some("curated"));
+}
+
+/// Nor is one that was stamped anew, which does not count as a change of what is served.
+#[test]
+fn a_prune_keeps_a_track_that_was_restamped_since_it_began() {
+    let lib = Library::with(&["a", "b"]);
+    std::fs::remove_file(lib.path("a")).unwrap();
+    let id = lib
+        .db
+        .get_track_by_path(&lib.path("a"))
+        .unwrap()
+        .unwrap()
+        .id;
+    let version = |db: &Db| db.get_track(id).unwrap().unwrap().content_version;
+    let (store, before) = (lib.other(), version(&lib.db));
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        let sql = rusqlite::Connection::open(store.path().unwrap()).unwrap();
+        let sql = sql.execute(
+            "UPDATE tracks SET backing_ctime_ns = backing_ctime_ns + 1 WHERE id = ?1",
+            [id],
+        );
+        assert_eq!(sql.unwrap(), 1);
+    });
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let pruned = || revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned;
+    assert_eq!(pruned(), 0);
+    clear_hook(&AFTER_KNOWN_HOOK);
+    assert_eq!(version(&lib.db), before, "the store does not count it");
+    assert_eq!(pruned(), 1);
+}
+
 /// A track that is tagged while a prune still reads the other files is not the one that the
 /// prune found without a file.
 #[test]
@@ -297,6 +390,78 @@ fn a_nested_target_without_any_of_its_files_is_kept() {
         assert_eq!((stats.kept, stats.pruned), (kept, 2 - kept), "{nested:?}");
         assert_eq!((preview.kept, preview.pruned), (kept, 2 - kept));
         assert_eq!(lib.names().len(), 1 + usize_from(kept));
+    }
+}
+
+/// Whether the target is a folder is not asked of the drive, which can go at any time and
+/// take the folder with it. `--recursive` alone does not say that it was deleted.
+#[test]
+fn a_nested_target_that_goes_during_the_prune_is_kept() {
+    for (confirmed, kept) in [(false, 1), (true, 0)] {
+        let lib = Library::with(&["here", "usb/a"]);
+        let (usb, away) = (lib.root.join("usb"), lib.dir.path().join("away"));
+        let nested = vec![usb.clone()];
+        set_hook(&AFTER_KNOWN_HOOK, move || {
+            std::fs::rename(&usb, &away).unwrap();
+        });
+        let opts = ScanOptions {
+            prune: true,
+            prune_recursive: true,
+            prune_confirmed: confirmed,
+            nested,
+            ..ScanOptions::default()
+        };
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        clear_hook(&AFTER_KNOWN_HOOK);
+        assert_eq!((stats.kept, stats.pruned), (kept, 1 - kept));
+    }
+}
+
+/// A file that cannot be looked at does not show that the drive is there.
+#[test]
+fn a_nested_target_with_only_a_file_out_of_reach_is_kept() {
+    let lib = Library::with(&["here", "usb/a", "usb/x/b"]);
+    std::fs::remove_file(lib.path("usb/a")).unwrap();
+    let Some(locked) = Locked::new(vec![lib.root.join("usb/x")]) else {
+        return;
+    };
+    let opts = ScanOptions {
+        prune: true,
+        nested: vec![lib.root.join("usb")],
+        ..ScanOptions::default()
+    };
+    let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
+    let stats = revalidate_with(&lib.db, &lib.root, &opts);
+    drop(locked);
+    let (preview, stats) = (preview.unwrap().0, stats.unwrap());
+    assert_eq!((stats.kept, stats.pruned), (1, 0));
+    assert_eq!((preview.kept, preview.pruned), (1, 0));
+    assert_eq!(lib.names().len(), 3);
+}
+
+/// Folders that nothing can be read of until this is dropped.
+struct Locked(Vec<PathBuf>);
+
+impl Locked {
+    /// `None` for root, which reads everything.
+    fn new(folders: Vec<PathBuf>) -> Option<Locked> {
+        let locked = Locked(folders);
+        locked.set(0o000);
+        let closed = (locked.0.iter()).all(|folder| std::fs::read_dir(folder).is_err());
+        closed.then_some(locked)
+    }
+
+    fn set(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in &self.0 {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.set(0o755);
     }
 }
 
@@ -564,6 +729,10 @@ fn a_prune_deletes_what_the_shared_table_says() {
             ..ScanOptions::default()
         };
         let left = strings(&case["left"]);
+        let locked = strings(&case["locked"]);
+        let Some(locked) = Locked::new(locked.iter().map(|f| lib.root.join(f)).collect()) else {
+            continue;
+        };
         let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
 
         let between = case["between"].as_object();
@@ -600,6 +769,7 @@ fn a_prune_deletes_what_the_shared_table_says() {
         }
         let ran = revalidate_with(&lib.db, &lib.root, &opts);
         clear_hook(&BEFORE_DELETE_HOOK);
+        drop(locked);
         if case["refused"] == true {
             for refused in [preview.err(), ran.err()] {
                 assert!(

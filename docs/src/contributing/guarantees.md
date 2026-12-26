@@ -161,7 +161,11 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_keeps_a_track_that_was_tagged_since_it_began`
 - `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_without_any_of_its_files_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_that_goes_during_the_prune_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_with_only_a_file_out_of_reach_is_kept`
 - `musefs-core/src/scan/second_writer_tests.rs::what_was_read_of_a_file_replaced_since_is_not_stored`
+- `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_read_gets_no_track`
+- `musefs-core/src/scan/second_writer_tests.rs::a_forced_scan_keeps_the_tags_of_a_file_replaced_since_it_was_read`
 - `musefs-db/tests/tracks.rs::delete_track_if_spares_a_row_changed_since`
 - `musefs-core/src/scan/ogg_probe_tests.rs::revalidate_prune_spares_a_refused_file_whose_track_was_edited_since`
 - `musefs/tests/cli_process.rs::a_target_inside_another_is_covered_by_it`

@@ -62,7 +62,7 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   `recursive=True` deletes those whose folder is gone, and `confirm=True` those where
   only an empty folder is left, or one with only hidden files in it, or one that cannot be
   listed. A track takes both when
-  its folder is gone and the one above is empty. When every file is gone it deletes nothing and raises
+  its folder is gone and the one above is empty. When some files are gone and none is there it deletes nothing and raises
   the new `LibraryMissing`, unless `confirm=True`. A pass given `track_ids` is
   unchanged. `beet musefs --revalidate` keeps and reports the same tracks, through
   `musefs revalidate --prune`, and goes on with the sync; it fails when every file is

@@ -1,5 +1,5 @@
 {
-  "about": "What a prune of a whole library deletes. Run by musefs-core/src/scan/second_writer_tests.rs and contrib/python-musefs/tests/test_prune_cases.py, so that `musefs revalidate --prune` and `prune_missing` cannot come to differ. `files` are scanned. `remove` then deletes files or folders, and `empty` leaves a folder there with nothing in it. `leftover` are other files written after that. `between` is what another program does after the prune has looked at the files and before it deletes a row. `refused` says that nothing is deleted at all. `left` are the files whose tracks remain.",
+  "about": "What a prune of a whole library deletes. Run by musefs-core/src/scan/second_writer_tests.rs and contrib/python-musefs/tests/test_prune_cases.py, so that `musefs revalidate --prune` and `prune_missing` cannot come to differ. `files` are scanned. `remove` then deletes files or folders, and `empty` leaves a folder there with nothing in it. `leftover` are other files written after that. Of the folders in `locked` nothing can be read meanwhile. `between` is what another program does after the prune has looked at the files and before it deletes a row. `refused` says that nothing is deleted at all. `left` are the files whose tracks remain.",
   "cases": [
     {"name": "nothing is gone", "files": ["a/1", "a/2"], "left": ["a/1", "a/2"]},
     {"name": "one file of a folder", "files": ["a/1", "a/2"], "remove": ["a/1"], "left": ["a/2"]},
@@ -23,6 +23,10 @@
     {"name": "everything", "files": ["a/1", "b/1"], "remove": ["a/1", "b/1"], "refused": true, "left": ["a/1", "b/1"]},
     {"name": "everything, recursive", "files": ["a/1", "b/1"], "remove": ["a", "b"], "recursive": true, "refused": true, "left": ["a/1", "b/1"]},
     {"name": "everything, both", "files": ["a/1", "b/1"], "remove": ["a", "b"], "recursive": true, "confirm": true, "left": []},
+    {"name": "everything but what is out of reach", "files": ["a/1", "a/2", "b/1"], "remove": ["a/1", "a/2"], "leftover": ["a/cover.jpg"], "locked": ["b"], "refused": true, "left": ["a/1", "a/2", "b/1"]},
+    {"name": "everything but what is out of reach, confirm", "files": ["a/1", "a/2", "b/1"], "remove": ["a/1", "a/2"], "leftover": ["a/cover.jpg"], "locked": ["b"], "confirm": true, "left": ["b/1"]},
+    {"name": "nothing is gone, but all is out of reach", "files": ["b/1", "b/2"], "locked": ["b"], "left": ["b/1", "b/2"]},
+    {"name": "one file, with another out of reach", "files": ["a/1", "a/2", "b/1"], "remove": ["a/1"], "locked": ["b"], "left": ["a/2", "b/1"]},
     {"name": "the file comes back", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"restore": "a/1"}, "left": ["a/1", "a/2"]},
     {"name": "one of two comes back", "files": ["a/1", "a/2", "a/3"], "remove": ["a/1", "a/2"], "between": {"restore": "a/1"}, "left": ["a/1", "a/3"]},
     {"name": "the track is retagged", "files": ["a/1", "a/2"], "remove": ["a/1"], "between": {"retag": "a/1"}, "left": ["a/1", "a/2"]},
