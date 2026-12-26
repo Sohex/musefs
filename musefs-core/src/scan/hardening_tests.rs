@@ -2526,3 +2526,46 @@ fn nested_targets_are_walked_once_wherever_they_are() {
         }
     }
 }
+
+#[test]
+fn what_could_not_be_read_is_folders_and_links_together() {
+    let tally = super::FailureTally::default();
+    let reasons = [
+        (SkipReason::WalkUnreadable, 2),
+        (SkipReason::WalkSymlink, 3),
+    ];
+    for (reason, times) in reasons {
+        for _ in 0..times {
+            tally.record(reason, format_args!("no"));
+        }
+    }
+    tally.record(SkipReason::WalkCycle, format_args!("no"));
+    assert_eq!(tally.unread(), 5);
+}
+
+#[test]
+fn a_walk_leaves_out_what_is_excluded_and_says_how_much() {
+    crate::warn_limit::log_capture::install();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("music");
+    let elsewhere = root.with_file_name("elsewhere-1");
+    for folder in [
+        root.join("skipped-1/x"),
+        root.join("skipped-2"),
+        elsewhere.clone(),
+    ] {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.flac"), b"x").unwrap();
+    }
+    std::fs::write(root.join("b.flac"), b"x").unwrap();
+    // By a name of its own that is not left out.
+    std::os::unix::fs::symlink(&elsewhere, root.join("link")).unwrap();
+    let given = ["skipped-*", "elsewhere-1", "absent"].map(PathBuf::from);
+    let exclude = Exclusions::new(&given).unwrap();
+    let failures = super::FailureTally::default();
+    let mut out = Vec::new();
+    collect_audio_with(&root, &[], &exclude, &mut out, true, None, &failures).unwrap();
+    assert_eq!(out, [root.join("b.flac")]);
+    let said = crate::warn_limit::log_capture::messages_containing("excluded skipped-*");
+    assert_eq!(said, ["excluded skipped-*=2, elsewhere-1=1, absent=0"]);
+}

@@ -20,7 +20,7 @@ struct Exclusion {
 #[derive(Debug, Clone)]
 enum What {
     /// Everything of this name, at any depth below the target.
-    Name(Vec<u32>),
+    Name(Vec<Character>),
     /// This one, resolved.
     Path(PathBuf),
 }
@@ -61,7 +61,7 @@ impl Exclusions {
         }
         let own_name = || path.file_name().map_or(Path::new(""), Path::new);
         let below = path.strip_prefix(root).unwrap_or_else(|_| own_name());
-        let names: Vec<Vec<u32>> = below.iter().map(characters).collect();
+        let names: Vec<Vec<Character>> = below.iter().map(characters).collect();
         self.0.iter().position(|exclusion| match &exclusion.what {
             What::Name(pattern) => names.iter().any(|name| matches(pattern, name)),
             What::Path(excluded) => path.starts_with(excluded),
@@ -143,27 +143,29 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The characters of a name, with a byte that is part of none as one of its own.
-fn characters(name: &OsStr) -> Vec<u32> {
-    let mut characters = Vec::new();
-    for chunk in name.as_bytes().utf8_chunks() {
-        characters.extend(chunk.valid().chars().map(u32::from));
-        let above_all = u32::from(char::MAX) + 1;
-        characters.extend(chunk.invalid().iter().map(|b| above_all + u32::from(*b)));
-    }
-    characters
+/// A character of a name, or a byte that is part of none.
+type Character = std::result::Result<char, u8>;
+
+fn characters(name: &OsStr) -> Vec<Character> {
+    let chunks = name.as_bytes().utf8_chunks();
+    chunks
+        .flat_map(|chunk| {
+            let bytes = chunk.invalid().iter().map(|b| Err(*b));
+            chunk.valid().chars().map(Ok).chain(bytes)
+        })
+        .collect()
 }
 
-fn matches(pattern: &[u32], name: &[u32]) -> bool {
+fn matches(pattern: &[Character], name: &[Character]) -> bool {
     // After each part of the pattern: whether it can end before each character of the name.
     let mut ends = vec![false; name.len() + 1];
     ends[0] = true;
     for part in pattern {
-        if *part == u32::from('*') {
+        if *part == Ok('*') {
             let first = ends.iter().position(|end| *end).unwrap_or(ends.len());
             ends[first..].fill(true);
         } else {
-            let fits = |c: &u32| *part == u32::from('?') || part == c;
+            let fits = |c: &Character| *part == Ok('?') || part == c;
             let next = ends.iter().zip(name).map(|(end, c)| *end && fits(c));
             ends = std::iter::once(false).chain(next).collect();
         }
@@ -303,5 +305,26 @@ mod tests {
                 "{given} {path}"
             );
         }
+    }
+
+    #[test]
+    fn the_name_of_the_target_itself_counts_when_it_is_the_target() {
+        let exclusions = Exclusions::new(&["music".into()]).unwrap();
+        let [root, below] = ["/no/music", "/no/music/a"].map(Path::new);
+        assert!(exclusions.check_target(root, root).is_err());
+        assert!(exclusions.check_target(below, root).is_ok());
+    }
+
+    #[test]
+    fn a_path_that_is_not_there_is_said_to_be_missing() {
+        crate::warn_limit::log_capture::install();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("there")).unwrap();
+        let given = ["there", "not-there"].map(|name| dir.path().join(name));
+        Exclusions::new(&given).unwrap().warn_of_missing();
+        let named = dir.path().to_str().unwrap();
+        let said = crate::warn_limit::log_capture::messages_containing(named);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("not-there"), "{said:?}");
     }
 }
