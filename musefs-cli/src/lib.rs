@@ -268,7 +268,7 @@ pub enum Command {
         follow_symlinks: bool,
         /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
         /// name, at any depth, with `*` for any characters and `?` for one, or a path if
-        /// there is a slash in it before its end: `new/` is a name, and `./new` a path. Can be
+        /// there is a slash in it other than at its end: `new/` is a name, and `./new` a path. Can be
         /// repeated.
         #[arg(long, value_name = "NAME|PATH")]
         exclude: Vec<PathBuf>,
@@ -323,7 +323,7 @@ pub enum Command {
         follow_symlinks: bool,
         /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
         /// name, at any depth, with `*` for any characters and `?` for one, or a path if
-        /// there is a slash in it before its end: `new/` is a name, and `./new` a path. Can be
+        /// there is a slash in it other than at its end: `new/` is a name, and `./new` a path. Can be
         /// repeated.
         #[arg(long, value_name = "NAME|PATH")]
         exclude: Vec<PathBuf>,

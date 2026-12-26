@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from musefs_common import ForeignSideFile, connect
+from musefs_common import ForeignSideFile, connect, store
 
 SUFFIXES = ("-wal", "-shm", "-journal")
 
@@ -100,15 +100,35 @@ def test_one_of_sqlites_that_has_another_name_is_not_opened(tmp_path, suffix):
         connect(str(tmp_path / "s.db"))
 
 
-@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
-def test_a_database_that_is_called_like_a_side_file_keeps_its_locks(tmp_path, suffix):
-    path = tmp_path / f"s.db{suffix}"
-    holder = sqlite3.connect(path)
-    holder.executescript("CREATE TABLE t (x); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
-    with pytest.raises(ForeignSideFile):
-        connect(str(tmp_path / "s.db"))
+def _assert_locked(path):
     # Another process, as the locks are for those.
     code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"
     other = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True)
     assert "database is locked" in other.stderr
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+@pytest.mark.parametrize("state", ["used", "new", "unreadable"])
+def test_a_database_that_is_called_like_a_side_file_keeps_its_locks(
+    tmp_path, monkeypatch, suffix, state
+):
+    path = tmp_path / f"s.db{suffix}"
+    holder = sqlite3.connect(path)
+    if state != "new":
+        holder.execute("CREATE TABLE t (x)")
+    holder.execute("BEGIN IMMEDIATE")
+
+    def fail(*_):
+        raise OSError("no")
+
+    if state == "unreadable":
+        monkeypatch.setattr(os, "read", fail)
+    # Of the other two there is nothing to see. SQLite would go on to take them for its own.
+    assert store._may_be_sqlites(str(path), suffix) == (state != "used")
+    monkeypatch.undo()
+    _assert_locked(path)
+    if state == "used":
+        with pytest.raises(ForeignSideFile):
+            connect(str(tmp_path / "s.db"))
+        _assert_locked(path)
     holder.close()

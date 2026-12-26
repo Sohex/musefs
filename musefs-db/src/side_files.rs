@@ -60,12 +60,16 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
         // Not opened either, as this is where SQLite has its locks. It grows by 4096 bytes at a time, from the 3 it begins with.
         return meta.len() == 3 || meta.len().is_multiple_of(4096);
     }
+    if meta.len() == 0 {
+        // Not written to yet. Nor opened, as it could be a new database, with locks on it.
+        return true;
+    }
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|mut file| {
         let read = file.by_ref().take(32).read_to_end(&mut head);
-        // A database, whatever its name. This process may have locks on it, as above, so it
-        // stays open. Nothing else has any that closing it could drop.
-        if head.starts_with(DATABASE_MAGIC) {
+        // A database, whatever its name, or what may be one. This process may have locks on it,
+        // as above, so it stays open. Nothing else has any that closing it could drop.
+        if read.is_err() || head.starts_with(DATABASE_MAGIC) {
             std::mem::forget(file);
         }
         read
@@ -74,8 +78,8 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
         // SQLite cannot open it either, and says so.
         return true;
     }
-    // Zeros, or nothing: not written to yet, reset, or lost in a power cut. A journal gets
-    // its first 12 bytes last, once the rest is on the disk.
+    // Zeros: reset, or lost in a power cut. A journal gets its first 12 bytes last, once the
+    // rest is on the disk.
     let (is_ours, blank) = if suffix == "-wal" {
         let is_ours = WAL_MAGIC.iter().any(|magic| head.starts_with(magic));
         (is_ours, 32)
@@ -161,6 +165,21 @@ mod tests {
                 assert_eq!(refusals(&store), vec![Some(other.clone()); 3], "{suffix}");
                 assert_locked(&other);
             }
+        }
+    }
+
+    /// Before its first commit there is nothing in it, and so nothing to tell it by.
+    #[test]
+    fn a_new_database_that_is_called_like_a_side_file_keeps_its_locks() {
+        for suffix in ["-wal", "-journal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let other = side_file(&dir.path().join("s.db"), suffix);
+            let holder = Connection::open(&other).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(std::fs::metadata(&other).unwrap().len(), 0);
+            assert_locked(&other);
+            assert!(may_be_sqlites(&other, suffix));
+            assert_locked(&other);
         }
     }
 

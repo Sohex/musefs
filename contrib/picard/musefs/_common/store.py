@@ -129,19 +129,20 @@ def _may_be_sqlites(path, suffix):
     if suffix == "-shm":
         # Not opened: closing it would drop the locks this process has on it.
         return meta.st_size == 3 or meta.st_size % 4096 == 0
+    if meta.st_size == 0:
+        return True  # It could be a new database, so it is not opened either.
     try:
         file = os.open(path, os.O_RDONLY)
     except OSError:
         return True  # SQLite cannot open it either, and says so.
-    head = b""
+    # What is a database, or may be one, stays open: closing it would drop the locks that this
+    # process may have on it.
     try:
         head = os.read(file, 32)
     except OSError:
         return True
-    finally:
-        # A database stays open: closing it would drop the locks this process may have on it.
-        if not head.startswith(b"SQLite format 3\0"):
-            os.close(file)
+    if not head.startswith(b"SQLite format 3\0"):
+        os.close(file)
     magic, blank = (_WAL_MAGIC, 32) if suffix == "-wal" else (_JOURNAL_MAGIC, 12)
     return head.startswith(magic) or not any(head[:blank])
 
