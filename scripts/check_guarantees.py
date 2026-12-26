@@ -11,8 +11,9 @@ folder, the feature its file needs, and `--ignored` for a test that is `#[ignore
 jobs that can turn a pull request red count, so neither a scheduled workflow does, nor a
 job or step with `continue-on-error` or `if: false`. A command has to be what the line
 runs, and its failure has to count: `echo cargo test` runs nothing, and `! cargo test` and
-`cargo test || true` cannot fail for a test that does. What a job filters by name or skips
-at run time is not looked at.
+`cargo test || true` cannot fail for a test that does. Where that takes more of the shell's
+rules to tell, the command does not count: give it a line of its own. What a job filters by
+name or skips at run time is not looked at.
 """
 
 from __future__ import annotations
@@ -154,18 +155,22 @@ def _counts_for_nothing(block: str, indent: int) -> bool:
 
 
 def split_commands(line: str) -> list[list[str]]:
-    """The commands on a shell line, as words, parted at `&&`, `;`, `|` and the like.
+    """The commands on a shell line whose failure surely ends the script, as words.
 
-    One before a `||`, a `|` or a single `&` is left out: the line goes on when it fails.
+    Of a list with `&&` that is the last one: `bash -e` passes over the others, and goes on
+    with the next line. A line with a `||`, a pipe, a single `&` or a subshell has none,
+    since each can hide what fails before it, or in it.
     """
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     commands: list[list[str]] = [[]]
     for word in lexer:
-        if set(word) <= set("&|;()"):
-            if "|" in word or word == "&":
-                commands.pop()
+        if word == "&&":
+            commands[-1] = []
+        elif word == ";":
             commands.append([])
+        elif set(word) <= set("&|;()"):
+            return []
         else:
             commands[-1].append(word)
     return [command for command in commands if command]
@@ -176,7 +181,9 @@ def workflow_commands(root: Path) -> list[list[str]]:
     workflows = sorted((root / ".github/workflows").glob("*.yml"))
     sources = [gating_text(path.read_text()) for path in workflows]
     called = "".join(sources)
-    sources += [p.read_text() for p in sorted((root / "scripts").glob("*.sh")) if p.name in called]
+    scripts = [p.read_text() for p in sorted((root / "scripts").glob("*.sh")) if p.name in called]
+    # A step's own lines run under `bash -e`. A script has to ask for that.
+    sources += [text for text in scripts if re.search(r"^set -[a-z]*e", text, re.MULTILINE)]
     commands = []
     for source in sources:
         for line in re.sub(r"\\\n\s*", " ", source).splitlines():

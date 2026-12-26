@@ -244,28 +244,47 @@ def test_a_step_that_is_off_or_may_fail_takes_no_other_with_it(repo, off):
 
 def test_a_script_counts_when_a_job_calls_it(repo):
     root, write = repo
-    write("scripts/called.sh", "cargo test -p one\n")
-    write("scripts/by_hand.sh", "cargo test -p two\n")
-    write(".github/workflows/ci.yml", job("./scripts/called.sh"))
+    write("scripts/called.sh", "set -euo pipefail\ncargo test -p one\n")
+    write("scripts/by_hand.sh", "set -euo pipefail\ncargo test -p two\n")
+    write("scripts/goes_on.sh", "set -u\ncargo test -p three\n")
+    write(".github/workflows/ci.yml", job("./scripts/called.sh; ./scripts/goes_on.sh"))
     assert g.workflow_commands(root) == [["cargo", "test", "-p", "one"]]
 
 
 def test_commands_on_one_line_are_taken_apart():
-    line = "cargo test -p a&&cargo test -p b -- --ignored; (pytest x/y); tee log"
-    assert g.split_commands(line) == [
-        ["cargo", "test", "-p", "a"],
-        ["cargo", "test", "-p", "b", "--", "--ignored"],
-        ["pytest", "x/y"],
+    line = "cargo test -p b -- --ignored; cd x&&pytest x/y > log 2>&1;tee log # a || b"
+    commands = g.split_commands(line)
+    assert [words[:3] for words in commands] == [
+        ["cargo", "test", "-p"],
+        ["pytest", "x/y", ">"],
         ["tee", "log"],
     ]
 
 
-@pytest.mark.parametrize("after", ["|| true", "||true", "| tee log", "|& tee log", "& wait"])
-def test_a_command_whose_failure_is_passed_over_is_left_out(after):
-    commands = g.split_commands(f"cargo test -p a && cargo test -p b {after}; cargo test -p c")
-    assert ["cargo", "test", "-p", "a"] in commands
-    assert ["cargo", "test", "-p", "b"] not in commands
-    assert ["cargo", "test", "-p", "c"] in commands
+@pytest.mark.parametrize(
+    "line",
+    [
+        "TEST || true",
+        "TEST||true",
+        "TEST ||",
+        "TEST && true || true",
+        "true && TEST || true",
+        "(TEST && true) || true",
+        "true || TEST",
+        "TEST | tee log",
+        "TEST |& tee log",
+        "TEST && true | tee log",
+        "TEST & wait",
+        "TEST && true & wait",
+        "TEST && true",
+        "TEST && true; true",
+        "TEST &&",
+        "echo $(TEST)",
+    ],
+)
+def test_a_command_whose_failure_can_be_passed_over_is_left_out(line):
+    commands = g.split_commands(line.replace("TEST", "cargo test -p a"))
+    assert not any(words[:1] == ["cargo"] for words in commands)
 
 
 @pytest.mark.parametrize(
