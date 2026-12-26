@@ -3856,16 +3856,16 @@ fn revalidate_pass<M>(
     // Whether a track is the one that this pass began with. Someone may have tagged it
     // since, and it is their tags that a prune would take with it.
     let as_begun = |track: &musefs_db::Track| {
-        let same = existing.get(&track.backing_path).is_some_and(|read| {
+        if existing.get(&track.backing_path).is_some_and(|read| {
             (read.id, read.content_version) == (track.id, track.content_version)
-        });
-        if !same {
-            log::info!(
-                "kept {}: its track has changed meanwhile",
-                track.backing_path.display()
-            );
+        }) {
+            return true;
         }
-        same
+        log::info!(
+            "kept {}: its track has changed meanwhile",
+            track.backing_path.display()
+        );
+        false
     };
 
     if opts.prune {
