@@ -279,6 +279,44 @@ fn a_file_replaced_since_it_was_read_gets_no_track() {
     }
 }
 
+/// What has taken the place of a file that is to be hashed is not waited for. Nothing else
+/// could write to the store until someone writes to the FIFO.
+#[test]
+fn a_fifo_in_place_of_a_moved_file_does_not_hold_the_store() {
+    let lib = Library::new();
+    lib.write("a", 1);
+    let first = ScanOptions {
+        checksum: ChecksumTier::Full,
+        ..ScanOptions::default()
+    };
+    scan_directory_with(&lib.db, &lib.root, &first).unwrap();
+    let before = lib.db.list_tracks().unwrap();
+    std::fs::rename(lib.path("a"), lib.path("b")).unwrap();
+    let fifo = lib.path("b");
+    let (opened, hung) = (Arc::new(AtomicBool::new(false)), fifo.clone());
+    let done = Arc::clone(&opened);
+    set_hook(&AFTER_MISSING_HOOK, move || {
+        std::fs::remove_file(&fifo).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        // So that a scan that waits for it ends, and the test with it.
+        let (fifo, opened) = (hung.clone(), Arc::clone(&opened));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if !opened.load(Ordering::Relaxed) {
+                drop(std::fs::OpenOptions::new().write(true).open(fifo));
+            }
+        });
+    });
+    let started = std::time::Instant::now();
+    let stats = scan_directory_with(&lib.db, &lib.root, &ScanOptions::default()).unwrap();
+    done.store(true, Ordering::Relaxed);
+    clear_hook(&AFTER_MISSING_HOOK);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!((stats.scanned, stats.raced), (0, 1));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+}
+
 /// `scan --force` reads a file that has not changed too, and it can do so until the tags
 /// that it read are written.
 #[test]
@@ -416,6 +454,32 @@ fn a_nested_target_that_goes_during_the_prune_is_kept() {
         clear_hook(&AFTER_KNOWN_HOOK);
         assert_eq!((stats.kept, stats.pruned), (kept, 1 - kept));
     }
+}
+
+/// A root that was resolved before the pass is the one that the pass is over, or none is.
+#[test]
+fn a_root_that_leads_elsewhere_by_now_is_left_alone() {
+    let lib = Library::with(&["a", "b"]);
+    std::fs::remove_file(lib.path("a")).unwrap();
+    let link = lib.dir.path().join("link");
+    std::os::unix::fs::symlink(&lib.root, &link).unwrap();
+    let mut opts = ScanOptions {
+        prune: true,
+        root_resolved: true,
+        ..ScanOptions::default()
+    };
+    let refused = revalidate_with(&lib.db, &link, &opts).unwrap_err();
+    assert!(refused.to_string().contains("nothing was done there"));
+    assert_eq!(lib.names(), ["a", "b"]);
+    // Given as a link in the first place it is followed, as ever.
+    opts.root_resolved = false;
+    let (preview, _) = preview_prune(&lib.db, &link, &opts, &mut Previewed::default()).unwrap();
+    assert_eq!(preview.pruned, 1);
+    opts.root_resolved = true;
+    assert_eq!(
+        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
+        1
+    );
 }
 
 /// A file that cannot be looked at does not show that the drive is there.
@@ -723,6 +787,16 @@ fn a_prune_deletes_what_the_shared_table_says() {
         for name in strings(&case["replaced"]) {
             std::fs::remove_file(lib.path(&name)).unwrap();
             std::fs::create_dir(lib.path(&name)).unwrap();
+        }
+        for name in strings(&case["dead_link"]) {
+            std::fs::remove_file(lib.path(&name)).unwrap();
+            std::os::unix::fs::symlink("/nowhere/at/all", lib.path(&name)).unwrap();
+        }
+        for name in strings(&case["linked"]) {
+            let (path, away) = (lib.root.join(&name), lib.dir.path().join("away"));
+            let path = if path.is_dir() { path } else { lib.path(&name) };
+            std::fs::rename(&path, &away).unwrap();
+            std::os::unix::fs::symlink(&away, &path).unwrap();
         }
         for name in strings(&case["leftover"]) {
             std::fs::write(lib.root.join(&name), b"").unwrap();

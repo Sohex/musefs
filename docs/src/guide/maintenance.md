@@ -63,14 +63,21 @@ listed needs it because nothing shows what is in it. Hidden files, whose names b
 a dot, do not count as something: macOS leaves a `.DS_Store` in such a folder. An album
 or song with such a name does, like `...And Justice for All`, if the store has it.
 
+If a folder has since been replaced by a link, a file missing from where it leads needs
+`--confirm` as well, since the link says nothing of the drive that the folder was on. And
+a link in place of the file itself keeps the track, also if it leads nowhere: its drive
+may be away. Remove the link if the file is gone for good.
+
 A target under which no stored track has its file needs `--confirm` too, whatever is
 left there. Without it that is an error, which exits `1` and prunes nothing under that
 target. The other targets are still done. A file that musefs cannot look at, because of its
-folder's permissions for example, does not count as there, and neither does a folder that
-has taken its name. Its own track is never deleted.
+folder's permissions for example, does not count as there, and neither does a folder or a
+link that has taken its name, or a file behind a link that has taken its folder's. Its own track is never deleted.
 
 If a target does not exist at all, `--prune` exits `1` and does nothing for the others
-either. It could be a drive inside one of them.
+either. It could be a drive inside one of them. A target that is
+a link is the folder that it leads to when the command begins. If that changes before its
+turn, the command stops there and exits `1`.
 
 A target inside another one is covered by it: `revalidate` says so, and does both in one
 pass. The inner one keeps the protection of a target: if it is a folder and none of its

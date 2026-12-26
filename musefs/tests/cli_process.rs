@@ -615,6 +615,69 @@ fn a_prune_does_nothing_while_a_target_is_missing() {
     assert_eq!(count(&db, "tracks"), 1);
 }
 
+/// A target is where it was when the prune began. A link that has come to lead to another
+/// place since would take the prune there, and past the protection of what was named.
+#[test]
+fn a_prune_does_not_follow_a_target_that_is_led_elsewhere() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join("m.db");
+    for file in [
+        "first/in/a.flac",
+        "music/b.flac",
+        "music/usb/c.flac",
+        "other/d.flac",
+    ] {
+        let file = root.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let scan = (musefs().arg("scan").arg(&root).arg("--db").arg(&db))
+        .output()
+        .unwrap();
+    assert!(scan.status.success());
+    let link = root.join("link");
+    std::os::unix::fs::symlink(root.join("other"), &link).unwrap();
+    // Gone, with something left in its folder.
+    std::fs::rename(
+        root.join("music/usb/c.flac"),
+        root.join("music/usb/left.txt"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("first/in/a.flac"),
+        make_flac(&["TITLE=T"], &[0xBB; 40]),
+    )
+    .unwrap();
+
+    // The first pass has something to write, and waits for this.
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut prune = musefs();
+    prune.arg("revalidate").arg("--prune").arg("--db").arg(&db);
+    for target in ["first", "first/in", "link", "music/usb"] {
+        prune.arg(root.join(target));
+    }
+    let mut child = prune
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let mut lines = std::io::BufReader::new(child.stderr.take().unwrap());
+    lines.read_line(&mut said).unwrap();
+    // By then it has looked where all of them are.
+    assert!(said.contains("is covered by"), "{said}");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(root.join("music"), &link).unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    std::io::Read::read_to_string(&mut lines, &mut said).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{said}");
+    assert!(said.contains("music/usb"), "{said}");
+    assert_eq!(count(&db, "tracks"), 4, "{said}");
+}
+
 /// What is no file is not opened, though a track is stored for it and it is asked for by
 /// name: a FIFO never answers.
 #[test]

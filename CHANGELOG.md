@@ -540,6 +540,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`revalidate --prune` does nothing while one of its targets is missing.** It did those
   named before it, and could delete the tracks of a missing drive that was inside one.
 
+- **A FIFO in place of a music file hangs neither a scan nor a mount.**
+
 - **`revalidate --prune` does not take a file that it cannot look at for a sign that a
   drive is there.** One file in a folder without permissions was enough.
 

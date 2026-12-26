@@ -315,7 +315,7 @@ impl HeldBacking {
         crate::metrics::on_open();
         // Opens the semi-trusted DB path verbatim — see the trust-boundary note
         // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
-        let file = std::fs::File::open(&resolved.backing_path)
+        let file = crate::freshness::open_backing(&resolved.backing_path)
             .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
         validate_opened_backing(&file, resolved)?;
         Ok(Arc::new(HeldBacking {

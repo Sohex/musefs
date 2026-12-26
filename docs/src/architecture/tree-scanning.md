@@ -403,7 +403,8 @@ folder is gone too the track is kept unless `--recursive` is given; if the highe
 folder that vanished with it is still there but empty, or has only hidden files in it, as
 an unmounted drive's does, unless `--confirm` is. When every track under the root is gone
 the pass fails and deletes nothing, unless `--confirm` is given. A file that cannot be
-looked at, or a folder in its place, counts neither as gone nor as there. A folder that was named as
+looked at, or has a folder or a link in its place, counts neither as gone nor as there.
+One that is missing below a folder that is a link now takes `--confirm`. A folder that was named as
 a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at

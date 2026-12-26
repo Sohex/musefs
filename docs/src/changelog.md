@@ -1058,10 +1058,16 @@ see the [Release notes](release-notes.md).
 
 - **`revalidate --prune` does nothing while one of its targets is missing.** It did those
   named before it. If the missing one was a drive inside one of them, its tracks were
-  deleted with `--recursive`.
+  deleted with `--recursive`. A target that is a link is resolved once
+  (`ScanOptions::root_resolved`), and no longer again when its turn comes.
+
+- **A FIFO in place of a backing file hangs neither a scan nor a mount.** One that took the
+  file's place between the look at it and the open was waited for, in a scan with the
+  store locked. All backing files are opened by `open_backing` now, which does not wait.
 
 - **A prune does not take a file that it cannot look at for a sign that a drive is
-  there**, nor a folder that has the name of one. With one file gone and all others out of reach, as in a folder without
+  there**, nor a folder or a link in its place. A file missing below a folder that has
+  become a link takes `--confirm`, and a dead link in place of a file keeps its track. With one file gone and all others out of reach, as in a folder without
   permissions, `revalidate --prune` deleted the track of the first. It is refused now,
   as when all are gone. `prune_missing` raises `LibraryMissing`.
 

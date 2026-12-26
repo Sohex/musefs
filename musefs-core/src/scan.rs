@@ -1358,7 +1358,7 @@ fn probe_file(
     tier: ChecksumTier,
     inodes: &InodeKeeping,
 ) -> std::io::Result<ProbeOutcome> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::freshness::open_backing(path)?;
     crate::metrics::on_scan_open();
     let meta = file.metadata()?;
     // Asked once per filesystem per pass: both stats below read this
@@ -1886,6 +1886,9 @@ pub struct ScanOptions {
     /// walk of the root can miss one, behind a folder that cannot be listed. They are part
     /// of the same pass, so each track below the root is updated and pruned once.
     pub nested: Vec<PathBuf>,
+    /// Revalidate only: the root was resolved before, and `nested` along with it. If it
+    /// leads elsewhere by now, the pass fails before it does anything.
+    pub root_resolved: bool,
 }
 
 impl Default for ScanOptions {
@@ -1903,6 +1906,7 @@ impl Default for ScanOptions {
             prune_recursive: false,
             prune_confirmed: false,
             nested: Vec::new(),
+            root_resolved: false,
         }
     }
 }
@@ -2713,7 +2717,7 @@ fn ingest_unit(
         let candidates: Vec<musefs_db::Track> = w
             .tracks_by_fingerprint(fp)?
             .into_iter()
-            .filter(|t| match std::fs::metadata(&t.backing_path) {
+            .filter(|t| match std::fs::symlink_metadata(&t.backing_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                 Ok(_) => false,
                 Err(e) => {
@@ -2753,10 +2757,7 @@ fn ingest_unit(
                         None
                     }
                     Err(e) => {
-                        log::warn!(
-                            "hash confirm failed for {}: {e}; inserting fresh",
-                            unit.abs_path.display()
-                        );
+                        log::warn!("hash confirm failed for {}: {e}", unit.abs_path.display());
                         None
                     }
                 },
@@ -3464,9 +3465,32 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
     revalidate_in(db, root, opts, &Arc::default())
 }
 
-/// Whether `path` is confirmed absent, and not just out of reach.
+/// Whether `path` is confirmed absent, and not just out of reach. A link that leads nowhere
+/// is not: it can lead to a drive that is not there.
 fn is_gone(path: &Path) -> bool {
-    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether there is a file at `path` itself, and not somewhere that a link leads to from
+/// there or from a folder below `root`. Stored paths have no links in them, so that would be
+/// another place, which says nothing of the storage that the file was on. `links` remembers
+/// which folders are links.
+fn is_there(path: &Path, root: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && linked_folder(path, root, links).is_none()
+}
+
+/// The highest folder between `root` and `path` that has become a link.
+fn linked_folder<'a>(
+    path: &'a Path,
+    root: &Path,
+    links: &mut HashMap<PathBuf, bool>,
+) -> Option<&'a Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != root)
+        .filter(|dir| *(links.entry(dir.to_path_buf())).or_insert_with(|| dir.is_symlink()))
+        .last()
 }
 
 /// What a prune has to be told before it deletes a track whose file is gone.
@@ -3491,6 +3515,8 @@ enum FolderState {
     Unlistable,
     /// It is a target by itself, and not one stored file is left under it.
     AllGone,
+    /// It is a link now. What is where that leads does not show that the storage is there.
+    Link,
 }
 
 impl std::fmt::Display for FolderState {
@@ -3503,6 +3529,7 @@ impl std::fmt::Display for FolderState {
             FolderState::AllGone => {
                 "without any of its stored files, as when a drive is not mounted"
             }
+            FolderState::Link => "a link now, and they are not where it leads",
         })
     }
 }
@@ -3698,6 +3725,14 @@ fn revalidate_pass<M>(
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
+    if opts.root_resolved && canon != root {
+        return Err(std::io::Error::other(format!(
+            "{} has come to lead to {} meanwhile; nothing was done there",
+            root.display(),
+            canon.display()
+        ))
+        .into());
+    }
     let root = canon.as_path();
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
@@ -3900,28 +3935,27 @@ fn revalidate_pass<M>(
             .map(|target| (target.as_path(), 0))
             .collect();
         let mut dotted = HashSet::new();
+        let mut links = HashMap::new();
         for track in rows {
             let path = &track.backing_path;
             if !path.starts_with(root) || before.pruned.contains(path) {
                 continue;
             }
             stored += 1;
-            match std::fs::metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(track),
-                Ok(meta) if meta.is_file() => {
-                    there += 1;
-                    for dir in path.ancestors() {
-                        if let Some(there) = nested.get_mut(dir) {
-                            *there += 1;
-                        }
-                        if dir.file_name().is_some_and(is_dotted) {
-                            dotted.insert(dir.to_path_buf());
-                        }
+            // What is out of reach, or has something else in its place, is neither. That is
+            // no sign that it was deleted, and none that the storage is there.
+            if is_there(path, root, &mut links) {
+                there += 1;
+                for dir in path.ancestors() {
+                    if let Some(there) = nested.get_mut(dir) {
+                        *there += 1;
+                    }
+                    if dir.file_name().is_some_and(is_dotted) {
+                        dotted.insert(dir.to_path_buf());
                     }
                 }
-                // Out of reach, or something else has its name. That is no sign that it was
-                // deleted, and none that the storage is there.
-                _ => {}
+            } else if is_gone(path) {
+                gone.push(track);
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file
@@ -3945,15 +3979,17 @@ fn revalidate_pass<M>(
                 .ancestors()
                 .skip(1)
                 .filter(|dir| nested.get(dir) == Some(&0));
-            if let Some(target) = all_gone.last()
+            let unproven = (all_gone.last().map(|dir| (dir, FolderState::AllGone)))
+                .or_else(|| Some((linked_folder(path, root, &mut links)?, FolderState::Link)));
+            if let Some((dir, folder)) = unproven
                 && !opts.prune_confirmed
             {
                 let needs = PruneNeeds {
                     recursive: path.parent().is_some_and(is_gone),
                     confirmed: true,
-                    folder: FolderState::AllGone,
+                    folder,
                 };
-                kept.add(target.to_path_buf(), needs);
+                kept.add(dir.to_path_buf(), needs);
                 return false;
             }
             if let Some((folder, needs)) = vanished_folder(path, root, &dotted, &mut seen)
@@ -4225,7 +4261,7 @@ pub(crate) fn full_file_hash(file: &std::fs::File) -> std::io::Result<String> {
 /// equal the stamp the probe committed to; `Ok(None)` means "changed under us,
 /// cannot confirm", which the caller treats as an unconfirmed match (#690).
 fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<String>> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::freshness::open_backing(path)?;
     crate::metrics::on_scan_open();
     if !describes(&file.metadata()?, expect) {
         return Ok(None);

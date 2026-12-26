@@ -43,6 +43,12 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
         for name in case.get("replaced", []):
             (root / name).unlink()
             (root / name).mkdir()
+        for name in case.get("dead_link", []):
+            (root / name).unlink()
+            (root / name).symlink_to("/nowhere/at/all")
+        for name in case.get("linked", []):
+            (root / name).rename(tmp_path / "away")
+            (root / name).symlink_to(tmp_path / "away")
         for name in case.get("leftover", []):
             write(name)
 

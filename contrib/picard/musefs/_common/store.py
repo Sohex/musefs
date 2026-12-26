@@ -253,11 +253,12 @@ def _delete_as_read(conn, row):
 
 
 def _backing_is_gone(track_id, path, unreadable):
-    """True only if ``path`` is confirmed absent. A path that cannot be stat'd
+    """True only if ``path`` is confirmed absent. A link that leads nowhere is not: it can
+    lead to a drive that is not there. A path that cannot be stat'd
     for any other reason is not a deletion: the row is kept and, when
     ``unreadable`` is a list, recorded there as ``(track_id, path, message)``."""
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError as exc:
@@ -269,13 +270,36 @@ def _backing_is_gone(track_id, path, unreadable):
 _GONE_TOO = "gone too"
 
 
-def _dotted(paths):
+def _is_there(path, links):
+    """Whether there is a file at ``path`` itself, and not somewhere that a link leads to
+    from there or from a folder above. Stored paths have no links in them, so that would be
+    another place, which says nothing of the storage that the file was on. ``links``
+    remembers which folders are links."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    return _linked_folder(path, links) is None
+
+
+def _linked_folder(path, links):
+    """The highest folder above ``path`` that has become a link, or None."""
+    highest = None
+    folder = os.path.dirname(path)
+    while folder != os.path.dirname(folder):
+        if folder not in links:
+            links[folder] = os.path.islink(folder)
+        if links[folder]:
+            highest = folder
+        folder = os.path.dirname(folder)
+    return highest
+
+
+def _dotted(paths, links):
     """The files among ``paths`` that are there and the folders they are in, as far as the
     names begin with a dot. That is not only for hidden files: there is music with names
     like ``...And Justice for All``."""
     found = set()
     for path in paths:
-        if os.sep + "." not in path or not os.path.isfile(path):
+        if os.sep + "." not in path or not _is_there(path, links):
             continue
         while path != os.path.dirname(path):
             if os.path.basename(path).startswith("."):
@@ -314,7 +338,7 @@ def _vanished_folder(path, dotted):
 
 def _is_absent(path):
     try:
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError:
@@ -322,12 +346,16 @@ def _is_absent(path):
     return False
 
 
-def _kept_with_its_folder(path, dotted, folders, recursive, confirm):
+def _kept_with_its_folder(path, dotted, links, folders, recursive, confirm):
     """Why a pass over every track keeps the one at ``path``, whose file is gone, or
     None if it does not. ``folders`` remembers what was found of each folder."""
     own = os.path.dirname(path)
     if own not in folders:
-        folders[own] = _vanished_folder(path, dotted)
+        link = _linked_folder(path, links)
+        if link is None:
+            folders[own] = _vanished_folder(path, dotted)
+        else:
+            folders[own] = link, "a link now, and it is not where that leads", _is_absent(own)
     if folders[own] is None:
         return None
     highest, state, own_is_gone = folders[own]
@@ -351,7 +379,7 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     """Delete track rows whose backing file is confirmed gone; return the count.
 
     "Confirmed" is the whole point: a path counts as missing only when
-    ``os.stat`` raises ``FileNotFoundError``. Every other ``OSError`` -- a
+    ``os.lstat`` raises ``FileNotFoundError``. Every other ``OSError`` -- a
     permission change on a parent directory, a network or removable mount that
     is momentarily unreachable -- means "cannot tell", and the row survives.
     ``ON DELETE CASCADE`` would take that track's plugin-written ``tags`` and
@@ -390,18 +418,21 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
     gone_ids = {row[0] for row in gone}
     others = [path_value(row[1]) for row in rows if row[0] not in gone_ids]
-    # What is out of reach, or no file, does not show that the storage is there.
-    if track_ids is None and gone and not confirm and not any(map(os.path.isfile, others)):
+    links = {}
+    # What is out of reach, or has something else in its place, does not show that the
+    # storage is there.
+    there = (path for path in others if _is_there(path, links))
+    if track_ids is None and gone and not confirm and next(there, None) is None:
         raise LibraryMissing(len(rows))
     if track_ids is None:
         # After every path was looked at, and with another look after the folder: a
         # drive that comes or goes meanwhile then shows in one or the other.
-        dotted = _dotted(others)
+        dotted = _dotted(others, links)
         folders = {}
         known = []
         for row in gone:
             track_id, path = row[0], path_value(row[1])
-            why = _kept_with_its_folder(path, dotted, folders, recursive, confirm)
+            why = _kept_with_its_folder(path, dotted, links, folders, recursive, confirm)
             if why is None:
                 if _backing_is_gone(track_id, path, unreadable):
                     known.append(row)

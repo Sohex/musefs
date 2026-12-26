@@ -467,6 +467,26 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A target to make a pass over.
+struct Outermost<'a> {
+    /// As it was given.
+    named: &'a PathBuf,
+    /// Where that was found to be, if anywhere.
+    path: Option<PathBuf>,
+    /// The canonical paths of the targets inside it.
+    nested: Vec<PathBuf>,
+}
+
+impl Outermost<'_> {
+    /// Set `opts` up for this one, and return the path to give along. That is the one that
+    /// was compared with the other targets, whatever a link may lead to by now.
+    fn prepare(&mut self, opts: &mut musefs_core::ScanOptions) -> &Path {
+        opts.nested = std::mem::take(&mut self.nested);
+        opts.root_resolved = self.path.is_some();
+        self.path.as_ref().unwrap_or(self.named)
+    }
+}
+
 /// The targets that lie in no other one, each with the canonical paths of those inside it.
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
@@ -474,7 +494,7 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 /// A target that cannot be resolved stays, for the pass over it to say why. Not for a
 /// `prune`: it could be a drive inside another target, whose pass would not know to spare
 /// it. Where it would be is not to be guessed either, with links in the way.
-fn outermost(targets: &[PathBuf], prune: bool) -> Result<Vec<(&PathBuf, Vec<PathBuf>)>> {
+fn outermost(targets: &[PathBuf], prune: bool) -> Result<Vec<Outermost<'_>>> {
     let resolved = targets
         .iter()
         .map(|target| match std::fs::canonicalize(target) {
@@ -516,7 +536,11 @@ fn outermost(targets: &[PathBuf], prune: bool) -> Result<Vec<(&PathBuf, Vec<Path
     }
     Ok(outer
         .into_iter()
-        .map(|n| (&targets[n], std::mem::take(&mut nested[n])))
+        .map(|n| Outermost {
+            named: &targets[n],
+            path: resolved[n].clone(),
+            nested: std::mem::take(&mut nested[n]),
+        })
         .collect())
 }
 
@@ -551,11 +575,12 @@ pub fn run_revalidate(
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
-    for (target, nested) in targets {
-        opts.nested = nested;
+    for mut outermost in targets {
+        let path = outermost.prepare(&mut opts).to_path_buf();
+        let target = outermost.named;
         reporter.start_target();
         let start = Instant::now();
-        let stats = match musefs_core::revalidate_with(&db, target, &opts) {
+        let stats = match musefs_core::revalidate_with(&db, &path, &opts) {
             // One unmounted drive says nothing about the targets after it.
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
@@ -622,11 +647,12 @@ pub fn run_prune_preview(
     let mut undone = 0u64;
     let mut refused = 0usize;
     let mut before = musefs_core::Previewed::default();
-    for (target, nested) in targets {
-        opts.nested = nested;
+    for mut outermost in targets {
+        let path = outermost.prepare(&mut opts).to_path_buf();
+        let target = outermost.named;
         reporter.start_target();
         let start = Instant::now();
-        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts, &mut before) {
+        let (stats, tracks) = match musefs_core::preview_prune(&db, &path, &opts, &mut before) {
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;
