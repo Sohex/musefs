@@ -471,6 +471,34 @@ fn a_preview_goes_on_from_the_ones_before_it() {
     }
 }
 
+/// A prune that refuses a root has stored its updates by then, which a preview of the next
+/// root has to know too.
+#[test]
+fn a_preview_goes_on_from_one_that_was_refused() {
+    let lib = Library::with(&["a/gone", "b/changed"]);
+    let roots = ["a", "b"].map(|name| lib.root.join(name));
+    std::os::unix::fs::symlink(&roots[1], roots[0].join("link")).unwrap();
+    lib.write("b/changed", 7);
+    std::fs::remove_file(lib.path("a/gone")).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        follow_symlinks: true,
+        ..ScanOptions::default()
+    };
+    let refused = |result: Result<RevalidateStats>| match result {
+        Err(crate::error::CoreError::LibraryMissing { tracks, .. }) => assert_eq!(tracks, 1),
+        other => panic!("not refused: {other:?}"),
+    };
+    let mut before = Previewed::default();
+    let mut preview = |root| preview_prune(&lib.db, root, &opts, &mut before).map(|(s, _)| s);
+    refused(preview(&roots[0]));
+    let previewed = preview(&roots[1]).unwrap();
+    refused(revalidate_with(&lib.db, &roots[0], &opts));
+    let real = revalidate_with(&lib.db, &roots[1], &opts).unwrap();
+    assert_eq!((real.updated, real.unchanged), (0, 1));
+    assert_eq!(previewed, real);
+}
+
 /// The table that `prune_missing` is held to as well.
 #[test]
 fn a_prune_deletes_what_the_shared_table_says() {

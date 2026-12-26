@@ -102,7 +102,8 @@ settings (handy for testing).
   performers fold to `Name (Role)`. Picard's hidden `~` internals (length,
   rating, …) are never written.
 - **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
-  garbage-collects them.
+  over the library garbage-collects them. Given single files, it does so only if it
+  deletes a track.
 - **Schema version:** the plugin refuses to run if the DB's `user_version`
   differs from the version it targets. The message says which side is behind:
   upgrade the plugin for a store newer than it, or run `musefs migrate` for an

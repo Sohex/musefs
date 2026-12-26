@@ -300,8 +300,8 @@ pub enum Command {
         recursive: bool,
         /// With `--prune`, vouch that the storage is there: also delete tracks where
         /// all that is left is an empty folder, or one with only hidden files, or where no
-        /// file under the target is left. They are kept otherwise, since that is what a drive that is not
-        /// mounted looks like.
+        /// file under the target is left. They are kept otherwise, since that is what a
+        /// drive that is not mounted looks like.
         #[arg(long, requires = "prune")]
         confirm: bool,
         /// With `--prune`, list the tracks it would delete, and why, and write

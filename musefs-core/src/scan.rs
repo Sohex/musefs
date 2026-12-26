@@ -3635,12 +3635,14 @@ pub fn preview_prune<M>(
         })),
         ..opts.clone()
     };
-    let (stats, pruned) = revalidate_pass(db, None, root, &opts, &Arc::default(), before)?;
+    let result = revalidate_pass(db, None, root, &opts, &Arc::default(), before);
+    // A pass that then refuses to prune has stored its updates by that time.
     before.updated.extend(std::mem::take(
         &mut *updated
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     ));
+    let (stats, pruned) = result?;
     before
         .pruned
         .extend(pruned.iter().map(|track| track.path.clone()));
