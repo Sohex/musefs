@@ -746,7 +746,9 @@ impl Musefs {
     }
 
     /// Pass on what a refresh left in the queue because a panic cut it short. Neither the
-    /// snapshot nor the tree has it any more, so no refresh after it would find it.
+    /// snapshot nor the tree has it any more, so no refresh after it would find it. This
+    /// does not wait for the new refresh to work out: that can fail, again and again, and
+    /// the tree that the queue belongs to is being served already.
     fn finish_an_interrupted_refresh(&self, on_changed: &mut impl FnMut(Invalidation)) {
         if !crate::lock::lock_recover(&self.undelivered, "undelivered").is_empty() {
             self.retire_and_notify(on_changed);

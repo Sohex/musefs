@@ -1129,8 +1129,11 @@ fn a_refresh_is_in_progress_until_its_last_notification() {
 }
 
 /// A refresh that is cut short while it reports has changed the tree already, so the next
-/// one finds nothing new. It reports what the first one could not.
-fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(prepare: impl Fn(&std::path::Path)) {
+/// one finds nothing new. It reports what the first one could not, also when it `fails`.
+fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(
+    fails: bool,
+    prepare: impl Fn(&std::path::Path),
+) {
     let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
     let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
     let x = alice_inode(&fs, "X.flac");
@@ -1160,7 +1163,14 @@ fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(prepare: impl Fn(&
         }));
         assert!(cut_short.is_err());
     }
-    seen.extend(refresh_notified(&fs));
+    if fails {
+        fs.force_rebuild_errors_for_test(true);
+        assert!(fs.poll_refresh_notify(|what| seen.push(what)).is_err());
+        fs.force_rebuild_errors_for_test(false);
+        assert_eq!(refresh_notified(&fs), [], "there is nothing left to report");
+    } else {
+        seen.extend(refresh_notified(&fs));
+    }
     seen.sort();
     assert_eq!(seen, due, "each of them, and once");
     writer.replace_tags(ids[0], &retagged).unwrap();
@@ -1170,12 +1180,19 @@ fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(prepare: impl Fn(&
 
 #[test]
 fn a_report_of_a_refresh_that_is_cut_short_is_finished() {
-    a_report_that_is_cut_short_is_finished_by_the_next_refresh(|_| {});
+    for fails in [false, true] {
+        a_report_that_is_cut_short_is_finished_by_the_next_refresh(fails, |_| {});
+    }
 }
 
 #[test]
 fn a_report_of_a_full_rebuild_that_is_cut_short_is_finished() {
-    a_report_that_is_cut_short_is_finished_by_the_next_refresh(force_full_rebuild_refresh);
+    for fails in [false, true] {
+        a_report_that_is_cut_short_is_finished_by_the_next_refresh(
+            fails,
+            force_full_rebuild_refresh,
+        );
+    }
 }
 
 /// The same for ids that no inode can be made from, which SQLite takes and never hands out.
