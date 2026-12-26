@@ -2680,10 +2680,9 @@ fn ingest_unit(
     }
     // It can have been a while since the file was read. What was read of one that has been
     // replaced since is not to be stored, over what another scan has read of the newer one,
-    // over someone's tags, or as a track of its own, which the next scan would pass by.
-    if !still_as_probed(&unit.abs_path, unit.stamp) {
-        return Ok(Ingested::Raced);
-    }
+    // over someone's tags, or as a track of its own, which the next scan would pass by. So
+    // this is asked as the last thing before each write.
+    let replaced = || !still_as_probed(&unit.abs_path, unit.stamp);
     // One decision serves both columns and every write path below: `Set` what
     // this pass computed, and for what it did not, `Keep` only where the row's
     // bytes are provably the same ones. Tier alone cannot make that call — it
@@ -2693,6 +2692,9 @@ fn ingest_unit(
     let hash_write = ChecksumWrite::from_computed(unit.content_hash.as_deref(), unchanged);
 
     if policy == WritePolicy::StructuralOnly {
+        if replaced() {
+            return Ok(Ingested::Raced);
+        }
         refresh_structural_into(
             w,
             &unit.abs_path,
@@ -2745,7 +2747,7 @@ fn ingest_unit(
                     // question on torn bytes (#690). Refuse to answer.
                     Ok(None) => {
                         log::warn!(
-                            "hash confirm for {} saw the file change under it; inserting fresh",
+                            "hash confirm for {} saw the file change under it",
                             unit.abs_path.display()
                         );
                         None
@@ -2768,19 +2770,17 @@ fn ingest_unit(
                     Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
                 },
             };
-            // All of that can have taken a while, the look at the other candidates too. So
-            // both files are looked at again, as the last thing before the move. One that is
-            // no longer what the probe saw is not to get this track's tags, whatever it is
-            // that confirmed it.
-            if !still_as_probed(&unit.abs_path, unit.stamp) {
-                return Ok(Ingested::Raced);
-            }
-            // And a drive can have come back. A file that is there again keeps its track,
-            // and this one is a copy (#842).
+            // The hash may have taken a while, and a drive can have come back in it. A
+            // file that is there again keeps its track, and this one is a copy (#842).
             let back = confirmed && !is_gone(&cand.backing_path);
             // `existing` is None here, and the batch holds the write lock, so
             // the retarget cannot collide with a row already at this path.
             if confirmed && !back {
+                // One that is no longer what the probe saw is not to get this track's tags,
+                // whatever it is that confirmed it.
+                if replaced() {
+                    return Ok(Ingested::Raced);
+                }
                 w.retarget_track(
                     cand.id,
                     &unit.abs_path,
@@ -2817,6 +2817,9 @@ fn ingest_unit(
                 candidates.len(),
             );
         }
+    }
+    if replaced() {
+        return Ok(Ingested::Raced);
     }
     ingest_into(
         w,
@@ -3905,10 +3908,7 @@ fn revalidate_pass<M>(
             stored += 1;
             match std::fs::metadata(path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(track),
-                // Out of reach. That is no sign that it was deleted, and none that the
-                // storage is there.
-                Err(_) => {}
-                Ok(_) => {
+                Ok(meta) if meta.is_file() => {
                     there += 1;
                     for dir in path.ancestors() {
                         if let Some(there) = nested.get_mut(dir) {
@@ -3919,6 +3919,9 @@ fn revalidate_pass<M>(
                         }
                     }
                 }
+                // Out of reach, or something else has its name. That is no sign that it was
+                // deleted, and none that the storage is there.
+                _ => {}
             }
         }
         // An unmounted drive leaves its empty mount point behind, and every file

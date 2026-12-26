@@ -245,6 +245,7 @@ fn a_file_replaced_since_it_was_read_gets_no_track() {
     for (hook, moved, full) in [
         (&DURING_INGEST_HOOK, false, false),
         (&DURING_INGEST_HOOK, true, false),
+        (&AFTER_MISSING_HOOK, false, false),
         (&AFTER_MISSING_HOOK, true, false),
         (&DURING_FULL_HASH_HOOK, true, true),
     ] {
@@ -718,6 +719,10 @@ fn a_prune_deletes_what_the_shared_table_says() {
         for name in strings(&case["empty"]) {
             std::fs::remove_dir_all(lib.root.join(&name)).unwrap();
             std::fs::create_dir(lib.root.join(&name)).unwrap();
+        }
+        for name in strings(&case["replaced"]) {
+            std::fs::remove_file(lib.path(&name)).unwrap();
+            std::fs::create_dir(lib.path(&name)).unwrap();
         }
         for name in strings(&case["leftover"]) {
             std::fs::write(lib.root.join(&name), b"").unwrap();

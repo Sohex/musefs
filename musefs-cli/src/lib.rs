@@ -471,12 +471,24 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
 /// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why.
-fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
-    let resolved: Vec<Option<PathBuf>> = targets
+/// A target that cannot be resolved stays, for the pass over it to say why. Not for a
+/// `prune`: it could be a drive inside another target, whose pass would not know to spare
+/// it. Where it would be is not to be guessed either, with links in the way.
+fn outermost(targets: &[PathBuf], prune: bool) -> Result<Vec<(&PathBuf, Vec<PathBuf>)>> {
+    let resolved = targets
         .iter()
-        .map(|target| std::fs::canonicalize(target).ok())
-        .collect();
+        .map(|target| match std::fs::canonicalize(target) {
+            Ok(path) => Ok(Some(path)),
+            Err(e) if prune => Err(e).with_context(|| {
+                format!(
+                    "refusing to prune, and nothing was deleted, because a target cannot be \
+                     reached: {}",
+                    target.display()
+                )
+            }),
+            Err(_) => Ok(None),
+        })
+        .collect::<Result<Vec<Option<PathBuf>>>>()?;
     let mut first: HashMap<&Path, usize> = HashMap::new();
     for (n, path) in resolved.iter().enumerate() {
         if let Some(path) = path {
@@ -502,10 +514,10 @@ fn outermost(targets: &[PathBuf]) -> Vec<(&PathBuf, Vec<PathBuf>)> {
             _ => outer.push(n),
         }
     }
-    outer
+    Ok(outer
         .into_iter()
         .map(|n| (&targets[n], std::mem::take(&mut nested[n])))
-        .collect()
+        .collect())
 }
 
 /// Open the DB once and revalidate each target, preserving curated metadata.
@@ -535,7 +547,7 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, prune)?;
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -605,7 +617,7 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets);
+    let targets = outermost(targets, true)?;
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;

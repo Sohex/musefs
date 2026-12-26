@@ -537,6 +537,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dry run counted its files twice. Both are now done in one pass. If none of the inner
   one's files is there, its tracks are kept unless you add `--confirm`.
 
+- **`revalidate --prune` does nothing while one of its targets is missing.** It did those
+  named before it, and could delete the tracks of a missing drive that was inside one.
+
 - **`revalidate --prune` does not take a file that it cannot look at for a sign that a
   drive is there.** One file in a folder without permissions was enough.
 

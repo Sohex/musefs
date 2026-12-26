@@ -564,6 +564,57 @@ fn a_target_inside_another_is_covered_by_it() {
     assert_eq!(count(&db, "tracks"), 1);
 }
 
+/// A drive that was named and is not there stops a prune before it begins, wherever it is
+/// named. The library around it would otherwise be pruned without knowing of it.
+#[test]
+fn a_prune_does_nothing_while_a_target_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let (music, usb, link) = (
+        dir.path().join("music"),
+        dir.path().join("music/usb"),
+        dir.path().join("link"),
+    );
+    std::fs::create_dir_all(&usb).unwrap();
+    std::os::unix::fs::symlink(&usb, &link).unwrap();
+    for file in ["a.flac", "b.flac", "usb/c.flac"].map(|file| music.join(file)) {
+        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    }
+    let run = |command: &str, targets: &[&PathBuf], extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(command).args(targets).arg("--db").arg(&db);
+        let out = musefs.args(extra).output().unwrap();
+        let text = [&out.stdout[..], &out.stderr].concat();
+        (out.status.code(), String::from_utf8(text).unwrap())
+    };
+    assert_eq!(run("scan", &[&music], &[]).0, Some(0));
+    std::fs::remove_dir_all(&usb).unwrap();
+    std::fs::remove_file(music.join("b.flac")).unwrap();
+    for (missing, extra) in [
+        (&usb, &["--prune", "--recursive"][..]),
+        (&usb, &["--prune", "--recursive", "--dry-run"]),
+        (&usb, &["--prune", "--recursive", "--confirm"]),
+        (&link, &["--prune", "--recursive"]),
+    ] {
+        for targets in [[&music, missing], [missing, &music]] {
+            let (code, said) = run("revalidate", &targets, extra);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains(&missing.display().to_string()), "{said}");
+            assert!(said.contains("nothing was deleted"), "{said}");
+            assert!(!said.contains("would prune"), "{said}");
+            assert_eq!(count(&db, "tracks"), 3);
+        }
+    }
+    // Without `--prune` there is nothing to lose, and what comes before it is refreshed.
+    let (code, said) = run("revalidate", &[&music, &usb], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("revalidated"), "{said}");
+    // The library by itself is as it was.
+    let (code, said) = run("revalidate", &[&music], &["--prune", "--recursive"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
 /// What is no file is not opened, though a track is stored for it and it is asked for by
 /// name: a FIFO never answers.
 #[test]

@@ -1056,8 +1056,12 @@ see the [Release notes](release-notes.md).
   `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
   a dry run over roots that links connect counts each update once.
 
+- **`revalidate --prune` does nothing while one of its targets is missing.** It did those
+  named before it. If the missing one was a drive inside one of them, its tracks were
+  deleted with `--recursive`.
+
 - **A prune does not take a file that it cannot look at for a sign that a drive is
-  there.** With one file gone and all others out of reach, as in a folder without
+  there**, nor a folder that has the name of one. With one file gone and all others out of reach, as in a folder without
   permissions, `revalidate --prune` deleted the track of the first. It is refused now,
   as when all are gone. `prune_missing` raises `LibraryMissing`.
 

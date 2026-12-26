@@ -372,7 +372,8 @@ with the flag.
 
 If you give `revalidate` a folder and another folder inside it, it now takes only the
 outer one and says so. Of an inner folder without any of its files it keeps the tracks,
-unless you add `--confirm`.
+unless you add `--confirm`. If a target does not exist, a prune does nothing for the
+others either. For drives that come and go, use one command for each.
 
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:

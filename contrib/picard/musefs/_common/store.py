@@ -275,7 +275,7 @@ def _dotted(paths):
     like ``...And Justice for All``."""
     found = set()
     for path in paths:
-        if os.sep + "." not in path or not os.path.exists(path):
+        if os.sep + "." not in path or not os.path.isfile(path):
             continue
         while path != os.path.dirname(path):
             if os.path.basename(path).startswith("."):
@@ -390,8 +390,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     gone = [row for row in rows if _backing_is_gone(row[0], path_value(row[1]), unreadable)]
     gone_ids = {row[0] for row in gone}
     others = [path_value(row[1]) for row in rows if row[0] not in gone_ids]
-    # A file that is out of reach does not show that the storage is there.
-    if track_ids is None and gone and not confirm and not any(map(os.path.exists, others)):
+    # What is out of reach, or no file, does not show that the storage is there.
+    if track_ids is None and gone and not confirm and not any(map(os.path.isfile, others)):
         raise LibraryMissing(len(rows))
     if track_ids is None:
         # After every path was looked at, and with another look after the folder: a

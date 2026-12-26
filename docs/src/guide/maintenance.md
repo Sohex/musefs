@@ -66,7 +66,11 @@ or song with such a name does, like `...And Justice for All`, if the store has i
 A target under which no stored track has its file needs `--confirm` too, whatever is
 left there. Without it that is an error, which exits `1` and prunes nothing under that
 target. The other targets are still done. A file that musefs cannot look at, because of its
-folder's permissions for example, does not count as there. Its own track is never deleted.
+folder's permissions for example, does not count as there, and neither does a folder that
+has taken its name. Its own track is never deleted.
+
+If a target does not exist at all, `--prune` exits `1` and does nothing for the others
+either. It could be a drive inside one of them.
 
 A target inside another one is covered by it: `revalidate` says so, and does both in one
 pass. The inner one keeps the protection of a target: if it is a folder and none of its
