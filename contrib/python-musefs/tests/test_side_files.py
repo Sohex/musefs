@@ -108,7 +108,7 @@ def test_a_database_that_is_called_like_a_side_file_keeps_its_locks(tmp_path, su
     with pytest.raises(ForeignSideFile):
         connect(str(tmp_path / "s.db"))
     # Another process, as the locks are for those.
-    code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], 0).execute('BEGIN IMMEDIATE')"
+    code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"
     other = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True)
     assert "database is locked" in other.stderr
     holder.close()
