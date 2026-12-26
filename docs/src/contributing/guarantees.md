@@ -21,7 +21,7 @@ one that does not exist or that no pull request runs.
 
 ### After a refresh, a read gets the file as the store now describes it, or fails
 
-No read mixes the old version of a file with the new. A name leads to the track that has
+No read after it mixes the old version of a file with the new. A name leads to the track that has
 it now, a name that is gone is gone, and a file that was open before the refresh goes on
 being the same track, under whatever name it has, or none if `--skip-on-missing` has
 hidden it. That holds for what the kernel had
@@ -29,17 +29,21 @@ cached too, with `--keep-cache` and without.
 
 **Limits**
 
-- Between a writer's commit and the refresh that picks it up, a read may get either
-  version. The refresh follows the first lookup or listing that reaches musefs once
+- Between a writer's commit and the end of the refresh that picks it up, a read may get
+  either version, and one large read may get part of each: some of its pages can be in the
+  kernel's cache from before, while the rest are read anew. The refresh follows the first lookup or listing that reaches musefs once
   `--poll-interval-ms` has passed.
 - It is about changes that the store records. A backing file that is rewritten is
   noticed when musefs next checks it, which is on every read that reaches musefs, but not
   on one that the kernel answers from its cache.
 - That check goes by size, mtime, ctime and inode, and by the fingerprint if only ctime
   moved. The fingerprint samples the audio. A rewrite that keeps the size, puts the mtime
-  back and falls between the samples is served until a `revalidate`, and one at
-  `--checksum full` is sure to find it
-  ([Freshness](../architecture/tree-scanning.md#freshness-two-version-counters)).
+  back and falls between the samples is served until a `revalidate --checksum full` finds
+  it ([Freshness](../architecture/tree-scanning.md#freshness-two-version-counters)). That
+  pass has to be the first one since the rewrite: one that goes by the fingerprint records
+  the new ctime, and the file then looks unchanged to the next, which does not read a file
+  again whose size, mtime, ctime and inode are the stored ones and that has all its
+  checksums.
 - With kernel passthrough, a `--mode structure-only` file is checked when it is opened,
   and not again.
 - A folder that was opened before the refresh is listed to its end as it was. The names
@@ -49,9 +53,8 @@ cached too, with `--keep-cache` and without.
 - The order of events that this rests on is that of the Linux kernel. The tests run on
   FreeBSD too. On macOS nothing tests it on a real mount.
 - On FreeBSD it does not hold with `--keep-cache`, which is off by default there, nor for a
-  file that is mapped into memory. A name or a size can be late by the cache time. A
-  program that has a file open while its original is replaced gets an I/O error when it
-  opens it again, until it has closed it ([why](../guide/installation.md#freebsd)).
+  file that is mapped into memory. A name or a size can be late by the cache time
+  ([why](../guide/installation.md#freebsd)).
 
 **Tests**
 
@@ -71,7 +74,14 @@ cached too, with `--keep-cache` and without.
 - `musefs-core/tests/facade.rs::a_change_to_a_hidden_track_is_reported_by_a_full_rebuild`
 - `musefs-core/src/facade/tests.rs::an_old_layout_that_is_published_late_is_resolved_again`
 - `musefs-core/src/facade/tests.rs::a_rebuild_that_heals_reports_every_track`
+- `musefs-core/src/facade/tests.rs::a_handle_goes_over_to_the_file_that_the_row_describes`
+- `musefs-core/tests/facade.rs::a_report_of_a_refresh_that_is_cut_short_is_finished`
+- `musefs-core/tests/facade.rs::a_report_of_a_full_rebuild_that_is_cut_short_is_finished`
+- `musefs-core/tests/facade.rs::a_hidden_track_keeps_its_inode_whatever_its_id`
+- `musefs-core/src/tree.rs::edits_among_names_that_look_like_ranks_match_a_new_tree`: random
+  changes to the tree, compared with one that is built anew.
 - `musefs-core/tests/checksums.rs::a_full_hash_that_differs_outranks_an_equal_fingerprint`
+- `musefs-core/tests/checksums.rs::a_first_full_hash_finds_what_the_fingerprint_misses`
 - `musefs-core/tests/checksums.rs::a_fingerprint_that_differs_outranks_an_equal_stamp`
 - `musefs-core/tests/checksums.rs::a_header_that_is_copied_when_serving_is_in_the_fingerprint`
 
@@ -89,8 +99,11 @@ every change that the store records, and are not sent back to files that did not
   program that drops those can miss one.
 - "Only then" allows for doubt: where musefs cannot tell whether the bytes changed, the
   mtime moves. That happens once per file on the first `revalidate` after the upgrade to
-  2.0.0, and when the ctime of a file with a full hash moved and the next scan computes
-  only its fingerprint.
+  2.0.0, when the ctime of a file with a full hash moved and the next scan computes
+  only its fingerprint, and when the ctime moved and the next scan computes the first full
+  hash.
+- A program that writes a tag or a picture to the store counts as changing it, also when it
+  writes what was there.
 
 **Tests**
 

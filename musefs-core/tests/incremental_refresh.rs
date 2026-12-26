@@ -806,9 +806,9 @@ proptest! {
     fn incremental_equivalent_to_full_under_random_edits(
         ops in proptest::collection::vec(
             prop_oneof![
-                (0usize..8, "[A-B]", "[x-y]").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
+                (0usize..8, "[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
                 (0usize..8).prop_map(Op::Delete),
-                ("[A-B]", "[x-y]").prop_map(|(a, t)| Op::Add(a, t)),
+                ("[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(a, t)| Op::Add(a, t)),
             ], 0..24)
     ) {
         let target = small_corpus(6);

@@ -198,7 +198,13 @@ or a `--match=fast` retarget that confirms nothing — clears the column rather 
 leaving the previous bytes' hash standing. A `revalidate --checksum=full`
 restores it. A pass over a file that has not changed keeps the hash it already
 has, so a cheap pass never undoes an expensive one. A `chmod` counts as a change here:
-it moves the file's ctime, and a fingerprint is not enough to stand in for a full hash.
+it moves the file's ctime, and a fingerprint is not enough to stand in for a full hash. For
+the same reason, a file whose ctime moved and that gets its first full hash gets a new
+mtime in the mount, once, even if a `chmod` was all it was.
+
+`revalidate` does not read a file again that has the size, mtime, ctime and inode it had and
+all the checksums the tier asks for. `--checksum=full` is therefore no check for bytes that
+went bad on the disk.
 
 Run `scan` after a move and ideally **before** any `revalidate` — `revalidate`
 only refreshes already tracked rows, so a moved file must be re-seeded before

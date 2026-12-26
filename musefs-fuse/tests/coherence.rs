@@ -139,9 +139,6 @@ struct HeldFile {
     file: File,
     id: i64,
     opened_as: String,
-    /// The backing file was replaced or the track deleted since, so a read may fail.
-    /// It still may not return anything but the right bytes.
-    may_fail: bool,
 }
 
 struct HeldDir {
@@ -478,9 +475,7 @@ impl World {
         let beside = t.file.with_extension("new");
         std::fs::write(&beside, flac(t.owner, t.writing)).unwrap();
         std::fs::rename(&beside, &t.file).unwrap();
-        let id = t.id;
         self.revalidate();
-        self.allow_failure(id);
     }
 
     fn delete_and_add(&mut self, n: usize, label: &str) {
@@ -488,7 +483,6 @@ impl World {
         let gone = self.tracks[n].id;
         std::fs::remove_file(&self.tracks[n].file).unwrap();
         self.db.delete_track(gone).unwrap();
-        self.allow_failure(gone);
         let owner = self.next_owner;
         self.next_owner += 1;
         let file = self.library.join(format!("t{owner}.flac"));
@@ -505,12 +499,6 @@ impl World {
             self.tracks[n].title = self.fresh("Title");
         }
         write_tags(&self.db, &self.tracks[n]);
-    }
-
-    fn allow_failure(&mut self, id: i64) {
-        for held in self.held.iter_mut().filter(|h| h.id == id) {
-            held.may_fail = true;
-        }
     }
 
     /// Commit some edits and see the refresh through, with readers running all along.
@@ -622,37 +610,38 @@ impl World {
             let want = truth.track(held.id);
             let at = self.rng.next() % (AUDIO_LEN as u64);
             let mut part = vec![0u8; 5000];
-            let first = held.file.read_at(&mut part, at);
-            let all = read_all(&held.file);
-            match (&want, first, all) {
-                (Ok(want), Ok(n), Ok(all)) => {
-                    let from = usize::try_from(at).unwrap();
-                    let due = &want[from..want.len().min(from + n)];
-                    if part[..n] != *due {
-                        return Err(format!("{who}, at {at}: {}", difference(&part[..n], due)));
+            let first = held.file.read_at(&mut part, at).map(|n| part[..n].to_vec());
+            // Each by itself: whatever a read returns must be right, also when another fails.
+            for (from, whole, got) in [(at, false, first), (0, true, read_all(&held.file))] {
+                match (&want, got) {
+                    (Ok(want), Ok(got)) => {
+                        let from = usize::try_from(from).unwrap();
+                        let to = if whole {
+                            want.len()
+                        } else {
+                            want.len().min(from + got.len())
+                        };
+                        let due = &want[from..to];
+                        if got != due {
+                            return Err(format!("{who}, at {from}: {}", difference(&got, due)));
+                        }
                     }
-                    if all != *want {
-                        return Err(format!("{who}: {}", difference(&all, want)));
+                    (Ok(_), Err(e)) => return Err(format!("{who}, at {from}: {e}")),
+                    (Err(_), Ok(got)) if !got.is_empty() => {
+                        return Err(format!("{who}: still served, though the track is gone"));
                     }
-                    let size = held
-                        .file
-                        .metadata()
-                        .map_err(|e| format!("{who}: {e}"))?
-                        .len();
-                    if size != want.len() as u64 {
-                        return Err(format!("{who}: size {size}, not {}", want.len()));
-                    }
+                    (Err(_), _) => {}
                 }
-                (Ok(_), first, all) => {
-                    if !held.may_fail {
-                        let why = first.err().or(all.err()).unwrap();
-                        return Err(format!("{who}: {why}"));
-                    }
+            }
+            if let Ok(want) = &want {
+                let size = held
+                    .file
+                    .metadata()
+                    .map_err(|e| format!("{who}: {e}"))?
+                    .len();
+                if size != want.len() as u64 {
+                    return Err(format!("{who}: size {size}, not {}", want.len()));
                 }
-                (Err(_), Ok(_), Ok(all)) if !all.is_empty() => {
-                    return Err(format!("{who}: still served, though the track is gone"));
-                }
-                (Err(_), ..) => {}
             }
         }
         Ok(())
@@ -675,21 +664,7 @@ impl World {
             for name in names {
                 let at = self.mount.join(&name);
                 let meta = std::fs::metadata(&at).map_err(|e| format!("{name}: {e}"))?;
-                let read = || File::open(&at).and_then(|f| read_all(&f));
-                let mut got = read();
-                // On FreeBSD a process that has the file open gets that same handle
-                // again, which must fail if the backing file was replaced. It has to be
-                // over once the old handle is closed.
-                if cfg!(target_os = "freebsd") && got.is_err() {
-                    let of_it = |held: &HeldFile| {
-                        held.may_fail
-                            && truth.core.lookup_track_inode_for_test(held.id) == Some(ino)
-                    };
-                    if self.held.iter().any(of_it) {
-                        self.held.retain(|held| !of_it(held));
-                        got = read();
-                    }
-                }
+                let got = File::open(&at).and_then(|f| read_all(&f));
                 let got = got.map_err(|e| format!("{name}: {e}"))?;
                 if got != want {
                     return Err(format!("{name}: {}", difference(&got, &want)));
@@ -760,7 +735,7 @@ impl World {
     /// Let go of some handles and take others.
     fn reopen_some(&mut self, truth: &Truth) {
         for n in (0..self.held.len()).rev() {
-            if self.held[n].may_fail || self.rng.one_in(4) {
+            if truth.track(self.held[n].id).is_err() || self.rng.one_in(4) {
                 self.held.swap_remove(n);
             }
         }
@@ -776,7 +751,6 @@ impl World {
                 file: File::open(self.mount.join(path)).unwrap(),
                 id,
                 opened_as: path.clone(),
-                may_fail: false,
             });
         }
         for n in (0..self.held_dirs.len()).rev() {

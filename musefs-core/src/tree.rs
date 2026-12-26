@@ -134,15 +134,22 @@ impl InodeAllocator {
 
     /// The inode for the file that serves `track_id`.
     fn file(&mut self, track_id: i64) -> u64 {
-        if let Some(ino) = track_inode(track_id) {
-            return ino;
-        }
-        if let Some(&ino) = self.strays.get(&track_id) {
+        if let Some(ino) = self.inode_of(track_id) {
             return ino;
         }
         let ino = self.count_up();
         self.strays.insert(track_id, ino);
         ino
+    }
+
+    /// The inode that `track_id` has, or had when it was last in the tree.
+    pub(crate) fn inode_of(&self, track_id: i64) -> Option<u64> {
+        track_inode(track_id).or_else(|| self.strays.get(&track_id).copied())
+    }
+
+    /// The track with an id out of [`track_inode`]'s range that `inode` was given to.
+    pub(crate) fn stray_track(&self, inode: u64) -> Option<i64> {
+        (self.strays.iter()).find_map(|(&id, &given)| (given == inode).then_some(id))
     }
 
     fn count_up(&mut self) -> u64 {
@@ -950,7 +957,7 @@ impl VirtualTree {
                 .map(|s| &*s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
             match self.inode_of_track(id) {
-                Some(ino) if self.path_of(ino) == new_path => { /* path stable: nothing */ }
+                Some(leaf) if self.renders_to(leaf, new_path) => { /* path stable: nothing */ }
                 Some(_) => {
                     moved_out.push(id);
                     moved_in.push(id);
@@ -1019,7 +1026,14 @@ impl VirtualTree {
                 .get(&id)
                 .map(|s| &s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
+            let (d, _) = self.deepest_existing_ancestor(rendered);
             self.insert_file(id, rendered, alloc);
+            // The name was free in the old tree, so step 1 let it be, and another track of
+            // this change took it first. The rank that this one got for that can be what a
+            // track with a higher id is called, which has to make way for it.
+            if self.is_ranked_in(d, id) {
+                dirty.insert(d);
+            }
         }
 
         // (3) Keep only dirty dirs that still exist; (4) reduce to top-most and rebuild.
@@ -1061,6 +1075,41 @@ impl VirtualTree {
         alloc: &mut InodeAllocator,
     ) -> std::result::Result<usize, RebuildError> {
         self.apply_changes_reinserting(new_paths, changed, added, removed, alloc, &mut Vec::new())
+    }
+
+    /// Whether the child of `dir` that `track_id` is, or is in, has a rank.
+    fn is_ranked_in(&self, dir: u64, track_id: i64) -> bool {
+        let mut at = self.inode_of_track(track_id);
+        while let Some(ino) = at
+            && ino != Self::ROOT
+            && let Some(node) = self.nodes.get(&ino)
+        {
+            if node.parent == dir {
+                return node.name != node.rendered_name;
+            }
+            at = Some(node.parent);
+        }
+        false
+    }
+
+    /// Whether the file `leaf` was put in the tree for the rendered `path`.
+    ///
+    /// The names it is listed under do not tell. One can have got a rank for a collision, and
+    /// a track that is retagged to be called just that has moved: its name is one that others
+    /// may collide with now.
+    fn renders_to(&self, leaf: u64, path: &str) -> bool {
+        let comps: Vec<&str> = path_components(path).collect();
+        let mut at = leaf;
+        for (depth, comp) in comps.iter().enumerate().rev() {
+            let Some(node) = self.nodes.get(&at) else {
+                return false;
+            };
+            if *node.rendered_name != *truncate_component(comp, depth + 1 == comps.len()) {
+                return false;
+            }
+            at = node.parent;
+        }
+        at == Self::ROOT
     }
 
     /// The deepest directory that exists in the current tree along the RENDERED path
@@ -2509,16 +2558,28 @@ mod tests {
     #[test]
     fn apply_changes_moved_and_added_ids_colliding_on_fresh_key_rank_by_id() {
         // id 3 (moved) and id 7 (added) both land on the brand-new key "B/t.flac".
-        // Neither collides with an EXISTING child, so no rebuild is triggered; the
-        // insertions themselves must still rank by id (3 -> base, 7 -> " (2)"),
-        // not by added-before-moved processing order.
+        // The insertions must rank by id (3 -> base, 7 -> " (2)"), not by
+        // added-before-moved processing order. The rank may be a name that another
+        // track has, so the folder is rebuilt.
         let before = vec![(3, "A/old.flac".into()), (5, "A/keep.flac".into())];
         let after = vec![
             (3, "B/t.flac".into()),
             (5, "A/keep.flac".into()),
             (7, "B/t.flac".into()),
         ];
-        assert_apply_matches_build(&before, &after, &[3], &[7], &[], 0);
+        assert_apply_matches_build(&before, &after, &[3], &[7], &[], 1);
+    }
+
+    /// The rank that a new collision gives to track 3 is what track 9 is called, which makes
+    /// way for it in a new tree.
+    #[test]
+    fn a_rank_given_on_insertion_can_take_the_name_of_a_later_track() {
+        let before = vec![(9, "X (2)".into())];
+        let after = vec![(1, "X".into()), (3, "X".into()), (9, "X (2)".into())];
+        assert_apply_matches_build(&before, &after, &[], &[1, 3], &[], 1);
+        // Without a clash nothing is rebuilt, whatever the names look like.
+        let after = vec![(1, "X".into()), (3, "Y".into()), (9, "X (2)".into())];
+        assert_apply_matches_build(&before, &after, &[], &[1, 3], &[], 0);
     }
 
     #[test]
@@ -2553,6 +2614,117 @@ mod tests {
             (5, "D/x.flac".into()),
         ];
         assert_apply_matches_build(&before, &after, &[], &[1], &[], 1);
+    }
+
+    /// Track 2 is listed under a name that only a collision gave it, and is then retagged to
+    /// be called that. It has the same name, and a track that comes after it does not.
+    #[test]
+    fn a_track_retagged_to_its_ranked_name_has_moved() {
+        let folders = |second: &str| {
+            vec![
+                (1, "X".into()),
+                (2, format!("{second}/Y.flac").into()),
+                (3, "X (2)/Z.flac".into()),
+            ]
+        };
+        assert_apply_matches_build(&folders("X"), &folders("X (2)"), &[2], &[], &[], 1);
+        let files = |second: &str| vec![(1, "a.flac".into()), (2, second.into())];
+        assert_apply_matches_build(&files("a.flac"), &files("a (2).flac"), &[2], &[], &[], 1);
+    }
+
+    /// Random edits among names that are each other's ranks, for files and for folders.
+    #[test]
+    fn edits_among_names_that_look_like_ranks_match_a_new_tree() {
+        const PATHS: [&str; 12] = [
+            "X",
+            "X (2)",
+            "X (3)",
+            "X (2) (2)",
+            "X/Y",
+            "X (2)/Y",
+            "X (2)/Y (2)",
+            "X/Y/Z",
+            "X/Y (2)/Z",
+            "X (2)/Y/Z",
+            "X/Y/Z (2)",
+            "X/Y (2)",
+        ];
+        let mut seed = 1u64;
+        let mut below = |n: u64| {
+            // An LCG: its high bits are the random ones.
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut alloc = InodeAllocator::new(false);
+        let mut tree = VirtualTree::build_with(&[], &mut alloc);
+        let mut paths = std::collections::BTreeMap::<i64, RenderedPath>::new();
+        for step in 0..4000 {
+            let (mut changed, mut added, mut removed) = (vec![], vec![], vec![]);
+            for id in 1..=6 {
+                if below(3) > 0 {
+                    continue;
+                }
+                let path = PATHS[usize::try_from(below(PATHS.len() as u64)).unwrap()];
+                if below(5) == 0 {
+                    if paths.remove(&id).is_some() {
+                        removed.push(id);
+                    }
+                } else if paths.insert(id, path.into()).is_some() {
+                    changed.push(id);
+                } else {
+                    added.push(id);
+                }
+            }
+            let states = paths.iter().map(|(&id, path)| (id, trs(path))).collect();
+            let mut told = [changed.clone(), removed.clone()].concat();
+            let before = tree.clone();
+            tree.apply_changes_reinserting(
+                &states, &changed, &added, &removed, &mut alloc, &mut told,
+            )
+            .unwrap();
+            let all: Vec<_> = paths.iter().map(|(&id, path)| (id, path.clone())).collect();
+            let wanted = VirtualTree::build_with(&all, &mut alloc.clone());
+            assert_eq!(paths_of(&tree), paths_of(&wanted), "step {step}: {paths:?}");
+            assert!(tree.equiv(&wanted), "step {step}");
+            // And no name that is gone goes unreported.
+            let sorted = |mut names: Vec<_>| {
+                names.sort();
+                names
+            };
+            assert_eq!(
+                sorted(before.names_gone_from(&tree, told)),
+                sorted(before.names_gone_from(&tree, before.track_ids())),
+                "step {step}"
+            );
+            alloc.prune_retired(&tree);
+        }
+    }
+
+    #[test]
+    fn a_track_that_renders_to_the_same_path_stays() {
+        let long = "l".repeat(300);
+        let paths = [
+            "A/x.flac".to_string(),
+            "A/x.flac".to_string(),
+            "./B//y.flac".to_string(),
+            format!("{long}/{long}.flac"),
+        ];
+        let all: Vec<(i64, RenderedPath)> =
+            (1..).zip(paths.iter().map(|p| p.as_str().into())).collect();
+        let tree = VirtualTree::build(&all);
+        for (id, path) in &all {
+            let leaf = tree.inode_of_track(*id).unwrap();
+            assert!(tree.renders_to(leaf, path), "{path}");
+            for other in [
+                "x.flac",
+                "C/A/x.flac",
+                "A/x (2).flac",
+                "C/x.flac",
+                "A/z.flac",
+            ] {
+                assert!(!tree.renders_to(leaf, other), "{path} and {other}");
+            }
+        }
     }
 
     #[test]

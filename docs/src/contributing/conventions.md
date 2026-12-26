@@ -62,7 +62,8 @@
   rejects the build otherwise. Gate a step that rewrites data the user did not
   ask to have rewritten, needs the store's size again in free disk, or ends
   compatibility with older binaries; everything else is `Transparent` and is
-  applied by any open. See
+  applied by any open. An entry that a release has shipped is never edited, and one that
+  none has yet is edited in place. See
   [the store](../architecture/store.md#transparent-and-gated-migrations).
 
 ## Adding a format

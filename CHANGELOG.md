@@ -482,6 +482,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   errors, and the old variables are refused with the value to use instead.
   `musefs_cli::run_scan` takes a `MatchMode` in their place.
 
+- `musefs-fuse` no longer exports `MusefsFs`. A session made from it by hand had no way to
+  tell the kernel of a refresh. Mount with `mount` or `mount_with`.
 - **Test scaffolding is no longer published API**
   ([#710](https://github.com/Sohex/musefs/issues/710),
   [#751](https://github.com/Sohex/musefs/issues/751)), and neither is anything only
@@ -553,12 +555,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A name that is gone disappears with the refresh, not when its cache time runs out.
   - A file that is open when `--skip-on-missing` hides its track can be read to its end,
     and no longer fails with "No such file".
+  - A file that was open while its original was replaced failed to read until it was closed,
+    or, on a filesystem without lasting inodes, could go on giving the old audio. It now
+    goes over to the new file once a scan has recorded it.
+  - A file could keep a wrong name until the next full rebuild, if a track was retagged to a
+    name such as `X (2)` that the mount had already given out to tell two tracks apart.
   - If the change log was emptied from outside twice in a row, the second change was
     missed.
 - **A scan that finds changed bytes always says so**
   ([#837](https://github.com/Sohex/musefs/issues/837)). `revalidate --checksum full` could
   find that a file no longer matched its full hash and leave the mount serving the old
-  bytes, because the fingerprint, which samples the audio, still agreed. A different
+  bytes, because the fingerprint, which samples the audio, still agreed, and so could the
+  first one a file got. A different
   fingerprint beside an unchanged size, mtime and ctime was not acted on either, and left
   the old file's full hash in place. And a WAV, Ogg or M4A whose own header changed, a
   WAV's sample rate for one, kept its fingerprint.

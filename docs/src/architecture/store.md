@@ -78,6 +78,14 @@ one may ask for `musefs migrate`, a minor or a patch never will. The converse is
 deliberately not asserted: a major is free to carry only transparent steps, as
 `MIGRATION_V3` is, or none at all.
 
+**A version is final once a release has it.** The migrations of a release are never edited
+afterwards; a change to the schema is a new one. Until then the newest version is still
+being written, and changes in place: version 4 does until 2.0.0 is out. A store that was
+made or upgraded by a build of a development branch can thus say it is at version 4 and
+have other triggers than the released one, and be refused as altered. There is no upgrade
+for it. Go back to the snapshot that `musefs migrate` took, or scan anew. This never
+concerns a store that only releases have written.
+
 Nothing about the classification is stored: the binary owns it, so a user
 jumping from 1.2 straight to 2.1 is still gated on the step that needs it. Two
 further rules follow from what the runner already knows. A store being *created*
@@ -184,7 +192,8 @@ when an update changes `backing_ctime_ns` and no checksum proves the bytes
 unchanged. The proof is the best one the row had, stored again unchanged by the same
 statement: its `content_hash`, or its `fingerprint` if it had no hash. So a row with a
 full hash that is only fingerprinted after its ctime moved is bumped, once, and loses the
-hash. A same-size rewrite that puts
+hash. A row that gets its first full hash after its ctime moved is bumped, once, too: the
+whole file was read to be sure, and the fingerprint only speaks for the samples. A same-size rewrite that puts
 its old mtime back (`touch -r`) changes ctime and nothing else a stamp records,
 and without the bump the served mtime held still while a kernel page cache kept
 the old pages. A `chmod` moves ctime too, which is why ctime alone does not

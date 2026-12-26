@@ -161,7 +161,10 @@ layer is told what a kernel may have cached that is no longer true (`Invalidatio
 
 The incremental rebuild finds the names by checking only the tracks it re-inserted into
 the tree, the changed ones and every member of a collision group it rebuilt, so it stays
-O(changed); a full rebuild checks every track. A track that `skip_on_missing` hides is
+O(changed); a full rebuild checks every track. Whether a track has moved goes by its
+rendered path, not by the names it is listed under. A track `X` that is listed as `X (2)`
+for a collision and is retagged to be called that keeps its name, but others now collide
+with it. A track that `skip_on_missing` hides is
 reported too when it changes or is deleted, since it may be open from before it was
 hidden. Such a file can still be read, and `getattr` answers for its inode, which names
 the track, although no name leads there.
@@ -174,8 +177,18 @@ only one that changed a render key. The generation moves after the new tree is o
 read again at once, and if the handle still had the old layout, the old bytes would go
 back into the cache with nothing left to drop them. The layout and the generation it was
 resolved in are one value, so a read that began before the refresh cannot put its old
-layout under the new generation. The generation in
+layout under the new generation. The open file belongs to that value too. If the row names
+another path, stamp or checksum than the one the file was opened for, the file at the path
+is opened and checked as for a new handle, and what was read ahead of the old one goes with
+it. The stamp alone cannot tell that a file was replaced where no inode is recorded. So a
+file that is held open goes over to the one that replaced its original, once a scan has
+recorded that; until then its reads fail. The generation in
 `musefs_refresh_generation` is another counter, which moves when the refresh is over.
+
+Everything a refresh has to report goes into a queue before the new tree is published, and
+leaves it when the FUSE layer has passed it on. A refresh that is cut short in between by a
+panic has changed the tree already, so the next one would find nothing to compare. It
+finishes the queue first.
 
 If the mount slept past the ring's capacity, the ring is empty, or a
 changelog row past the watermark carries a non-integer `track_id` (possible only

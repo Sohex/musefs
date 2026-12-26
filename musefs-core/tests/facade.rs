@@ -1128,6 +1128,108 @@ fn a_refresh_is_in_progress_until_its_last_notification() {
     assert!(!fs.refresh_in_progress_for_test());
 }
 
+/// A refresh that is cut short while it reports has changed the tree already, so the next
+/// one finds nothing new. It reports what the first one could not.
+fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(prepare: impl Fn(&std::path::Path)) {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let retagged = [
+        musefs_db::Tag::new("artist", "Bob", 0),
+        musefs_db::Tag::new("title", "Y", 0),
+    ];
+    writer.replace_tags(ids[0], &retagged).unwrap();
+    prepare(&db_path);
+    let mut due = vec![
+        file(x),
+        name(alice, "X.flac"),
+        name(VirtualTree::ROOT, "Alice"),
+    ];
+    due.sort();
+
+    // Each time one arrives, and the one after it does not.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let cut_short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut first = true;
+            fs.poll_refresh_notify(|what| {
+                assert!(std::mem::take(&mut first), "cut short");
+                seen.push(what);
+            })
+        }));
+        assert!(cut_short.is_err());
+    }
+    seen.extend(refresh_notified(&fs));
+    seen.sort();
+    assert_eq!(seen, due, "each of them, and once");
+    writer.replace_tags(ids[0], &retagged).unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), [file(x)], "and they are not kept");
+}
+
+#[test]
+fn a_report_of_a_refresh_that_is_cut_short_is_finished() {
+    a_report_that_is_cut_short_is_finished_by_the_next_refresh(|_| {});
+}
+
+#[test]
+fn a_report_of_a_full_rebuild_that_is_cut_short_is_finished() {
+    a_report_that_is_cut_short_is_finished_by_the_next_refresh(force_full_rebuild_refresh);
+}
+
+/// The same for ids that no inode can be made from, which SQLite takes and never hands out.
+#[test]
+fn a_hidden_track_keeps_its_inode_whatever_its_id() {
+    for id in [-2, (1 << 62) + 5] {
+        for rebuild in [false, true] {
+            let (_dir, db_path, shown, _) = collision_mount(&["X"]);
+            drop(shown);
+            let writer = musefs_db::Db::open(&db_path).unwrap();
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF; BEGIN;
+                 CREATE TEMP TABLE t AS SELECT * FROM tracks;
+                 CREATE TEMP TABLE b AS SELECT * FROM structural_blocks;
+                 UPDATE t SET id = {id};
+                 UPDATE b SET track_id = {id};
+                 DELETE FROM structural_blocks;
+                 DELETE FROM tags;
+                 DELETE FROM tracks;
+                 INSERT INTO tracks SELECT * FROM t;
+                 INSERT INTO structural_blocks SELECT * FROM b;
+                 COMMIT;"
+            ))
+            .unwrap();
+            retitle_alice(&writer, id, "X");
+            let mut hiding = config();
+            hiding.skip_on_missing = true;
+            let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+            let x = alice_inode(&fs, "X.flac");
+            let shown = fs.getattr(x).unwrap().size;
+            let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+            let long = musefs_db::Tag::new("album", &"Later".repeat(2000), 0);
+            for (tags, hiding) in [
+                (vec![artist_only.clone()], true),
+                (vec![artist_only, long], false),
+            ] {
+                writer.replace_tags(id, &tags).unwrap();
+                if rebuild {
+                    force_full_rebuild_refresh(&db_path);
+                }
+                let told = refresh_notified(&fs);
+                assert!(told.contains(&file(x)), "{id}: {told:?}");
+                assert_eq!(told.len(), if hiding { 3 } else { 1 });
+            }
+            assert!(fs.getattr(x).unwrap().size > shown);
+            assert!(matches!(
+                fs.getattr(x + 2),
+                Err(musefs_core::CoreError::NoEntry(_) | musefs_core::CoreError::TrackNotFound(_))
+            ));
+        }
+    }
+}
+
 /// A track that a missing tag hides is out of the tree and still open wherever it was
 /// open, so what changes about it is reported while it is hidden.
 fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {

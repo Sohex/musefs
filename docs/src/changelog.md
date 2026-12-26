@@ -944,6 +944,9 @@ see the [Release notes](release-notes.md).
   confirmed. `musefs_cli::run_scan` takes a `MatchMode` in place of the two
   booleans.
 
+- `musefs-fuse` no longer exports `MusefsFs`. A session that was made from it by hand lacked
+  the notifier that a refresh reports to, which only `mount_with` installed, so everything
+  that the kernel had cached stayed as it was. `mount` and `mount_with` are the way to mount.
 - **Test scaffolding is no longer published API**
   ([#710](https://github.com/Sohex/musefs/issues/710)).
   `musefs_core::scan_directory_full_oracle`, the `*_for_test` methods on
@@ -1084,7 +1087,19 @@ see the [Release notes](release-notes.md).
   - Two reads of one handle during a refresh could leave the old layout in place under the
     new generation, to be served until the next refresh. The two are now one value.
   - A rebuild after a refresh that was cut short by a panic reports every track, since the
-    one before it may have recorded changes without reporting them.
+    one before it may have recorded changes without reporting them. And a refresh that was
+    cut short while it reported is finished by the next one. The tree was changed by then,
+    so comparing again found nothing, and names that were gone stayed in the kernel's cache.
+  - A handle kept the file it had opened when the row was given another. Where inodes are
+    recorded, its reads failed until it was closed. Where they are not, a file that replaced
+    another with the same size and times was taken for it, and the old one's audio was
+    served behind the new header. The handle now opens the file that the row describes.
+  - The incremental refresh could leave a wrong name in the tree, in two ways, until a full
+    rebuild. A track that was listed as `X (2)` for a collision and retagged to be called
+    that was taken not to have moved. And a rank that two new tracks got for colliding with
+    each other could be what a later track was called, which has to make way for it.
+  - A track with an id outside of the range that inodes are made from, which no store hands
+    out by itself, lost its inode when `--skip-on-missing` hid it.
   - A change log that was emptied from outside is a gap whatever the watermark is. After
     one full rebuild over an empty log the watermark was 0, and a second emptying was
     taken for no change.
@@ -1095,7 +1110,9 @@ see the [Release notes](release-notes.md).
   - `tracks_geometry_au` left `content_version` alone when either checksum was unchanged,
     so an equal fingerprint, which samples the audio, outranked a different full hash. It
     now bumps for any checksum that differs from the stored one of its kind, and a changed
-    ctime is excused only by the best checksum the row had.
+    ctime is excused only by the best checksum the row had. A fingerprint does not excuse
+    it when the same scan computes the row's first full hash: that was left out, and a
+    rewrite between the samples went on being served from the kernel's cache.
   - `records_same_bytes` kept a full hash when the stamp agreed, even beside a new
     fingerprint that did not. A later `--checksum full` pass then skipped the row as
     complete.
