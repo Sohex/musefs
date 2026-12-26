@@ -450,7 +450,7 @@ not have, the scan refuses it, and says why.
   original has it.
 - An MP3 loses its last 128 bytes if they begin with `TAG` by chance, read as text, and the
   frame around them ends before the file does, with more behind it than one byte repeated.
-- An M4A that gives each sample a size of 1, as QuickTime does for PCM and ADPCM, and does
+- An M4A that gives each sample a size of 1, as QuickTime does for some old codecs, and does
   not say what they really take, has only the start of each chunk checked.
 - FFmpeg plays big-endian WAVs (RIFX) byte-swapped, the original as well as the served one.
 

@@ -2291,26 +2291,22 @@ pub(crate) fn check_ours(conn: &Connection, version: i64) -> crate::Result<()> {
     for (key, sql) in &read_schema_objects(conn)? {
         match reference.get(key) {
             None => return Err(schema_mismatch(key, "unexpected")),
-            Some(_) if key.0 == "table" => {
+            Some(text) => {
+                // Of anything but a table there are none.
                 let ours = columns(&made, &key.1)?;
                 if let Some(more) = columns(conn, &key.1)?.iter().find(|c| !ours.contains(c)) {
                     let what = format!("a column {more} is unexpected");
                     return Err(schema_mismatch(key, &what));
                 }
                 // The releases before 2.0.0 had another cap here in version 2.
-                let as_released = |text: &String| {
+                let as_released = || {
                     (version, key.1.as_str()) == (2, "tags")
                         && text.replacen("<= 16777215)", "<= 262144)", 1) == *sql
                 };
-                if !reference
-                    .get(key)
-                    .is_some_and(|text| text == sql || as_released(text))
-                {
+                if text != sql && !as_released() {
                     return Err(schema_mismatch(key, "altered"));
                 }
             }
-            Some(reference) if reference != sql => return Err(schema_mismatch(key, "altered")),
-            Some(_) => {}
         }
     }
     Ok(())

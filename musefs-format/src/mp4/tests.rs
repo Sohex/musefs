@@ -4160,7 +4160,7 @@ fn a_track_of_two_kinds_is_damaged() {
 fn quicktime_samples_of_size_one_take_what_the_description_says() {
     let stsd = |entries: u32, version: u16, samples: u32, bytes: u32| {
         let mut entry = vec![0u8; 52];
-        entry[..8].copy_from_slice(b"\0\0\0\x34ima4");
+        entry[..8].copy_from_slice(b"\0\0\0\x34QDM2");
         entry[16..18].copy_from_slice(&version.to_be_bytes());
         entry[36..40].copy_from_slice(&samples.to_be_bytes());
         // Per channel, which is not it.
@@ -4282,7 +4282,10 @@ fn nor_how_long_adpcm_is_that_is_counted_by_sample() {
         entry[3] = 72;
         entry[4..8].copy_from_slice(kind);
         entry[17] = version;
-        entry[24..28].copy_from_slice(&[0, 3, 0, 16]);
+        // Of version 2, what the older fields say is no number of channels.
+        entry[24..28].copy_from_slice(&[0, if version == 2 { 3 } else { 1 }, 0, 16]);
+        entry[48..52].copy_from_slice(&[0, 0, 0, u8::from(version == 2)]);
+        entry[56..60].copy_from_slice(&[0, 0, 0, 32]);
         entry[36..40].copy_from_slice(&[0, 0, 0, 64]);
         entry[44..48].copy_from_slice(&[0, 0, 0, 2]);
         bx(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], &entry[..]].concat())
@@ -4291,7 +4294,7 @@ fn nor_how_long_adpcm_is_that_is_counted_by_sample() {
     // The chunk is of 8 bytes, which are 256 samples.
     let with = |stts, samples: u32, sizes: [u32; 2]| {
         let stsc = full(b"stsc", &[1, 1, samples, 1]);
-        with_tables(&[stsd(1, b"ima4"), stts, stsc, full(b"stsz", &sizes)])
+        with_tables(&[stsd(1, b"QDM2"), stts, stsc, full(b"stsz", &sizes)])
     };
     for sizes in [[1, 256], [1, 64], [1, 0], [2, 1], [0, 0]] {
         assert_eq!(with(stts(1, 1), 256, sizes), None, "{sizes:?}");
@@ -4301,13 +4304,30 @@ fn nor_how_long_adpcm_is_that_is_counted_by_sample() {
         assert_eq!(with(stts.clone(), 320, [2, 4]), None, "{stts:?}");
         assert_eq!(with(stts.clone(), 320, [1, 4]), Some(OUTSIDE), "{stts:?}");
     }
-    // Of version 2, what the older fields say is no number of channels.
-    let tables = [
-        stsd(2, b"in24"),
-        full(b"stsc", &[1, 1, 2, 1]),
-        full(b"stsz", &[4, 2]),
-    ];
-    assert_eq!(with_tables(&tables), None);
+    // Of these the kind says it, whatever the file does.
+    for (kind, version, samples, bytes) in [
+        (b"ima4", 0, 64, 34),
+        (b"ima4", 1, 64, 34),
+        (b"MAC3", 1, 6, 2),
+        (b"MAC6", 0, 6, 1),
+        (b"MAC6", 1, 6, 1),
+        (b"in24", 1, 1, 3),
+        (b"in24", 2, 1, 3),
+        (b"sowt", 2, 1, 4),
+        (b"ulaw", 1, 1, 1),
+    ] {
+        // In a chunk that is as long as the `mdat`.
+        for (packets, expected) in [(8 / bytes, None), (8 / bytes + 1, Some(OUTSIDE))] {
+            let tables = [
+                stsd(version, kind),
+                stts(1, 1),
+                full(b"stsc", &[1, 1, (packets * samples).max(1), 1]),
+                full(b"stsz", &[1, 1]),
+            ];
+            let what = format!("{kind:?} {version} {packets}");
+            assert_eq!(with_tables(&tables), expected, "{what}");
+        }
+    }
 }
 
 /// A chunk's samples are those after the ones of the chunks before it, and no more than

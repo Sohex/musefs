@@ -112,7 +112,8 @@ fn free_runs_through(audio: &[u8], last: usize, before: usize) -> bool {
         let mut earlier = Vec::new();
         for at in starts {
             for padding in [0, slot(stream)] {
-                let Some(start) = at.checked_sub(unpadded + padding) else {
+                let start = at.checked_sub(unpadded);
+                let Some(start) = start.and_then(|start| start.checked_sub(padding)) else {
                     continue;
                 };
                 if parse_free(&audio[start..]) == Some((stream, padding)) {

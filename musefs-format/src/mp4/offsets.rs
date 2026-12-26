@@ -5,6 +5,7 @@
 //! anywhere else, or has a track whose data is not in it, is refused.
 
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use super::{
@@ -139,8 +140,8 @@ pub(super) fn saio_tables(moov: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
 /// `stz2`. A track without sizes has no samples.
 ///
 /// A size of 1 for each is what QuickTime gives audio whose samples take more, as PCM does,
-/// or less, as ADPCM does. The sample description says how much, if it is of a version that
-/// has room for it, or of PCM ([`framing`]). If not, only the start of each chunk is checked.
+/// or less, as ADPCM does. The sample description says how much, by the codec or in a field of
+/// its own ([`framing`]). If not, only the start of each chunk is checked.
 ///
 /// How many samples there are says nothing of those, nor of any that last one tick each and
 /// have such a description: players go by that, and play each chunk in full. Of anything
@@ -169,8 +170,8 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
         read_u32_be(stts, 4).is_ok_and(|n| n == 1) && read_u32_be(stts, 12).is_ok_and(|n| n == 1)
     });
     let in_full = framing
-        .filter(|(frames, _)| *frames == 1 || by_tick || matches!(sizes.each, Each::Alike(1)));
-    let has_samples = sizes.count > 0 || in_full.is_some() && chunks.len() > 0;
+        .filter(|(frames, _)| frames.get() == 1 || by_tick || matches!(sizes.each, Each::Alike(1)));
+    let has_samples = sizes.count > 0 || in_full.is_some() && chunks.clone().next().is_some();
     if has_samples && !are_in_order(&runs) {
         return None;
     }
@@ -184,20 +185,19 @@ fn samples_within(stbl: &[u8], mdat: &Range<u64>) -> Option<bool> {
             next_run = runs.next();
         }
         let samples = per_chunk.min(sizes.count - sample);
-        let whole = in_full.map_or(Some(0), |(frames, bytes)| {
-            (per_chunk / frames).checked_mul(bytes)
+        let whole = in_full.map_or(0, |(frames, bytes)| {
+            (per_chunk / frames).saturating_mul(bytes.get())
         });
-        if samples == 0 && whole == Some(0) {
+        if samples == 0 && whole == 0 {
             continue;
         }
         let len = match (&sizes.each, framing) {
-            (Each::Alike(1), Some((frames, bytes))) => (samples / frames).checked_mul(bytes),
-            (Each::Alike(1), None) => Some(1),
-            _ => Some(sizes.of(sample, samples)?),
+            // `whole` has it.
+            (Each::Alike(1), Some(_)) => 0,
+            (Each::Alike(1), None) => 1,
+            _ => sizes.of(sample, samples)?,
         };
-        let end = len.max(whole).filter(|_| len.is_some() && whole.is_some());
-        let end = end.and_then(|len| start.checked_add(len));
-        if start < mdat.start || end.is_none_or(|end| end > mdat.end) {
+        if start < mdat.start || start.saturating_add(len.max(whole)) > mdat.end {
             return Some(false);
         }
         sample += samples;
@@ -225,41 +225,36 @@ fn are_in_order(runs: &[[u64; 3]]) -> bool {
 }
 
 /// How many samples a packet of the track's audio holds, and how many bytes that is for all
-/// channels together. It is in a QuickTime sound description of version 1 or 2, after the
-/// fields that every version has. Of PCM the kind says it, with the fields that all have.
-fn framing(stsd: &[u8]) -> Option<(u64, u64)> {
+/// channels together. Of PCM and the old kinds of ADPCM, the kind says it, and players take
+/// no notice if the file says otherwise. Of any other it is in a QuickTime sound description
+/// of version 1 or 2, after the fields that every version has.
+fn framing(stsd: &[u8]) -> Option<(NonZeroU64, NonZeroU64)> {
     const ENTRY: usize = 8;
     // With several, `stsc` says which one a chunk goes by.
     if read_u32_be(stsd, 4).ok()? != 1 {
         return None;
     }
-    let at = |place: usize| read_u32_be(stsd, ENTRY + place).ok();
-    let stated = match stsd.get(ENTRY + 16..ENTRY + 18)? {
-        [0, 1] => at(36).zip(at(44)),
-        // The fields for all have fixed values here.
-        [0, 2] => {
-            return at(68)
-                .zip(at(64))
-                .filter(|(samples, bytes)| *samples > 0 && *bytes > 0)
-                .map(|(samples, bytes)| (samples.into(), bytes.into()));
-        }
-        _ => None,
+    let at = |place: usize| read_u32_be(stsd, ENTRY + place).ok().map(u64::from);
+    let short = |place: usize| stsd.get(ENTRY + place..ENTRY + place + 2).map(be_unsigned);
+    // Version 2 has fixed values where the others have the channels and their bits.
+    let (channels, bits, stated) = match short(16)? {
+        2 => (at(48)?, at(56)?, at(68).zip(at(64))),
+        1 => (short(24)?, short(26)?, at(36).zip(at(44))),
+        _ => (short(24)?, short(26)?, None),
     };
-    if let Some((samples, bytes)) = stated.filter(|(samples, bytes)| *samples > 0 && *bytes > 0) {
-        return Some((samples.into(), bytes.into()));
-    }
-    let channels = be_unsigned(stsd.get(ENTRY + 24..ENTRY + 26)?);
-    let bits = be_unsigned(stsd.get(ENTRY + 26..ENTRY + 28)?);
-    let width = match stsd.get(ENTRY + 4..ENTRY + 8)? {
-        b"ulaw" | b"alaw" => 1,
-        b"in24" => 3,
-        b"in32" | b"fl32" => 4,
-        b"fl64" => 8,
-        b"NONE" | b"raw " | b"twos" | b"sowt" | b"ipcm" | b"fpcm" => bits / 8,
-        _ => return None,
+    let (samples, bytes) = match stsd.get(ENTRY + 4..ENTRY + 8)? {
+        b"ulaw" | b"alaw" => (1, 1),
+        b"in24" => (1, 3),
+        b"in32" | b"fl32" => (1, 4),
+        b"fl64" => (1, 8),
+        b"NONE" | b"raw " | b"twos" | b"sowt" | b"ipcm" | b"fpcm" => (1, bits / 8),
+        b"ima4" => (64, 34),
+        b"MAC3" => (6, 2),
+        b"MAC6" => (6, 1),
+        _ => (0, 0),
     };
-    let bytes = channels * width;
-    (bytes > 0).then_some((1, bytes))
+    let packet = |(samples, bytes)| Some((NonZeroU64::new(samples)?, NonZeroU64::new(bytes)?));
+    packet((samples, channels.saturating_mul(bytes))).or_else(|| packet(stated?))
 }
 
 /// The entries of a table after its version, flags and count, `width` bytes each.

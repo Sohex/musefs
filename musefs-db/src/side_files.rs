@@ -177,6 +177,15 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_store_is_found_from_the_current_folder_or_not_at_all() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(resolve(Path::new("s.db")).unwrap(), here.join("s.db"));
+        // There is no telling what is at a name that nobody may ask about.
+        let err = check(&here.join("s".repeat(5000))).unwrap_err();
+        assert!(matches!(err, DbError::StorePath { .. }), "{err:?}");
+    }
+
     /// SQLite makes `s.db` of each of these. The system does not, so that a look at what is
     /// beside them found nothing.
     #[test]
