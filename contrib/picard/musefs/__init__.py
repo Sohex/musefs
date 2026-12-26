@@ -128,7 +128,7 @@ if _PICARD:
             )
         if exc.kind == "timeout":
             return MusefsError(
-                f"`{exc.binary} {verb}` for {exc.target} timed out after "
+                f"`{exc.binary} {verb}` for {exc.target} gave no sign of life for "
                 f"{SCAN_TIMEOUT_SECONDS}s; the scan may be stuck — check the "
                 f"binary and DB."
             )

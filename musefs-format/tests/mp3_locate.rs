@@ -47,3 +47,15 @@ fn rejects_id3v2_size_larger_than_file() {
     let data = id3v2_header(9999);
     assert_eq!(locate_audio(&data), Err(FormatError::Malformed));
 }
+
+/// #857: a file of one frame, which holds what a tag begins with.
+#[test]
+fn a_single_frame_is_not_cut_at_what_looks_like_a_tag() {
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+    frame.resize(417, 0xAA);
+    frame[417 - 128..417 - 125].copy_from_slice(b"TAG");
+    assert_eq!(locate_audio(&frame).unwrap().audio_length, 417);
+    let mut shorter = frame.clone();
+    shorter.remove(4);
+    assert_eq!(locate_audio(&shorter).unwrap().audio_length, 416 - 128);
+}

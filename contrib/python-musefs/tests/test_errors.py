@@ -41,7 +41,7 @@ def test_scan_error_timeout_carries_timeout():
     exc = ScanError("timeout", binary="musefs", target="/x.flac", timeout=120)
     assert exc.kind == "timeout"
     assert exc.timeout == 120
-    assert "timed out" in str(exc)
+    assert "no sign of life for 120s" in str(exc)
 
 
 def test_scan_error_failed_carries_returncode_and_stderr():

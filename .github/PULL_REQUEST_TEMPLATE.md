@@ -35,6 +35,15 @@ https://sohex.github.io/musefs/contributing/setup.html
       `feat(format): ...`, `ci: ...`), and the body says what changed and why.
       ([PRs & commits](https://sohex.github.io/musefs/contributing/releasing.html#prs--commits))
 
+## What it could break
+
+<!-- Which guarantee does this touch, if any?
+     https://sohex.github.io/musefs/contributing/guarantees.html
+     Leave out what does not apply:
+     - What can happen between a check and the act that relies on it?
+     - How does the cost grow with the library, or with one folder?
+     - What does the test compare with, and is that independent of the code? -->
+
 ## The invariant
 
 - [ ] This change does not copy or modify original audio bytes. A served file

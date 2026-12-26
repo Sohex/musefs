@@ -178,6 +178,18 @@ const VOCAB: &[Entry] = &[
         vorbis: "MUSICBRAINZ_ARTISTID",
     },
     Entry {
+        key: "musicbrainz_albumartistid",
+        id3: Id3Slot::Txxx("MusicBrainz Album Artist Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Artist Id"),
+        vorbis: "MUSICBRAINZ_ALBUMARTISTID",
+    },
+    Entry {
+        key: "releasetype",
+        id3: Id3Slot::Txxx("MusicBrainz Album Type"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Type"),
+        vorbis: "RELEASETYPE",
+    },
+    Entry {
         key: "bpm",
         id3: Id3Slot::Text(b"TBPM"),
         mp4: Mp4Slot::Integer(b"tmpo", 2),

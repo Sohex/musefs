@@ -5,11 +5,12 @@ from dataclasses import dataclass, field
 
 from .constants import MAX_ART_BYTES
 from .store import (
+    _check_opens,
+    _merge_tags,
+    _replace_tags,
+    _replace_track_art,
     _savepoint,
     image_dimensions,
-    merge_tags,
-    replace_tags,
-    replace_track_art,
     track_id_for_path,
     upsert_art,
 )
@@ -44,8 +45,13 @@ class SyncStats:
     skipped: int = 0  # path had no matching track row
     art_linked: int = 0
     skipped_art: int = 0  # art over the size cap (or, in the beets adapter, unreadable)
-    skipped_invalid: int = 0  # record violated a store CHECK constraint
+    skipped_invalid: int = 0  # record the store refuses, or the mount could not open
     invalid: list = field(default_factory=list)  # (record key, sqlite error message)
+
+    def add(self, other):
+        """Count what ``other`` counted as well."""
+        for name in vars(self):
+            setattr(self, name, getattr(self, name) + getattr(other, name))
 
     def summary(self):
         return (
@@ -76,7 +82,8 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
     ``(record.key, message)`` to ``invalid`` rather than aborting the whole batch
     with an opaque commit-time ``IntegrityError`` (#420). A record whose art
     dedups onto a row holding other bytes is skipped the same way, since
-    ``ArtDigestMismatch`` is an ``IntegrityError`` (musefs #724).
+    ``ArtDigestMismatch`` is an ``IntegrityError`` (musefs #724). So is one that would
+    leave the track with more than the mount can open (``TrackTooLarge``, musefs #870).
 
     ``dry_run`` writes the record and rolls it back, so the store judges it as it
     would the real thing. That takes the write lock, which the caller's
@@ -94,9 +101,9 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
                 return
             stats.skipped_art += len(record.art or []) - len(kept)
             if merge:
-                merge_tags(conn, track_id, record.pairs, record.delete_keys or [])
+                _merge_tags(conn, track_id, record.pairs, record.delete_keys or [])
             else:
-                replace_tags(conn, track_id, record.pairs)
+                _replace_tags(conn, track_id, record.pairs)
             if will_link_art:
                 arts = []
                 for img in kept:
@@ -111,7 +118,9 @@ def sync_one(conn, record, stats, *, dry_run=False, merge=False):
                         width,
                         height,
                     ))
-                replace_track_art(conn, track_id, arts)
+                _replace_track_art(conn, track_id, arts)
+            # Once, for the tags and the pictures together.
+            _check_opens(conn, track_id)
             if dry_run:
                 raise _DryRun
     except _DryRun:

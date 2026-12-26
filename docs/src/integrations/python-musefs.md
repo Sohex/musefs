@@ -70,11 +70,23 @@ def sync(db_path, files, *, musefs_bin="musefs"):
 ```
 
 The scan adds rows for files the store does not have and leaves the others alone.
-Pass `force=True` to re-seed them from the files first, as the beets plugin does,
-which replaces every tag and picture the store holds for them. To keep those and
-only re-probe the files that changed on disk, follow the scan with a second call
-passing `revalidate=True`, as the Picard and Lidarr integrations do. The mount
-refuses a changed file until one or the other has run.
+To re-probe the files that changed on disk, follow the scan with a second call
+passing `revalidate=True`, as our own integrations do. It keeps every tag and picture
+in the store. `force=True` re-seeds the files instead, which replaces all of those,
+other tools' too: pass it only when the user asked for the files' own tags, and only
+for the files they asked about. The mount refuses a changed file until one or the
+other has run.
+
+A user can set `MUSEFS_FORCE` or `MUSEFS_PRUNE` for their own runs. `run_scan` does not
+pass those two on: only its arguments decide whether a scan overwrites or deletes.
+Nor does it pass on `MUSEFS_QUIET`, since it goes by what `musefs` prints. Every other
+`MUSEFS_*` variable is passed on.
+
+You can give `run_scan` any number of files. More than fit on one command line go to
+several, one after the other, and the result is of them all. `timeout` is not how long the
+scan may take, but how long it may show no sign of life: `musefs` prints a line every ten
+seconds while it gets on, or, with a file that takes longer, once that is done, so a large library is not cut
+off.
 
 Pruning is not part of a sync. Deleting the rows of files that are gone takes
 their tags and art along, and storage that is briefly missing looks the same, so
@@ -94,7 +106,7 @@ committed, but at least one file could not be ingested (see
 non-fatal message an adapter should surface before going on to sync the files
 that *did* land. Any other exit code is a hard failure and raises `ScanError`
 (`kind` ∈ `{"not_found", "timeout", "failed"}`), as do a missing binary and a
-timeout; a host adapter formats its own user-facing message from the
+scan that seems stuck; a host adapter formats its own user-facing message from the
 `ScanError` attributes (see the beets plugin's `_scan_user_error`).
 `check_schema_version` raises `SchemaMismatch`, whose message already names
 which side is behind and the fix, so the beets and Picard adapters surface it
@@ -119,6 +131,17 @@ If every record lands in `skipped`, the `key`s and the scan target disagree —
 both must canonicalize the same way, so scan the *real* files (not a symlink
 farm) and build keys with `realpath_key`.
 
+### What the mount could not open
+
+`sync_files` skips a record that the store refuses, and one that would leave its track
+with more than the mount can open: too many tags or pictures, or more than its format has
+room for ([the limits](../architecture/store.md#what-one-track-can-hold)). Both are
+counted in `SyncStats.skipped_invalid`, and the track stays as it was. What counts is all
+that the track would hold, with the tags that a merge leaves in place.
+
+`replace_tags`, `merge_tags` and `replace_track_art` raise `TrackTooLarge` for it, which
+is a `sqlite3.IntegrityError`, and write nothing.
+
 ### Merge vs. replace, and sticky deletes
 
 `sync_files(..., merge=False)` (the default) **replaces** every plugin-owned
@@ -136,15 +159,21 @@ Merge-mode key matching is **case-insensitive** (`lower(key) = lower(?)`): Vorbi
 keys render case-insensitively, so a scan that seeds a tag in the file's native
 case (e.g. `LABEL`) is correctly replaced when your plugin canonicalizes to
 lowercase (`label`), rather than leaving the original row behind as a duplicate.
+`musicbrainz_albumartistid` and `releasetype` also replace the names that a scan before
+2.0.0 gave those fields of an MP3, a WAV or an M4A (`NATIVE_NAMES`).
 
 When the user removes a tag in the host, merge mode needs to delete the
 now-orphaned store row. The beets plugin solves this with an **accumulating
-managed-key set** (the `musefs_managed` pattern), worth copying:
+managed-key set** (the `musefs_managed_keys` pattern), worth copying:
 
 - Persist, per file, the set of keys you have *ever* written (beets uses a
   flexattr; any per-file host metadata works).
 - On each sync, `delete_keys = previous_managed − keys_written_now`, and the new
   persisted set is `previous_managed ∪ keys_written_now`.
+- Store the set in a form that any key can be in, such as JSON. A key can have a comma or
+  a space in it, and half of one can be the name of a tag that is not yours.
+- Compare the two without regard to letter case, as the store does, or a key that only
+  changed its case is deleted.
 - A key you stop writing becomes a tombstone: it keeps getting deleted on every
   sync until you write it again. Persist the managed set **only after** the store
   commit succeeds, so a failed sync doesn't lose the record of what you owe.
@@ -210,12 +239,13 @@ Everything in `__all__`, imported from the top-level `musefs_common` package.
   prune=False, timeout=None)` → `ScanResult` — shell out to `musefs scan`, or to
   `musefs revalidate` with `revalidate=True`; `force` adds `--force` to a scan
   and `prune` adds `--prune` to a revalidate. `target` is one path or an
-  iterable, all handled by one process. Creates the DB if absent. Raises
+  iterable. More than fit on one command line go to several processes, one after
+  the other. Creates the DB if absent. Raises
   `ValueError` for an empty target list, `force` with `revalidate`, or `prune`
   without it, and `ScanError` on a hard failure.
 - `ScanResult(binary, target, verb, returncode, partial, stderr)` — a completed
   run. `partial` marks the exit-2 partial success (the batch committed; some
-  file failed to ingest) and `warning()` renders its non-fatal message.
+  file failed to ingest, or some folder could not be read) and `warning()` renders its non-fatal message.
 
 **Building records**
 
@@ -317,10 +347,13 @@ for a custom write loop)
   counts `length(CAST(value AS BLOB))`), generated from the Rust constant into
   the schema mirror. Check a value against it rather than taking an
   `IntegrityError` from the `CHECK`.
-- `SCAN_TIMEOUT_SECONDS` — default wall-clock cap for one `run_scan`.
+- `SCAN_TIMEOUT_SECONDS` — how long (600 s) our plugins let a scan show no sign of life.
 
 **Exceptions**
 
+- `ForeignSideFile(path)` — from `connect`: SQLite would destroy the file at `path`, for
+  it has the name of one that SQLite keeps beside the DB, but is something else. A
+  `sqlite3.OperationalError`.
 - `SchemaMismatch(found)` — schema-version skew; `.found` is the DB's version.
   The message names which side is behind and the fix: a store newer than the
   plugin means upgrading the plugin, an older one means upgrading musefs and running

@@ -16,6 +16,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  it are neither updated nor pruned, nor moved to another file. [More in the guide](docs/src/guide/scanning.md#leaving-folders-out).
+
+- **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
+  hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
+
+- **A scan that is not on a terminal shows that it is getting on**
+  ([#868](https://github.com/Sohex/musefs/issues/868)): a line every ten seconds, or once the file it is at is done,
+  also while it lists folders and looks at files that have not changed. The plugins stop a
+  scan that shows none for ten minutes, where they used to stop one that took two.
+
 - **`revalidate --prune --dry-run` lists what a prune would delete.** One line for
   each track, with the reason: its file is gone, or is in a form musefs does not
   serve. It writes nothing to the store. A prune printed only a total, and deletes the
@@ -151,6 +163,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   much memory is this using" honestly.
 
 ### Changed
+
+- **MP3, WAV and M4A: the album artist ids and the album type have a key of their own.**
+  `MusicBrainz Album Artist Id` and `MusicBrainz Album Type` are scanned as
+  `musicbrainz_albumartistid` and `releasetype`, as in a FLAC, and those keys are served
+  under the names that players look for. A store that already has the old names serves them
+  as before.
 
 - The published crates no longer include integration tests and benches that
   cannot build outside the repository: they reach sibling crates or a
@@ -500,6 +518,74 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
+  files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
+  names alone. If one was a hard link to a song, any command wrote over the song, `mount`
+  included. Now musefs and the plugins do not open a store beside a file with such a name
+  that has another name too, or that they can tell is not SQLite's, and say which one it is.
+  What they can tell has [limits](docs/src/contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
+
+- **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
+  wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.
+  Both are now files of just that name.
+
+- **A `scan` or `revalidate` that could not read all of the library exits with `2`.** With a
+  folder that it may not read, a followed link that leads nowhere, or a file that changed
+  while it was read, it exited with `0`. The last line says how many there were. A cron job
+  or a unit that stops on that code now does so for a folder such as `lost+found` too, if
+  the user that musefs runs as may not read it. `--exclude` leaves it out.
+
+- **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). With a
+  template that untagged files all render the same with, 20,000 of them took 40 seconds, and
+  take less than one now. Refreshes had the same fault, and so had names that differ only in
+  case, with `--case-insensitive`, or only near the end of a very long name.
+
+- **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
+  on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now
+  go before other work. Closing a file on one held up everything
+  ([#863](https://github.com/Sohex/musefs/issues/863)).
+
+- **A scan reads a moved file before it locks the store, not after**
+  ([#876](https://github.com/Sohex/musefs/issues/876)). Other programs that write to the store had to wait for as
+  long as that took. And a file that changes while the scan goes on no longer gets the track, and the
+  edited tags, of the one that moved.
+
+- **The header of a long M4A is kept in memory on machines with many CPUs**
+  ([#865](https://github.com/Sohex/musefs/issues/865)). With 32 of them it was built again for every open. And if
+  several programs open a file at once, it is built once.
+
+- **A folder that stays open no longer keeps a copy of the whole library's tree** for each
+  refresh ([#864](https://github.com/Sohex/musefs/issues/864)).
+
+- **Audio that looks like an ID3v1 tag is no longer cut off** the end of an MP3 or a FLAC
+  ([#857](https://github.com/Sohex/musefs/issues/857)). musefs now checks whether audio
+  frames run through it, however short they are.
+
+- **`scan` refuses files whose audio it could not place, instead of serving part of it.**
+  These are an M4A whose sample tables point outside its `mdat` box, contradict themselves or are
+  there twice ([#859](https://github.com/Sohex/musefs/issues/859)),
+  an Ogg FLAC with a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV with two
+  `data` chunks, the second inside or outside the size in its header, or an empty one with audio
+  behind it ([#860](https://github.com/Sohex/musefs/issues/860)). They count
+  as `unparseable`, and the log says `damaged file` and why.
+
+- **The scan's read counters** (`musefs_scan_bytes_total` and the number of reads) counted nothing
+  for an M4A. They count every read now, of refused files too.
+
+- **A disk error while scanning an M4A** is reported as one, as for the other formats, and no
+  longer as an `unparseable` file. And an MP3 or Ogg file that is cut short while a scan reads
+  it counts as changed while it was read, not as a disk error. The next scan reads it.
+
+- **Tags behind the audio of a WAV over 64 MiB are read.** A scan now seeks past the audio
+  of a WAV of any size. Before, it read up to 64 MiB of each.
+
+- **`scan` refuses a file that the mount could not open**
+  ([#870](https://github.com/Sohex/musefs/issues/870)): one with over 4,096 tags, binary
+  tags or pictures, with FLAC tags that only just do not fit, or, for an MP3 or a WAV,
+  with more than fits in one ID3 tag. It was stored without a word, and every open of it
+  failed. The limits are
+  [listed](https://sohex.github.io/musefs/architecture/store.html#what-one-track-can-hold).
+
 - **A file whose other hard link is removed keeps serving** (#830). That moves the
   file's ctime, and the mount refused it until a `revalidate`. When ctime is all
   that changed, the mount now checks the file's fingerprint and serves it if it
@@ -712,7 +798,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#822](https://github.com/Sohex/musefs/issues/822)). M4A files refused before, for being fragmented and the like, now say why
   ([#823](https://github.com/Sohex/musefs/issues/823)), as do RF64 and BW64 WAVs.
 - **An M4A whose last `moov` box leaves its size open is served whole.** Such a box
-  runs to the end of `moov`, and took in the tags musefs writes after it. One whose
+  runs to the end of `moov`, and took in the tags musefs writes after it. So did an
+  `ftyp` box at the end of the file that leaves its size open. One whose
   boxes run past the box they are in is no longer accepted: moving its audio could
   damage it.
 - **Served files follow their specifications where they did not.** ID3 frames that

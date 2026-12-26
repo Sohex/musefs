@@ -354,7 +354,16 @@ fn a_followed_link_that_cannot_be_resolved_is_a_walk_error() {
 
     let failures = FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, true, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(
+        dir.path(),
+        &[],
+        &Exclusions::default(),
+        &mut out,
+        true,
+        None,
+        &failures,
+    )
+    .unwrap();
     assert!(out.is_empty());
     assert_eq!(skips.total, 0);
     assert_eq!(failures.walk_summary().unwrap(), "walk errors 3: symlink=3");
@@ -387,6 +396,7 @@ fn followed_links_are_discovered_by_their_targets() {
     let (skips, _) = collect_audio_with(
         library.path(),
         &[],
+        &Exclusions::default(),
         &mut out,
         true,
         Some(&sink),
@@ -918,7 +928,16 @@ fn collect_audio_records_an_unreadable_subdir_in_the_failure_tally() {
 
     let failures = super::FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, false, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(
+        dir.path(),
+        &[],
+        &Exclusions::default(),
+        &mut out,
+        false,
+        None,
+        &failures,
+    )
+    .unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(
@@ -1567,6 +1586,89 @@ fn check_storable_accepts_binary_tag_at_cap_and_rejects_one_over() {
     assert!(check_storable(Path::new("/x.mp3"), &mk(MAX_BINARY_TAG_BYTES + 1)).is_err());
 }
 
+/// An ID3 tag has room for 256 MiB, and a file with two of them can hold more. What the
+/// frames need besides their contents counts too, to the byte.
+#[test]
+fn check_storable_refuses_an_id3_tag_that_cannot_be_made() {
+    let mk = |last: usize, format| {
+        let mut pictures: Vec<_> = (0..16).map(|_| picture_of_len(MAX_ART_BYTES)).collect();
+        pictures.push(picture_of_len(last));
+        let mut p = probed_with_pictures(pictures);
+        p.format = format;
+        p
+    };
+    let check = |last, format| check_storable(Path::new("/x"), &mk(last, format));
+    let fits = |last| check(last, musefs_db::Format::Mp3).is_ok();
+    // The largest that fits, by halving.
+    let (mut low, mut high) = (1, MAX_ART_BYTES);
+    assert!(fits(low) && !fits(high));
+    while high - low > 1 {
+        let middle = usize::midpoint(low, high);
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let frame = |len: usize| {
+        let picture = picture_of_len(len);
+        // Header, encoding, type name and its end, picture type, end of the description.
+        10 + 1 + picture.mime.len() + 1 + 1 + picture.description.len() + 1 + len
+    };
+    let body = 16 * frame(MAX_ART_BYTES) + frame(low);
+    assert_eq!(body as u64, musefs_format::mp3::MAX_TAG_BODY);
+    let err = check(high, musefs_db::Format::Wav).unwrap_err().to_string();
+    // The size it gives leaves the headers out, so it can be below the limit, and says so.
+    let len = 16 * MAX_ART_BYTES + high + 17 * picture_of_len(0).mime.len();
+    let size = format!("without the headers of their frames, are {len} bytes");
+    assert!(
+        err.contains(&size) && err.contains("ID3 metadata limit"),
+        "{err}"
+    );
+    // Everything counts towards it.
+    let mut p = mk(high, musefs_db::Format::Mp3);
+    p.tags = vec![
+        ("title".into(), "Sun".into()),
+        ("mood".into(), "calm".into()),
+    ];
+    let binary = |key: &str, payload: &[u8]| EmbeddedBinaryTag {
+        key: key.into(),
+        payload: payload.to_vec(),
+    };
+    p.binary_tags = vec![binary("PRIV", b"12345"), binary("GEOB", b"123")];
+    p.pictures[0].description = "back".into();
+    let err = check_storable(Path::new("/x"), &p).unwrap_err().to_string();
+    let size = format!("are {} bytes", len + 5 + 3 + 4 + 4 + 5 + 3 + 4);
+    assert!(err.contains(&size), "{err}");
+    // An M4A has room for more.
+    check(MAX_ART_BYTES, musefs_db::Format::M4a).unwrap();
+}
+
+/// The marker is not stored, so it does not count.
+#[test]
+fn check_storable_counts_only_what_is_stored() {
+    let mut pairs = vec![("K", "v"); 4096];
+    pairs.extend([(LIDARR_MARKER, "1"), ("\u{1}", "no name")]);
+    check_storable(Path::new("/x"), &probed_with_text_tags(&pairs)).unwrap();
+    pairs.push(("K", "v"));
+    let err = check_storable(Path::new("/x"), &probed_with_text_tags(&pairs)).unwrap_err();
+    assert!(err.to_string().contains("it has 4097 tags"), "{err}");
+
+    // Nor do binary tags without a payload, or without a name.
+    let mut p = probed_with_text_tags(&[]);
+    let binary = |key: &str, payload: &[u8]| EmbeddedBinaryTag {
+        key: key.into(),
+        payload: payload.to_vec(),
+    };
+    p.binary_tags = vec![binary("PRIV", b"1"); 4096];
+    p.binary_tags.push(binary("PRIV", b""));
+    p.binary_tags.push(binary("\u{1}", b"1"));
+    check_storable(Path::new("/x"), &p).unwrap();
+    p.binary_tags.push(binary("PRIV", b"1"));
+    let err = check_storable(Path::new("/x"), &p).unwrap_err();
+    assert!(err.to_string().contains("it has 4097 binary tags"), "{err}");
+}
+
 #[test]
 fn check_storable_accepts_tag_value_at_cap_and_rejects_one_over() {
     let cap = usize::try_from(musefs_db::limits::MAX_TAG_VALUE_LEN).unwrap();
@@ -1634,13 +1736,14 @@ fn check_storable_accepts_art_mime_at_cap_and_rejects_one_over() {
 /// the block ceiling, and the same tag one byte longer.
 ///
 /// The pair pins the whole size computation, not just its verdict: the framing
-/// is `4-byte comment length + KEY + '=' + VALUE` on top of an 8-byte header,
+/// is `4-byte comment length + KEY + '=' + VALUE` after the vendor and the count,
 /// so getting any of those terms wrong shifts the total off the boundary and
 /// flips one of these two assertions. A test using values far over the ceiling
 /// (as the FLAC case below does) cannot see that — it is over either way.
 fn probed_with_comment_block_total(format: musefs_db::Format, total: usize) -> Probed {
-    // total = 8 (vendor len + comment count) + 4 (comment len) + "A" + '=' + value
-    let value = "v".repeat(total - 14);
+    // total = 4 (vendor len) + 6 ("musefs") + 4 (comment count)
+    //       + 4 (comment len) + "A" + '=' + value
+    let value = "v".repeat(total - 20);
     let mut p = probed_with_text_tags(&[("A", &value)]);
     p.format = format;
     p
@@ -2402,8 +2505,16 @@ fn nested_targets_are_walked_once_wherever_they_are() {
     let mut walks = Vec::new();
     for follow in [false, true] {
         let (mut out, failures) = (Vec::new(), FailureTally::default());
-        let (_, doubles) =
-            collect_audio_with(&root, &nested, &mut out, follow, None, &failures).unwrap();
+        let (_, doubles) = collect_audio_with(
+            &root,
+            &nested,
+            &Exclusions::default(),
+            &mut out,
+            follow,
+            None,
+            &failures,
+        )
+        .unwrap();
         out.sort();
         walks.push((out, doubles));
     }
@@ -2414,4 +2525,47 @@ fn nested_targets_are_walked_once_wherever_they_are() {
             assert_eq!(doubles, [root.join(files[0])]);
         }
     }
+}
+
+#[test]
+fn what_could_not_be_read_is_folders_and_links_together() {
+    let tally = super::FailureTally::default();
+    let reasons = [
+        (SkipReason::WalkUnreadable, 2),
+        (SkipReason::WalkSymlink, 3),
+    ];
+    for (reason, times) in reasons {
+        for _ in 0..times {
+            tally.record(reason, format_args!("no"));
+        }
+    }
+    tally.record(SkipReason::WalkCycle, format_args!("no"));
+    assert_eq!(tally.unread(), 5);
+}
+
+#[test]
+fn a_walk_leaves_out_what_is_excluded_and_says_how_much() {
+    crate::warn_limit::log_capture::install();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("music");
+    let elsewhere = root.with_file_name("elsewhere-1");
+    for folder in [
+        root.join("skipped-1/x"),
+        root.join("skipped-2"),
+        elsewhere.clone(),
+    ] {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.flac"), b"x").unwrap();
+    }
+    std::fs::write(root.join("b.flac"), b"x").unwrap();
+    // By a name of its own that is not left out.
+    std::os::unix::fs::symlink(&elsewhere, root.join("link")).unwrap();
+    let given = ["skipped-*", "elsewhere-1", "absent"].map(PathBuf::from);
+    let exclude = Exclusions::new(&given).unwrap();
+    let failures = super::FailureTally::default();
+    let mut out = Vec::new();
+    collect_audio_with(&root, &[], &exclude, &mut out, true, None, &failures).unwrap();
+    assert_eq!(out, [root.join("b.flac")]);
+    let said = crate::warn_limit::log_capture::messages_containing("excluded skipped-*");
+    assert_eq!(said, ["excluded skipped-*=2, elsewhere-1=1, absent=0"]);
 }

@@ -63,6 +63,7 @@ fn scan_ingests_flacs_into_a_fresh_db() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -103,6 +104,7 @@ fn scan_ingests_multiple_targets_under_one_db() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -133,6 +135,7 @@ fn scan_fails_fast_on_a_bad_target() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     );
     assert!(result.is_err());
 }
@@ -161,6 +164,7 @@ fn scan_returns_per_file_failed_count() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -196,6 +200,7 @@ fn scan_with_progress_ingests_all_files() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -219,6 +224,7 @@ fn quiet_scan_still_ingests_all_files() {
         true,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -242,6 +248,7 @@ fn revalidate_with_progress_reports_unchanged() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
     let failed = run_revalidate(
@@ -254,6 +261,7 @@ fn revalidate_with_progress_reports_unchanged() {
         false,
         false,
         ChecksumMode::Fingerprint,
+        &[],
     )
     .unwrap();
     assert_eq!(failed, 0);

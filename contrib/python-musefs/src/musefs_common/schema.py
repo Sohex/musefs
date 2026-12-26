@@ -1155,3 +1155,10 @@ USER_VERSION = 4
 # value before the `CHECK` does. Generated from the Rust constant: it
 # moved once already (#644) and a hand-kept copy would silently rot.
 MAX_TAG_VALUE_LEN = 16777215
+
+# What one track may hold for the mount to open it. No `CHECK` can see a
+# whole track, so a writer has to.
+MAX_TAGS_PER_TRACK = 4096  # text rows, and binary ones apart from them
+MAX_ART_ROWS_PER_TRACK = 4096
+MAX_FLAC_COMMENT_BYTES = 16777215  # every text tag together, in a FLAC
+MAX_ID3_TAG_BYTES = 268435455  # tags and pictures together, in an MP3 or WAV

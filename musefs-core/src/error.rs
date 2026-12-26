@@ -39,6 +39,15 @@ pub enum CoreError {
         root: std::path::PathBuf,
         tracks: u64,
     },
+    /// An exclusion that names nothing.
+    #[error("--exclude {exclude:?} is neither the name of a folder or file nor a path to one")]
+    InvalidExclusion { exclude: std::path::PathBuf },
+    /// What is to be read is left out by an exclusion.
+    #[error("{} is a target, but --exclude {} leaves it out", target.display(), exclude.display())]
+    ExcludedTarget {
+        target: std::path::PathBuf,
+        exclude: std::path::PathBuf,
+    },
     #[error("backing file changed since scan: {0}")]
     BackingChanged(std::path::PathBuf),
     /// Derived state this build had cached no longer describes the store, so
@@ -66,12 +75,22 @@ pub enum CoreError {
         /// quotes the wrong unit sends the user measuring the wrong thing.
         unit: &'static str,
     },
+    #[error("{path}: it has {count} {what}, over the {cap} that musefs serves of one file")]
+    TrackHasTooMany {
+        path: std::path::PathBuf,
+        /// `tags`, `binary tags` or `pictures`.
+        what: &'static str,
+        count: usize,
+        cap: usize,
+    },
     #[error(
-        "{path}: its {format} tag block would be {len} bytes, over the {cap}-byte \
-         {format} metadata limit — musefs could not serve this file"
+        "{path}: {what} {len} bytes, which does not fit the {cap}-byte {format} metadata \
+         limit — musefs could not serve this file"
     )]
     TrackMetadataTooLarge {
         path: std::path::PathBuf,
+        /// What has `len` bytes, with its verb.
+        what: &'static str,
         format: &'static str,
         len: u64,
         cap: u64,
@@ -164,6 +183,13 @@ impl CoreError {
                 root: "/music".into(),
                 tracks: 1,
             },
+            CoreError::InvalidExclusion {
+                exclude: "/".into(),
+            },
+            CoreError::ExcludedTarget {
+                target: "/music".into(),
+                exclude: "/music".into(),
+            },
             CoreError::BackingChanged("a.flac".into()),
             CoreError::DerivedStateStale("stale".into()),
             CoreError::TrackFieldTooLarge {
@@ -173,8 +199,15 @@ impl CoreError {
                 cap: 1,
                 unit: "bytes",
             },
+            CoreError::TrackHasTooMany {
+                path: "a.flac".into(),
+                what: "tags",
+                count: 2,
+                cap: 1,
+            },
             CoreError::TrackMetadataTooLarge {
                 path: "a.flac".into(),
+                what: "its tag block would be",
                 format: "FLAC",
                 len: 2,
                 cap: 1,
@@ -212,7 +245,7 @@ mod variant_sample_tests {
     use super::CoreError;
 
     /// How many variants `CoreError` has.
-    const VARIANTS: usize = 21;
+    const VARIANTS: usize = 24;
 
     /// A variant's place in declaration order. Exhaustive, with no wildcard,
     /// so a new variant does not compile until it is given a place here; giving
@@ -241,6 +274,9 @@ mod variant_sample_tests {
             CoreError::IsDir(_) => 18,
             CoreError::NotADir(_) => 19,
             CoreError::HandleTableFull => 20,
+            CoreError::TrackHasTooMany { .. } => 21,
+            CoreError::InvalidExclusion { .. } => 22,
+            CoreError::ExcludedTarget { .. } => 23,
         }
     }
 

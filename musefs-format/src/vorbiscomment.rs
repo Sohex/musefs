@@ -124,6 +124,27 @@ mod tests {
     use crate::input::TagInput;
 
     #[test]
+    fn the_length_is_told_without_building_the_block() {
+        let pairs = [
+            ("title", "Song"),
+            ("tracknumber", "1"),
+            ("My Key", "vål"),
+            ("no=key", "x"),
+            ("nø", "x"),
+            ("", "x"),
+            ("tilde~", ""),
+        ];
+        for count in 0..=pairs.len() {
+            let tags: Vec<TagInput> = (pairs[..count].iter())
+                .map(|(k, v)| TagInput::new(k, v))
+                .collect();
+            let built = build(&tags, is_valid_flac_key).unwrap().len() as u64;
+            let told = crate::flac::comment_block_len(pairs[..count].iter().copied());
+            assert_eq!(told, built, "{:?}", &pairs[..count]);
+        }
+    }
+
+    #[test]
     fn build_skips_keys_outside_vorbis_grammar() {
         // The issue's case: an `a=b` key would otherwise synthesize `A=B=c` and
         // shift the boundary on re-parse. Empty keys are also dropped. Valid keys

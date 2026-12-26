@@ -11,8 +11,17 @@ class ImportLinkError(MusefsLidarrError):
 
 
 class LidarrApiError(MusefsLidarrError):
-    """Lidarr API failure."""
+    """Lidarr API failure. ``status`` is the HTTP status Lidarr refused the request with."""
+
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def gone(self) -> bool:
+        """Whether Lidarr no longer has what was asked for."""
+        return self.status == 404
 
 
-class MappingError(MusefsLidarrError):
-    """Ambiguous or unsupported Lidarr metadata mapping."""
+class LockError(MusefsLidarrError):
+    """Another sync has the store, or it cannot be locked."""

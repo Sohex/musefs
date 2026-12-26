@@ -54,7 +54,7 @@ jobs:
           changed="$(git diff --name-only "$BASE_SHA...HEAD")"
           echo "Changed files:"; echo "$changed"
           # harness=true iff scripts/mutants.sh or this workflow changed.
-          if printf '%s\n' "$changed" | grep -qxE 'scripts/mutants\.sh|\.github/workflows/mutants\.yml'; then
+          if grep -qxE 'scripts/mutants\.sh|\.github/workflows/mutants\.yml' <<<"$changed"; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
           else
             echo "harness=false" >> "$GITHUB_OUTPUT"

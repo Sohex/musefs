@@ -17,6 +17,47 @@ Use this page in two ways:
 `scripts/check_guarantees.py` runs in CI. It fails when a guarantee has no test, or names
 one that does not exist or that no pull request runs.
 
+## The originals
+
+### The files of the library stay as they are
+
+Whatever musefs is told to do, it opens them only to read. No command and no program that
+uses the mount changes a file or folder of the library: not its bytes, name, times, mode,
+owner or attributes.
+
+**Limits**
+
+- Reading a file moves its access time, on a filesystem that keeps those.
+- musefs writes the store where you put it, with SQLite's files beside it, and so does
+  `migrate` with its snapshot, which goes beside the store unless `--snapshot` says
+  otherwise. If that is a folder of the library, the folder gets those files, and its times
+  change. The files that were there do not.
+- It is about musefs. The plugins read too, but the programs that they belong to write to
+  files as they are set up to ([beets](../integrations/beets.md#never-writing-to-your-backing-audio-files),
+  [Lidarr](../integrations/lidarr.md), Picard when you save).
+- With hard links, as `musefs-lidarr-import` makes on request, a program that writes to one
+  name changes the other. musefs itself writes only to the store, and to the files that
+  SQLite keeps beside it, for which SQLite goes by the name alone (`library.db-wal`,
+  `-shm` and `-journal`). If a hard link or a symlink has such a name, neither
+  musefs nor a plugin opens the store. Nor do they beside any other file that they can tell is
+  not SQLite's, by how it begins or, for `-shm`, by its size, since SQLite's locks would be
+  lost if they opened it. So a file with no other name can pass for SQLite's: a `-shm` of a
+  multiple of 4096 bytes, or a `-wal` or `-journal` that begins with zeros. A program that opens it without them has no such
+  check.
+
+**Tests**
+
+- `musefs/tests/originals.rs::whatever_musefs_does_the_originals_stay_as_they_are`: every
+  command, every way to serve, and everything that would change a file tried through the
+  mount. The filesystem is the judge: the ctime of no file may move.
+- `musefs/tests/cli_process.rs::a_store_is_where_db_says_whatever_its_name`
+- `musefs/tests/originals.rs::a_song_that_is_linked_where_sqlite_writes_stays_as_it_is`: with
+  every command, and `contrib/python-musefs/tests/test_side_files.py::test_a_file_that_is_not_sqlites_is_left_alone`
+  for the plugins.
+- `musefs/tests/migrate_killed.rs::a_kill_leaves_a_store_or_a_snapshot_that_is_whole`: what
+  SQLite itself leaves there does not keep the store shut.
+- `musefs-fuse/tests/read_consistency.rs::write_ops_are_refused_on_read_only_mount`
+
 ## The mount
 
 ### After a refresh, a read gets the file as the store now describes it, or fails
@@ -102,6 +143,55 @@ every change that the store records, and are not sent back to files that did not
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind`: compares the mtime
   of every file after each refresh as well.
 
+### A slow disk does not hold up the rest of the mount
+
+While musefs lists, reads or closes files on a disk that takes its time, a file on another
+disk plays on, and everything else is answered. A command that writes to the store does not
+wait for the files that a scan is reading.
+
+**Limits**
+
+- One worker is always left for reads, but only of two or more. With `--workers 1`, a file
+  that takes long to open holds up whatever comes after it.
+- A read waits if as many reads as there are workers are waiting for the slow disk. The
+  default is two workers for each CPU.
+- What is not a read shares the other workers. If all of them wait for the disk, so does
+  the next `open` or `stat`, until one is done.
+- A scan looks once more, while it has the store locked, at files that may have moved. On a
+  busy disk, one look waits for the reads before it, and a writer with it.
+- The kernel stops sending requests that a program has not asked for, such as read-ahead,
+  while too many are under way (`--max-background`).
+
+**Tests**
+
+- `musefs-fuse/tests/slow_disks.rs::a_listing_on_a_slow_disk_does_not_hold_up_playback`:
+  a disk that takes 20 ms for everything, on 1, 4 and 64 workers.
+- `musefs-fuse/tests/slow_disks.rs::reads_from_a_slow_disk_do_not_stop_everything_else`
+- `musefs-fuse/tests/slow_disks.rs::closing_a_file_on_a_slow_disk_does_not_hold_up_the_mount`
+- `musefs-fuse/tests/slow_disks.rs::confirming_moved_files_on_a_slow_disk_does_not_lock_the_store`
+
+### Memory does not grow with how long the mount runs
+
+What musefs keeps depends on how large the library is, and on what is open right now. What
+is closed, deleted or replaced goes.
+
+**Limits**
+
+- An open file holds its own header and a read-ahead buffer. An open folder holds its
+  listing.
+- The paths of folders that are gone stay until they outnumber those that are there, so that
+  a folder which comes back has its old inode.
+- The allocator and SQLite keep some of what is freed for the next use.
+  [Memory footprint](../guide/tuning.md#memory-footprint) has the numbers.
+
+**Tests**
+
+- `musefs-fuse/tests/slow_disks.rs::what_is_in_memory_does_not_grow_over_a_long_run`:
+  folders and files that stay open over 30 refreshes, with tracks renamed and deleted.
+- `musefs-fuse/tests/slow_disks.rs::a_track_deleted_while_it_is_looked_up_is_not_kept`
+- `musefs-core/src/facade/tests.rs::a_large_header_is_kept_and_built_once`
+- `musefs-core/src/facade/tests.rs::headers_that_only_open_files_hold_are_counted`
+
 ## The store
 
 ### Curated tags and tracks go only when someone asked for that
@@ -131,6 +221,9 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
+- `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
+- `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
+- `musefs/tests/cli_process.rs::a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
   a table of cases, with something else writing between the look and the delete.
 - `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:
@@ -178,17 +271,226 @@ or one of another version, is left as it was by every other command too.
 - `musefs-db/src/lib.rs::open_leaves_a_database_it_refuses_as_it_was`
 - `musefs-db/src/migrate.rs::pictures_with_each_others_digests_both_get_their_own`
 
-## Not written up yet
+### What a writer accepts, the mount can open
 
-These are promised too, and move up as their tests are written
-([#874](https://github.com/Sohex/musefs/issues/874)):
+A file that a scan stores can be opened. So can a track that `musefs_common` has written
+to, as our plugins do. What would make it impossible is refused when it is written, with
+the reason, and the track stays as it was.
 
-- The audio served is the source's, or the file is refused.
-- A plugin removes only what it wrote.
-- What a writer accepts, the mount can open.
-- One slow file or disk does not hold up the rest of the mount.
-- Memory stays within a stated limit, however long the mount runs.
-- A command that we tell people to run finishes on a large library, in a time that we
-  state.
-- What musefs cannot do right, it refuses, with a reason, and a failure is never reported
-  as success.
+**Limits**
+
+- An M4A or a WAV that tags and pictures bring to over 4 GiB is refused when it is opened.
+- A program that writes to the store without `musefs_common` has to keep to
+  [the limits](../architecture/store.md#what-one-track-can-hold) itself. The store refuses
+  what one row can show; the rest makes that track, and no other, fail to open.
+- A file that changes after it was scanned is refused until it is scanned again.
+
+**Tests**
+
+- `musefs-core/tests/writer_limits.rs::the_mount_opens_what_the_shared_table_says`:
+  `limit_cases.json`, a table of tracks just under and just over each limit.
+- `musefs-core/tests/writer_limits.rs::what_a_scan_stores_opens`: files of the same kind.
+- `contrib/python-musefs/tests/test_limit_cases.py::test_a_sync_accepts_what_the_shared_table_says_opens`:
+  the same table, for `musefs_common`.
+- `musefs-core/src/lib.rs::whole_tag_caps_match_the_formats`: the limits given to
+  writers are those of the formats.
+
+## The plugins
+
+### The beets plugin changes only the tags that it wrote
+
+A sync writes the fields that beets manages, and removes only tags that an earlier sync
+wrote. Every other tag and picture in the store stays, for the tracks being synced and for
+all others, whatever is set in the environment.
+
+**Limits**
+
+- `--restore-backing` replaces what the store has for the files being synced with what is
+  in them. That is what it is for.
+- `--revalidate` removes the tracks of files that are gone, as `musefs revalidate --prune`
+  does.
+- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it.
+- beets art replaces a track's pictures, when the album has any.
+
+**Tests**
+
+- `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
+  random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
+- `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`
+- `contrib/beets/tests/test_managed_state.py::test_read_managed_reads_an_old_list_whole_or_not_at_all`
+- `contrib/beets/tests/test_plugin.py::test_a_folder_in_the_place_of_a_file_is_not_a_file`
+- `contrib/beets/tests/test_plugin.py::test_only_what_was_restored_forgets_what_is_to_be_deleted`
+
+### A player reads what beets would have written
+
+For a field that beets writes to files, a reader finds the same value in the served file as
+in one that beets tagged itself.
+
+**Limits**
+
+- Not yet for the fields in `UNREAD` in the test
+  ([#886](https://github.com/Sohex/musefs/issues/886)). They are in the served file under
+  another name.
+- Ogg FLAC is not checked, since beets does not read it.
+
+**Tests**
+
+- `contrib/beets/tests/test_read_back.py::test_a_served_file_reads_as_beets_would_have_written_it`:
+  `mediafile`, which beets uses, reads both files.
+
+### Once Lidarr's syncs are done, its tracks are as Lidarr has them
+
+Each file that Lidarr has is in the store with the tags of its own release, or those that
+[another tool](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote) has given it since, and no track
+that the plugin wrote is left of a file that Lidarr has replaced, or has deleted along with
+its album. That holds however the syncs overlap, `--all` among them, and `--all` goes through
+a library in a time proportional to its size.
+
+**Limits**
+
+- It holds for syncs that succeed. One that fails says so and exits with 1, and
+  `musefs-lidarr-sync --all` makes up for it. That does not cover a delete: a track that a
+  failed delete left stays until its file is gone and the store is pruned.
+- A file that musefs cannot read, or whose tags the store refuses, is named and skipped,
+  and the sync still succeeds. `--all` cannot make up for that until the file or its tags
+  are changed.
+- The track of a replaced file stays if the mount cannot open the new file, or if another
+  tool has changed it, or may have, and no single new file can take its tags
+  ([below](#the-lidarr-plugin-removes-only-what-it-wrote-and-keeps-what-others-wrote)).
+- What changes in Lidarr without an event, as when it refreshes its metadata, gets to the
+  store with the next sync of that album.
+- A path that two of Lidarr's track files share is not synced, since there is no telling
+  whose tags it should have ([Notes](../integrations/lidarr.md#notes)).
+- The syncs have to run on one machine
+  ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
+
+**Tests**
+
+- `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
+  Lidarr that upgrades, renames, deletes and adds again, and changes the names of artists,
+  without waiting for its syncs, with the real `musefs`.
+- `contrib/lidarr/tests/test_cli.py::test_all_deletes_nothing_for_a_file_that_another_artist_has`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_whose_row_is_of_something_else_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_that_two_albums_share_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_file_that_another_album_has_now_keeps_its_row`
+- `contrib/lidarr/tests/test_lock.py::test_whoever_waits_goes_before_the_one_that_comes_back`
+- `contrib/lidarr/tests/test_cli.py::test_another_sync_gets_in_between_two_artists_of_all`
+- `contrib/lidarr/tests/test_mapping.py::test_each_path_is_resolved_once`
+- `contrib/python-musefs/tests/test_scan.py::test_more_paths_than_fit_on_a_command_line`
+- `contrib/python-musefs/tests/test_scan.py::test_a_scan_that_shows_progress_is_not_stuck`
+- `musefs-cli/src/progress.rs::every_event_shows_that_the_run_goes_on`
+
+### The Lidarr plugin removes only what it wrote, and keeps what others wrote
+
+A sync deletes no track that the plugin did not write. A tag or picture that another tool
+has put on one of its tracks is still there after any sync: on the track, or after an
+upgrade or a rename on the one that takes its place. The old file's track goes only once the
+mount can open the new one.
+
+**Limits**
+
+- Deleting an album or artist in Lidarr with its files deletes the tracks that the plugin
+  wrote for it, with whatever other tools have changed on them.
+- With `MUSEFS_LIDARR_TAGS=replace`, Lidarr's tags and pictures take the place of all others.
+- A change that leaves the text tags as they are, and the pictures with their types and
+  descriptions, is not noticed. That is one of a binary tag, which no sync writes, or of a
+  picture's MIME type or dimensions.
+
+**Tests**
+
+- `contrib/lidarr/tests/test_ownership.py::test_what_another_tool_wrote_is_kept`: a simulated
+  Lidarr that upgrades, also to files that musefs refuses, renames, deletes and adds again,
+  with another tool that edits tags and pictures in between and within a sync, albums that
+  have one recording on all their tracks, and the real `musefs`.
+- `contrib/lidarr/tests/test_sync.py::test_a_change_right_after_the_scan_is_kept`
+- `contrib/lidarr/tests/test_sync.py::test_a_track_is_not_taken_for_another_of_the_same_recording`
+- `contrib/lidarr/tests/test_sync.py::test_a_rename_leaves_a_path_that_has_another_track_by_now`
+- `contrib/lidarr/tests/test_sync.py::test_a_picture_shows_that_a_row_was_changed`
+- `contrib/lidarr/tests/test_sync.py::test_a_row_of_another_inode_is_not_of_the_file`
+- `contrib/lidarr/tests/test_sync.py::test_a_replacement_that_the_mount_cannot_open_replaces_nothing`
+- `contrib/lidarr/tests/test_sync.py::test_a_rename_keeps_the_row_of_the_old_path`
+- `contrib/lidarr/tests/test_sync.py::test_a_row_the_plugin_never_wrote_is_compared_with_a_scan`
+- `contrib/lidarr/tests/test_cli.py::test_a_delete_that_keeps_the_files_keeps_their_tracks`
+
+## The files it takes
+
+### The audio served is the source's, or the file is refused
+
+A player that plays the original gets the same sound from the served file. If the original
+leaves open which of its bytes are the audio, or points at bytes that the served file does
+not have, the scan refuses it, and says why.
+
+**Limits**
+
+- It goes by what players make of a file, and they differ on damaged ones. The test asks
+  FFmpeg, and one or two other decoders for most formats.
+- A FLAC with an ID3v2 tag in front keeps an ID3v1 tag at its end, by chance, in one file of
+  65,536. An MP3 whose last frame is cut short can keep one too. It is served where the
+  original has it.
+- An M4A that gives each sample a size of 1, as QuickTime does for PCM and ADPCM, and does
+  not say what they really take, has only the start of each chunk checked.
+- FFmpeg plays big-endian WAVs (RIFX) byte-swapped, the original as well as the served one.
+
+**Tests**
+
+- `musefs-core/tests/decoders.rs::every_decoder_plays_the_served_file_as_it_plays_the_source`:
+  files from real encoders, damaged or made ambiguous in 15 ways, played by FFmpeg,
+  `mpg123`, `flac`, `sox`, `faad` and `opusdec`.
+- `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
+
+## The commands
+
+### A command takes in proportion to the library
+
+What we tell people to run takes about as many times as long on as many times the files,
+for the plugins as well. So does the mount, until it is there and until it shows what
+changed.
+
+**Limits**
+
+- How long that is depends on the disk. For 32,000 files of 3 KB on a fast one, with a
+  build that is not optimised, `scan` and `migrate` took about 20 seconds, and the mount
+  was there in one.
+- `--checksum full` reads every byte, so there the size of the files counts. A scan reads
+  the start and the end of each file, and more where the tags are elsewhere.
+- The tests allow three times what is in proportion, since other work on the machine
+  shows in it.
+- They have small files with few tags. One track with thousands of tags or pictures is not
+  among them.
+
+**Tests**
+
+- `musefs/tests/at_size.rs::no_command_takes_out_of_proportion_long_on_a_larger_library`:
+  1,000 files and 8,000, a quarter of them without tags, which all get one name, and a
+  quarter in one folder. Then with names that differ only in case, or in what is cut off.
+- `contrib/beets/tests/test_at_size.py::test_no_command_takes_out_of_proportion_long_on_a_larger_library`
+- `contrib/lidarr/tests/test_at_size.py::test_no_sync_takes_out_of_proportion_long_on_a_larger_library`:
+  and the sync of one album does not grow with the library.
+- `contrib/picard/tests/test_at_size.py::test_a_sync_does_not_take_out_of_proportion_long_on_more_files`
+- `musefs-cli/tests/docs_commands.rs::every_command_in_the_docs_is_one_that_musefs_accepts`
+
+### A failure is never reported as success
+
+A command that exits with 0 has done all of its work. One that could not says why, and
+exits with [another code](../guide/troubleshooting.md#exit-codes). What musefs cannot do
+right, it refuses.
+
+**Limits**
+
+- What `--exclude` names is not read, so nothing in it is a failure.
+- A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
+  file is stored without the tags or pictures that could not be read, and says so.
+- A refusal is no failure of a plugin's sync as a whole. It says which files it left out.
+- The tests fill the disk by limiting how large a file may grow. A disk that says it has
+  written what it has not fools musefs too.
+
+**Tests**
+
+- `musefs/tests/failures.rs::success_on_a_disk_that_fills_up_means_that_all_was_done`:
+  every command that writes, with a little more room each time until all of it fits.
+- `musefs/tests/cli_process.rs::scan_with_a_failing_file_exits_two`
+- `musefs/tests/cli_process.rs::a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2`
+- `musefs/tests/cli_process.rs::a_prune_reports_the_folders_it_kept_and_exits_2`
+- `musefs/tests/cli_process.rs::a_current_store_that_cannot_be_opened_is_an_error`
+- `musefs-cli/tests/migrate.rs::an_explicit_revalidate_exits_two_until_no_track_is_owed_one`
+- `contrib/lidarr/tests/test_cli.py::test_all_goes_on_after_an_artist_that_fails`

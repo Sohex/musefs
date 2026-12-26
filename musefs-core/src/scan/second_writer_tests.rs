@@ -214,6 +214,69 @@ fn a_move_is_not_recognised_once_the_old_file_is_back() {
     assert_eq!(lib.title("moved").as_deref(), Some("embedded"));
 }
 
+/// A store that cannot be written to is no fault of the file at hand: the scan stops, and
+/// says so (#662).
+#[test]
+fn a_store_that_breaks_stops_the_scan() {
+    let lib = Library::with(&["a"]);
+    lib.write("b", 2);
+    lib.write("c", 3);
+    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
+    set_hook(&AFTER_KNOWN_HOOK, move || {
+        other.execute_batch("DROP TABLE structural_blocks").unwrap();
+    });
+    let error = scan_directory(&lib.db, &lib.root).unwrap_err();
+    assert!(error.to_string().contains("structural_blocks"), "{error}");
+    assert_eq!(lib.names(), ["a"]);
+}
+
+/// A file can turn out to have moved only once the scan has the store: the old one went in
+/// that moment. It takes a hash to tell, and others can write while that is worked out
+/// (#876).
+#[test]
+fn a_move_seen_late_is_confirmed_without_the_write_lock() {
+    let lib = Library::with(&["a"]);
+    let full = ScanOptions {
+        checksum: ChecksumTier::Full,
+        ..ScanOptions::default()
+    };
+    revalidate_with(&lib.db, &lib.root, &full).unwrap();
+    retitle(&lib.db, &lib.path("a"), "curated");
+    std::fs::copy(lib.path("a"), lib.path("moved")).unwrap();
+    let old = lib.path("a");
+    set_hook(&DURING_INGEST_HOOK, move || {
+        let _ = std::fs::remove_file(&old);
+    });
+    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&writes);
+    set_hook(&DURING_FULL_HASH_HOOK, move || {
+        let wrote = other.execute("UPDATE tracks SET updated_at = updated_at + 1", []);
+        seen.lock().unwrap().push(wrote.is_ok());
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let reported = Arc::clone(&events);
+    let opts = ScanOptions {
+        progress: Some(ProgressSink::new(move |event| {
+            if let ScanProgress::Ingested { done, total, .. } = event {
+                reported.lock().unwrap().push((done, total));
+            }
+        })),
+        // Of the smallest budget: what waits for its hash keeps its place in it.
+        batch_bytes: 1,
+        ..ScanOptions::default()
+    };
+    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+    clear_hook(&DURING_INGEST_HOOK);
+    clear_hook(&DURING_FULL_HASH_HOOK);
+    assert_eq!(*writes.lock().unwrap(), [true]);
+    assert_eq!((stats.scanned, stats.failed), (1, 0));
+    assert_eq!(*events.lock().unwrap(), [(1, 1)]);
+    assert_eq!(lib.names(), ["moved"]);
+    assert_eq!(lib.title("moved").as_deref(), Some("curated"));
+}
+
 /// A prune deletes nothing outside its target, whatever a link in it leads to (#840).
 #[test]
 fn a_prune_does_not_follow_a_link_out_of_its_target() {

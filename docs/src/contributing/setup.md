@@ -64,7 +64,8 @@ worth internalizing:
   union of paths the CI jobs lint, so a commit can't pass the hook yet fail
   CI lint.
 - The cargo gate (fmt/clippy/test) is skipped when every staged path is under
-  `docs/` or is a Markdown file, so a docs-only commit stays fast.
+  `docs/` or is a Markdown file, so a docs-only commit stays fast. Only the test that
+  musefs accepts every command in the docs runs then, as it does in CI.
 - The `shellcheck`/`yamllint` legs fire only when a shell or YAML file is
   staged, and skip with a notice when the tool is absent; when they do run they
   lint *all* tracked files of that type, so a sibling file can't drift

@@ -1659,3 +1659,357 @@ fn retired_fast_and_strict_are_refused() {
         "a refused scan must not have created the store"
     );
 }
+
+/// What is in a folder that cannot be read is not in the mount, so the run was not complete.
+#[test]
+fn a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = (dir.path().join("music"), dir.path().join("m.db"));
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let song = make_flac(&["TITLE=T"], &[0xAA; 30]);
+    std::fs::write(root.join("a.flac"), &song).unwrap();
+    std::fs::write(locked.join("b.flac"), &song).unwrap();
+    let codes = |extra: &[&str]| {
+        let scan = [&["scan"][..], extra].concat();
+        let revalidate = [&["revalidate"][..], extra].concat();
+        let prune = [&["revalidate", "--prune"][..], extra].concat();
+        let preview = [&["revalidate", "--prune", "--dry-run"][..], extra].concat();
+        [scan, revalidate, prune, preview].map(|args| {
+            let mut command = musefs();
+            command.args(args).arg(&root).arg("--db").arg(&db);
+            let out = command.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), said.contains("not readable"))
+        })
+    };
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    // Root reads it all the same.
+    if std::fs::read_dir(&locked).is_err() {
+        assert_eq!(codes(&[]), [(Some(2), true); 4]);
+    }
+    mode(0o755);
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+
+    let link = root.join("link");
+    symlink("nowhere", &link).unwrap();
+    assert_eq!(codes(&[]), [(Some(0), false); 4]);
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(2), true); 4]);
+    // What it leads to has been read.
+    std::fs::remove_file(&link).unwrap();
+    symlink(&root, &link).unwrap();
+    assert_eq!(codes(&["--follow-symlinks"]), [(Some(0), false); 4]);
+}
+
+/// The paths of the tracks in the store, below `root`.
+fn tracks_below(db: &Path, root: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStringExt;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut rows = conn
+        .prepare("SELECT CAST(backing_path AS BLOB) FROM tracks ORDER BY 1")
+        .unwrap();
+    rows.query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|path| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path.unwrap()));
+            path.strip_prefix(root).unwrap().to_str().unwrap().into()
+        })
+        .collect()
+}
+
+struct Excluding {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Excluding {
+    fn new(files: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("music");
+        for (n, file) in (0u8..).zip(files) {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, make_flac(&["TITLE=T"], &[n; 30])).unwrap();
+        }
+        let db = dir.path().join("m.db");
+        Self {
+            _dir: dir,
+            root,
+            db,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let mut command = musefs();
+        command.args(args).arg("--db").arg(&self.db);
+        let out = command.current_dir(&self.root).output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.code(), String::from_utf8(said).unwrap())
+    }
+
+    fn tracks(&self) -> Vec<String> {
+        tracks_below(&self.db, &self.root)
+    }
+}
+
+#[test]
+fn what_is_excluded_is_not_scanned() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let files = [
+        "a.flac",
+        "new/b.flac",
+        "x/new/c.flac",
+        "x/d.flac",
+        "lost+found/e.flac",
+    ];
+    let library = Excluding::new(&files);
+    let locked = library.root.join("lost+found");
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    let all: &[&str] = &["scan", ".", "--exclude", "lost+found", "--exclude"];
+    for (exclude, wanted) in [
+        ("new", &["a.flac", "x/d.flac"][..]),
+        ("./new", &["a.flac", "x/d.flac", "x/new/c.flac"]),
+        ("?.flac", &[]),
+        ("x/", &["a.flac", "new/b.flac"]),
+    ] {
+        let (code, said) = library.run(&[all, &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+    mode(0o755);
+
+    // A link by its own name, and by what it leads to.
+    symlink(library.root.join("x"), locked.join("link")).unwrap();
+    let below = ["scan", "lost+found", "--follow-symlinks", "--exclude"];
+    let behind = ["lost+found/e.flac", "x/d.flac", "x/new/c.flac"];
+    for (exclude, wanted) in [
+        ("nothing", &behind[..]),
+        ("new", &behind[..2]),
+        ("link", &behind[..1]),
+        ("x", &behind[..1]),
+        ("./x", &behind[..1]),
+    ] {
+        let (code, said) = library.run(&[&below[..], &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+
+    // A target goes by both its names too, and none is read if one is left out.
+    symlink(
+        library.root.join("x/d.flac"),
+        library.root.join("skip.flac"),
+    )
+    .unwrap();
+    symlink(library.root.join("x"), library.root.join("skip")).unwrap();
+    for command in ["scan", "revalidate"] {
+        for (target, exclude) in [
+            ("skip.flac", "skip.flac"),
+            ("skip.flac", "d.flac"),
+            ("skip.flac", "./x"),
+            ("skip", "skip"),
+            ("skip/", "s*p"),
+            ("skip", "x"),
+        ] {
+            let (code, said) = library.run(&[command, ".", target, "--exclude", exclude]);
+            assert_eq!(code, Some(1), "{command} {target} {exclude}: {said}");
+            assert!(said.contains("is a target, but --exclude"), "{said}");
+            assert!(
+                !library.db.exists() || library.tracks().is_empty(),
+                "{said}"
+            );
+        }
+    }
+
+    let (_, said) = library.run(&["-v", "scan", ".", "--exclude", "new", "--exclude", "./gone"]);
+    assert!(said.contains("excluded new=2, ./gone=0"), "{said}");
+    assert!(said.contains("--exclude ./gone: there is no"), "{said}");
+}
+
+/// Whatever became of its files: they are neither looked at nor known to be gone.
+#[test]
+fn what_is_excluded_is_neither_updated_nor_pruned() {
+    for exclude in ["usb", "./usb"] {
+        let library = Excluding::new(&["a.flac", "b.flac", "usb/c.flac", "usb/d.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::remove_file(library.root.join("b.flac")).unwrap();
+        std::fs::remove_file(library.root.join("usb/c.flac")).unwrap();
+        std::fs::write(library.root.join("usb/d.flac"), "no longer a song").unwrap();
+        let prune = [
+            "revalidate",
+            ".",
+            "--prune",
+            "--recursive",
+            "--confirm",
+            "--exclude",
+            exclude,
+        ];
+        let dry_run = [&prune[..], &["--dry-run"]].concat();
+        let (code, said) = library.run(&dry_run);
+        assert_eq!(
+            (code, said.matches("would prune ").count()),
+            (Some(0), 1),
+            "{said}"
+        );
+        let (code, said) = library.run(&prune);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        // With the folder gone too, and then with all of the others.
+        std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        std::fs::remove_file(library.root.join("a.flac")).unwrap();
+        // What is left out does not show that the rest is there.
+        let (code, said) = library.run(&["revalidate", ".", "--prune", "--exclude", exclude]);
+        assert_eq!(code, Some(1), "{said}");
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["usb/c.flac", "usb/d.flac"]);
+    }
+}
+
+/// A link that leads to a drive that is not mounted: the tracks go by where that was.
+#[test]
+fn a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned() {
+    let library = Excluding::new(&["a.flac", "usb/private/b.flac", "usb/c.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let link = library.root.with_file_name("link");
+    std::os::unix::fs::symlink("music/usb", &link).unwrap();
+    std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+    let private = link.join("private");
+    let exclude = ["--exclude", private.to_str().unwrap()];
+    let prune = ["revalidate", ".", "--prune", "--recursive", "--confirm"];
+    let (code, said) = library.run(&[&prune[..], &exclude].concat());
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(library.tracks(), ["a.flac", "usb/private/b.flac"]);
+}
+
+#[test]
+fn an_exclusion_that_cannot_be_meant_changes_nothing() {
+    let library = Excluding::new(&["x/a.flac", "b.flac"]);
+    for (args, says) in [
+        (&["scan", ".", "--exclude", "."][..], "is neither the name"),
+        (
+            &["revalidate", ".", "--exclude", "/"],
+            "is neither the name",
+        ),
+        (
+            &["migrate", "--yes", "--exclude", ".."],
+            "is neither the name",
+        ),
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains(says), "{args:?}: {said}");
+        assert!(!library.db.exists(), "{args:?}");
+    }
+    let (root, x) = (library.root.to_str().unwrap(), "./x");
+    for args in [
+        &["scan", x, "--exclude", x][..],
+        &["scan", x, "--exclude", root],
+        &["revalidate", ".", x, "--exclude", "x"],
+        &["revalidate", "x/a.flac", "--exclude", x],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // By its own name too: `scan * --exclude x`, say.
+    for args in [
+        &["scan", x, "--exclude", "x"][..],
+        &["scan", "b.flac", "--exclude", "*.flac"],
+        &["revalidate", "b.flac", "--exclude", "b.*"],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // But not by that of a folder above it.
+    assert_eq!(library.run(&["scan", x, "--exclude", "music"]).0, Some(0));
+    assert_eq!(library.tracks(), ["x/a.flac"]);
+}
+
+/// A file that is found elsewhere takes its track along, but not one that is left out.
+#[test]
+fn a_track_that_is_excluded_does_not_move_to_another_file() {
+    let moves = ["new/a.flac", "usb/a.flac"];
+    let stays = ["new/a.flac"];
+    for (target, exclude, wanted) in [
+        (".", "usb", &moves[..]),
+        (".", "./usb", &moves),
+        // Beside the target, so that only a scan of more would read it.
+        ("new", "usb", &moves),
+        ("new", "./usb", &moves),
+        (".", "other", &stays),
+        ("new", "music", &stays),
+    ] {
+        let library = Excluding::new(&["usb/a.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::create_dir(library.root.join("new")).unwrap();
+        std::fs::rename(
+            library.root.join("usb/a.flac"),
+            library.root.join("new/a.flac"),
+        )
+        .unwrap();
+        let (code, said) = library.run(&["scan", target, "--exclude", exclude]);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), wanted, "{target} {exclude}: {said}");
+        assert_eq!(
+            said.contains("the track of that is excluded"),
+            wanted.len() == 2,
+            "{said}"
+        );
+    }
+}
+
+/// SQLite has names that are none of a file, and `--db` takes a path.
+#[test]
+fn a_store_is_where_db_says_whatever_its_name() {
+    let library = Excluding::new(&["a.flac"]);
+    let run = |db: &str| {
+        let mut command = musefs();
+        command.args(["scan", ".", "--db", db]);
+        let out = command.current_dir(&library.root).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    for db in [":memory:", "file:m.db", "file:m.db?mode=memory"] {
+        assert_eq!(run(db).0, Some(0), "{db}");
+        assert_eq!(
+            tracks_below(&library.root.join(db), &library.root),
+            ["a.flac"]
+        );
+        // What SQLite would write over is looked for beside it there as well.
+        let side = library.root.join(format!("{db}-wal"));
+        std::fs::hard_link(library.root.join("a.flac"), &side).unwrap();
+        let (code, said) = run(db);
+        assert_eq!(code, Some(1), "{db}");
+        assert!(said.contains("would destroy"), "{db}: {said}");
+        std::fs::remove_file(side).unwrap();
+    }
+    assert!(!library.root.join("m.db").exists());
+}
+
+#[test]
+fn a_snapshot_is_where_it_was_asked_for_whatever_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let before = user_version(&db);
+    let mut command = musefs();
+    command.args(["migrate", "--yes", "--snapshot", "file:old.db", "--db"]);
+    let out = command.arg(&db).current_dir(dir.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(user_version(&dir.path().join("file:old.db")), before);
+    assert!(!dir.path().join("old.db").exists());
+}
+
+#[test]
+#[should_panic(expected = "database does not exist")]
+fn a_test_whose_mount_does_not_start_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    common::Mounted::new(&dir.path().join("none.db"), &[]);
+}

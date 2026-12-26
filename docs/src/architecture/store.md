@@ -454,6 +454,30 @@ predicate. A reader that wants *both* classes at once — `tags_for_track` in th
 a full table scan plus a sort. With `track_id` leading a single index, every
 read shape stays on it.
 
+#### What one track can hold
+
+A `CHECK` sees one row, so nothing in the store refuses these. A track over one of them is
+stored, and then every open of it fails. A writer has to check for itself; the scanner
+does, and refuses the file, and so do `musefs_common`'s functions.
+
+| Limit | Applies to |
+| ----- | ---------- |
+| 4,096 text tags (`MAX_TAGS_PER_TRACK`) | Every format |
+| 4,096 binary tags (`MAX_TAGS_PER_TRACK`) | Every format |
+| 4,096 pictures (`MAX_ART_ROWS_PER_TRACK`) | Every format |
+| 16 MiB − 1 bytes of text tags together (`MAX_FLAC_COMMENT_BYTES`) | FLAC, in Ogg too |
+| 256 MiB − 1 bytes of tags and pictures together (`MAX_ID3_TAG_BYTES`) | MP3, WAV |
+
+For FLAC, count 14 bytes, and 5 for each tag besides its key and value. Leave out a key
+that FLAC cannot have. For MP3 and WAV, leave room for the frames' headers:
+`musefs_common` allows 2 KiB for each tag and picture, so it can refuse a track that is
+just under the limit. The numbers are in `musefs_common.constants`, generated from the
+Rust ones.
+
+Two limits are checked only when the file is opened. A WAV can be 4 GiB as a whole, and so
+can the tags and pictures of an M4A. For an M4A that has the place of its audio in 32
+bits, as most do, the audio counts towards that too.
+
 **What musefs defends at serve time.** CHECKs cannot catch a scanner-owned
 field mutated to a *well-formed* value that no longer matches the real file
 on disk: `backing_size`, `backing_mtime_ns`/`backing_ctime_ns` or
@@ -478,7 +502,8 @@ out of band (the beets plugin uses a beets flexattr; the store is not the
 place for plugin state). musefs renders tags outside its native VOCAB
 (`musefs-format/src/tagmap.rs`) by passthrough (Vorbis uppercased, mp3
 `TXXX`, mp4 freeform), so such tags appear but are not guaranteed
-byte-identical to a given tagger's own per-format encoding. A value a native
+byte-identical to a given tagger's own per-format encoding, and a player may not look for
+them under that name ([#886](https://github.com/Sohex/musefs/issues/886)). A value a native
 field cannot hold (a `rating` outside 0–255 on an MP3, a fractional `bpm` on an
 M4A) takes the same passthrough under its key instead of being dropped; the
 [MP3](../formats/mp3.md#what-round-trips) and
@@ -529,8 +554,10 @@ again with the write lock held, and delete a row only as they read it: its path,
 inode and `content_version`. One table of cases,
 `musefs-core/tests/data/prune_cases.json`, is run against both. Link-tree writers (e.g. the Lidarr integration) never
 delete the backing files they point at, so they prune by identity instead: a
-source-reported album/artist deletion removes the rows carrying the matching
-MusicBrainz id.
+source-reported album/artist deletion removes the rows that the plugin itself wrote and
+that carry the matching MusicBrainz id. How it tells whether another writer has changed one
+since is under
+[Together with beets or another tool](../integrations/lidarr.md#together-with-beets-or-another-tool).
 
 A transaction that reads before it writes should start with `BEGIN IMMEDIATE`, as those
 of `musefs-db` do. One that starts with a read is refused its first write at once
