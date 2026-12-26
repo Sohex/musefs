@@ -354,7 +354,16 @@ fn a_followed_link_that_cannot_be_resolved_is_a_walk_error() {
 
     let failures = FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, true, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(
+        dir.path(),
+        &[],
+        &Exclusions::default(),
+        &mut out,
+        true,
+        None,
+        &failures,
+    )
+    .unwrap();
     assert!(out.is_empty());
     assert_eq!(skips.total, 0);
     assert_eq!(failures.walk_summary().unwrap(), "walk errors 3: symlink=3");
@@ -387,6 +396,7 @@ fn followed_links_are_discovered_by_their_targets() {
     let (skips, _) = collect_audio_with(
         library.path(),
         &[],
+        &Exclusions::default(),
         &mut out,
         true,
         Some(&sink),
@@ -918,7 +928,16 @@ fn collect_audio_records_an_unreadable_subdir_in_the_failure_tally() {
 
     let failures = super::FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(dir.path(), &[], &mut out, false, None, &failures).unwrap();
+    let (skips, _) = collect_audio_with(
+        dir.path(),
+        &[],
+        &Exclusions::default(),
+        &mut out,
+        false,
+        None,
+        &failures,
+    )
+    .unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(
@@ -2486,8 +2505,16 @@ fn nested_targets_are_walked_once_wherever_they_are() {
     let mut walks = Vec::new();
     for follow in [false, true] {
         let (mut out, failures) = (Vec::new(), FailureTally::default());
-        let (_, doubles) =
-            collect_audio_with(&root, &nested, &mut out, follow, None, &failures).unwrap();
+        let (_, doubles) = collect_audio_with(
+            &root,
+            &nested,
+            &Exclusions::default(),
+            &mut out,
+            follow,
+            None,
+            &failures,
+        )
+        .unwrap();
         out.sort();
         walks.push((out, doubles));
     }

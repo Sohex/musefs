@@ -1702,3 +1702,181 @@ fn a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2() {
     symlink(&root, &link).unwrap();
     assert_eq!(codes(&["--follow-symlinks"]), [(Some(0), false); 4]);
 }
+
+/// The paths of the tracks in the store, below `root`.
+fn tracks_below(db: &Path, root: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStringExt;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut rows = conn
+        .prepare("SELECT CAST(backing_path AS BLOB) FROM tracks ORDER BY 1")
+        .unwrap();
+    rows.query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|path| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path.unwrap()));
+            path.strip_prefix(root).unwrap().to_str().unwrap().into()
+        })
+        .collect()
+}
+
+struct Excluding {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Excluding {
+    fn new(files: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("music");
+        for (n, file) in (0u8..).zip(files) {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, make_flac(&["TITLE=T"], &[n; 30])).unwrap();
+        }
+        let db = dir.path().join("m.db");
+        Self {
+            _dir: dir,
+            root,
+            db,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let mut command = musefs();
+        command.args(args).arg("--db").arg(&self.db);
+        let out = command.current_dir(&self.root).output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.code(), String::from_utf8(said).unwrap())
+    }
+
+    fn tracks(&self) -> Vec<String> {
+        tracks_below(&self.db, &self.root)
+    }
+}
+
+#[test]
+fn what_is_excluded_is_not_scanned() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let files = [
+        "a.flac",
+        "new/b.flac",
+        "x/new/c.flac",
+        "x/d.flac",
+        "lost+found/e.flac",
+    ];
+    let library = Excluding::new(&files);
+    let locked = library.root.join("lost+found");
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o000);
+    let all: &[&str] = &["scan", ".", "--exclude", "lost+found", "--exclude"];
+    for (exclude, wanted) in [
+        ("new", &["a.flac", "x/d.flac"][..]),
+        ("./new", &["a.flac", "x/d.flac", "x/new/c.flac"]),
+        ("?.flac", &[]),
+        ("x/", &["a.flac", "new/b.flac"]),
+    ] {
+        let (code, said) = library.run(&[all, &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+    mode(0o755);
+
+    // A link by its own name, and by what it leads to.
+    symlink(library.root.join("x"), locked.join("link")).unwrap();
+    let below = ["scan", "lost+found", "--follow-symlinks", "--exclude"];
+    let behind = ["lost+found/e.flac", "x/d.flac", "x/new/c.flac"];
+    for (exclude, wanted) in [
+        ("nothing", &behind[..]),
+        ("new", &behind[..2]),
+        ("link", &behind[..1]),
+        ("x", &behind[..1]),
+        ("./x", &behind[..1]),
+    ] {
+        let (code, said) = library.run(&[&below[..], &[exclude]].concat());
+        assert_eq!(code, Some(0), "{exclude}: {said}");
+        assert_eq!(library.tracks(), wanted, "{exclude}");
+        std::fs::remove_file(&library.db).unwrap();
+    }
+
+    let (_, said) = library.run(&["-v", "scan", ".", "--exclude", "new", "--exclude", "./gone"]);
+    assert!(said.contains("excluded new=2, ./gone=0"), "{said}");
+    assert!(said.contains("--exclude ./gone: there is no"), "{said}");
+}
+
+/// Whatever became of its files: they are neither looked at nor known to be gone.
+#[test]
+fn what_is_excluded_is_neither_updated_nor_pruned() {
+    for exclude in ["usb", "./usb"] {
+        let library = Excluding::new(&["a.flac", "b.flac", "usb/c.flac", "usb/d.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::remove_file(library.root.join("b.flac")).unwrap();
+        std::fs::remove_file(library.root.join("usb/c.flac")).unwrap();
+        std::fs::write(library.root.join("usb/d.flac"), "no longer a song").unwrap();
+        let prune = [
+            "revalidate",
+            ".",
+            "--prune",
+            "--recursive",
+            "--confirm",
+            "--exclude",
+            exclude,
+        ];
+        let dry_run = [&prune[..], &["--dry-run"]].concat();
+        let (code, said) = library.run(&dry_run);
+        assert_eq!(
+            (code, said.matches("would prune ").count()),
+            (Some(0), 1),
+            "{said}"
+        );
+        let (code, said) = library.run(&prune);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        // With the folder gone too, and then with all of the others.
+        std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["a.flac", "usb/c.flac", "usb/d.flac"]);
+        std::fs::remove_file(library.root.join("a.flac")).unwrap();
+        // What is left out does not show that the rest is there.
+        let (code, said) = library.run(&["revalidate", ".", "--prune", "--exclude", exclude]);
+        assert_eq!(code, Some(1), "{said}");
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["usb/c.flac", "usb/d.flac"]);
+    }
+}
+
+#[test]
+fn an_exclusion_that_cannot_be_meant_changes_nothing() {
+    let library = Excluding::new(&["x/a.flac", "b.flac"]);
+    for (args, says) in [
+        (&["scan", ".", "--exclude", "."][..], "is neither the name"),
+        (
+            &["revalidate", ".", "--exclude", "/"],
+            "is neither the name",
+        ),
+        (
+            &["migrate", "--yes", "--exclude", ".."],
+            "is neither the name",
+        ),
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains(says), "{args:?}: {said}");
+        assert!(!library.db.exists(), "{args:?}");
+    }
+    let (root, x) = (library.root.to_str().unwrap(), "./x");
+    for args in [
+        &["scan", x, "--exclude", x][..],
+        &["scan", x, "--exclude", root],
+        &["revalidate", ".", x, "--exclude", "x"],
+        &["revalidate", "x/a.flac", "--exclude", x],
+    ] {
+        let (code, said) = library.run(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+    }
+    // Asked for by itself, though it has a name that is left out below it.
+    assert_eq!(library.run(&["scan", x, "--exclude", "x"]).0, Some(0));
+    assert_eq!(library.tracks(), ["x/a.flac"]);
+}

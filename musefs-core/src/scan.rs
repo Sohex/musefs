@@ -11,6 +11,7 @@ use musefs_format::{
 
 use crate::byte_budget::ByteBudget;
 use crate::error::Result;
+use crate::exclude::Exclusions;
 use crate::freshness::{BackingStamp, InodeKeeping};
 use musefs_db::limits::{
     MAX_ART_DESCRIPTION_LEN, MAX_ART_MIME_LEN, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN,
@@ -566,6 +567,22 @@ struct WalkTally<'a> {
     nested: HashSet<PathBuf>,
     /// Paths left out because the walk has their file by another one.
     doubles: Vec<PathBuf>,
+    /// The folder the walk began with.
+    root: &'a Path,
+    exclude: &'a Exclusions,
+    /// How much each exclusion left out.
+    excluded: Vec<u64>,
+}
+
+impl WalkTally<'_> {
+    fn is_excluded(&mut self, path: &Path) -> bool {
+        let found = self.exclude.find(path, self.root);
+        if let Some(n) = found {
+            log::debug!("excluded: {}", path.display());
+            self.excluded[n] += 1;
+        }
+        found.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,7 +659,9 @@ fn collect_audio(
     follow_symlinks: bool,
 ) -> std::io::Result<SkipTally> {
     let failures = FailureTally::default();
-    collect_audio_with(root, &[], out, follow_symlinks, None, &failures).map(|(skips, _)| skips)
+    let exclude = Exclusions::default();
+    collect_audio_with(root, &[], &exclude, out, follow_symlinks, None, &failures)
+        .map(|(skips, _)| skips)
 }
 
 /// Walk `root`, and those of `nested` that this does not get to. Also returns the paths to
@@ -650,6 +669,7 @@ fn collect_audio(
 fn collect_audio_with(
     root: &Path,
     nested: &[PathBuf],
+    exclude: &Exclusions,
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     progress: Option<&ProgressSink>,
@@ -665,6 +685,9 @@ fn collect_audio_with(
         failures,
         nested: dirs.iter().cloned().collect(),
         doubles: files,
+        root,
+        exclude,
+        excluded: vec![0; exclude.len()],
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
@@ -682,6 +705,9 @@ fn collect_audio_with(
             &mut tally,
             progress,
         )?;
+    }
+    if let Some(summary) = exclude.summary(&tally.excluded) {
+        log::info!("{summary}");
     }
     Ok((tally.skips, tally.doubles))
 }
@@ -747,6 +773,9 @@ fn collect_audio_inner(
             }
         };
         let path = entry.path();
+        if tally.is_excluded(&path) {
+            continue;
+        }
         let ftype = match entry.file_type() {
             Ok(ftype) => ftype,
             Err(e) => {
@@ -804,6 +833,7 @@ fn collect_audio_inner(
             let resolved = std::fs::canonicalize(&path)
                 .and_then(|target| std::fs::metadata(&target).map(|meta| (target, meta)));
             match resolved {
+                Ok((target, _)) if tally.is_excluded(&target) => {}
                 Ok((target, meta)) if meta.is_dir() => {
                     descend(
                         &target,
@@ -1916,6 +1946,8 @@ pub struct ScanOptions {
     /// walk of the root can miss one, behind a folder that cannot be listed. They are part
     /// of the same pass, so each track below the root is updated and pruned once.
     pub nested: Vec<PathBuf>,
+    /// What below the root to leave alone: it is not read, and what is stored of it stays.
+    pub exclude: Exclusions,
 }
 
 impl Default for ScanOptions {
@@ -1933,6 +1965,7 @@ impl Default for ScanOptions {
             prune_recursive: false,
             prune_confirmed: false,
             nested: Vec::new(),
+            exclude: Exclusions::default(),
         }
     }
 }
@@ -3039,6 +3072,7 @@ fn scan_directory_in(
     // does for a link passed as the root.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    opts.exclude.check_target(root, root)?;
     let mut files = Vec::new();
     let mut tally = SkipTally::default();
     let failures = Arc::new(FailureTally::default());
@@ -3052,6 +3086,7 @@ fn scan_directory_in(
         let (skips, doubles) = collect_audio_with(
             root,
             &[],
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -3771,6 +3806,9 @@ fn revalidate_pass<M>(
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    for target in std::iter::once(&canon).chain(&opts.nested) {
+        opts.exclude.check_target(target, root)?;
+    }
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
     if root.is_file() {
@@ -3781,6 +3819,7 @@ fn revalidate_pass<M>(
         let (_, doubles) = collect_audio_with(
             root,
             &opts.nested,
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -3942,7 +3981,9 @@ fn revalidate_pass<M>(
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) {
+            if !track.backing_path.starts_with(root)
+                || opts.exclude.find(&track.backing_path, root).is_some()
+            {
                 continue;
             }
             stored += 1;

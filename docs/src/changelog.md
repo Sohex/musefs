@@ -16,6 +16,10 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  it are neither updated nor pruned. [More in the guide](guide/scanning.md#leaving-folders-out).
+
 - **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
   hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
 
@@ -1010,7 +1014,7 @@ see the [Release notes](release-notes.md).
   folder that it may not read, a followed link that leads nowhere, or a file that changed
   while it was read, it exited with `0`. The last line says how many there were. A cron job
   or a unit that stops on that code now does so for a folder such as `lost+found` too, if
-  the user that musefs runs as may not read it.
+  the user that musefs runs as may not read it. `--exclude` leaves it out.
 
 - **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). Each
   of them tried ` (2)`, ` (3)` and so on from the start, until one was free, so the time took

@@ -39,6 +39,15 @@ pub enum CoreError {
         root: std::path::PathBuf,
         tracks: u64,
     },
+    /// An exclusion that names nothing.
+    #[error("--exclude {exclude:?} is neither the name of a folder or file nor a path to one")]
+    InvalidExclusion { exclude: std::path::PathBuf },
+    /// What is to be read is left out by an exclusion.
+    #[error("{} is a target, but --exclude {} leaves it out", target.display(), exclude.display())]
+    ExcludedTarget {
+        target: std::path::PathBuf,
+        exclude: std::path::PathBuf,
+    },
     #[error("backing file changed since scan: {0}")]
     BackingChanged(std::path::PathBuf),
     /// Derived state this build had cached no longer describes the store, so
@@ -174,6 +183,13 @@ impl CoreError {
                 root: "/music".into(),
                 tracks: 1,
             },
+            CoreError::InvalidExclusion {
+                exclude: "/".into(),
+            },
+            CoreError::ExcludedTarget {
+                target: "/music".into(),
+                exclude: "/music".into(),
+            },
             CoreError::BackingChanged("a.flac".into()),
             CoreError::DerivedStateStale("stale".into()),
             CoreError::TrackFieldTooLarge {
@@ -229,7 +245,7 @@ mod variant_sample_tests {
     use super::CoreError;
 
     /// How many variants `CoreError` has.
-    const VARIANTS: usize = 22;
+    const VARIANTS: usize = 24;
 
     /// A variant's place in declaration order. Exhaustive, with no wildcard,
     /// so a new variant does not compile until it is given a place here; giving
@@ -259,6 +275,8 @@ mod variant_sample_tests {
             CoreError::NotADir(_) => 19,
             CoreError::HandleTableFull => 20,
             CoreError::TrackHasTooMany { .. } => 21,
+            CoreError::InvalidExclusion { .. } => 22,
+            CoreError::ExcludedTarget { .. } => 23,
         }
     }
 

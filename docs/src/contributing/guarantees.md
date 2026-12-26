@@ -213,6 +213,7 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
+- `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
   a table of cases, with something else writing between the look and the delete.
 - `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:
@@ -466,6 +467,7 @@ right, it refuses.
 
 **Limits**
 
+- What `--exclude` names is not looked at, so nothing in it is a failure.
 - A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
   file is stored without the tags or pictures that could not be read, and says so.
 - A refusal is no failure of a plugin's sync as a whole. It says which files it left out.

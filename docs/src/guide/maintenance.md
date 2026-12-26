@@ -111,6 +111,9 @@ track whose file resolved to `/nas/...`, even once that file is gone. Prune such
 tracks by running `revalidate --prune` over the directory their files resolve
 into.
 
+[`--exclude`](scanning.md#leaving-folders-out) leaves a folder out of it all. Its tracks are
+neither updated nor pruned, whatever became of their files, and with whichever flags.
+
 It shares `scan`'s probe flags — `--jobs N`, `--follow-symlinks`, `--quiet` /
 `-q`, and `--checksum` (a row missing a checksum that tier computes is
 re-probed to fill it, whether or not its file changed) — and shows the same
@@ -473,6 +476,7 @@ The two offers decline themselves unless you ask for them:
 | `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. On a store already upgraded it does nothing and says so; run `musefs vacuum`. |
 | `--revalidate` / `--revalidate=false` | Revalidate afterwards, or do not. Omit to be asked. One that counts failures, or leaves a track not re-probed, makes `migrate` exit `2`; given again on an upgraded store, it runs while any track is still owed one; one that cannot run at all, because the tracks share no directory below `/`, fails the command once the store is upgraded. |
 | `--jobs N` | Probe worker threads for that revalidate. |
+| `--exclude NAME\|PATH` | Leave a folder or file out of that revalidate, [as elsewhere](scanning.md#leaving-folders-out). Tracks in it stay owed one. Can be repeated. |
 
 `--db`, `--yes` and `--jobs` also read `MUSEFS_DB`, `MUSEFS_YES` and
 `MUSEFS_JOBS`, so a `MUSEFS_YES` set in an environment file, such as a systemd

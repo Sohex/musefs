@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  it are neither updated nor pruned. [More in the guide](docs/src/guide/scanning.md#leaving-folders-out).
+
 - **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
   hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
 
@@ -524,7 +528,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   folder that it may not read, a followed link that leads nowhere, or a file that changed
   while it was read, it exited with `0`. The last line says how many there were. A cron job
   or a unit that stops on that code now does so for a folder such as `lost+found` too, if
-  the user that musefs runs as may not read it.
+  the user that musefs runs as may not read it. `--exclude` leaves it out.
 
 - **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). With a
   template that untagged files all render the same with, 20,000 of them took 40 seconds, and

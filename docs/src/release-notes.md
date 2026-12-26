@@ -365,10 +365,18 @@ store refused something" should check for `2` and read the summary.
 
 **`scan` and `revalidate` exit `2` when they could not read all of the library.** A folder
 they may not read, a followed link that leads nowhere, or a file that changes while it is
-read used to leave the exit code at `0`. On a drive of its own that includes `lost+found`,
-if you scan the whole drive as a user who may not read it. The rest of the library is in the
-store as before. To have `scan && mount` go on, scan the folder with the music in it, or give
-that user access.
+read used to leave the exit code at `0`. The rest of the library is in the store as before.
+
+This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a whole drive** and
+not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
+one there are often folders that only root or another user may read, such as `lost+found` on
+ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
+The warning names them. Scan the folder with the music in it instead, or leave them out with
+the new [`--exclude`](guide/scanning.md#leaving-folders-out):
+
+```bash
+musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
+```
 
 **Other `scan` output a script may read:**
 

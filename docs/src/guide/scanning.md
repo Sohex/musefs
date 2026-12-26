@@ -26,6 +26,8 @@ named `track` or `notes.txt` that points at a FLAC is scanned as that FLAC, and
 one named `song.flac` that points at a text file counts as skipped. It is stored
 under the path it resolves to.
 
+`--exclude` leaves something out: see [below](#leaving-folders-out).
+
 `scan` (with or without `--force`) shows a live progress indicator: on an
 interactive terminal, a discovery spinner followed by a determinate bar
 (position, percent, ETA, current file); on a non-interactive stderr (piped or
@@ -111,6 +113,42 @@ is the only machine-detectable signal; per-file failures otherwise surface only
 on stderr. The full exit-code contract, and how to raise log detail on those
 failures, are in
 [Logging & troubleshooting](troubleshooting.md#exit-codes).
+
+### Leaving folders out
+
+`--exclude` leaves a folder or a file alone, with all that is in it. Repeat it for more:
+
+```bash
+musefs scan /mnt/music --db library.db --exclude lost+found --exclude '.Trash-*'
+musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
+```
+
+- Without a slash it is a **name**, and counts at any depth below the target. `*` stands for
+  any characters, and `?` for one. Quote those, or the shell may expand them. `'*.wav'`
+  leaves out files. Upper and lower case differ.
+- With a slash it is the **path** of one folder or file, as it would be for a target:
+  `./incoming` is the one in the current folder. `*` and `?` mean nothing special here. A
+  slash at the end makes no path of a name: `incoming/` is the same as `incoming`. If there is
+  nothing at the path, a warning says so.
+
+You need it mostly when you scan a whole drive, rather than a folder on it. At the top of a
+drive there are often folders that only root, or another user, may read, and
+[a scan that cannot read a folder exits with `2`](troubleshooting.md#exit-codes):
+
+| Folder | Where it comes from |
+| ------ | ------------------- |
+| `lost+found` | ext4, ext3 and ext2; other filesystems after a repair |
+| `.snapshots` | snapper, mostly on btrfs |
+| `.Trash-*` | deleted files of each user, by file managers |
+| `.Trashes`, `.Spotlight-V100`, `.fseventsd` | macOS |
+
+The warning names each folder that could not be read. If your music is in one folder of the
+drive, scan that one, and you need no `--exclude`.
+
+It is about what this run reads. Tracks that are in the store already stay there, and in the
+mount. [`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and
+neither updates nor prunes such tracks. Give both the same. With `-v`, a line says how much
+each one left out. A target that is itself left out is an error.
 
 ### Files musefs does not serve
 

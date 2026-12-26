@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use indicatif::{HumanBytes, HumanDuration};
-use musefs_core::{MountConfig, Musefs};
+use musefs_core::{Exclusions, MountConfig, Musefs};
 use musefs_db::{Db, PendingMigration, Rejections};
 
 use crate::progress::ScanReporter;
@@ -266,6 +266,11 @@ pub enum Command {
         /// files and directories are logged and skipped.
         #[arg(long, env = "MUSEFS_FOLLOW_SYMLINKS", value_parser = clap::builder::BoolishValueParser::new())]
         follow_symlinks: bool,
+        /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
+        /// name, at any depth, with `*` for any characters and `?` for one, or a path if
+        /// there is a slash in it, such as ./lost+found. Can be repeated.
+        #[arg(long, value_name = "NAME|PATH")]
+        exclude: Vec<PathBuf>,
         /// Suppress the per-target summary on stdout (failures still surface via
         /// the `log` facade on stderr; raise detail with `RUST_LOG=info`).
         #[arg(long, short, env = "MUSEFS_QUIET", value_parser = clap::builder::BoolishValueParser::new())]
@@ -315,6 +320,11 @@ pub enum Command {
         /// files and directories are logged and skipped.
         #[arg(long, env = "MUSEFS_FOLLOW_SYMLINKS", value_parser = clap::builder::BoolishValueParser::new())]
         follow_symlinks: bool,
+        /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
+        /// name, at any depth, with `*` for any characters and `?` for one, or a path if
+        /// there is a slash in it, such as ./lost+found. Can be repeated.
+        #[arg(long, value_name = "NAME|PATH")]
+        exclude: Vec<PathBuf>,
         /// Suppress the per-target summary on stdout (failures still surface via
         /// the `log` facade on stderr; raise detail with `RUST_LOG=info`).
         #[arg(long, short, env = "MUSEFS_QUIET", value_parser = clap::builder::BoolishValueParser::new())]
@@ -381,6 +391,18 @@ pub struct MigrateArgs {
     /// Probe worker threads for that revalidate (0 = available parallelism).
     #[arg(long, env = "MUSEFS_JOBS", default_value_t = 0)]
     pub jobs: usize,
+    /// Leave a folder or file out of that revalidate, as `revalidate --exclude` does. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub exclude: Vec<PathBuf>,
+}
+
+/// What `--exclude` names. Asked before anything else is done, so that a mistake in it
+/// leaves neither a new store behind nor an upgrade without its revalidate.
+fn exclusions(given: &[PathBuf]) -> Result<Exclusions> {
+    let exclude = Exclusions::new(given)?;
+    exclude.warn_of_missing();
+    Ok(exclude)
 }
 
 /// What a run could not read, for its last line, if there was any: it is why the run exits
@@ -421,13 +443,16 @@ pub fn run_scan(
     quiet: bool,
     checksum: ChecksumMode,
     match_mode: MatchMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.strictness = match_mode.into();
@@ -548,13 +573,16 @@ pub fn run_revalidate(
     follow_symlinks: bool,
     quiet: bool,
     checksum: ChecksumMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune = prune;
@@ -615,7 +643,9 @@ pub fn run_prune_preview(
     follow_symlinks: bool,
     quiet: bool,
     checksum: ChecksumMode,
+    exclude: &[PathBuf],
 ) -> Result<u64> {
+    let exclude = exclusions(exclude)?;
     anyhow::ensure!(
         db_path.exists(),
         "database does not exist: {}",
@@ -627,6 +657,7 @@ pub fn run_prune_preview(
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
     opts.follow_symlinks = follow_symlinks;
+    opts.exclude = exclude;
     opts.progress = reporter.sink();
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
@@ -1214,6 +1245,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
         false,
         false,
         ChecksumMode::Fingerprint,
+        &args.exclude,
     )?;
     let owed = Db::open(&args.db)?.count_tracks_awaiting_revalidate()?;
     if failed > 0 || owed > 0 {
@@ -1244,6 +1276,7 @@ fn revalidate_upgraded(args: &MigrateArgs, root: &Path) -> Result<u64> {
 /// a script chaining on the exit status must be able to tell a partial
 /// revalidate from a clean one.
 pub fn run_migrate(args: &MigrateArgs) -> Result<u64> {
+    Exclusions::new(&args.exclude)?;
     run_migrate_on(
         args,
         &Disks {
@@ -1824,6 +1857,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             force,
             jobs,
             follow_symlinks,
+            exclude,
             quiet,
             checksum,
             match_mode,
@@ -1838,6 +1872,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 quiet,
                 checksum,
                 match_mode,
+                &exclude,
             )?;
             // Per-file ingest failures are not a hard error (they don't abort the
             // batch), but a pipeline like `scan && mount` needs a machine-detectable
@@ -1859,6 +1894,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             dry_run,
             jobs,
             follow_symlinks,
+            exclude,
             quiet,
             checksum,
         } => {
@@ -1873,6 +1909,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     follow_symlinks,
                     quiet,
                     checksum,
+                    &exclude,
                 )?
             } else {
                 run_revalidate(
@@ -1885,6 +1922,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     follow_symlinks,
                     quiet,
                     checksum,
+                    &exclude,
                 )?
             };
             Ok(if failed > 0 {
@@ -2079,7 +2117,7 @@ mod tests {
                 "{what}: no snapshot written: {names:?}"
             );
         };
-        let cli = Cli::parse_from([
+        let cli = parse_from::<Cli>([
             "musefs",
             "migrate",
             "--db",
@@ -2091,7 +2129,7 @@ mod tests {
             "--jobs",
             "1",
         ]);
-        let Command::Migrate(args) = cli.command else {
+        let Command::Migrate(args) = cli.unwrap().command else {
             panic!("expected Migrate");
         };
         let temp = dir.path().join("tmp");
