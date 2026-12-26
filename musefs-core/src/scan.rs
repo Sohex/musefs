@@ -1887,7 +1887,8 @@ pub struct ScanOptions {
     /// of the same pass, so each track below the root is updated and pruned once.
     pub nested: Vec<PathBuf>,
     /// Revalidate only: the root was resolved before, and `nested` along with it. If it
-    /// leads elsewhere by now, the pass fails before it does anything.
+    /// leads elsewhere by now, the pass fails before it does anything, as it does for one of
+    /// `nested` in any case.
     pub root_resolved: bool,
 }
 
@@ -3472,23 +3473,19 @@ fn is_gone(path: &Path) -> bool {
 }
 
 /// Whether there is a file at `path` itself, and not somewhere that a link leads to from
-/// there or from a folder below `root`. Stored paths have no links in them, so that would be
+/// there or from a folder above. Stored paths have no links in them, so that would be
 /// another place, which says nothing of the storage that the file was on. `links` remembers
 /// which folders are links.
-fn is_there(path: &Path, root: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
+fn is_there(path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-        && linked_folder(path, root, links).is_none()
+        && linked_folder(path, links).is_none()
 }
 
-/// The highest folder between `root` and `path` that has become a link.
-fn linked_folder<'a>(
-    path: &'a Path,
-    root: &Path,
-    links: &mut HashMap<PathBuf, bool>,
-) -> Option<&'a Path> {
+/// The highest folder above `path` that has become a link. That can be the root of the pass,
+/// which was none when the pass began.
+fn linked_folder<'a>(path: &'a Path, links: &mut HashMap<PathBuf, bool>) -> Option<&'a Path> {
     path.ancestors()
         .skip(1)
-        .take_while(|dir| *dir != root)
         .filter(|dir| *(links.entry(dir.to_path_buf())).or_insert_with(|| dir.is_symlink()))
         .last()
 }
@@ -3725,18 +3722,36 @@ fn revalidate_pass<M>(
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
-    if opts.root_resolved && canon != root {
-        return Err(std::io::Error::other(format!(
+    let elsewhere = |path: &Path, canon: &Path| {
+        std::io::Error::other(format!(
             "{} has come to lead to {} meanwhile; nothing was done there",
-            root.display(),
+            path.display(),
             canon.display()
         ))
-        .into());
+    };
+    if opts.root_resolved && canon != root {
+        return Err(elsewhere(root, &canon).into());
+    }
+    // One that is gone is seen to by the prune.
+    for target in &opts.nested {
+        if let Ok(leads_to) = std::fs::canonicalize(target)
+            && leads_to != *target
+        {
+            return Err(elsewhere(target, &leads_to).into());
+        }
     }
     let root = canon.as_path();
+    // Before the walk, which can take long: the prune keeps what has changed since this. A
+    // file target reads its one row, as in `scan_directory_in`.
+    let single = root.is_file();
+    let rows = if single {
+        db.get_track_by_path(root)?.into_iter().collect()
+    } else {
+        db.list_tracks()?
+    };
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
-    if root.is_file() {
+    if single {
         if is_supported_audio(root) {
             files.push(root.to_path_buf());
         }
@@ -3768,15 +3783,8 @@ fn revalidate_pass<M>(
         audio_end: u64,
     }
 
-    // Main-thread pre-dispatch skip pass: load each existing row's `Stored`
+    // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    // A file target reads its one row, as in `scan_directory_in`.
-    let single = root.is_file();
-    let rows = if single {
-        db.get_track_by_path(root)?.into_iter().collect()
-    } else {
-        db.list_tracks()?
-    };
     let existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
         .filter(|t| !before.pruned.contains(&t.backing_path))
@@ -3944,7 +3952,7 @@ fn revalidate_pass<M>(
             stored += 1;
             // What is out of reach, or has something else in its place, is neither. That is
             // no sign that it was deleted, and none that the storage is there.
-            if is_there(path, root, &mut links) {
+            if is_there(path, &mut links) {
                 there += 1;
                 for dir in path.ancestors() {
                     if let Some(there) = nested.get_mut(dir) {
@@ -3980,7 +3988,7 @@ fn revalidate_pass<M>(
                 .skip(1)
                 .filter(|dir| nested.get(dir) == Some(&0));
             let unproven = (all_gone.last().map(|dir| (dir, FolderState::AllGone)))
-                .or_else(|| Some((linked_folder(path, root, &mut links)?, FolderState::Link)));
+                .or_else(|| Some((linked_folder(path, &mut links)?, FolderState::Link)));
             if let Some((dir, folder)) = unproven
                 && !opts.prune_confirmed
             {
@@ -4041,13 +4049,17 @@ fn revalidate_pass<M>(
                 continue;
             }
             prune(track, PruneReason::Unsupported(why), &|path| {
-                still_as_probed(path, stamp)
+                still_as_probed(path, stamp) && is_there(path, &mut HashMap::new())
             })?;
         }
         #[cfg(test)]
         fire_hook(&BEFORE_DELETE_HOOK);
         for track in gone {
-            prune(track, PruneReason::Gone, &is_gone)?;
+            // The folders too: one can have been replaced by a link since.
+            prune(track, PruneReason::Gone, &|path| {
+                is_gone(path)
+                    && (opts.prune_confirmed || linked_folder(path, &mut HashMap::new()).is_none())
+            })?;
         }
         // That goes through all pictures and links. A plugin gives each file of a query as a
         // target of its own, so for one it is done only if there can be something new.

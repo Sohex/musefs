@@ -1067,7 +1067,8 @@ see the [Release notes](release-notes.md).
 
 - **A prune does not take a file that it cannot look at for a sign that a drive is
   there**, nor a folder or a link in its place. A file missing below a folder that has
-  become a link takes `--confirm`, and a dead link in place of a file keeps its track. With one file gone and all others out of reach, as in a folder without
+  become a link takes `--confirm`, also if that happens during the prune, and a dead link in
+  place of a file keeps its track. With one file gone and all others out of reach, as in a folder without
   permissions, `revalidate --prune` deleted the track of the first. It is refused now,
   as when all are gone. `prune_missing` raises `LibraryMissing`.
 

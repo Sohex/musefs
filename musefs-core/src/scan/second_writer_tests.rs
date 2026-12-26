@@ -60,6 +60,11 @@ impl Library {
         self.root.join(format!("{name}.flac"))
     }
 
+    /// Of a file or folder by its whole name, or the root for none.
+    fn place(&self, name: &str) -> PathBuf {
+        self.root.join(name).components().collect()
+    }
+
     fn write(&self, name: &str, id: u32) {
         let path = self.path(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -482,6 +487,106 @@ fn a_root_that_leads_elsewhere_by_now_is_left_alone() {
     );
 }
 
+/// The same goes for the targets inside it. What a link in place of one leads to is not what
+/// was named, and says nothing of the track that is stored for it.
+#[test]
+fn a_nested_target_that_leads_elsewhere_by_now_is_left_alone() {
+    for nested in ["usb", "usb/a.flac"] {
+        let lib = Library::with(&["here", "gone", "usb/a"]);
+        std::fs::remove_file(lib.path("gone")).unwrap();
+        // Refused, and so a reason to prune.
+        let other = lib.dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.flac"), b"OggS").unwrap();
+        let target = lib.root.join(nested);
+        std::fs::rename(&target, lib.dir.path().join("away")).unwrap();
+        let instead = if nested == "usb" {
+            other
+        } else {
+            other.join("a.flac")
+        };
+        std::os::unix::fs::symlink(instead, &target).unwrap();
+        let opts = ScanOptions {
+            prune: true,
+            nested: vec![target],
+            ..ScanOptions::default()
+        };
+        let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
+        let refused = revalidate_with(&lib.db, &lib.root, &opts).unwrap_err();
+        assert!(refused.to_string().contains("nothing was done there"));
+        assert_eq!(preview.unwrap_err().to_string(), refused.to_string());
+        assert_eq!(lib.names(), ["gone", "here", "usb/a"]);
+    }
+}
+
+/// The pass begins before it goes through the folders, which can take long.
+#[test]
+fn a_prune_keeps_a_track_tagged_during_the_walk() {
+    for tagged in [false, true] {
+        let lib = Library::with(&["gone", "here"]);
+        std::fs::remove_file(lib.path("gone")).unwrap();
+        let (other, path) = (std::sync::Mutex::new(lib.other()), lib.path("gone"));
+        let walked = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&walked);
+        let opts = ScanOptions {
+            prune: true,
+            progress: Some(ProgressSink::new(move |event| {
+                if let ScanProgress::Discovered { .. } = event {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    if tagged {
+                        retitle(&other.lock().unwrap(), &path, "curated");
+                    }
+                }
+            })),
+            ..ScanOptions::default()
+        };
+        let pruned = revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned;
+        assert_ne!(walked.load(Ordering::Relaxed), 0);
+        assert_eq!(pruned, u64::from(!tagged));
+        assert_eq!(lib.title("gone").as_deref(), tagged.then_some("curated"));
+    }
+}
+
+/// A file that is refused is so at its own place, and not where a link leads by the time
+/// that its track is to be deleted.
+#[test]
+fn a_refused_file_behind_a_link_by_now_keeps_its_track() {
+    for linked in [None, Some("b"), Some("b/odd.wav"), Some("")] {
+        let lib = Library::with(&["a"]);
+        let wav = lib.root.join("b/odd.wav");
+        let chunk = |id: &[u8], body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+            [id, &len, body].concat()
+        };
+        let fmt = b"\x01\0\x01\0\x44\xAC\0\0\x88\x58\x01\0\x02\0\x10\0";
+        let body = [
+            &b"WAVE"[..],
+            &chunk(b"fmt ", fmt),
+            &chunk(b"data", &[7; 64]),
+        ]
+        .concat();
+        std::fs::create_dir(lib.root.join("b")).unwrap();
+        std::fs::write(&wav, chunk(b"RIFF", &body)).unwrap();
+        scan_directory(&lib.db, &lib.root).unwrap();
+        std::fs::write(&wav, chunk(b"RF64", &body)).unwrap();
+        if let Some(linked) = linked {
+            let (path, away) = (lib.place(linked), lib.dir.path().join("away"));
+            set_hook(&BEFORE_PRUNE_REFUSED_HOOK, move || {
+                std::fs::rename(&path, &away).unwrap();
+                std::os::unix::fs::symlink(&away, &path).unwrap();
+            });
+        }
+        let opts = ScanOptions {
+            prune: true,
+            prune_confirmed: true,
+            ..ScanOptions::default()
+        };
+        let pruned = revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned;
+        clear_hook(&BEFORE_PRUNE_REFUSED_HOOK);
+        assert_eq!(pruned, u64::from(linked.is_none()), "{linked:?}");
+    }
+}
+
 /// A file that cannot be looked at does not show that the drive is there.
 #[test]
 fn a_nested_target_with_only_a_file_out_of_reach_is_kept() {
@@ -818,12 +923,18 @@ fn a_prune_deletes_what_the_shared_table_says() {
         if let Some((change, arg)) = between.and_then(|b| b.iter().next()) {
             let (change, other) = (change.clone(), lib.other());
             let of = |name: &serde_json::Value| lib.path(name.as_str().unwrap());
+            let folder = arg.as_str().map(|name| lib.place(name));
+            let away = lib.dir.path().join("put away");
             let path = of(if arg.is_array() { &arg[0] } else { arg });
             let to = arg.is_array().then(|| of(&arg[1]));
             set_hook(&BEFORE_DELETE_HOOK, move || {
                 let sql = rusqlite::Connection::open(other.path().unwrap()).unwrap();
                 match change.as_str() {
                     "restore" => std::fs::write(&path, flac(0)).unwrap(),
+                    "link" => {
+                        std::fs::rename(folder.as_ref().unwrap(), &away).unwrap();
+                        std::os::unix::fs::symlink(&away, folder.as_ref().unwrap()).unwrap();
+                    }
                     "retag" => retitle(&other, &path, "curated"),
                     "move" => {
                         std::fs::write(to.as_ref().unwrap(), flac(0)).unwrap();

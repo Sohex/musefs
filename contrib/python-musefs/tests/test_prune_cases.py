@@ -65,6 +65,10 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
                 if change == "restore":
                     write(name)
                     continue
+                if change == "link":
+                    (root / name).rename(tmp_path / "put away")
+                    (root / name).symlink_to(tmp_path / "put away")
+                    continue
                 if change == "move":
                     write(arg[1])
                 statement = {

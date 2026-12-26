@@ -616,7 +616,8 @@ fn a_prune_does_nothing_while_a_target_is_missing() {
 }
 
 /// A target is where it was when the prune began. A link that has come to lead to another
-/// place since would take the prune there, and past the protection of what was named.
+/// place since would take the prune there, and past the protection of what was named. So it
+/// goes on where the link led.
 #[test]
 fn a_prune_does_not_follow_a_target_that_is_led_elsewhere() {
     use std::io::BufRead;
@@ -628,6 +629,7 @@ fn a_prune_does_not_follow_a_target_that_is_led_elsewhere() {
         "music/b.flac",
         "music/usb/c.flac",
         "other/d.flac",
+        "other/e.flac",
     ] {
         let file = root.join(file);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -639,6 +641,7 @@ fn a_prune_does_not_follow_a_target_that_is_led_elsewhere() {
     assert!(scan.status.success());
     let link = root.join("link");
     std::os::unix::fs::symlink(root.join("other"), &link).unwrap();
+    std::fs::remove_file(root.join("other/e.flac")).unwrap();
     // Gone, with something left in its folder.
     std::fs::rename(
         root.join("music/usb/c.flac"),
@@ -674,7 +677,24 @@ fn a_prune_does_not_follow_a_target_that_is_led_elsewhere() {
     writer.execute_batch("COMMIT").unwrap();
     std::io::Read::read_to_string(&mut lines, &mut said).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(1), "{said}");
-    assert!(said.contains("music/usb"), "{said}");
+    // That is for the drive, which has none of its files.
+    let refused = format!(
+        "refusing to prune {}: none of",
+        root.join("music/usb").display()
+    );
+    assert!(said.contains(&refused), "{said}");
+    assert!(said.contains("refused to prune 1 of 3 targets"), "{said}");
+    let store = musefs_db::Db::open(&db).unwrap();
+    let left = [
+        "first/in/a.flac",
+        "music/b.flac",
+        "music/usb/c.flac",
+        "other/d.flac",
+    ];
+    for file in left {
+        let track = store.get_track_by_path(&root.join(file)).unwrap();
+        assert!(track.is_some(), "{file}: {said}");
+    }
     assert_eq!(count(&db, "tracks"), 4, "{said}");
 }
 

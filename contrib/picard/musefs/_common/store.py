@@ -396,11 +396,14 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
     one whose folder is gone, and ``confirm=True`` says the storage has been seen to
     be there, which deletes where only an empty folder is left, or one with nothing but
-    hidden files in it, or one that cannot be listed, or nothing at all.
+    hidden files in it, or one that cannot be listed, or a link in its place, or nothing
+    at all.
     Tracks named in ``track_ids`` are the caller's to judge.
 
     Each file is looked at once more with the write lock held, and a row that has
-    changed since it was read is kept: tagged, restamped, or pointed at another file.
+    changed since it was read is kept: tagged, restamped, or pointed at another file. So
+    is one with a link in place of a folder above by then, in a pass over every track
+    without ``confirm``.
     The next prune sees to it.
 
     Pass a list as ``unreadable`` to collect ``(track_id, backing_path,
@@ -441,6 +444,7 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
         gone = known
     if not gone:
         return 0
+    whatever_folder = confirm or track_ids is not None
     # Look again with the write lock held: a file can have come back by now, and a row
     # can have changed.
     with _savepoint(conn, "musefs_prune_missing"):
@@ -448,6 +452,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
             _delete_as_read(conn, row)
             for row in gone
             if _backing_is_gone(row[0], path_value(row[1]), unreadable)
+            # The folders too: one can have been replaced by a link since.
+            and (whatever_folder or _linked_folder(path_value(row[1]), {}) is None)
         )
 
 

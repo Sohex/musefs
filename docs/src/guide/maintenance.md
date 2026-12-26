@@ -76,8 +76,9 @@ link that has taken its name, or a file behind a link that has taken its folder'
 
 If a target does not exist at all, `--prune` exits `1` and does nothing for the others
 either. It could be a drive inside one of them. A target that is
-a link is the folder that it leads to when the command begins. If that changes before its
-turn, the command stops there and exits `1`.
+a link stands for the folder that it leads to when the command begins, also if the link is
+changed before its turn. If that folder itself, or a target inside it, has become a link
+by then, the command stops there and exits `1`.
 
 A target inside another one is covered by it: `revalidate` says so, and does both in one
 pass. The inner one keeps the protection of a target: if it is a folder and none of its
@@ -86,7 +87,9 @@ as the library around it, if a drive can be offline and leave files in its folde
 
 A prune can run beside scans and plugins. Before it deletes a track it looks at the file
 once more, while nothing else can write to the store. It keeps the track if the file is
-back, or if the track has been tagged, scanned or given another file since the prune began.
+back, or if the track has been tagged, scanned or given another file since the prune of that
+target began.
+Without `--confirm` it also keeps it if a folder above the file has become a link.
 
 It does not look for files that have moved. One that was renamed since the last `scan`
 counts as gone, and its track goes with the tags you gave it, so

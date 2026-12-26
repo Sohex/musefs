@@ -408,8 +408,10 @@ One that is missing below a folder that is a link now takes `--confirm`. A folde
 a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
-the file one last time, and requires the row to be as it was when the pass began, since
-another scan may have pointed it at a moved file or a plugin tagged it. `ingest_unit` looks
+the file and the folders above it one last time, and requires the row to be as it was when
+the pass began, since another scan may have pointed it at a moved file or a plugin tagged
+it. A root, or a target inside it, that has become a link by the start of its pass fails
+the pass. `ingest_unit` looks
 at the file again as well, and stores nothing of one that has been replaced since it was
 read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
