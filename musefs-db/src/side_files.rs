@@ -172,12 +172,21 @@ mod tests {
             assert!(std::fs::metadata(side_file(&store, suffix)).unwrap().len() > 0);
         }
         // Beside connections that are open, and after a crash.
-        assert_eq!(refusals(&store)[..2], [None, None]);
+        drop(Db::open(&store).unwrap());
+        drop(Db::open_readonly(&store).unwrap());
         let crashed = dir.path().join("crashed.db");
-        for suffix in ["", "-wal", "-shm"] {
-            std::fs::copy(side_file(&store, suffix), side_file(&crashed, suffix)).unwrap();
+        let ways: [&dyn Fn() -> Result<()>; 3] = [
+            &|| Db::open(&crashed).map(drop),
+            &|| Db::open_readonly(&crashed).map(drop),
+            &|| PendingMigration::open(&crashed).map(drop),
+        ];
+        for open in ways {
+            // The one before has put it in order.
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::copy(side_file(&store, suffix), side_file(&crashed, suffix)).unwrap();
+            }
+            open().unwrap();
         }
-        assert_eq!(refusals(&crashed), [None, None, None]);
 
         // A rollback journal of a transaction that never ended.
         let old = dir.path().join("old.db");

@@ -371,7 +371,7 @@ This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a wh
 not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
 one there are often folders that only root or another user may read, such as `lost+found` on
 ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
-The warning names them. Scan the folder with the music in it instead, or leave them out with
+The warnings name the first ten, and `-vv` shows them all. Scan the folder with the music in it instead, or leave them out with
 the new [`--exclude`](guide/scanning.md#leaving-folders-out):
 
 ```bash

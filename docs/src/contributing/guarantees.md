@@ -34,8 +34,11 @@ owner or attributes.
 - With hard links, as `musefs-lidarr-import` makes on request, a program that writes to one
   name changes the other. musefs itself writes only to the store, and to the files that
   SQLite keeps beside it, for which SQLite goes by the name alone (`library.db-wal`,
-  `-shm` and `-journal`). If something else has such a name, a link to a song say, neither
-  musefs nor a plugin opens the store. A program that opens it without them has no such
+  `-shm` and `-journal`). If a hard link or a symlink has such a name, neither
+  musefs nor a plugin opens the store. Nor do they beside any other file that they can tell is
+  not SQLite's, by how it begins or, for `-shm`, by its size, since SQLite's locks would be
+  lost if they opened it. So a file with no other name can pass for SQLite's: a `-shm` of a
+  multiple of 4096 bytes, or a `-wal` or `-journal` that begins with zeros. A program that opens it without them has no such
   check.
 
 **Tests**

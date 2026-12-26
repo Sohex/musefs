@@ -522,7 +522,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
   names alone. If one was a hard link to a song, any command wrote over the song, `mount`
   included. Now musefs and the plugins do not open a store beside a file with such a name
-  that is not SQLite's, or has another name too, and say which one it is.
+  that has another name too, or that they can tell is not SQLite's, and say which one it is.
+  What they can tell has [limits](docs/src/contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
 
 - **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
   wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.

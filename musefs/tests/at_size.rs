@@ -80,7 +80,7 @@ fn old_store(path: &Path, files: &[PathBuf]) {
 /// every one of them would get its name as it is.
 fn clashing_name(kind: &str, i: usize) -> String {
     if kind == "long" {
-        return format!("{}{:04x}", "x".repeat(246), i / 2);
+        return format!("{}{:05x}", "x".repeat(245), i / 2);
     }
     let letters = "abcdefghijklmnopqrst".chars().enumerate();
     let letter = |(bit, c): (usize, char)| match i >> bit & 1 {
@@ -186,6 +186,7 @@ fn times(n: usize) -> Vec<(&'static str, Duration)> {
     let mount = Mounted::new(&store, &["--template", "$title", "--poll-interval-ms", "0"]);
     // The last one gets a name that none had.
     let renamed = format!("{}.flac", clashing_name("long", n + 1));
+    assert!(renamed.len() <= 255, "it would be cut short");
     let renamed = mount.path().join(renamed);
     assert!(!renamed.exists());
     let start = Instant::now();

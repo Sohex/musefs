@@ -142,7 +142,7 @@ drive there are often folders that only root, or another user, may read, and
 | `.Trash-*` | deleted files of each user, by file managers |
 | `.Trashes`, `.Spotlight-V100`, `.fseventsd` | macOS |
 
-The warning names each folder that could not be read. If your music is in one folder of the
+The warnings name the first ten folders that could not be read. `-vv` shows them all. If your music is in one folder of the
 drive, scan that one, and you need no `--exclude`.
 
 It is about what this run reads. Tracks that are in the store already stay there, and in the
