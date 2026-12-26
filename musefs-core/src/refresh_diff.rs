@@ -8,12 +8,9 @@ use musefs_db::Format;
 /// inputs to `Template::render`); `path` is the last rendered path, reused verbatim for
 /// unchanged tracks. See SP2 Component 1/2.
 ///
-/// `path` is refcounted rather than owned outright: the inode allocator keys its
-/// map on the same rendered path, and one snapshot entry plus one allocator entry
-/// per track used to mean two independent copies of a string that scales with
-/// tree depth. Both now share this allocation (#629). `Arc<str>` compares by
-/// value, so the equality this derives — and through it the incremental-vs-fresh
-/// equivalence oracle — is unaffected.
+/// `path` is refcounted because the entries a tree is built from hold it too, for as
+/// long as the build takes. `Arc<str>` compares by value, so the equality this derives,
+/// and through it the incremental-vs-fresh equivalence oracle, is unaffected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrackRenderState {
     pub content_version: i64,

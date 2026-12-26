@@ -69,7 +69,11 @@ it. Raising verbosity during an interactive scan is safe.
   metadata: …`, and the count of such files at the end. The file is served; see
   [Scanning](scanning.md#scan).
 - Degraded-but-correct fallbacks: `incremental tree mutation failed …; falling
-  back to full rebuild`, `poll_refresh failed`, `inval_inode(…) failed`.
+  back to full rebuild`, `poll_refresh failed`.
+- `the kernel would not drop …`: a refresh told the kernel that something it has cached
+  is out of date, and the kernel refused. It is not asked again, so the file or name in
+  the message can be the old one until its cache time ends, and the bytes of a file under
+  `--keep-cache` for longer. Mount again to be rid of it, and please report it.
 - Tag keys dropped during Vorbis synthesis (`track N: dropping tag key … (not a
   valid field name)`). Like the serve-path failures above, these go through the
   [warn limiter](#the-serve-path-warn-limiter).
@@ -80,7 +84,9 @@ it. Raising verbosity during an interactive scan is safe.
   store per schema bump — it is at `warn` precisely so it lands in your
   scrollback before you ever try to run an older musefs against that store.
 - `error` sits above it, reserved for a caught panic in a synthesis or scan
-  worker, a scan aborted mid-ingest, and recovered lock poisoning.
+  worker, a scan aborted mid-ingest, recovered lock poisoning, and a track that cannot
+  be shown because the number its file or folder needs is in use (`track N is not
+  shown: …`). That last one is a bug in musefs or a damaged store: please report it.
 
 ### `-v` (`info`) — "why is my mount doing this"
 

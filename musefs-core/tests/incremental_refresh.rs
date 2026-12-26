@@ -394,7 +394,7 @@ fn non_render_column_edit_is_noop_refresh() {
 }
 
 #[test]
-fn format_only_change_notifies_old_inode() {
+fn format_only_change_notifies_the_file_and_its_old_name() {
     let target = small_corpus(2);
     let db_path = target.db_path.clone();
     let corpus = target.corpus_dir.clone();
@@ -415,8 +415,16 @@ fn format_only_change_notifies_old_inode() {
     fs.poll_refresh_notify(|ino| notified.push(ino)).unwrap();
 
     assert!(
-        notified.contains(&old_ino),
-        "format-only move must invalidate the old inode (extension changed)"
+        notified.contains(&musefs_core::Invalidation::File { inode: old_ino }),
+        "a format change must have the file's cache dropped"
+    );
+    let gone = notified
+        .iter()
+        .filter(|n| matches!(n, musefs_core::Invalidation::Name { .. }));
+    assert_eq!(
+        gone.count(),
+        1,
+        "the extension changed, so the old name is gone"
     );
 }
 
@@ -761,34 +769,35 @@ fn a_malformed_changelog_row_falls_back_instead_of_stalling() {
     );
 }
 
+/// An empty ring says nothing about a commit, and a watermark of 0 is no proof that
+/// nothing was logged: it is what a mount holds that opened on an empty ring, or rebuilt
+/// over one. A change logged and emptied out again since then was never picked up.
 #[test]
-fn empty_ring_with_zero_watermark_polls_incremental() {
-    // A data_version bump with no changelog rows and no watermark (the ring was
-    // empty at open) is NOT a gap: nothing can have been missed.
+fn an_empty_ring_is_a_gap_whatever_the_watermark() {
     let target = small_corpus(2);
     let db_path = target.db_path.clone();
-    let corpus = target.corpus_dir.clone();
     let db = Db::open(&db_path).unwrap();
-    scan_directory(&db, &corpus).unwrap();
-    let pre = Db::open(&db_path).unwrap();
-    let max_seq = pre.changelog_since(0).unwrap().max_seq;
-    pre.delete_changelog_through_for_test(max_seq).unwrap();
-
-    // Opened on an empty ring: watermark 0.
+    scan_directory(&db, &target.corpus_dir).unwrap();
+    let empty_the_ring = || {
+        let max_seq = db.changelog_since(0).unwrap().max_seq;
+        db.delete_changelog_through_for_test(max_seq).unwrap();
+    };
+    empty_the_ring();
     let fs = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
-    // An orphan art insert bumps data_version without touching `tracks`, so the
-    // ring stays empty.
-    let writer = Db::open(&db_path).unwrap();
-    writer
-        .upsert_art(&musefs_db::NewArt { data: vec![0u8; 8] })
-        .unwrap();
 
-    assert!(fs.poll_refresh().unwrap());
-    assert_eq!(
-        fs.gap_fallbacks_for_test(),
-        0,
-        "empty ring + zero watermark must stay on the incremental path"
-    );
+    let id = db.list_tracks().unwrap()[0].id;
+    for (n, title) in ["Once", "Twice"].into_iter().enumerate() {
+        db.replace_tags(id, &[Tag::new("title", title, 0)]).unwrap();
+        empty_the_ring();
+        assert!(fs.poll_refresh().unwrap());
+        assert_eq!(fs.gap_fallbacks_for_test(), n as u64 + 1);
+        let reference = Musefs::open(Db::open(&db_path).unwrap(), config()).unwrap();
+        assert_eq!(
+            tree_fingerprint(&fs),
+            tree_fingerprint(&reference),
+            "{title}"
+        );
+    }
 }
 
 proptest! {
@@ -797,9 +806,9 @@ proptest! {
     fn incremental_equivalent_to_full_under_random_edits(
         ops in proptest::collection::vec(
             prop_oneof![
-                (0usize..8, "[A-B]", "[x-y]").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
+                (0usize..8, "[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(i, a, t)| Op::Retag(i, a, t)),
                 (0usize..8).prop_map(Op::Delete),
-                ("[A-B]", "[x-y]").prop_map(|(a, t)| Op::Add(a, t)),
+                ("[AB]( \\(2\\))?", "[xy]( \\([23]\\))?").prop_map(|(a, t)| Op::Add(a, t)),
             ], 0..24)
     ) {
         let target = small_corpus(6);

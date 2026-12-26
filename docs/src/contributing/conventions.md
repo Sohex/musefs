@@ -62,7 +62,8 @@
   rejects the build otherwise. Gate a step that rewrites data the user did not
   ask to have rewritten, needs the store's size again in free disk, or ends
   compatibility with older binaries; everything else is `Transparent` and is
-  applied by any open. See
+  applied by any open. An entry that a release has shipped is never edited, and one that
+  none has yet is edited in place. See
   [the store](../architecture/store.md#transparent-and-gated-migrations).
 
 ## Adding a format
@@ -78,9 +79,10 @@
    (in `reader.rs`) fails instead; it only sees its own list of variants, so
    add the new one there once the arm exists.
 3. Extend the store's `CHECK (format IN (...))` on `tracks`. It lives in the
-   latest migration's table definition, so it takes a new migration in
-   `musefs-db/src/schema.rs` (see *Schema migrations* above), then a
-   regenerated and re-vendored Python schema mirror
+   latest migration's table definition in `musefs-db/src/schema.rs`. If a release
+   has that migration, this takes a new one; if none has yet, edit it in place
+   (see *Schema migrations* above). Then regenerate and re-vendor the Python
+   schema mirror
    ([Python plugins](plugins.md#python-plugins-contrib)).
 4. Extend the test surface: a `fuzz_check::fixtures::<fmt>()` minimal file,
    a `fuzz/fuzz_targets/<fmt>.rs` target with a seed in `generate_seeds`, a

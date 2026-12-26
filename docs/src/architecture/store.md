@@ -43,8 +43,8 @@ plugins under `contrib/` write tags and art here out-of-band.
   bytes: `art_reject_content_update` (art is content-addressed and immutable),
   `art_ad` (a deleted art row bumps referencing tracks so an orphan rebuilds to
   a clean serve-time error), `tracks_geometry_au` (scanner-owned geometry
-  changes and, from v4, a changed ctime no checksum vouches for — see **A changed
-  ctime** below), and `structural_blocks_ai`/`_ad`. From v4, `structural_blocks_au`
+  changes and, from v4, a checksum that differs and a changed ctime no checksum vouches
+  for — see **A changed ctime** below), and `structural_blocks_ai`/`_ad`. From v4, `structural_blocks_au`
   joins those two, `tags_reject_reparent` and
   `track_art_reject_reparent` make row ownership immutable,
   `tracks_reject_rekey` makes a track's id immutable, `art_reject_replace`
@@ -77,6 +77,14 @@ but whether the release they are moving to crossed a major boundary — crossing
 one may ask for `musefs migrate`, a minor or a patch never will. The converse is
 deliberately not asserted: a major is free to carry only transparent steps, as
 `MIGRATION_V3` is, or none at all.
+
+**A version is final once a release has it.** The migrations of a release are never edited
+afterwards; a change to the schema is a new one. Until then the newest version is still
+being written, and changes in place: version 4 does until 2.0.0 is out. A store that was
+made or upgraded by a build of a development branch can thus say it is at version 4 and
+have other triggers than the released one, and be refused as altered. There is no upgrade
+for it. Go back to the snapshot that `musefs migrate` took, or scan anew. This never
+concerns a store that only releases have written.
 
 Nothing about the classification is stored: the binary owns it, so a user
 jumping from 1.2 straight to 2.1 is still gated on the step that needs it. Two
@@ -134,9 +142,12 @@ read-only-derived columns — like `structural_blocks`, they are never part of
 the editable tag contract and external tools never write them.
 
 `fingerprint` is a SHA-256 over the probe's parsed output — format, audio
-bounds, text tags, art, binary tags, structural blocks — plus three bounded
+bounds, text tags, art, binary tags, structural blocks — plus the file's own header
+where a served one is made from it, plus three bounded
 windows of sampled audio, taken at the start, midpoint and end of the audio
-region. It is deterministic per file and excludes every filesystem stamp such
+region. The header is what stands before the audio of a WAV or an Ogg, and an M4A's
+`ftyp` and `moov`. Without it, a WAV given another sample rate kept its fingerprint
+([#837](https://github.com/Sohex/musefs/issues/837)). It is deterministic per file and excludes every filesystem stamp such
 as `mtime`/`ctime`. The audio windows are what make it content-discriminating
 outside FLAC: the parsed output alone carries no audio bytes for MP3, M4A, Ogg
 or WAV, so two different files with the same tags, the same art and an equal
@@ -161,16 +172,28 @@ intent — keep the stored value, set a new one, or clear it — and a pass belo
 the `full` tier clears the column whenever it observes that the recorded bytes
 changed. A pass over a file that has not changed keeps what is stored, so a
 cheap pass never undoes an expensive one. "Has not changed" is the stamp and the
-parsed geometry agreeing. A stored row with no inode, beside a live file whose
+parsed geometry agreeing, and no checksum that the pass did compute differing from the
+stored one of its kind. A stored row with no inode, beside a live file whose
 filesystem records one, does not count as agreeing: that is the row an upgraded
 store holds, and it cannot vouch for a hash an older musefs may have left stale.
 Where the filesystem's inode numbers are not recorded at all, neither side has
 one, and size, mtime, ctime and the geometry decide.
 
+**A differing checksum.** From v4, `tracks_geometry_au` bumps `content_version` when an
+update replaces a `fingerprint` or a `content_hash` with a different one, whatever else it
+changes ([#837](https://github.com/Sohex/musefs/issues/837)). Two checksums of one kind
+that differ belong to different bytes. The stamp can miss that, where timestamps are
+coarse and inode numbers are not kept, and the fingerprint can miss it between its
+samples. A checksum that is written where none was stored, or cleared, is no sign of a
+change.
+
 **A changed ctime.** From v4, `tracks_geometry_au` also bumps `content_version`
-when an update changes `backing_ctime_ns` and neither checksum proves the bytes
-unchanged: a `fingerprint` or `content_hash` that was stored before and is
-stored again, unchanged, by the same statement. A same-size rewrite that puts
+when an update changes `backing_ctime_ns` and no checksum proves the bytes
+unchanged. The proof is the best one the row had, stored again unchanged by the same
+statement: its `content_hash`, or its `fingerprint` if it had no hash. So a row with a
+full hash that is only fingerprinted after its ctime moved is bumped, once, and loses the
+hash. A row that gets its first full hash after its ctime moved is bumped, once, too: the
+whole file was read to be sure, and the fingerprint only speaks for the samples. A same-size rewrite that puts
 its old mtime back (`touch -r`) changes ctime and nothing else a stamp records,
 and without the bump the served mtime held still while a kernel page cache kept
 the old pages. A `chmod` moves ctime too, which is why ctime alone does not

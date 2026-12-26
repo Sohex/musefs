@@ -1,5 +1,6 @@
 use super::*;
 use musefs_format::{RegionLayout, Segment};
+use std::collections::HashMap;
 
 #[test]
 fn fh_round_trips_slab_key_and_maps_full_to_error() {
@@ -37,6 +38,7 @@ fn validate_opened_backing_rejects_mismatched_descriptor_metadata() {
             secs: crate::freshness::BackingStamp::from_metadata(&expected_meta).display_secs(),
             content_version: 0,
         },
+        checksums: [None, None],
         last_page: std::sync::Mutex::new(None),
         cache_bytes: 0,
         streams_db_rowid: false,
@@ -398,25 +400,155 @@ fn a_restamped_backing_drops_the_handles_read_ahead() {
     );
 }
 
-/// The same restamp, racing a prefetch that read the old file before it and
-/// lands after the handle re-resolved. The re-resolve happens on a read of the
-/// synthesized header alone, which touches no backing byte and so cannot move
-/// the epoch by seeking; only the re-resolve itself can refuse the window.
+/// Reads of one handle run at the same time, so one that resolved before a refresh can
+/// publish its layout after one that resolved since. It must not pass for the new one.
 #[test]
-fn a_prefetch_landing_after_a_restamp_is_refused() {
-    let (dir, fs, file_inode, backing) = mount_over_one_mp3();
+fn an_old_layout_that_is_published_late_is_resolved_again() {
+    let (dir, fs, file_inode, _backing) = mount_over_one_mp3();
     let fh = fs.open_handle(file_inode).unwrap();
-    fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
     let h = fs
         .handles
         .get(fh.slab_key())
         .map(|g| Arc::clone(&g))
         .unwrap();
+    let old = Arc::clone(&h.layout.load().resolved);
+
+    let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    db.replace_tags(h.track_id, &[musefs_db::Tag::new("title", "Renamed", 0)])
+        .unwrap();
+    assert!(fs.poll_refresh().unwrap());
+    let new = fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+    let current = h.layout.load().generation;
+    assert_eq!(current, 1, "the read took up the new layout");
+
+    h.publish(0, old, false).unwrap();
+    assert_eq!(fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap(), new);
+    assert_eq!(h.layout.load().generation, current);
+}
+
+/// A refresh that is cut short may have entered a change in the snapshot and told no one,
+/// so the rebuild that makes up for it goes by none of what the snapshot says.
+#[test]
+fn a_rebuild_that_heals_reports_every_track() {
+    let (_dir, fs, file_inode, _backing) = mount_over_one_mp3();
+    let reported = |fs: &Musefs| {
+        let mut seen = Vec::new();
+        assert!(fs.poll_refresh_notify(|what| seen.push(what)).unwrap());
+        seen
+    };
+    fs.mark_needs_rebuild_for_test();
+    assert_eq!(reported(&fs), [Invalidation::File { inode: file_inode }]);
+}
+
+/// #837, case 3, and a file that was replaced, where the stamp does not show it because the
+/// clock is too coarse and no inode is kept. The handle served the file it had open, behind
+/// the header of the new one. It may go on only with the file that the row describes.
+#[test]
+fn a_handle_fails_once_its_file_is_not_the_one_that_the_row_describes() {
+    let (dir, fs, file_inode, now) = mount_over_one_mp3();
+    let fh = fs.open_handle(file_inode).unwrap();
+    let h = Arc::clone(&*fs.handles.get(fh.slab_key()).unwrap());
+    let before = dir.path().join("before.mp3");
+    std::fs::write(&before, b"the file from before").unwrap();
+    let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    let mut stamp = h.layout.load().resolved.stamp;
+    stamp.ino = None;
+    let row = |checksums: [&str; 2], path: &std::path::Path| {
+        // The cache is dropped by the end of the statement, and its hold on the entry.
+        let resolved = HeaderCache::new(Mode::Synthesis)
+            .resolve(&db, h.track_id)
+            .unwrap();
+        let mut row = Arc::into_inner(resolved).expect("no one else holds it");
+        row.stamp = stamp;
+        row.checksums = checksums.map(|sum| Some(sum.to_string()));
+        row.backing_path = path.to_path_buf();
+        Arc::new(row)
+    };
+    for (what, held, drifted) in [
+        ("nothing", row(["f", "h"], &now), false),
+        ("the fingerprint", row(["e", "h"], &now), false),
+        ("the hash", row(["f", "e"], &now), false),
+        ("the path", row(["f", "h"], &before), false),
+        ("what a read found", row(["f", "h"], &now), true),
+    ] {
+        for (replaced, open) in [(true, &before), (false, &now)] {
+            let was_open = Arc::new(HeldBacking {
+                file: Arc::new(std::fs::File::open(open).unwrap()),
+                readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(1 << 20))),
+                registered: AtomicBool::new(false),
+                epoch: Arc::default(),
+                prefetched_upto: AtomicU64::new(0),
+                pool: Arc::clone(&fs.readahead_pool),
+            });
+            h.layout.store(Arc::new(HeldLayout {
+                generation: 0,
+                resolved: Arc::clone(&held),
+                backing: Arc::clone(&was_open),
+            }));
+            let published = h.publish(1, row(["f", "h"], &now), drifted);
+            if what == "nothing" {
+                assert!(Arc::ptr_eq(&published.unwrap().backing, &was_open));
+            } else if replaced {
+                assert!(
+                    matches!(published, Err(CoreError::BackingChanged(_))),
+                    "{what} differs"
+                );
+                assert_eq!(h.layout.load().generation, 0, "and it is asked again");
+            } else {
+                let layout = published.unwrap();
+                assert!(!Arc::ptr_eq(&layout.backing, &was_open), "{what} differs");
+            }
+        }
+    }
+}
+
+/// A file that takes the place of another is not served through a handle from before that,
+/// also not once the store has it: a program that is copying the file would get half of
+/// each. A new handle serves it.
+#[test]
+fn a_handle_does_not_go_over_to_the_file_that_replaced_its_own() {
+    let (dir, fs, file_inode, backing) = mount_over_one_mp3();
+    let fh = fs.open_handle(file_inode).unwrap();
+    fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+    let mut bytes = std::fs::read(&backing).unwrap();
+    bytes.extend_from_slice(&[7; 100]);
+    let new = dir.path().join("new");
+    std::fs::write(&new, bytes).unwrap();
+    std::fs::rename(new, &backing).unwrap();
+    let read = |fh| fs.read(file_inode, fh, 0, 1 << 20);
+    assert!(matches!(read(Some(fh)), Err(CoreError::BackingChanged(_))));
+
+    restamp(&dir);
+    assert!(fs.poll_refresh().unwrap());
+    let fresh = read(None).unwrap();
+    assert!(fresh.ends_with(&[7; 100]));
+    for _ in 0..2 {
+        assert!(matches!(read(Some(fh)), Err(CoreError::BackingChanged(_))));
+    }
+    fs.release_handle(fh);
+    let second = fs.open_handle(file_inode).unwrap();
+    assert_eq!(read(Some(second)).unwrap(), fresh);
+    fs.release_handle(second);
+    assert_eq!(fs.pool_charged(), 0);
+}
+
+/// The same restamp, racing a prefetch that read the old file before it and lands after
+/// the handle re-resolved. What it brings is for the file that was open then, and the pool
+/// has forgotten that one.
+#[test]
+fn a_prefetch_landing_after_a_restamp_is_refused() {
+    let (dir, fs, file_inode, backing) = mount_over_one_mp3();
+    let fh = fs.open_handle(file_inode).unwrap();
+    fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap();
+    let h = Arc::clone(&*fs.handles.get(fh.slab_key()).unwrap());
 
     // A job dispatched now, over the file as it now stands.
-    let dispatched = h.epoch.load(Ordering::Acquire);
+    let (buffer, epoch) = {
+        let was_open = &h.layout.load().backing;
+        (Arc::clone(&was_open.readahead), Arc::clone(&was_open.epoch))
+    };
+    let dispatched = epoch.load(Ordering::Acquire);
     let old = std::fs::read(&backing).unwrap();
-    h.prefetched_upto.store(old.len() as u64, Ordering::Relaxed);
 
     rewrite_audio_in_place(&backing, &[9, 9, 9, 9]);
     restamp(&dir);
@@ -424,22 +556,17 @@ fn a_prefetch_landing_after_a_restamp_is_refused() {
     fs.read(file_inode, Some(fh), 0, 1)
         .expect("the header reads against the new stamp");
 
-    assert_eq!(
-        h.prefetched_upto.load(Ordering::Relaxed),
+    let charged = fs.pool_charged();
+    let stored = crate::readahead::try_store_prefetch(
+        &fs.readahead_pool,
+        &buffer,
+        &epoch,
+        dispatched,
         0,
-        "the dispatch watermark describes windows that were dropped"
+        old,
     );
-    assert!(
-        !crate::readahead::try_store_prefetch(
-            &fs.readahead_pool,
-            &h.readahead,
-            &h.epoch,
-            dispatched,
-            0,
-            old,
-        ),
-        "a window read before the restamp must not be cached after it"
-    );
+    assert!(!stored, "a window from before the restamp was cached");
+    assert_eq!(fs.pool_charged(), charged);
     let fresh = fs.read(file_inode, None, 0, 1 << 20).unwrap();
     assert!(fresh.ends_with(&[9, 9, 9, 9]), "{fresh:?}");
     assert_eq!(fs.read(file_inode, Some(fh), 0, 1 << 20).unwrap(), fresh);
@@ -462,9 +589,10 @@ fn a_retag_keeps_the_handles_read_ahead() {
         .get(fh.slab_key())
         .map(|g| Arc::clone(&g))
         .unwrap();
-    let cached = h.readahead.lock().unwrap().len();
+    let open = Arc::clone(&h.layout.load().backing);
+    let cached = open.readahead.lock().unwrap().len();
     assert!(cached > 0, "the read cached a window");
-    let epoch = h.epoch.load(Ordering::Acquire);
+    let epoch = open.epoch.load(Ordering::Acquire);
 
     {
         let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
@@ -476,8 +604,9 @@ fn a_retag_keeps_the_handles_read_ahead() {
     fs.read(file_inode, Some(fh), 0, 1)
         .expect("the header reads against the new layout");
 
-    assert_eq!(h.readahead.lock().unwrap().len(), cached);
-    assert_eq!(h.epoch.load(Ordering::Acquire), epoch);
+    assert!(Arc::ptr_eq(&open, &h.layout.load().backing));
+    assert_eq!(open.readahead.lock().unwrap().len(), cached);
+    assert_eq!(open.epoch.load(Ordering::Acquire), epoch);
     drop(h);
     fs.release_handle(fh);
 }
@@ -960,7 +1089,7 @@ fn render_entries_returns_paths_and_snapshot() {
         trust_backing_mtime: false,
     };
 
-    let (entries, snapshot) = Musefs::render_entries(
+    let refresh::Rendered { entries, snapshot } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,
@@ -969,8 +1098,8 @@ fn render_entries_returns_paths_and_snapshot() {
     assert_eq!(entries.len(), 1);
     assert_eq!(&*entries[0].1, "Pix/Song.mp3");
     let id = entries[0].0;
-    assert_eq!(&*snapshot[&id].path, "Pix/Song.mp3");
-    assert!(snapshot[&id].content_version >= 1);
+    assert_eq!(&*snapshot.shown[&id].path, "Pix/Song.mp3");
+    assert!(snapshot.shown[&id].content_version >= 1);
 }
 
 #[test]
@@ -1009,7 +1138,7 @@ fn render_entries_skips_tracks_missing_top_level_field_when_enabled() {
         trust_backing_mtime: false,
     };
 
-    let (entries, snapshot) = Musefs::render_entries(
+    let refresh::Rendered { entries, snapshot } = Musefs::render_entries(
         &db,
         &Template::parse(&cfg.template).expect("valid template"),
         &cfg,
@@ -1018,8 +1147,14 @@ fn render_entries_skips_tracks_missing_top_level_field_when_enabled() {
     assert_eq!(entries.len(), 1, "the artist-less track must be skipped");
     assert_eq!(&*entries[0].1, "Pix/Song.mp3");
     let id = entries[0].0;
-    assert_eq!(snapshot.len(), 1);
-    assert!(snapshot.contains_key(&id));
+    assert_eq!(snapshot.shown.len(), 1);
+    assert!(snapshot.shown.contains_key(&id));
+    let all = db.list_tracks().unwrap();
+    let left_out = all.iter().find(|t| t.id != id).unwrap();
+    assert_eq!(
+        snapshot.hidden,
+        HashMap::from([(left_out.id, left_out.content_version)])
+    );
 }
 
 #[test]
@@ -1209,6 +1344,19 @@ fn fs_with_poll_interval(interval: std::time::Duration) -> (tempfile::TempDir, M
     };
     let fs = Musefs::open(musefs_db::Db::open(dir.path().join("m.db")).unwrap(), cfg).unwrap();
     (dir, fs)
+}
+
+/// The FUSE layer decides by this how long the kernel may keep a name.
+#[test]
+fn folds_case_is_what_the_mount_was_opened_with() {
+    for case_insensitive in [false, true] {
+        let cfg = MountConfig {
+            case_insensitive,
+            ..MountConfig::default()
+        };
+        let fs = Musefs::open(musefs_db::Db::open_in_memory().unwrap(), cfg).unwrap();
+        assert_eq!(fs.folds_case(), case_insensitive);
+    }
 }
 
 #[test]
