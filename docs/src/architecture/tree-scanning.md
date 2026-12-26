@@ -337,6 +337,12 @@ it did not cover text tags at all — an over-cap `tags.value` reached the DB
 `CHECK` and aborted the entire scan with an error naming neither the file nor
 the limit (#644).
 
+What `--exclude` names is left out before anything else is asked of it (`exclude.rs`), so a
+folder that cannot be read raises no error. A followed link is left out by its own name and by
+what it leads to. A prune asks the same of each stored path, since there may be nothing left to
+walk. An excluded track whose file is gone is not retargeted, and still counts as a candidate for
+a file that has moved: leaving it out must not make an ambiguous match a sure one.
+
 Symlinks are **not followed by default**: a symlinked file or directory is
 logged (`RUST_LOG=debug`) and skipped, which keeps the walk immune to
 directory-symlink cycles. Passing `--follow-symlinks` resolves them — symlinked

@@ -54,6 +54,10 @@ store upgrade is one-way without the snapshot `migrate` takes.
   - metadata work on the worker pool is admission-controlled ([#694]);
   - a slow disk no longer holds up files on other disks, or programs that write to the store
     during a scan ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount));
+  - thousands of tracks that render to one name, as untagged ones do, mount in a second
+    where 20,000 took 40 ([#884]);
+  - a song that is a hard link with the name of one of SQLite's files beside the store,
+    such as `library.db-shm`, is no longer overwritten: the store is not opened;
   - content-addressed art is verified ([#724]);
   - under `--follow-symlinks`, a link is scanned by its target's format, not
     its own name, whether the walk reaches it or it is the scan root ([#766]);
@@ -358,6 +362,21 @@ violation on one file used to stop the scan with exit `1`. Now that file fails,
 everything else is stored, and the scan exits `2` with the file counted under
 `rejected` in the `failed N: …` summary. A script that treated exit `1` as "the
 store refused something" should check for `2` and read the summary.
+
+**`scan` and `revalidate` exit `2` when they could not read all of the library.** A folder
+they may not read, a followed link that leads nowhere, or a file that changes while it is
+read used to leave the exit code at `0`. The rest of the library is in the store as before.
+
+This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a whole drive** and
+not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
+one there are often folders that only root or another user may read, such as `lost+found` on
+ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
+The warning names them. Scan the folder with the music in it instead, or leave them out with
+the new [`--exclude`](guide/scanning.md#leaving-folders-out):
+
+```bash
+musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
+```
 
 **Other `scan` output a script may read:**
 
@@ -730,6 +749,7 @@ update is needed alongside musefs.
 [#838]: https://github.com/Sohex/musefs/issues/838
 [#839]: https://github.com/Sohex/musefs/issues/839
 [#866]: https://github.com/Sohex/musefs/issues/866
+[#884]: https://github.com/Sohex/musefs/issues/884
 
 ## v1.2.0
 

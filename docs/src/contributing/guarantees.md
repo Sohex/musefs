@@ -17,6 +17,40 @@ Use this page in two ways:
 `scripts/check_guarantees.py` runs in CI. It fails when a guarantee has no test, or names
 one that does not exist or that no pull request runs.
 
+## The originals
+
+### The files of the library stay as they are
+
+Whatever musefs is told to do, it opens them only to read. No command and no program that
+uses the mount changes a file or folder of the library: not its bytes, name, times, mode,
+owner or attributes.
+
+**Limits**
+
+- Reading a file moves its access time, on a filesystem that keeps those.
+- It is about musefs. The plugins read too, but the programs that they belong to write to
+  files as they are set up to ([beets](../integrations/beets.md#never-writing-to-your-backing-audio-files),
+  [Lidarr](../integrations/lidarr.md), Picard when you save).
+- With hard links, as `musefs-lidarr-import` makes on request, a program that writes to one
+  name changes the other. musefs itself writes only to the store, and to the files that
+  SQLite keeps beside it, for which SQLite goes by the name alone (`library.db-wal`,
+  `-shm` and `-journal`). If something else has such a name, a link to a song say, neither
+  musefs nor a plugin opens the store. A program that opens it without them has no such
+  check.
+
+**Tests**
+
+- `musefs/tests/originals.rs::whatever_musefs_does_the_originals_stay_as_they_are`: every
+  command, every way to serve, and everything that would change a file tried through the
+  mount. The filesystem is the judge: the ctime of no file may move.
+- `musefs/tests/cli_process.rs::a_store_is_where_db_says_whatever_its_name`
+- `musefs/tests/originals.rs::a_song_that_is_linked_where_sqlite_writes_stays_as_it_is`: with
+  every command, and `contrib/python-musefs/tests/test_side_files.py::test_a_file_that_is_not_sqlites_is_left_alone`
+  for the plugins.
+- `musefs/tests/migrate_killed.rs::a_kill_leaves_a_store_or_a_snapshot_that_is_whole`: what
+  SQLite itself leaves there does not keep the store shut.
+- `musefs-fuse/tests/read_consistency.rs::write_ops_are_refused_on_read_only_mount`
+
 ## The mount
 
 ### After a refresh, a read gets the file as the store now describes it, or fails
@@ -180,6 +214,8 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
+- `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
+- `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
   a table of cases, with something else writing between the look and the delete.
 - `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:
@@ -394,12 +430,59 @@ not have, the scan refuses it, and says why.
   `mpg123`, `flac`, `sox`, `faad` and `opusdec`.
 - `musefs-core/tests/lookalike_audio.rs::mp3_audio_that_looks_like_metadata_is_audio`
 
-## Not written up yet
+## The commands
 
-These are promised too, and move up as their tests are written
-([#874](https://github.com/Sohex/musefs/issues/874)):
+### A command takes in proportion to the library
 
-- A command that we tell people to run finishes on a large library, in a time that we
-  state.
-- What musefs cannot do right, it refuses, with a reason, and a failure is never reported
-  as success.
+What we tell people to run takes about as many times as long on as many times the files,
+for the plugins as well. So does the mount, until it is there and until it shows what
+changed.
+
+**Limits**
+
+- How long that is depends on the disk. For 32,000 files of 3 KB on a fast one, with a
+  build that is not optimised, `scan` and `migrate` took about 20 seconds, and the mount
+  was there in one.
+- `--checksum full` reads every byte, so there the size of the files counts. A scan reads
+  the start and the end of each file, and more where the tags are elsewhere.
+- The tests allow three times what is in proportion, since other work on the machine
+  shows in it.
+- They have small files with few tags. One track with thousands of tags or pictures is not
+  among them.
+
+**Tests**
+
+- `musefs/tests/at_size.rs::no_command_takes_out_of_proportion_long_on_a_larger_library`:
+  1,000 files and 8,000, a quarter of them without tags, which all get one name, and a
+  quarter in one folder. Then with names that differ only in case, or in what is cut off.
+- `contrib/beets/tests/test_at_size.py::test_no_command_takes_out_of_proportion_long_on_a_larger_library`
+- `contrib/lidarr/tests/test_at_size.py::test_no_sync_takes_out_of_proportion_long_on_a_larger_library`:
+  and the sync of one album does not grow with the library.
+- `contrib/picard/tests/test_at_size.py::test_a_sync_does_not_take_out_of_proportion_long_on_more_files`
+- `musefs-cli/tests/docs_commands.rs::every_command_in_the_docs_is_one_that_musefs_accepts`
+
+### A failure is never reported as success
+
+A command that exits with 0 has done all of its work. One that could not says why, and
+exits with [another code](../guide/troubleshooting.md#exit-codes). What musefs cannot do
+right, it refuses.
+
+**Limits**
+
+- What `--exclude` names is not read, so nothing in it is a failure.
+- A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
+  file is stored without the tags or pictures that could not be read, and says so.
+- A refusal is no failure of a plugin's sync as a whole. It says which files it left out.
+- The tests fill the disk by limiting how large a file may grow. A disk that says it has
+  written what it has not fools musefs too.
+
+**Tests**
+
+- `musefs/tests/failures.rs::success_on_a_disk_that_fills_up_means_that_all_was_done`:
+  every command that writes, with a little more room each time until all of it fits.
+- `musefs/tests/cli_process.rs::scan_with_a_failing_file_exits_two`
+- `musefs/tests/cli_process.rs::a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2`
+- `musefs/tests/cli_process.rs::a_prune_reports_the_folders_it_kept_and_exits_2`
+- `musefs/tests/cli_process.rs::a_current_store_that_cannot_be_opened_is_an_error`
+- `musefs-cli/tests/migrate.rs::an_explicit_revalidate_exits_two_until_no_track_is_owed_one`
+- `contrib/lidarr/tests/test_cli.py::test_all_goes_on_after_an_artist_that_fails`

@@ -18,15 +18,20 @@ set -euo pipefail
 STAGED=$(git diff --cached --name-only --no-renames --diff-filter=ACMRD)
 
 # The cargo gate (fmt/clippy/test) can't be affected by a commit that only
-# touches docs/ or Markdown, so skip it there. Any other staged path — source,
+# touches docs/ or Markdown, so skip it there, but for the one test that reads them. Any other staged path — source,
 # Cargo.toml, fixtures, CI, scripts — runs the full gate.
 docs_only=false
-if [ -n "$STAGED" ] && ! echo "$STAGED" | grep -qvE '^(docs/.*|.*\.md)$'; then
+if [ -n "$STAGED" ] && ! grep -qvE '^(docs/.*|.*\.md)$' <<<"$STAGED"; then
     docs_only=true
 fi
 
 if $docs_only; then
     echo "pre-commit: docs-only commit — skipping cargo fmt/clippy/test"
+    echo "pre-commit: the commands in the docs"
+    if ! cargo test --quiet -p musefs-cli --test docs_commands; then
+        echo "✗ docs: musefs does not accept a command they show, see above." >&2
+        exit 1
+    fi
 else
     echo "pre-commit: cargo fmt --check"
     if ! cargo fmt --all -- --check; then
@@ -53,7 +58,7 @@ fi
 # mutants.yml) whenever the config, the guard script, or a mutation-scoped source
 # file (musefs-core / musefs-format) is staged. Skipped — not enforced — when
 # cargo-mutants is absent, since CI re-checks it on every PR regardless.
-if echo "$STAGED" | grep -qE '^(\.cargo/mutants\.toml|scripts/check_mutant_anchors\.py|musefs-(core|format)/src/.*\.rs)$'; then
+if grep -qE '^(\.cargo/mutants\.toml|scripts/check_mutant_anchors\.py|musefs-(core|format)/src/.*\.rs)$' <<<"$STAGED"; then
     if command -v cargo-mutants >/dev/null 2>&1; then
         echo "pre-commit: mutant-anchor drift guard"
         MUTANTS_LIST=$(mktemp)
@@ -74,7 +79,7 @@ fi
 
 # Shell lint: when any shell script is staged, run shellcheck over every tracked
 # script (plus this hook), so a change can't pass yet break a sibling script.
-if echo "$STAGED" | grep -qE '(\.sh$|^\.githooks/pre-commit$)'; then
+if grep -qE '(\.sh$|^\.githooks/pre-commit$)' <<<"$STAGED"; then
     if command -v shellcheck >/dev/null 2>&1; then
         echo "pre-commit: shellcheck"
         mapfile -t SH_FILES < <(git ls-files '*.sh' .githooks/pre-commit)
@@ -88,7 +93,7 @@ if echo "$STAGED" | grep -qE '(\.sh$|^\.githooks/pre-commit$)'; then
 fi
 
 # yamllint: same all-tracked policy for YAML, using the relaxed .yamllint config.
-if echo "$STAGED" | grep -qE '\.ya?ml$'; then
+if grep -qE '\.ya?ml$' <<<"$STAGED"; then
     if command -v yamllint >/dev/null 2>&1; then
         echo "pre-commit: yamllint"
         mapfile -t YML_FILES < <(git ls-files '*.yml' '*.yaml')

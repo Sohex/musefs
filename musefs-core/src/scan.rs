@@ -11,6 +11,7 @@ use musefs_format::{
 
 use crate::byte_budget::ByteBudget;
 use crate::error::Result;
+use crate::exclude::Exclusions;
 use crate::freshness::{BackingStamp, InodeKeeping};
 use musefs_db::limits::{
     MAX_ART_DESCRIPTION_LEN, MAX_ART_MIME_LEN, MAX_TAG_KEY_LEN, MAX_TAG_VALUE_LEN,
@@ -214,7 +215,11 @@ pub struct ScanStats {
     /// Files skipped because a track already exists at that path.
     pub already_present: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// Per-extension tally of files skipped during the directory walk because their
@@ -295,8 +300,10 @@ enum SkipReason {
     Raced,
     /// A directory or directory entry the walk could not read or classify.
     WalkUnreadable,
-    /// A symlink the walk could not resolve, or one closing a cycle.
+    /// A symlink the walk could not resolve.
     WalkSymlink,
+    /// A symlink to a folder that the walk has been to: nothing is left out for it.
+    WalkCycle,
     /// Not a file passed over but part of one: it is stored without the tags or
     /// pictures that could not be read (#815, #816).
     PartialMetadata,
@@ -305,7 +312,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 11] = [
+    const ALL: [SkipReason; 12] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -316,6 +323,7 @@ impl SkipReason {
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
         SkipReason::PartialMetadata,
     ];
 
@@ -334,7 +342,11 @@ impl SkipReason {
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
     /// queued for them, so they are neither `skipped` (the unsupported-extension
     /// tally) nor `failed` (a probe or ingest that ran and lost).
-    const WALK: [SkipReason; 2] = [SkipReason::WalkUnreadable, SkipReason::WalkSymlink];
+    const WALK: [SkipReason; 3] = [
+        SkipReason::WalkUnreadable,
+        SkipReason::WalkSymlink,
+        SkipReason::WalkCycle,
+    ];
 
     /// Counted in no `ScanStats` field either: the file itself was stored.
     const STORED: [SkipReason; 1] = [SkipReason::PartialMetadata];
@@ -351,6 +363,7 @@ impl SkipReason {
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
+            SkipReason::WalkCycle => "symlink-cycle",
             SkipReason::PartialMetadata => "metadata-read-in-part",
         }
     }
@@ -453,6 +466,11 @@ impl FailureTally {
         self.summary("walk errors", &SkipReason::WALK)
     }
 
+    /// How much the walk could not read: see [`ScanStats::unread`].
+    fn unread(&self) -> u64 {
+        self.count(SkipReason::WalkUnreadable) + self.count(SkipReason::WalkSymlink)
+    }
+
     /// `stored with problems 4: metadata-read-in-part=4`. `None` when there were none.
     fn stored_summary(&self) -> Option<String> {
         self.summary("stored with problems", &SkipReason::STORED)
@@ -549,6 +567,22 @@ struct WalkTally<'a> {
     nested: HashSet<PathBuf>,
     /// Paths left out because the walk has their file by another one.
     doubles: Vec<PathBuf>,
+    /// The folder the walk began with.
+    root: &'a Path,
+    exclude: &'a Exclusions,
+    /// How much each exclusion left out.
+    excluded: Vec<u64>,
+}
+
+impl WalkTally<'_> {
+    fn is_excluded(&mut self, path: &Path) -> bool {
+        let found = self.exclude.find(path, self.root);
+        if let Some(n) = found {
+            log::debug!("excluded: {}", path.display());
+            self.excluded[n] += 1;
+        }
+        found.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,7 +595,11 @@ pub struct RevalidateStats {
     /// missing or empty too. See [`revalidate_with`].
     pub kept: u64,
     pub failed: u64,
+    /// Files that changed while they were read, so nothing was stored of what was read.
     pub raced: u64,
+    /// Folders, links and other entries that the walk could not read. What is in them, or
+    /// behind them, is not known.
+    pub unread: u64,
 }
 
 /// A track a prune would delete: see [`preview_prune`].
@@ -621,7 +659,9 @@ fn collect_audio(
     follow_symlinks: bool,
 ) -> std::io::Result<SkipTally> {
     let failures = FailureTally::default();
-    collect_audio_with(root, &[], out, follow_symlinks, None, &failures).map(|(skips, _)| skips)
+    let exclude = Exclusions::default();
+    collect_audio_with(root, &[], &exclude, out, follow_symlinks, None, &failures)
+        .map(|(skips, _)| skips)
 }
 
 /// Walk `root`, and those of `nested` that this does not get to. Also returns the paths to
@@ -629,6 +669,7 @@ fn collect_audio(
 fn collect_audio_with(
     root: &Path,
     nested: &[PathBuf],
+    exclude: &Exclusions,
     out: &mut Vec<PathBuf>,
     follow_symlinks: bool,
     progress: Option<&ProgressSink>,
@@ -644,6 +685,9 @@ fn collect_audio_with(
         failures,
         nested: dirs.iter().cloned().collect(),
         doubles: files,
+        root,
+        exclude,
+        excluded: vec![0; exclude.len()],
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
@@ -661,6 +705,9 @@ fn collect_audio_with(
             &mut tally,
             progress,
         )?;
+    }
+    if let Some(summary) = exclude.summary(&tally.excluded) {
+        log::info!("{summary}");
     }
     Ok((tally.skips, tally.doubles))
 }
@@ -726,6 +773,9 @@ fn collect_audio_inner(
             }
         };
         let path = entry.path();
+        if tally.is_excluded(&path) {
+            continue;
+        }
         let ftype = match entry.file_type() {
             Ok(ftype) => ftype,
             Err(e) => {
@@ -783,6 +833,7 @@ fn collect_audio_inner(
             let resolved = std::fs::canonicalize(&path)
                 .and_then(|target| std::fs::metadata(&target).map(|meta| (target, meta)));
             match resolved {
+                Ok((target, _)) if tally.is_excluded(&target) => {}
                 Ok((target, meta)) if meta.is_dir() => {
                     descend(
                         &target,
@@ -863,7 +914,7 @@ fn descend(
     };
     if !visited.insert(dir_key(&meta)) {
         tally.failures.record(
-            SkipReason::WalkSymlink,
+            SkipReason::WalkCycle,
             format_args!("skipping symlink cycle at {}", path.display()),
         );
         return Ok(());
@@ -1895,6 +1946,8 @@ pub struct ScanOptions {
     /// walk of the root can miss one, behind a folder that cannot be listed. They are part
     /// of the same pass, so each track below the root is updated and pruned once.
     pub nested: Vec<PathBuf>,
+    /// What below the root to leave alone: it is not read, and what is stored of it stays.
+    pub exclude: Exclusions,
 }
 
 impl Default for ScanOptions {
@@ -1912,6 +1965,7 @@ impl Default for ScanOptions {
             prune_recursive: false,
             prune_confirmed: false,
             nested: Vec::new(),
+            exclude: Exclusions::default(),
         }
     }
 }
@@ -2790,7 +2844,12 @@ fn arrival_hash(unit: &Unit) -> Option<String> {
 /// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
 /// is one that has moved. It takes as long as reading the file, so it is done before the
 /// batch keeps every other writer from the store (#876).
-fn hash_arrival(db: &Db, unit: &mut Unit, strictness: MatchStrictness) -> Result<()> {
+fn hash_arrival(
+    db: &Db,
+    unit: &mut Unit,
+    strictness: MatchStrictness,
+    is_excluded: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
     let Some(fingerprint) = unit.fingerprint.as_deref() else {
         return Ok(());
     };
@@ -2800,6 +2859,7 @@ fn hash_arrival(db: &Db, unit: &mut Unit, strictness: MatchStrictness) -> Result
     }
     if let [gone] = &missing(store.tracks_by_fingerprint(fingerprint)?)[..]
         && needs_hash(strictness, gone)
+        && !is_excluded(&gone.backing_path)
     {
         unit.arrival = Arrival::Hashed(arrival_hash(unit));
     }
@@ -2815,6 +2875,7 @@ fn ingest_unit(
     unit: Unit,
     strictness: MatchStrictness,
     policy: WritePolicy,
+    is_excluded: &dyn Fn(&Path) -> bool,
 ) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
     #[cfg(test)]
@@ -2863,7 +2924,17 @@ fn ingest_unit(
         let candidates = missing(w.tracks_by_fingerprint(fp)?);
         #[cfg(test)]
         fire_hook(&AFTER_MISSING_HOOK);
-        if candidates.len() == 1 {
+        // One that is excluded counts among them: leaving it out makes none of the others the
+        // one that has moved.
+        if let [gone] = &candidates[..]
+            && is_excluded(&gone.backing_path)
+        {
+            log::warn!(
+                "{} may be {}, moved, but the track of that is excluded; inserting fresh",
+                unit.abs_path.display(),
+                gone.backing_path.display(),
+            );
+        } else if candidates.len() == 1 {
             let cand = &candidates[0];
             // Worked out before the batch took the store ([`hash_arrival`]), unless
             // something in it, or just before it, has made this a candidate since. A file
@@ -3018,6 +3089,7 @@ fn scan_directory_in(
     // does for a link passed as the root.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    opts.exclude.check_target(root, root)?;
     let mut files = Vec::new();
     let mut tally = SkipTally::default();
     let failures = Arc::new(FailureTally::default());
@@ -3031,6 +3103,7 @@ fn scan_directory_in(
         let (skips, doubles) = collect_audio_with(
             root,
             &[],
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -3069,6 +3142,7 @@ fn scan_directory_in(
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
     let mut stats = run_pipeline(
         Some(db),
+        root,
         files,
         opts,
         if opts.force {
@@ -3143,8 +3217,10 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 /// Without a `writer` nothing is written, and `scanned` counts the files that would
 /// have been. Checksums are computed all the same: a file that cannot be hashed counts
 /// as failed, and a preview has to count what the pass would.
+#[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     writer: Option<&Db>,
+    root: &Path,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
@@ -3160,6 +3236,7 @@ fn run_pipeline(
     let window = opts.window;
     let tier = opts.checksum;
     let strictness = opts.strictness;
+    let is_excluded = |path: &Path| opts.exclude.protects(path, root);
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));
     let failed = Arc::new(AtomicU64::new(0));
@@ -3293,92 +3370,94 @@ fn run_pipeline(
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
     // Write a batch in one transaction. Returns the files that have to be hashed first.
-    let mut store =
-        |batch: &mut Vec<Unit>, scanned: &mut u64, finished: &mut u64| -> Result<Vec<Unit>> {
-            let mut bw = writer.map(Db::bulk_writer).transpose()?;
-            // Budget weights are released only after commit, and ingest_unit consumes
-            // the Probed — capture each unit's weight before the move (#68).
-            let mut released = 0u64;
-            // `Ingested` reports committed files, so buffer the paths and emit only
-            // after `bw.commit()` succeeds — a failed commit aborts the scan without
-            // having advanced the progress bar past unpersisted files.
-            let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
-            let mut unhashed = Vec::new();
-            for mut unit in batch.drain(..) {
-                let weight = unit.weight;
-                let partial = unit.partial.take();
-                let abs_path = unit.abs_path.clone();
-                // One savepoint per file. A constraint the scanner cannot pre-check
-                // is discovered here, with the rest of the batch's rows already in
-                // the transaction, so the offending file's writes have to be undone
-                // without taking the batch down with them (#662).
-                let written = match &mut bw {
-                    Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy)),
-                    None => Ok(Ingested::Written),
-                };
-                match written {
-                    // It keeps its place in the budget, and the line to log of it.
-                    Ok(Ingested::Unhashed(mut unit)) => {
-                        unit.partial = partial;
-                        unhashed.push(*unit);
-                        continue;
-                    }
-                    Ok(what) => committed.push((abs_path, partial, what)),
-                    // The store refused this file's rows, and only this file's: the
-                    // savepoint has rolled them back, so the batch is still
-                    // committable. Count it like any other per-file failure and
-                    // name the constraint, so a file musefs will not store is
-                    // visible rather than quietly missing from the mount (#284).
-                    Err(e) if is_store_rejection(&e) => {
-                        failures.record(
-                            SkipReason::Rejected,
-                            format_args!(
-                                "skipping {}: the store rejected its rows: {e}",
-                                abs_path.display()
-                            ),
-                        );
-                        failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // Anything else says the run itself cannot proceed (a corrupt,
-                    // full, read-only or I/O-failing store), so it stays fatal —
-                    // but it must say which file it died on, since issue #644 was
-                    // reported as an unattributed `CHECK constraint failed`.
-                    Err(e) => {
-                        log::error!("aborting scan while ingesting {}: {e}", abs_path.display());
-                        return Err(e);
-                    }
+    let mut store = |batch: &mut Vec<Unit>,
+                     scanned: &mut u64,
+                     finished: &mut u64|
+     -> Result<Vec<Unit>> {
+        let mut bw = writer.map(Db::bulk_writer).transpose()?;
+        // Budget weights are released only after commit, and ingest_unit consumes
+        // the Probed — capture each unit's weight before the move (#68).
+        let mut released = 0u64;
+        // `Ingested` reports committed files, so buffer the paths and emit only
+        // after `bw.commit()` succeeds — a failed commit aborts the scan without
+        // having advanced the progress bar past unpersisted files.
+        let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
+        let mut unhashed = Vec::new();
+        for mut unit in batch.drain(..) {
+            let weight = unit.weight;
+            let partial = unit.partial.take();
+            let abs_path = unit.abs_path.clone();
+            // One savepoint per file. A constraint the scanner cannot pre-check
+            // is discovered here, with the rest of the batch's rows already in
+            // the transaction, so the offending file's writes have to be undone
+            // without taking the batch down with them (#662).
+            let written = match &mut bw {
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy, &is_excluded)),
+                None => Ok(Ingested::Written),
+            };
+            match written {
+                // It keeps its place in the budget, and the line to log of it.
+                Ok(Ingested::Unhashed(mut unit)) => {
+                    unit.partial = partial;
+                    unhashed.push(*unit);
+                    continue;
                 }
-                released += weight;
-            }
-            if let Some(bw) = bw {
-                bw.commit()?;
-            }
-            for (abs_path, partial, what) in committed {
-                *finished += 1;
-                let done = *finished;
-                let event = if matches!(what, Ingested::Left) {
-                    left += 1;
-                    ScanProgress::Left { done, total }
-                } else {
-                    if let Some(line) = partial {
-                        failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
-                    }
-                    *scanned += 1;
-                    ScanProgress::Ingested {
-                        done,
-                        total,
-                        path: &abs_path,
-                    }
-                };
-                if let Some(p) = progress {
-                    p.emit(event);
+                Ok(what) => committed.push((abs_path, partial, what)),
+                // The store refused this file's rows, and only this file's: the
+                // savepoint has rolled them back, so the batch is still
+                // committable. Count it like any other per-file failure and
+                // name the constraint, so a file musefs will not store is
+                // visible rather than quietly missing from the mount (#284).
+                Err(e) if is_store_rejection(&e) => {
+                    failures.record(
+                        SkipReason::Rejected,
+                        format_args!(
+                            "skipping {}: the store rejected its rows: {e}",
+                            abs_path.display()
+                        ),
+                    );
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+                // Anything else says the run itself cannot proceed (a corrupt,
+                // full, read-only or I/O-failing store), so it stays fatal —
+                // but it must say which file it died on, since issue #644 was
+                // reported as an unattributed `CHECK constraint failed`.
+                Err(e) => {
+                    log::error!("aborting scan while ingesting {}: {e}", abs_path.display());
+                    return Err(e);
                 }
             }
-            // Coalesce into one wakeup: the commit frees the whole batch, so a single
-            // release avoids waking every blocked producer once per committed file.
-            budget.release(released);
-            Ok(unhashed)
-        };
+            released += weight;
+        }
+        if let Some(bw) = bw {
+            bw.commit()?;
+        }
+        for (abs_path, partial, what) in committed {
+            *finished += 1;
+            let done = *finished;
+            let event = if matches!(what, Ingested::Left) {
+                left += 1;
+                ScanProgress::Left { done, total }
+            } else {
+                if let Some(line) = partial {
+                    failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
+                }
+                *scanned += 1;
+                ScanProgress::Ingested {
+                    done,
+                    total,
+                    path: &abs_path,
+                }
+            };
+            if let Some(p) = progress {
+                p.emit(event);
+            }
+        }
+        // Coalesce into one wakeup: the commit frees the whole batch, so a single
+        // release avoids waking every blocked producer once per committed file.
+        budget.release(released);
+        Ok(unhashed)
+    };
     let mut flush = |batch: &mut Vec<Unit>,
                      batch_bytes: &mut u64,
                      scanned: &mut u64,
@@ -3386,7 +3465,7 @@ fn run_pipeline(
      -> Result<()> {
         if let Some(db) = writer {
             for unit in &mut *batch {
-                hash_arrival(db, unit, strictness)?;
+                hash_arrival(db, unit, strictness, &is_excluded)?;
             }
         }
         // Once more at most: what comes back unhashed is hashed then.
@@ -3508,6 +3587,7 @@ fn run_pipeline(
         already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
+        unread: failures.unread(),
     };
     // Every `failed` increment must be paired with a `failures.record`, or the
     // breakdown would silently understate the number it exists to explain.
@@ -3551,6 +3631,7 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
         already_present: 0,
         failed: 0,
         raced: 0,
+        unread: 0,
     };
     for path in files {
         let bytes = std::fs::read(&path)?;
@@ -3748,6 +3829,9 @@ fn revalidate_pass<M>(
     // this canonical root for its `starts_with` scope check.
     let canon = std::fs::canonicalize(root)?;
     let root = canon.as_path();
+    for target in std::iter::once(&canon).chain(&opts.nested) {
+        opts.exclude.check_target(target, root)?;
+    }
     let mut files = Vec::new();
     let failures = Arc::new(FailureTally::default());
     if root.is_file() {
@@ -3758,6 +3842,7 @@ fn revalidate_pass<M>(
         let (_, doubles) = collect_audio_with(
             root,
             &opts.nested,
+            &opts.exclude,
             &mut files,
             opts.follow_symlinks,
             opts.progress.as_ref(),
@@ -3900,6 +3985,7 @@ fn revalidate_pass<M>(
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
+        root,
         changed,
         opts,
         WritePolicy::StructuralOnly,
@@ -3919,7 +4005,9 @@ fn revalidate_pass<M>(
         let mut stored = 0u64;
         let mut gone = Vec::new();
         for track in db.list_tracks()? {
-            if !track.backing_path.starts_with(root) {
+            if !track.backing_path.starts_with(root)
+                || opts.exclude.find(&track.backing_path, root).is_some()
+            {
                 continue;
             }
             stored += 1;
@@ -4035,6 +4123,7 @@ fn revalidate_pass<M>(
         kept: kept.tracks(),
         failed: scan.failed + skip_failed,
         raced: scan.raced,
+        unread: failures.unread(),
     };
     Ok((stats, pruned))
 }

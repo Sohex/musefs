@@ -309,8 +309,10 @@ fn placed_errno(err: &CoreError) -> Option<fuser::Errno> {
         | CoreError::TrackMetadataTooLarge { .. }
         | CoreError::TrackHasTooMany { .. }
         | CoreError::Format(_)
-        // A prune's refusal, which no mount makes.
+        // The refusals of a scan or a prune, which no mount makes.
         | CoreError::LibraryMissing { .. }
+        | CoreError::InvalidExclusion { .. }
+        | CoreError::ExcludedTarget { .. }
         | CoreError::InvalidTemplate(_) => fuser::Errno::EIO,
         // A variant added after this list: `errno` collapses it to `EIO` until
         // it is given a place above.
@@ -4371,6 +4373,8 @@ mod errno_tests {
                 | CoreError::TrackHasTooMany { .. }
                 | CoreError::Format(_)
                 | CoreError::LibraryMissing { .. }
+                | CoreError::InvalidExclusion { .. }
+                | CoreError::ExcludedTarget { .. }
                 | CoreError::InvalidTemplate(_) => libc::EIO,
                 other => panic!(
                     "{other:?} is a CoreError variant this table does not know: decide \

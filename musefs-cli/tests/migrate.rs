@@ -6,10 +6,11 @@
 //! themselves off a terminal is pinned on the real binary, in
 //! `musefs/tests/cli_process.rs`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
 use musefs_cli::{Cli, Command, MigrateArgs, run_migrate};
 use musefs_db::{Db, LATEST_VERSION};
 
@@ -32,7 +33,7 @@ fn user_version(path: &Path) -> i64 {
 /// probe worker, and both offers declined.
 fn args(db: &Path) -> MigrateArgs {
     let db = db.to_str().expect("tempdir paths are UTF-8");
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "migrate",
         "--db",
@@ -42,7 +43,8 @@ fn args(db: &Path) -> MigrateArgs {
         "1",
         "--vacuum=false",
         "--revalidate=false",
-    ]);
+    ])
+    .unwrap();
     let Command::Migrate(args) = cli.command else {
         panic!("expected migrate");
     };
@@ -287,20 +289,18 @@ fn a_revalidate_with_failures_is_reported_to_the_caller() {
 fn run_exits_two_only_when_the_offered_revalidate_counts_failures() {
     let dir = tempfile::tempdir().unwrap();
     let db = store_with_an_unparseable_track(dir.path());
-    let failing = musefs_cli::run(Cli::parse_from(migrate_argv(
-        &db,
-        &["--vacuum=false", "--revalidate"],
-    )))
+    let failing = musefs_cli::run(
+        common::parse_from::<Cli>(migrate_argv(&db, &["--vacuum=false", "--revalidate"])).unwrap(),
+    )
     .unwrap();
     assert_eq!(failing, ExitCode::from(2));
     assert_eq!(user_version(&db), LATEST_VERSION, "the upgrade landed");
 
     let dir = tempfile::tempdir().unwrap();
     let db = gated_store(dir.path());
-    let clean = musefs_cli::run(Cli::parse_from(migrate_argv(
-        &db,
-        &["--vacuum=false", "--revalidate"],
-    )))
+    let clean = musefs_cli::run(
+        common::parse_from::<Cli>(migrate_argv(&db, &["--vacuum=false", "--revalidate"])).unwrap(),
+    )
     .unwrap();
     assert_eq!(clean, ExitCode::SUCCESS);
 }
@@ -322,10 +322,9 @@ fn vacuum_compacts_the_upgraded_store() {
                  DROP TABLE bloat;",
             )
             .unwrap();
-        let code = musefs_cli::run(Cli::parse_from(migrate_argv(
-            &db,
-            &["--no-snapshot", vacuum],
-        )))
+        let code = musefs_cli::run(
+            common::parse_from::<Cli>(migrate_argv(&db, &["--no-snapshot", vacuum])).unwrap(),
+        )
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -384,7 +383,7 @@ fn ordinary_commands_refuse_a_gated_store_and_leave_it_as_it_was() {
         vec!["musefs", "vacuum", "--db", db_arg],
     ] {
         let command = argv[1];
-        let err = musefs_cli::run(Cli::parse_from(&argv))
+        let err = musefs_cli::run(common::parse_from::<Cli>(&argv).unwrap())
             .expect_err(&format!("`{command}` must refuse a gated store"));
         let message = format!("{err:#}");
         assert!(
@@ -444,7 +443,7 @@ fn write_flac(path: &Path) {
 
 fn migrate_status(db: &Path, revalidate: &str) -> ExitCode {
     let argv = migrate_argv(db, &["--vacuum=false", revalidate]);
-    musefs_cli::run(Cli::parse_from(argv)).unwrap()
+    musefs_cli::run(common::parse_from::<Cli>(argv).unwrap()).unwrap()
 }
 
 /// A library that is not mounted leaves an empty directory: the revalidate finds

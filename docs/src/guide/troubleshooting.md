@@ -229,7 +229,7 @@ is not a log line at all: it is a hard error, `musefs: mounting at /mnt/musefs:
 | Code | Meaning |
 | ---- | ------- |
 | `0` | Success. For `mount`, an unmount, Ctrl-C and `SIGTERM` included. |
-| `2` | `scan` / `revalidate` completed, but at least one file failed to ingest (`failed Y` with `Y > 0`). The parseable files *are* in the store. Also `revalidate --prune`, when it kept tracks [whose folder is gone or empty](maintenance.md#what-a-prune-keeps), the same with `--dry-run`, when either would happen, and `migrate`, when it upgraded the store but the revalidate it ran counted failed files or left a track not re-probed because its file is not there. |
+| `2` | `scan` / `revalidate` completed, but at least one file failed to ingest (`failed Y` with `Y > 0`) or changed while it was read, or a folder or link could not be read, so that musefs does not know what is in it ([`--exclude`](scanning.md#leaving-folders-out) leaves such a folder out). All the rest *is* in the store. Also `revalidate --prune`, when it kept tracks [whose folder is gone or empty](maintenance.md#what-a-prune-keeps), the same with `--dry-run`, when either would happen, and `migrate`, when it upgraded the store but the revalidate it ran counted failed files or left a track not re-probed because its file is not there. |
 | `1` | Hard error — a missing target, an unreadable or absent store, a mount that could not be established, a `--prune` without `--confirm` that found none of a target's files there. The message is printed as `musefs: <error>`. |
 | `130` | `mount`, when a second Ctrl-C or `SIGTERM` arrives before the first has finished unmounting. The mountpoint may be left behind. |
 

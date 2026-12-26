@@ -16,6 +16,10 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  it are neither updated nor pruned, nor moved to another file. [More in the guide](guide/scanning.md#leaving-folders-out).
+
 - **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
   hold as well ([#864](https://github.com/Sohex/musefs/issues/864), [#865](https://github.com/Sohex/musefs/issues/865)).
 
@@ -23,6 +27,11 @@ see the [Release notes](release-notes.md).
   ([#868](https://github.com/Sohex/musefs/issues/868)): a line every ten seconds, or once the file it is at is done,
   also while it lists folders and looks at files that have not changed. The plugins stop a
   scan that shows none for ten minutes, where they used to stop one that took two.
+
+- **[Review briefs](contributing/review-briefs.md)**, for the reviews before a major release,
+  and [conventions for data](contributing/conventions.md#conventions-for-data). Every
+  command of the docs is now checked against the command line, timed on a small and a large
+  library, and run on a disk that fills up.
 
 - **A page of guarantees**, [what musefs promises](contributing/guarantees.md) with the
   tests that show it, checked in CI by `scripts/check_guarantees.py`
@@ -994,6 +1003,31 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
+  files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
+  names alone. If one was a hard link to a song, any command wrote over the song, `mount`
+  included. Now musefs and the plugins do not open a store beside a file with such a name
+  that is not SQLite's, or has another name too, and say which one it is.
+
+- **`--db` and `--snapshot` are always paths.** SQLite took `file:library.db` for a URI and
+  wrote to `library.db`, and with `--db :memory:` a scan stored nothing and exited with `0`.
+  Both are now files of just that name.
+
+- **A `scan` or `revalidate` that could not read all of the library exits with `2`.** With a
+  folder that it may not read, a followed link that leads nowhere, or a file that changed
+  while it was read, it exited with `0`. The last line says how many there were. A cron job
+  or a unit that stops on that code now does so for a folder such as `lost+found` too, if
+  the user that musefs runs as may not read it. `--exclude` leaves it out.
+
+- **Many tracks with one name no longer take ages to mount** ([#884](https://github.com/Sohex/musefs/issues/884)). Each
+  of them tried ` (2)`, ` (3)` and so on from the start, until one was free, so the time took
+  the square of their number: 40 seconds for 20,000 untagged files, in the first mount and in
+  every refresh that changed them. It is less than one second now, and the names are the
+  same. A refresh also looked through all of a folder whose name ends in a number in
+  brackets, such as `Album (2019)`, once for each of its tracks that changed. It does so once.
+  Names that differ only in case, with `--case-insensitive`, or only near the end of a very
+  long name took the same ages, and no longer do.
 
 - **A slow disk no longer holds up the whole mount.** While a folder on one was listed, a file
   on another could wait seconds for its next read ([#862](https://github.com/Sohex/musefs/issues/862)): reads now

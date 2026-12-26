@@ -1107,7 +1107,10 @@ fn ingest_unit_db_path_sets_checksums_on_fresh_insert() {
     let db = Db::open_in_memory().unwrap();
     let fp = "a".repeat(64);
     let unit = unit_with("/brand/new.flac", Some(fp.clone()));
-    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full).unwrap();
+    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
+        false
+    })
+    .unwrap();
 
     let tracks = db.list_tracks().unwrap();
     assert_eq!(tracks.len(), 1);
@@ -1143,7 +1146,7 @@ fn a_file_that_may_have_moved_is_hashed_before_the_batch() {
     let arrival = |strictness| {
         let mut unit = unit_with(new.to_str().unwrap(), Some(fp.clone()));
         unit.stamp = stamp;
-        hash_arrival(&db, &mut unit, strictness).unwrap();
+        hash_arrival(&db, &mut unit, strictness, &|_| false).unwrap();
         match unit.arrival {
             Arrival::NotLookedAt => None,
             Arrival::Hashed(hash) => Some(hash.expect("the file can be read")),
@@ -1207,16 +1210,63 @@ fn a_file_that_changes_after_its_hash_gets_no_track_of_another() {
     for changes in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (db, id, mut unit) = moved_file(dir.path());
-        hash_arrival(&db, &mut unit, MatchStrictness::Auto).unwrap();
+        hash_arrival(&db, &mut unit, MatchStrictness::Auto, &|_| false).unwrap();
         let new = unit.abs_path.clone();
         if changes {
             std::fs::write(&new, b"another song").unwrap();
         }
-        ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Add).unwrap();
+        ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Add, &|_| {
+            false
+        })
+        .unwrap();
         let track = db.get_track(id).unwrap().unwrap();
         assert_eq!(track.backing_path != new, changes);
         assert_eq!(db.list_tracks().unwrap().len(), 1 + usize::from(changes));
     }
+}
+
+/// Its own track stays, whatever would confirm the move, and the file is not read for it. It
+/// also stays a candidate, so that leaving it out does not make another one sure.
+#[test]
+fn an_excluded_track_does_not_move_and_is_no_less_a_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, mut unit) = moved_file(dir.path());
+    let new = unit.abs_path.clone();
+    let print = unit.fingerprint.clone().unwrap();
+    let is_excluded = |path: &Path| path.ends_with("gone.flac");
+    let auto = MatchStrictness::Auto;
+    hash_arrival(&db, &mut unit, auto, &is_excluded).unwrap();
+    assert!(matches!(unit.arrival, Arrival::NotLookedAt));
+    let done = ingest_unit(&db, unit, auto, WritePolicy::Add, &is_excluded).unwrap();
+    assert!(matches!(done, Ingested::Written));
+    let gone = dir.path().join("gone.flac");
+    assert_eq!(db.get_track(id).unwrap().unwrap().backing_path, gone);
+    let fresh = db.get_track_by_path(&new).unwrap().unwrap();
+    assert_ne!(fresh.id, id);
+
+    // Of two that are gone, one is excluded. Which has moved is no clearer for that.
+    db.delete_track(fresh.id).unwrap();
+    let other = db
+        .upsert_track(&NewTrack {
+            backing_path: dir.path().join("other.flac"),
+            format: Format::Flac,
+            audio_offset: 0,
+            audio_length: 10,
+            backing_size: 10,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        })
+        .unwrap();
+    db.set_track_checksums(
+        other,
+        ChecksumWrite::Set(&print),
+        ChecksumWrite::Set(DIGITS_HASH),
+    )
+    .unwrap();
+    let unit = unit_with(new.to_str().unwrap(), Some(print));
+    ingest_unit(&db, unit, auto, WritePolicy::Add, &is_excluded).unwrap();
+    assert_eq!(db.list_tracks().unwrap().len(), 3);
 }
 
 /// Looking at all the candidates can take a while. What is true of the two files after that
@@ -1245,7 +1295,8 @@ fn a_track_moves_only_between_the_files_that_were_looked_at() {
                 set_hook(&AFTER_MISSING_HOOK, move || {
                     std::fs::write(&path, b"another song").unwrap();
                 });
-                let done = ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+                let done =
+                    ingest_unit(&db, unit, strictness, WritePolicy::Add, &|_| false).unwrap();
                 assert!(matches!(done, Ingested::Written));
                 let moved = db.get_track(id).unwrap().unwrap().backing_path == new;
                 // Strict is not content with a fingerprint.
@@ -1275,7 +1326,7 @@ fn a_file_that_nobody_has_hashed_is_handed_back() {
         unit.content_hash = probed.then(|| DIGITS_HASH.to_owned());
         let new = unit.abs_path.clone();
         set_hook(&DURING_FULL_HASH_HOOK, || panic!("hashed in the batch"));
-        let mut done = ingest_unit(&db, unit, strictness, WritePolicy::Add).unwrap();
+        let mut done = ingest_unit(&db, unit, strictness, WritePolicy::Add, &|_| false).unwrap();
         clear_hook(&DURING_FULL_HASH_HOOK);
         let fast = matches!(strictness, MatchStrictness::Fast);
         if let Ingested::Unhashed(mut unit) = done {
@@ -1283,7 +1334,7 @@ fn a_file_that_nobody_has_hashed_is_handed_back() {
             assert_ne!(db.get_track(id).unwrap().unwrap().backing_path, new);
             assert_eq!(db.list_tracks().unwrap().len(), 1);
             unit.arrival = Arrival::Hashed(arrival_hash(&unit));
-            done = ingest_unit(&db, *unit, strictness, WritePolicy::Add).unwrap();
+            done = ingest_unit(&db, *unit, strictness, WritePolicy::Add, &|_| false).unwrap();
         } else {
             assert!(fast || probed);
         }
@@ -1328,7 +1379,10 @@ fn ingest_unit_db_path_retargets_orphan() {
     let mut unit = unit_with(new_path.to_str().unwrap(), Some(fp.clone()));
     let stamp = BackingStamp::from_metadata(&std::fs::metadata(&new_path).unwrap());
     unit.stamp = stamp;
-    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full).unwrap();
+    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
+        false
+    })
+    .unwrap();
 
     let tracks = db.list_tracks().unwrap();
     assert_eq!(tracks.len(), 1, "orphan retargeted, not duplicated");
@@ -1384,7 +1438,10 @@ fn ingest_unit_db_path_skips_unstatable_candidate() {
         .unwrap();
 
     let unit = unit_with("/fresh/new.flac", Some(fp));
-    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full).unwrap();
+    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
+        false
+    })
+    .unwrap();
 
     let tracks = db.list_tracks().unwrap();
     assert_eq!(
@@ -1855,7 +1912,10 @@ fn ingest_unit_db_path_keeps_the_hash_of_unchanged_bytes() {
 
     // The unit carries a fingerprint but no content hash, over bytes the row
     // already describes.
-    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full).unwrap();
+    ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
+        false
+    })
+    .unwrap();
 
     let tracks = db.list_tracks().unwrap();
     assert_eq!(

@@ -6,6 +6,7 @@
 mod byte_budget;
 mod db_pool;
 mod error;
+mod exclude;
 mod facade;
 pub mod freshness;
 mod lock;
@@ -23,6 +24,7 @@ pub mod warn_limit;
 
 pub use db_pool::DbPool;
 pub use error::{CoreError, Result};
+pub use exclude::Exclusions;
 pub use facade::{
     Attr, DetachedHandle, Fh, Invalidation, Mode, MountConfig, Musefs, PassthroughFd, TreeSnapshot,
     VirtualMtime,
