@@ -262,10 +262,17 @@ impl<'a> Sizes<'a> {
 
     fn listed(count: u64, table: &'a [u8], bits: u64) -> Option<Self> {
         let list = table.get(12..)?;
-        (list.len() as u64 * 8 >= count * bits).then_some(Sizes {
-            count,
-            each: Each::Listed(list, bits),
-        })
+        if (list.len() as u64) * 8 < count * bits {
+            return None;
+        }
+        let each = Each::Listed(list, bits);
+        let sizes = Sizes { count, each };
+        // Listed or not, sizes of 1 may stand for others: see `samples_within`.
+        if (0..count).all(|n| sizes.of(n, 1) == Some(1)) {
+            let each = Each::Alike(1);
+            return Some(Sizes { count, each });
+        }
+        Some(sizes)
     }
 
     /// What `samples` samples from number `first` on take. `None` if it overflows.

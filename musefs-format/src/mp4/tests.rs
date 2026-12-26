@@ -4168,7 +4168,21 @@ fn quicktime_samples_of_size_one_take_what_the_description_says() {
     };
     let check = |stsd: &[u8], samples: u32| {
         let stsc = full(b"stsc", &[1, 1, samples, 1]);
-        with_tables(&[stsd.to_vec(), stsc, full(b"stsz", &[1, samples])])
+        let with = |sizes| with_tables(&[stsd.to_vec(), stsc.clone(), sizes]);
+        let found = with(full(b"stsz", &[1, samples]));
+        // A table may also list each 1, which comes to the same.
+        if let Ok(count) = usize::try_from(samples)
+            && count < 1000
+        {
+            let listed = [&[0, samples], &vec![1; count][..]].concat();
+            assert_eq!(with(full(b"stsz", &listed)), found);
+            let mut packed = full(b"stz2", &[8, samples]);
+            packed.extend(vec![1; count]);
+            let len = u32::try_from(packed.len()).unwrap();
+            packed[..4].copy_from_slice(&len.to_be_bytes());
+            assert_eq!(with(packed), found);
+        }
+        found
     };
     // The chunk is of 8 bytes. ADPCM of 2 bytes for 16 samples:
     assert_eq!(check(&stsd(1, 1, 16, 2), 64), None);

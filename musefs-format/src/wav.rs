@@ -334,7 +334,8 @@ pub fn read_without_audio<R: Read + Seek>(
         .skip_while(|chunk| &chunk.id != b"data")
         .filter(|chunk| chunk.offset + chunk.len <= file_len && has_tags(chunk))
         .collect();
-    let size = bounds.audio_offset + trailing.iter().map(|chunk| chunk.len + 9).sum::<u64>();
+    let padded = |chunk: &&Chunk| 8 + chunk.len + chunk.len % 2;
+    let size = bounds.audio_offset + trailing.iter().map(padded).sum::<u64>();
     if size > cap {
         return Err(WavReadError::MetadataTooLarge { size, cap });
     }
@@ -1520,11 +1521,10 @@ mod tests {
     #[test]
     fn the_metadata_cap_is_exact() {
         let id3 = crate::fuzz_check::fixtures::id3v24_text_tag(&[("title", "Front")]);
-        let form = wav(&[
-            (b"fmt ", fmt_pcm()),
-            (b"data", vec![0x5A; 500]),
-            (b"LIST", info_payload(&[(b"IART", "x")])),
-        ]);
+        // The last is of an odd length, and padded.
+        let lists = [info_payload(&[(b"IART", "x")]), b"INFO\0".to_vec()];
+        let [even, odd] = lists.clone().map(|list| (b"LIST", list));
+        let form = wav(&[(b"fmt ", fmt_pcm()), (b"data", vec![0x5A; 500]), even, odd]);
         let file = [&id3[..], &form].concat();
         let read = |cap| {
             let len = file.len() as u64;
@@ -1538,9 +1538,14 @@ mod tests {
             }
         };
         let front = id3.len() as u64 + 12;
-        // The rest of the header, `fmt ` and the header of `data`; then the `LIST` with
-        // its header, and a byte for padding it may need.
-        let all = front + 8 + 16 + 8 + (info_payload(&[(b"IART", "x")]).len() as u64 + 9);
+        // The rest of the header, `fmt ` and the header of `data`; then each `LIST` with
+        // its header, and the padding of the second.
+        assert_eq!(lists.each_ref().map(|list| list.len() % 2), [0, 1]);
+        let lists: usize = lists.iter().map(|list| 8 + list.len()).sum();
+        let all = front + 8 + 16 + 8 + lists as u64 + 1;
+        let len = file.len() as u64;
+        let found = read_without_audio(&mut long(&file, len), len, len).unwrap();
+        assert_eq!(found.metadata.len() as u64, all);
         assert_eq!(read(front - 1), Some(front));
         for cap in [front, all - 1] {
             assert_eq!(read(cap), Some(all));
