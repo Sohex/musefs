@@ -131,6 +131,12 @@ files move or drives come back.
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
 - A copy that is scanned while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
+- A prune takes a renamed file for a deleted one, if no `scan` has come before it
+  ([#889](https://github.com/Sohex/musefs/issues/889)).
+- The tags stay with the name when a file takes the name of another one that has a track, as
+  after renumbering an album ([#890](https://github.com/Sohex/musefs/issues/890)).
+- A drive that is offline and has left files in its folder that are not hidden does not
+  look offline, unless the folder is a target by itself.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
   to `--prune --recursive` ([what a prune keeps](../guide/maintenance.md#what-a-prune-keeps)).
 - The last look at a file comes just before its track is deleted or moved. A file that
@@ -153,6 +159,9 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_revalidate_does_not_bring_back_a_deleted_track`
 - `musefs-core/src/scan/second_writer_tests.rs::a_move_is_not_recognised_once_the_old_file_is_back`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
+- `musefs-core/src/scan/second_writer_tests.rs::a_prune_keeps_a_track_that_was_tagged_since_it_began`
+- `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_without_any_of_its_files_is_kept`
+- `musefs-core/src/scan/second_writer_tests.rs::what_was_read_of_a_file_replaced_since_is_not_stored`
 - `musefs-db/tests/tracks.rs::delete_track_if_spares_a_row_changed_since`
 - `musefs-core/src/scan/ogg_probe_tests.rs::revalidate_prune_spares_a_refused_file_whose_track_was_edited_since`
 - `musefs/tests/cli_process.rs::a_target_inside_another_is_covered_by_it`

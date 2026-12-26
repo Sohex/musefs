@@ -1018,13 +1018,19 @@ see the [Release notes](release-notes.md).
     back during the full hash. It looks at the old path again after the hash.
   - A prune deleted by id. `Db::delete_track_if` replaces `delete_track`: under the
     write lock it asks for the reason again, and deletes the row only as it was
-    read, `content_version` and inode included. For a file musefs does not serve, that
-    is as it was read before the file was probed.
+    read, `content_version` and inode included. That is as it was when the pass
+    began, before any file was probed.
+  - `revalidate` and `scan --force` could put the size and offsets of an older file
+    back, if another scan stored a newer one while they waited to write. The mount then
+    refused the file. They look at the file again with the lock held, store nothing of
+    one that was replaced, and count it as changed while it was read.
 
 - **`--follow-symlinks` updates every track of a file with several names.** The walk
   yields a file once by its inode, also where two hard links each have a track from a
   scan without the flag. `revalidate` and `scan --force` left the others with the old
-  size and offsets. The walk still adds one track for a new file.
+  size and offsets. The walk still adds one track for a new file. It adds none for
+  another name of a file that has a track, which it did if the folder listed that name
+  first.
 
 - **A scan no longer aborts with `database is locked`** when something else writes at
   the wrong moment ([#855](https://github.com/Sohex/musefs/issues/855)). Its
@@ -1042,8 +1048,17 @@ see the [Release notes](release-notes.md).
   turn, the inner one could be refused with "Nothing was deleted" and its tracks
   deleted with the outer one. The dry run counted its updates twice. The outer target's
   pass gets the inner ones as `ScanOptions::nested`, and walks those it does not get to
-  by itself, behind a folder that cannot be listed.
-  `preview_prune` no longer takes a set of paths to leave out.
+  by itself, behind a folder that cannot be listed. If an inner folder has none of its
+  stored files left, its tracks are kept and reported unless `--confirm` is given.
+  `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
+  a dry run over roots that links connect counts each update once.
+
+- **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted.
+
+- **`revalidate --prune` of single files no longer reads the whole store for each one**,
+  as `beet musefs --revalidate` with a query gives them. It looks for unused pictures
+  after such a target only if it deleted something.
 
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** Every target loaded each stored path (`scan`) or each full row and

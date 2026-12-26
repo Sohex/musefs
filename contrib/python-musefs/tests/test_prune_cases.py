@@ -38,6 +38,8 @@ def test_prune_missing_deletes_what_the_shared_table_says(case, db_path, tmp_pat
         for name in case.get("empty", []):
             shutil.rmtree(root / name)
             (root / name).mkdir()
+        for name in case.get("leftover", []):
+            write(name)
 
         def another_program():
             other = connect(db_path)

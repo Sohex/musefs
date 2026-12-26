@@ -299,8 +299,8 @@ pub enum Command {
         #[arg(long, requires = "prune")]
         recursive: bool,
         /// With `--prune`, vouch that the storage is there: also delete tracks where
-        /// all that is left is an empty folder, or where no file under the target is
-        /// left. They are kept otherwise, since that is what a drive that is not
+        /// all that is left is an empty folder, or one with only hidden files, or where no
+        /// file under the target is left. They are kept otherwise, since that is what a drive that is not
         /// mounted looks like.
         #[arg(long, requires = "prune")]
         confirm: bool,
@@ -609,11 +609,12 @@ pub fn run_prune_preview(
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
+    let mut before = musefs_core::Previewed::default();
     for (target, nested) in targets {
         opts.nested = nested;
         reporter.start_target();
         let start = Instant::now();
-        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts) {
+        let (stats, tracks) = match musefs_core::preview_prune(&db, target, &opts, &mut before) {
             Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
                 progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
                 refused += 1;

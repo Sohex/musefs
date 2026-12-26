@@ -396,11 +396,11 @@ fn scan_prune_and_revalidate_force_are_usage_errors() {
     }
 }
 
-/// A folder whose files are all gone may be a drive that is not mounted when it is the
-/// target. Beside the library that it is a part of it is judged as one of its folders,
-/// in either order, and in the dry run as well.
+/// A folder whose files are all gone may be a drive that is not mounted when it is a
+/// target. It is that beside the library around it too, in either order, and in the dry
+/// run as well. When only the library is named it is one of its folders.
 #[test]
-fn a_folder_is_judged_by_the_target_that_covers_it() {
+fn a_folder_that_is_a_target_is_judged_as_one_beside_the_library_too() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("m.db");
     let root = dir.path().join("music");
@@ -425,13 +425,21 @@ fn a_folder_is_judged_by_the_target_that_covers_it() {
 
     let dry = ["--prune", "--dry-run"];
     assert_eq!(run("revalidate", &[&inner], &dry).0, Some(1));
-    assert_eq!(run("revalidate", &[&inner, &root], &dry).0, Some(0));
-    let (code, stdout, stderr) = run("revalidate", &[&root, &inner], &dry);
+    for targets in [[&*inner, &*root], [&*root, &*inner]] {
+        for extra in [&dry[..], &["--prune"]] {
+            let (code, stdout, stderr) = run("revalidate", &targets, extra);
+            assert_eq!(code, Some(2), "{stderr}");
+            assert!(!stdout.contains("would prune "), "{stdout}");
+            assert_eq!(count(&db, "tracks"), 2);
+        }
+    }
+    let (code, stdout, stderr) = run("revalidate", &[&root], &dry);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout.matches("would prune ").count(), 1, "{stdout}");
     assert_eq!(stdout.matches("1 would be pruned").count(), 1, "{stdout}");
-    let (code, _, stderr) = run("revalidate", &[&root, &inner], &["--prune"]);
+    let (code, _, stderr) = run("revalidate", &[&root], &["--prune"]);
     assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(count(&db, "tracks"), 1);
 }
 
 /// The dry run makes no store of an empty file.
@@ -503,7 +511,7 @@ fn a_target_inside_another_is_covered_by_it() {
     let db = dir.path().join("m.db");
     let (outer, inner) = (dir.path().join("p"), dir.path().join("p/child"));
     std::fs::create_dir_all(&inner).unwrap();
-    for file in [outer.join("a.flac"), inner.join("b.flac")] {
+    for file in ["a.flac", "child/b.flac", "child/c.flac"].map(|file| outer.join(file)) {
         std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
     }
     std::fs::write(inner.join("cover.jpg"), b"jpeg").unwrap();
@@ -531,7 +539,146 @@ fn a_target_inside_another_is_covered_by_it() {
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains(&covered), "{said}");
     assert!(!said.contains("refused"), "{said}");
+    assert_eq!(count(&db, "tracks"), 2);
+
+    // Without any of its files it may be a drive that is not there. Its tracks stay, as they
+    // would if it were the only target, and the run does not pass for a clean one.
+    std::fs::remove_file(inner.join("c.flac")).unwrap();
+    for (targets, extra) in [
+        ([&inner, &outer], &["--prune", "--dry-run"][..]),
+        ([&inner, &outer], &["--prune"]),
+        ([&outer, &inner], &["--prune"]),
+    ] {
+        let (code, said) = run("revalidate", &targets, extra);
+        assert_eq!(code, Some(2), "{said}");
+        let kept = format!(
+            "kept 1 track(s) whose files are gone, because {} is without any of its stored files",
+            inner.canonicalize().unwrap().display()
+        );
+        assert!(said.contains(&kept), "{said}");
+        assert!(said.contains("add --confirm"), "{said}");
+        assert_eq!(count(&db, "tracks"), 2);
+    }
+    let (code, said) = run("revalidate", &[&inner, &outer], &["--prune", "--confirm"]);
+    assert_eq!(code, Some(0), "{said}");
     assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// What is no file is not opened, though a track is stored for it and it is asked for by
+/// name: a FIFO never answers.
+#[test]
+fn a_target_inside_another_that_is_no_file_is_not_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let (root, song) = (dir.path().join("p"), dir.path().join("p/a.flac"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&song, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    let revalidate = |extra: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg("revalidate").args([&root, &song]).args(extra);
+        let mut child = (musefs.arg("--db").arg(&db))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..600 {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("{extra:?}: it hangs");
+    };
+    let mut scan = musefs();
+    scan.args(["scan".as_ref(), root.as_os_str()]);
+    assert!(scan.arg("--db").arg(&db).status().unwrap().success());
+    std::fs::remove_file(&song).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&song).status();
+    assert!(made.unwrap().success());
+    for extra in [&[][..], &["--prune", "--dry-run"], &["--prune"]] {
+        assert_eq!(revalidate(extra), Some(0), "{extra:?}");
+    }
+    assert_eq!(count(&db, "tracks"), 1);
+}
+
+/// With links followed two targets can lead to one track. The second pass finds it as the
+/// first one left it, and so does the second dry run.
+#[test]
+fn a_dry_run_over_linked_targets_counts_what_the_prune_does() {
+    for first in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        let roots = ["a", "b"].map(|name| dir.path().join(name));
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let files = ["b/one.flac", "b/two.flac", "b/gone.flac", "a/own.flac"];
+        for file in files.map(|file| dir.path().join(file)) {
+            std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+        }
+        // A form that is refused, with a track from before it was.
+        let chunk = |id: &[u8], body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+            [id, &len, body].concat()
+        };
+        let fmt = chunk(
+            b"fmt ",
+            b"\x01\0\x01\0\x44\xAC\0\0\x88\x58\x01\0\x02\0\x10\0",
+        );
+        let body = [&b"WAVE"[..], &fmt, &chunk(b"data", &[7; 64])].concat();
+        let wav = dir.path().join("b/odd.wav");
+        std::fs::write(&wav, chunk(b"RIFF", &body)).unwrap();
+        std::os::unix::fs::symlink(&roots[1], roots[0].join("link")).unwrap();
+        let run = |command: &str, extra: &[&str]| {
+            let mut musefs = musefs();
+            let targets = [&roots[first], &roots[1 - first]];
+            musefs.arg(command).args(targets).arg("--db").arg(&db);
+            let out = musefs
+                .arg("--follow-symlinks")
+                .args(extra)
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        assert_eq!(run("scan", &[]).0, Some(0));
+        std::fs::write(&wav, chunk(b"RF64", &body)).unwrap();
+        std::fs::remove_file(dir.path().join("b/gone.flac")).unwrap();
+        std::fs::write(
+            dir.path().join("b/one.flac"),
+            make_flac(&["TITLE=T"], &[0xBB; 40]),
+        )
+        .unwrap();
+        // The four counts of each target's line.
+        let counts = |out: &str| -> Vec<Vec<u32>> {
+            (out.lines())
+                .filter_map(|line| line.split_once(" updated, ").map(|_| line))
+                .map(|line| {
+                    let counts = line.rsplit_once(": ").unwrap().1;
+                    let counts = counts.split_once(" failed").unwrap().0;
+                    (counts.split([' ', ',']))
+                        .filter_map(|word| word.parse().ok())
+                        .collect()
+                })
+                .collect()
+        };
+        let (would, dry, _) = run("revalidate", &["--prune", "--dry-run"]);
+        let (did, real, said) = run("revalidate", &["--prune"]);
+        assert_eq!(
+            counts(&dry),
+            counts(&real),
+            "{first}: {dry}\n{real}\n{said}"
+        );
+        assert_eq!(counts(&real).len(), 2);
+        let updated: u32 = counts(&real).iter().map(|counts| counts[0]).sum();
+        assert_eq!(updated, 1, "{real}");
+        assert_eq!(would, did);
+    }
 }
 
 /// A walk does not get past a folder that cannot be listed, but a target below it may
@@ -580,7 +727,12 @@ fn a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once() {
     let (outer, locked) = (dir.path().join("p"), dir.path().join("p/locked"));
     let inner = locked.join("album");
     std::fs::create_dir_all(&inner).unwrap();
-    let files = [outer.join("here.flac"), inner.join("gone.flac")];
+    let files = [
+        "here.flac",
+        "locked/album/gone.flac",
+        "locked/album/there.flac",
+    ];
+    let files = files.map(|file| outer.join(file));
     for file in &files {
         std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
     }
@@ -614,7 +766,7 @@ fn a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once() {
         assert_eq!(said.matches(would).count(), 1, "{n}: {said}");
     }
     for db in &stores {
-        assert_eq!(count(db, "tracks"), 1);
+        assert_eq!(count(db, "tracks"), 2);
     }
 }
 

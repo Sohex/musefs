@@ -155,6 +155,31 @@ fn a_forced_scan_replaces_the_tags_of_such_a_track_too() {
     assert_eq!((stats.scanned, stats.already_present), (1, 0));
 }
 
+/// What the maintenance guide says to do about files that take each other's names: by way of
+/// another folder, each keeps its tags.
+#[test]
+fn renumbered_files_keep_their_tags_by_way_of_another_folder() {
+    let lib = Library::with(&["album/1", "album/2", "album/3"]);
+    for name in ["album/1", "album/2", "album/3"] {
+        retitle(&lib.db, &lib.path(name), name);
+    }
+    let rename = |from: &str, to: &str| {
+        std::fs::create_dir_all(lib.path(to).parent().unwrap()).unwrap();
+        std::fs::rename(lib.path(from), lib.path(to)).unwrap();
+    };
+    rename("album/1", "new/1");
+    rename("album/2", "new/2");
+    scan_directory(&lib.db, &lib.root).unwrap();
+    rename("new/1", "album/2");
+    rename("new/2", "album/1");
+    scan_directory(&lib.db, &lib.root).unwrap();
+    assert_eq!(lib.names(), ["album/1", "album/2", "album/3"]);
+    for (name, title) in [("1", "2"), ("2", "1"), ("3", "3")] {
+        let title = format!("album/{title}");
+        assert_eq!(lib.title(&format!("album/{name}")), Some(title));
+    }
+}
+
 /// `revalidate` updates tracks and never adds one, so one that was deleted while its
 /// file was being read stays deleted (#841).
 #[test]
@@ -170,6 +195,149 @@ fn a_revalidate_does_not_bring_back_a_deleted_track() {
     let stats = revalidate(&lib.db, &lib.root).unwrap();
     assert_eq!(lib.names(), ["b"]);
     assert_eq!((stats.updated, stats.failed, stats.raced), (1, 0, 0));
+}
+
+/// What a pass read of a file is not stored once the file is another. A second scan can
+/// have stored that one by then, and the first would put its older sizes back.
+#[test]
+fn what_was_read_of_a_file_replaced_since_is_not_stored() {
+    for force in [false, true] {
+        let lib = Library::with(&["a"]);
+        retitle(&lib.db, &lib.path("a"), "curated");
+        lib.write("a", 7);
+        let path = lib.path("a");
+        set_hook(&DURING_INGEST_HOOK, move || {
+            std::fs::write(&path, [&flac(8)[..], &[0; 100]].concat()).unwrap();
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let opts = ScanOptions {
+            force,
+            progress: Some(ProgressSink::new(move |event| match event {
+                ScanProgress::Failed { done, total } => seen.lock().unwrap().push((done, total)),
+                ScanProgress::Ingested { .. } => panic!("stored"),
+                _ => {}
+            })),
+            ..ScanOptions::default()
+        };
+        let before = lib.db.list_tracks().unwrap();
+        let (stored, raced) = if force {
+            let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+            (stats.scanned, stats.raced)
+        } else {
+            let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+            (stats.updated, stats.raced)
+        };
+        clear_hook(&DURING_INGEST_HOOK);
+        assert_eq!((stored, raced), (0, 1), "force: {force}");
+        assert_eq!(*events.lock().unwrap(), [(1, 1)]);
+        assert_eq!(lib.db.list_tracks().unwrap(), before);
+        assert_eq!(lib.title("a").as_deref(), Some("curated"));
+        // The next pass takes it up.
+        assert_eq!(revalidate(&lib.db, &lib.root).unwrap().updated, 1);
+    }
+}
+
+/// A track that is tagged while a prune still reads the other files is not the one that the
+/// prune found without a file.
+#[test]
+fn a_prune_keeps_a_track_that_was_tagged_since_it_began() {
+    let lib = Library::with(&["a", "b", "c"]);
+    std::fs::remove_file(lib.path("a")).unwrap();
+    std::fs::remove_file(lib.path("b")).unwrap();
+    let (other, path) = (lib.other(), lib.path("a"));
+    set_hook(&AFTER_KNOWN_HOOK, move || retitle(&other, &path, "curated"));
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    assert_eq!(
+        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
+        1
+    );
+    clear_hook(&AFTER_KNOWN_HOOK);
+    assert_eq!(lib.names(), ["a", "c"]);
+    assert_eq!(lib.title("a").as_deref(), Some("curated"));
+    // It is as the next one finds it.
+    assert_eq!(
+        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
+        1
+    );
+    assert_eq!(lib.names(), ["c"]);
+}
+
+/// A drive that is a target by itself has the protection of one, also in the pass it shares
+/// with the library around it. Only `--confirm` says that it is there.
+#[test]
+fn a_nested_target_without_any_of_its_files_is_kept() {
+    for (confirmed, nested, kept) in [
+        (false, &["usb"][..], 2),
+        (false, &["usb/x", "usb"], 2),
+        (false, &["usb/x"], 1),
+        (false, &[], 0),
+        (true, &["usb"], 0),
+    ] {
+        let lib = Library::with(&["here", "usb/a", "usb/x/b"]);
+        for name in ["usb/a", "usb/x/b"] {
+            std::fs::remove_file(lib.path(name)).unwrap();
+        }
+        // Not hidden, so it passes for storage that is there.
+        for name in ["usb/leftover", "usb/x/leftover"] {
+            std::fs::write(lib.root.join(name), b"").unwrap();
+        }
+        let opts = ScanOptions {
+            prune: true,
+            prune_confirmed: confirmed,
+            nested: nested.iter().map(|name| lib.root.join(name)).collect(),
+            ..ScanOptions::default()
+        };
+        let (preview, _) =
+            preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default()).unwrap();
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        assert_eq!((stats.kept, stats.pruned), (kept, 2 - kept), "{nested:?}");
+        assert_eq!((preview.kept, preview.pruned), (kept, 2 - kept));
+        assert_eq!(lib.names().len(), 1 + usize_from(kept));
+    }
+}
+
+/// One file left is enough to show that the drive is there.
+#[test]
+fn a_nested_target_with_one_of_its_files_is_pruned() {
+    let lib = Library::with(&["here", "usb/a", "usb/b"]);
+    std::fs::remove_file(lib.path("usb/a")).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        nested: vec![lib.root.join("usb")],
+        ..ScanOptions::default()
+    };
+    assert_eq!(
+        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
+        1
+    );
+    assert_eq!(lib.names(), ["here", "usb/b"]);
+}
+
+/// Pictures that nothing uses are looked for with a folder. For a single file it is done
+/// only where something was deleted: a plugin can give a thousand of them.
+#[test]
+fn a_file_target_looks_for_unused_pictures_only_after_a_delete() {
+    let lib = Library::with(&["a", "b"]);
+    let picture = |n: u8| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(40, n);
+        lib.db.upsert_art(&musefs_db::NewArt { data }).unwrap()
+    };
+    let there = |id| lib.db.get_art(id).unwrap().is_some();
+    let opts = ScanOptions {
+        prune: true,
+        prune_confirmed: true,
+        ..ScanOptions::default()
+    };
+    let first = picture(1);
+    revalidate_with(&lib.db, &lib.path("a"), &opts).unwrap();
+    assert!(there(first));
+    revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    assert!(!there(first));
 }
 
 /// Nothing can write between a scan's look at a row and its own write, so the scan is
@@ -240,13 +408,67 @@ fn a_prune_does_not_follow_a_link_out_of_its_target() {
         follow_symlinks: true,
         ..ScanOptions::default()
     };
-    let (_, listed) = preview_prune(&lib.db, &lib.root, &opts).unwrap();
+    let (_, listed) = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default()).unwrap();
     assert_eq!(listed, []);
     let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
     assert_eq!(stats.pruned, 0);
     assert!(lib.db.get_track_by_path(&wav).unwrap().is_some());
     // It is the target's own that go.
     assert_eq!(revalidate_with(&lib.db, &outside, &opts).unwrap().pruned, 1);
+}
+
+/// Previews of roots that a link connects say what the prunes would, one after the other.
+#[test]
+fn a_preview_goes_on_from_the_ones_before_it() {
+    for order in [[0, 1], [1, 0]] {
+        let lib = Library::with(&["b/changed", "b/same", "b/gone"]);
+        let roots = ["a", "b"].map(|name| lib.root.join(name));
+        std::fs::create_dir(&roots[0]).unwrap();
+        lib.write("a/own", 9);
+        scan_directory(&lib.db, &lib.root).unwrap();
+        std::os::unix::fs::symlink(&roots[1], roots[0].join("link")).unwrap();
+        lib.write("b/changed", 7);
+        std::fs::remove_file(lib.path("b/gone")).unwrap();
+        // Refused, with a track from before it was: it is only there to be pruned once.
+        let wav = lib.root.join("b/odd.wav");
+        let chunk = |id: &[u8], body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+            [id, &len, body].concat()
+        };
+        let fmt = chunk(
+            b"fmt ",
+            b"\x01\0\x01\0\x44\xAC\0\0\x88\x58\x01\0\x02\0\x10\0",
+        );
+        let body = [&b"WAVE"[..], &fmt, &chunk(b"data", &[7; 64])].concat();
+        std::fs::write(&wav, chunk(b"RIFF", &body)).unwrap();
+        scan_directory(&lib.db, &wav).unwrap();
+        std::fs::write(&wav, chunk(b"RF64", &body)).unwrap();
+
+        let reported = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&reported);
+        let opts = ScanOptions {
+            prune: true,
+            follow_symlinks: true,
+            progress: Some(ProgressSink::new(move |event| {
+                if let ScanProgress::Ingested { .. } = event {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            ..ScanOptions::default()
+        };
+        let mut before = Previewed::default();
+        let previews = order.map(|n| {
+            preview_prune(&lib.db, &roots[n], &opts, &mut before)
+                .unwrap()
+                .0
+        });
+        assert_eq!(reported.load(Ordering::Relaxed), 1, "what it does is shown");
+        let real = order.map(|n| revalidate_with(&lib.db, &roots[n], &opts).unwrap());
+        assert_eq!(previews, real, "{order:?}");
+        assert_eq!((real[0].updated, real[1].updated), (1, 0));
+        assert_eq!(real[0].pruned + real[1].pruned, 2);
+        assert!(lib.names().contains(&"b/same".to_owned()));
+    }
 }
 
 /// The table that `prune_missing` is held to as well.
@@ -276,6 +498,9 @@ fn a_prune_deletes_what_the_shared_table_says() {
             std::fs::remove_dir_all(lib.root.join(&name)).unwrap();
             std::fs::create_dir(lib.root.join(&name)).unwrap();
         }
+        for name in strings(&case["leftover"]) {
+            std::fs::write(lib.root.join(&name), b"").unwrap();
+        }
         let opts = ScanOptions {
             prune: true,
             prune_recursive: case["recursive"] == true,
@@ -283,7 +508,7 @@ fn a_prune_deletes_what_the_shared_table_says() {
             ..ScanOptions::default()
         };
         let left = strings(&case["left"]);
-        let preview = preview_prune(&lib.db, &lib.root, &opts);
+        let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
 
         let between = case["between"].as_object();
         if let Some((change, arg)) = between.and_then(|b| b.iter().next()) {

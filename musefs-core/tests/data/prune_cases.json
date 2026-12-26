@@ -1,5 +1,5 @@
 {
-  "about": "What a prune of a whole library deletes. Run by musefs-core/src/scan/second_writer_tests.rs and contrib/python-musefs/tests/test_prune_cases.py, so that `musefs revalidate --prune` and `prune_missing` cannot come to differ. `files` are scanned. `remove` then deletes files or folders, and `empty` leaves a folder there with nothing in it. `between` is what another program does after the prune has looked at the files and before it deletes a row. `refused` says that nothing is deleted at all. `left` are the files whose tracks remain.",
+  "about": "What a prune of a whole library deletes. Run by musefs-core/src/scan/second_writer_tests.rs and contrib/python-musefs/tests/test_prune_cases.py, so that `musefs revalidate --prune` and `prune_missing` cannot come to differ. `files` are scanned. `remove` then deletes files or folders, and `empty` leaves a folder there with nothing in it. `leftover` are other files written after that. `between` is what another program does after the prune has looked at the files and before it deletes a row. `refused` says that nothing is deleted at all. `left` are the files whose tracks remain.",
   "cases": [
     {"name": "nothing is gone", "files": ["a/1", "a/2"], "left": ["a/1", "a/2"]},
     {"name": "one file of a folder", "files": ["a/1", "a/2"], "remove": ["a/1"], "left": ["a/2"]},
@@ -9,6 +9,11 @@
     {"name": "an empty folder", "files": ["a/1", "b/1"], "empty": ["a"], "left": ["a/1", "b/1"]},
     {"name": "an empty folder, recursive", "files": ["a/1", "b/1"], "empty": ["a"], "recursive": true, "left": ["a/1", "b/1"]},
     {"name": "an empty folder, confirm", "files": ["a/1", "b/1"], "empty": ["a"], "confirm": true, "left": ["b/1"]},
+    {"name": "a folder with a hidden file", "files": ["a/1", "b/1"], "empty": ["a"], "leftover": ["a/.DS_Store"], "left": ["a/1", "b/1"]},
+    {"name": "a folder with a hidden file, recursive", "files": ["a/1", "b/1"], "empty": ["a"], "leftover": ["a/.DS_Store"], "recursive": true, "left": ["a/1", "b/1"]},
+    {"name": "a folder with a hidden file, confirm", "files": ["a/1", "b/1"], "empty": ["a"], "leftover": ["a/.DS_Store"], "confirm": true, "left": ["b/1"]},
+    {"name": "a folder with a hidden file and another", "files": ["a/1", "b/1"], "empty": ["a"], "leftover": ["a/.DS_Store", "a/cover.jpg"], "left": ["b/1"]},
+    {"name": "below a folder with a hidden file", "files": ["a/x/1", "b/1"], "empty": ["a"], "leftover": ["a/.Trash-1000"], "recursive": true, "left": ["a/x/1", "b/1"]},
     {"name": "below an empty folder", "files": ["a/x/1", "b/1"], "empty": ["a"], "recursive": true, "left": ["a/x/1", "b/1"]},
     {"name": "below an empty folder, confirm", "files": ["a/x/1", "b/1"], "empty": ["a"], "confirm": true, "left": ["a/x/1", "b/1"]},
     {"name": "below an empty folder, both", "files": ["a/x/1", "b/1"], "empty": ["a"], "recursive": true, "confirm": true, "left": ["b/1"]},

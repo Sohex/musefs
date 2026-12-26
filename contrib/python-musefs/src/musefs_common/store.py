@@ -269,15 +269,20 @@ _GONE_TOO = "gone too"
 def _vanished_folder(path):
     """``(highest, state, own_is_gone)`` where the folder of ``path`` is missing or
     empty, or cannot be listed, else None. ``highest`` is the highest folder of which
-    that holds along with all below it, and ``state`` says which it is."""
+    that holds along with all below it, and ``state`` says which it is.
+
+    A hidden file does not show that the storage is there: macOS leaves a ``.DS_Store``
+    in a drive's folder when the drive goes."""
     highest = None
     folder = os.path.dirname(path)
     while folder != os.path.dirname(folder):
         try:
             with os.scandir(folder) as entries:
-                if any(True for _ in entries):
-                    break
-            state = "empty, as when a drive is not mounted"
+                names = [entry.name for entry in entries]
+            if not all(name.startswith(".") for name in names):
+                break
+            hidden = " but for hidden files" if names else ""
+            state = f"empty{hidden}, as when a drive is not mounted"
         except FileNotFoundError:
             state = _GONE_TOO
         except OSError as exc:
@@ -344,8 +349,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     ``LibraryMissing``, since an unmounted drive's empty mount point reads the same
     way. It also keeps a track whose folder went with it: ``recursive=True`` deletes
     one whose folder is gone, and ``confirm=True`` says the storage has been seen to
-    be there, which deletes where only an empty folder is
-    left, or one that cannot be listed, or nothing at all.
+    be there, which deletes where only an empty folder is left, or one with nothing but
+    hidden files in it, or one that cannot be listed, or nothing at all.
     Tracks named in ``track_ids`` are the caller's to judge.
 
     Each file is looked at once more with the write lock held, and a row that has

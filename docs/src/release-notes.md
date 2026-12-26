@@ -362,7 +362,7 @@ store refused something" should check for `2` and read the summary.
 **`revalidate --prune` keeps more.** 1.3.0 deleted the track, and its edited tags, of
 every file it did not find, which on a day one drive was not mounted meant all of that
 drive's. Now `--prune` alone deletes a track only when its file is gone from a folder
-that still has something in it. Tracks whose folder is gone or empty are kept and
+that still has something in it, hidden files aside. Tracks whose folder is gone or empty are kept and
 reported, and the run exits `2`; with none of a target's files there it exits `1`. After
 deleting whole folders, run it with `--recursive`. `--confirm` is for when all that is
 left is an empty folder, or nothing: [what a prune
@@ -371,7 +371,8 @@ no change, but now fails on such a day, and after you delete a folder until you 
 with the flag.
 
 If you give `revalidate` a folder and another folder inside it, it now takes only the
-outer one and says so. The inner one used to be judged by itself as well.
+outer one and says so. Of an inner folder without any of its files it keeps the tracks,
+unless you add `--confirm`.
 
 **Scan flags removed.** Both changes fail loudly rather than quietly doing
 something different, so a script or unit that needs updating will tell you:

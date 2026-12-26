@@ -1013,7 +1013,16 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
     std::fs::create_dir(&empty).unwrap();
     let (_, needs) =
         super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
-    assert!(needs.confirmed && !needs.unlistable, "{needs:?}");
+    assert!(needs.confirmed, "{needs:?}");
+    assert_eq!(needs.folder, super::FolderState::Empty);
+    std::fs::write(empty.join(".DS_Store"), b"x").unwrap();
+    let (_, needs) =
+        super::vanished_folder(&empty.join("a.flac"), dir.path(), &mut HashMap::new()).unwrap();
+    assert!(needs.confirmed, "{needs:?}");
+    assert_eq!(
+        needs.folder.to_string(),
+        "empty but for hidden files, as when a drive is not mounted"
+    );
 
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
@@ -1045,7 +1054,11 @@ fn a_prune_reports_what_it_kept_by_folder() {
     let needs = |recursive, confirmed| super::PruneNeeds {
         recursive,
         confirmed,
-        unlistable: false,
+        folder: if confirmed {
+            super::FolderState::Empty
+        } else {
+            super::FolderState::Gone
+        },
     };
     let mut kept = super::Kept::default();
     assert!(kept.report().is_empty());
@@ -2368,6 +2381,30 @@ fn an_m4a_with_a_bad_chunk_offset_table_is_unsupported_and_pruned() {
     assert_eq!((stats.failed, stats.pruned), (1, 1));
 }
 
+/// A target inside the root that is no file any more is not handed on to be opened, which a
+/// FIFO would never answer.
+#[cfg(unix)]
+#[test]
+fn a_nested_target_that_is_no_file_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (fifo, file) = (root.join("a.flac"), root.join("b.flac"));
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    std::fs::write(&file, b"").unwrap();
+    let failures = FailureTally::default();
+    let nested = [fifo, file.clone(), root.join("gone.flac")];
+    let (_, doubles) =
+        collect_audio_with(&root, &nested, &mut Vec::new(), false, None, &failures).unwrap();
+    assert_eq!(
+        doubles,
+        [Double {
+            path: file,
+            of: None
+        }]
+    );
+}
+
 /// What was asked for by name inside the root is found once: where the walk of the root
 /// gets to it, and where it does not.
 #[cfg(unix)]
@@ -2411,7 +2448,8 @@ fn nested_targets_are_walked_once_wherever_they_are() {
     if !as_root {
         for (out, doubles) in walks {
             assert_eq!(out, files.map(|file| root.join(file)));
-            assert_eq!(doubles, [root.join(files[0])]);
+            let paths: Vec<_> = doubles.into_iter().map(|double| double.path).collect();
+            assert_eq!(paths, [root.join(files[0])]);
         }
     }
 }

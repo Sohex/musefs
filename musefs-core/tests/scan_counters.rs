@@ -504,10 +504,35 @@ fn follow_symlinks_updates_every_track_of_a_hardlinked_file() {
             .map(|track| track.backing_size)
             .filter(|&stored| stored == size)
             .collect();
-        // `force` may also have come by the third name first, and given it a track.
-        assert!(sizes.len() >= 2, "force: {force}, {} updated", sizes.len());
-        assert_eq!(sizes.len() as u64, updated, "force: {force}");
-        assert_eq!(sizes.len(), db.list_tracks().unwrap().len());
+        // The third name gets none, also where the walk comes by it first.
+        assert_eq!(sizes.len(), 2, "force: {force}");
+        assert_eq!(updated, 2, "force: {force}");
+        assert_eq!(db.list_tracks().unwrap().len(), 2);
+    }
+}
+
+/// A file that has a track gets no second one under a new name, whichever of the names the
+/// folder lists first.
+#[test]
+fn follow_symlinks_adds_no_track_for_another_name_of_a_stored_file() {
+    for stored in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (0..8)
+            .map(|n| dir.path().join(format!("{n}.flac")))
+            .collect();
+        std::fs::write(&names[stored], flac_minimal(b"AUDIO-SONG")).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        scan_directory_with(&db, &names[stored], &ScanOptions::default()).unwrap();
+        for name in names.iter().filter(|name| **name != names[stored]) {
+            std::fs::hard_link(&names[stored], name).unwrap();
+        }
+        let mut opts = ScanOptions::default();
+        opts.follow_symlinks = true;
+        let stats = scan_directory_with(&db, dir.path(), &opts).unwrap();
+        assert_eq!((stats.scanned, stats.already_present), (0, 1), "{stored}");
+        let tracks = db.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1, "{stored}");
+        assert!(tracks[0].backing_path.ends_with(format!("{stored}.flac")));
     }
 }
 

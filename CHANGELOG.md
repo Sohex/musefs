@@ -519,7 +519,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wrote later. A plain `scan` could put a file's own tags over the ones a plugin had
   written meanwhile, `revalidate` could bring back a deleted track, and a prune could
   delete a track that had just been moved or tagged, or whose drive had just come
-  back. That goes for the tracks of files musefs does not serve too. Each now decides again with the store locked.
+  back. That goes for the tracks of files musefs does not serve too. `revalidate` could
+  also store the sizes of a file that had been replaced since. Each now decides again with
+  the store locked.
 
 - **A scan no longer aborts with `database is locked`** when a plugin writes at the
   wrong moment ([#855](https://github.com/Sohex/musefs/issues/855)). It waits its turn.
@@ -531,11 +533,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`revalidate` takes a target inside another one as covered by it**
   ([#854](https://github.com/Sohex/musefs/issues/854)). It could refuse to prune the
   inner one, say that nothing was deleted, and delete its tracks with the outer one. A
-  dry run counted its files twice. Both are now done in one pass.
+  dry run counted its files twice. Both are now done in one pass. If none of the inner
+  one's files is there, its tracks are kept unless you add `--confirm`.
+
+- **`revalidate --prune` does not take hidden files for a sign that a drive is there.** A
+  `.DS_Store` left in a drive's folder was enough for its tracks to be deleted.
+
+- **`revalidate --prune` of single files no longer reads the whole store for each one**,
+  as `beet musefs --revalidate` with a query gives them.
 
 - **`--follow-symlinks` updates every track of a file with several names.** Where two
   hard links each had a track, `revalidate` and `scan --force` updated only one of
-  them, and the other was not served once the file had changed.
+  them, and the other was not served once the file had changed. A new name for a file
+  that has a track no longer gets a second one.
 
 - **`scan` and `revalidate` of single files no longer read the whole store for
   each one.** A file named as a target now reads its own row, so a plugin syncing
