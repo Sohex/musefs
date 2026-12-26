@@ -8,9 +8,12 @@ in a module is named by its function alone.
 
 A job runs a test if one of its `cargo test` or `pytest` commands covers it: the crate or
 folder, the feature its file needs, and `--ignored` for a test that is `#[ignore]`d. Only
-jobs that can turn a pull request red count, so neither a scheduled workflow nor a job
-with `continue-on-error` does. What a job filters by name or skips at run time is not
-looked at.
+jobs that can turn a pull request red count, so neither a scheduled workflow does, nor a
+job or step with `continue-on-error` or `if: false`. A command has to be what the line
+runs, and its failure has to count: `echo cargo test` runs nothing, and `! cargo test` and
+`cargo test || true` cannot fail for a test that does. Where that takes more of the shell's
+rules to tell, the command does not count: give it a line of its own. What a job filters by
+name or skips at run time is not looked at.
 """
 
 from __future__ import annotations
@@ -80,10 +83,12 @@ class CargoRun:
     normal: bool
     features: frozenset[str]
     all_features: bool = False
+    excluded: frozenset[str] = frozenset()
 
     def covers(self, test: RustTest) -> bool:
         return (
             self.crate in (None, test.crate)
+            and test.crate not in self.excluded
             and (self.target is None or self.target == test.target)
             and (not self.lib or test.target is None)
             and (self.ignored if test.ignored else self.normal)
@@ -126,19 +131,46 @@ def gating_text(workflow: str) -> str:
         r"^\s*(pull_request|workflow_call)\b|^on:.*\bpull_request\b", head, re.MULTILINE
     ):
         return ""
-    each = re.split(r"^(?=  [\w-]+:)", jobs, flags=re.MULTILINE)
-    allowed_to_fail = re.compile(r"^    continue-on-error:\s*true\b", re.MULTILINE)
-    return "".join(job for job in each if not allowed_to_fail.search(job))
+    counting = []
+    for job in re.split(r"^(?=  [\w-]+:)", jobs, flags=re.MULTILINE):
+        if not _counts_for_nothing(job, indent=4):
+            steps = re.split(r"^(?=      - )", job, flags=re.MULTILINE)
+            counting += [step for step in steps if not _counts_for_nothing(step, indent=8)]
+    return "".join(counting)
+
+
+def _counts_for_nothing(block: str, indent: int) -> bool:
+    """Whether a job or a step is turned off, or can fail without consequence."""
+    # The first key of a step stands behind its dash.
+    block = re.sub(r"^      - ", "        ", block)
+    # Only the bare literal. What a longer expression comes to is not worked out here.
+    return any(
+        re.search(
+            rf"^ {{{indent}}}{key}:[ ]*({value}|\$\{{\{{\s*{value}\s*\}}\}})[ ]*(#.*)?$",
+            block,
+            re.MULTILINE,
+        )
+        for key, value in (("continue-on-error", "true"), ("if", "false"))
+    )
 
 
 def split_commands(line: str) -> list[list[str]]:
-    """The commands on a shell line, as words, parted at `&&`, `;`, `|` and the like."""
+    """The commands on a shell line whose failure surely ends the script, as words.
+
+    Of a list with `&&` that is the last one: `bash -e` passes over the others, and goes on
+    with the next line. A line with a `||`, a pipe, a single `&` or a subshell has none,
+    since each can hide what fails before it, or in it.
+    """
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     commands: list[list[str]] = [[]]
     for word in lexer:
-        if set(word) <= set("&|;()"):
+        if word == "&&":
+            commands[-1] = []
+        elif word == ";":
             commands.append([])
+        elif set(word) <= set("&|;()"):
+            return []
         else:
             commands[-1].append(word)
     return [command for command in commands if command]
@@ -149,7 +181,9 @@ def workflow_commands(root: Path) -> list[list[str]]:
     workflows = sorted((root / ".github/workflows").glob("*.yml"))
     sources = [gating_text(path.read_text()) for path in workflows]
     called = "".join(sources)
-    sources += [p.read_text() for p in sorted((root / "scripts").glob("*.sh")) if p.name in called]
+    scripts = [p.read_text() for p in sorted((root / "scripts").glob("*.sh")) if p.name in called]
+    # A step's own lines run under `bash -e`. A script has to ask for that.
+    sources += [text for text in scripts if re.search(r"^set -[a-z]*e", text, re.MULTILINE)]
     commands = []
     for source in sources:
         for line in re.sub(r"\\\n\s*", " ", source).splitlines():
@@ -166,14 +200,21 @@ def workflow_commands(root: Path) -> list[list[str]]:
     return commands
 
 
+def without_prefix(words: list[str]) -> list[str]:
+    """A command without what can stand before it: `sudo env X=1 cargo` is `cargo`."""
+    for at, word in enumerate(words):
+        if not re.match(r"\w+=", word) and word not in ("sudo", "env", "time"):
+            return words[at:]
+    return []
+
+
 def cargo_run(words: list[str]) -> CargoRun | None:
     """The tests a `cargo test` command runs."""
-    try:
-        at = next(i for i in range(len(words) - 1) if words[i : i + 2] == ["cargo", "test"])
-    except StopIteration:
+    words = without_prefix(words)
+    if words[:2] != ["cargo", "test"]:
         return None
-    rest = words[at + 2 :]
-    if "--no-run" in rest:
+    rest = words[2:]
+    if "--no-run" in rest or "--doc" in rest:
         return None
     split = rest.index("--") if "--" in rest else len(rest)
     cargo, harness = rest[:split], rest[split + 1 :]
@@ -200,13 +241,17 @@ def cargo_run(words: list[str]) -> CargoRun | None:
         normal="--ignored" not in harness,
         features=frozenset(re.split(r"[,\s]+", ",".join(values("--features", "-F")))),
         all_features="--all-features" in cargo,
+        excluded=frozenset(values("--exclude")),
     )
 
 
 def pytest_covers(words: list[str], file: str) -> bool:
-    if "pytest" not in words or (words[0] == "pip" or "install" in words):
+    words = without_prefix(words)
+    if words[1:3] == ["-m", "pytest"] and re.match(r"python[\d.]*$", Path(words[0]).name):
+        words = words[2:]
+    if words[:1] != ["pytest"] or "--collect-only" in words:
         return False
-    paths = [w for w in words[words.index("pytest") + 1 :] if "/" in w]
+    paths = [w for w in words[1:] if "/" in w]
     return any(Path(file).is_relative_to(p) for p in paths)
 
 

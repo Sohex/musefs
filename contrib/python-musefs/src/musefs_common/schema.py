@@ -930,7 +930,10 @@ END;
 -- The proof is the best checksum the row had, stored again unchanged by the same
 -- statement: the content hash if it had one, and the fingerprint if not. A row with a
 -- content hash whose file is only fingerprinted after its ctime moved loses the hash,
--- and is bumped, once. A first checksum proves nothing about the bytes before it. A
+-- and is bumped, once. A first checksum proves nothing about the bytes before it. Nor
+-- does a fingerprint that comes with a first content hash: the scan read the whole file
+-- to be sure, and what it has to compare with only covers the samples, so the row is
+-- bumped, once as well. A
 -- statement that leaves both checksums alone is taken at its word that they still
 -- hold, which is what `ChecksumWrite::Keep` means, and why the scanner writes a stamp
 -- and its checksums in one statement: a trigger sees only the statement that fired it.
@@ -953,7 +956,8 @@ WHEN NEW.format        <> OLD.format
   OR (NEW.backing_ctime_ns <> OLD.backing_ctime_ns
       AND NOT CASE WHEN OLD.content_hash IS NOT NULL
                    THEN NEW.content_hash IS OLD.content_hash
-                   ELSE OLD.fingerprint IS NOT NULL
+                   ELSE NEW.content_hash IS NULL
+                        AND OLD.fingerprint IS NOT NULL
                         AND NEW.fingerprint IS OLD.fingerprint END)
 BEGIN
     UPDATE tracks SET content_version = content_version + 1,

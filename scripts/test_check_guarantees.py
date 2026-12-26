@@ -148,12 +148,41 @@ def test_a_test_behind_a_feature_needs_a_job_that_turns_it_on(repo):
         ("cargo test -p crate-a --lib -- --ignored", False),
         ("cargo test -p crate-a --no-run -- --ignored", False),
         ("cargo test -- --ignored", False),
+        ("cargo test --workspace --exclude crate-a -- --ignored", False),
+        ("cargo test --workspace --exclude=crate-a -- --ignored", False),
+        ("cargo test --workspace --exclude crate-b -- --ignored", True),
+        ("cargo test -p crate-a --doc -- --ignored", False),
+        ("X=1 cargo test -p crate-a -- --ignored", True),
+        ("echo cargo test --workspace -- --ignored", False),
+        ("! cargo test --workspace -- --ignored", False),
+        ("if cargo test --workspace -- --ignored", False),
     ],
 )
 def test_which_commands_run_an_ignored_integration_test(command, covers):
     run = g.cargo_run(command.split())
     test = g.RustTest("crate-a", "mounted", ignored=True, feature=None)
     assert bool(run and run.covers(test)) == covers
+
+
+@pytest.mark.parametrize(
+    ("command", "covers"),
+    [
+        ("pytest contrib/x -v", True),
+        ("X=1 python -m pytest contrib/x", True),
+        ("/venv/bin/python3.12 -m pytest contrib/x/tests", True),
+        ("python -m pytest contrib/y", False),
+        ("pip install pytest contrib/x", False),
+        ("python -m pip install pytest contrib/x", False),
+        ("echo python -m pytest contrib/x", False),
+        ("! pytest contrib/x", False),
+        ("if python -m pytest contrib/x", False),
+        ("grep -m pytest contrib/x", False),
+        ("pytest --collect-only contrib/x", False),
+        ("sudo", False),
+    ],
+)
+def test_which_commands_run_a_python_test(command, covers):
+    assert g.pytest_covers(command.split(), "contrib/x/tests/test_x.py") == covers
 
 
 def test_a_commented_out_command_runs_nothing(repo):
@@ -172,6 +201,14 @@ def test_a_commented_out_command_runs_nothing(repo):
         ("on:\n  schedule:\n    - cron: '0 3 * * 1'\n  workflow_dispatch:\n", "", False),
         ("on:\n  pull_request:\n", "    continue-on-error: true\n", False),
         ("on:\n  pull_request:\n", "    continue-on-error: false\n", True),
+        ("on:\n  pull_request:\n", "    continue-on-error: ${{ true }}\n", False),
+        ("on:\n  pull_request:\n", "    continue-on-error: ${{ true && false }}\n", True),
+        ("on:\n  pull_request:\n", "    if: false\n", False),
+        ("on:\n  pull_request:\n", "    if: false # for now\n", False),
+        ("on:\n  pull_request:\n", "    if: ${{ false || true }}\n", True),
+        ("on:\n  pull_request:\n", "    if: false || true\n", True),
+        ("on:\n  pull_request:\n", "    if: ${{ false }}\n", False),
+        ("on:\n  pull_request:\n", "    if: github.event_name != 'push'\n", True),
     ],
 )
 def test_only_a_job_that_can_fail_a_pull_request_counts(repo, top, more, counts):
@@ -195,22 +232,59 @@ def test_a_job_that_may_fail_takes_no_other_with_it(repo):
     assert g.workflow_commands(root) == [["cargo", "test", "-p", "two"]]
 
 
+@pytest.mark.parametrize("off", ["if: false", "continue-on-error: true"])
+def test_a_step_that_is_off_or_may_fail_takes_no_other_with_it(repo, off):
+    root, write = repo
+    text = job("cargo test -p one") + f"        {off}\n"
+    text += f"      - {off}\n        run: cargo test -p two\n"
+    text += "      - run: cargo test -p three\n"
+    write(".github/workflows/ci.yml", text)
+    assert g.workflow_commands(root) == [["cargo", "test", "-p", "three"]]
+
+
 def test_a_script_counts_when_a_job_calls_it(repo):
     root, write = repo
-    write("scripts/called.sh", "cargo test -p one\n")
-    write("scripts/by_hand.sh", "cargo test -p two\n")
-    write(".github/workflows/ci.yml", job("./scripts/called.sh"))
+    write("scripts/called.sh", "set -euo pipefail\ncargo test -p one\n")
+    write("scripts/by_hand.sh", "set -euo pipefail\ncargo test -p two\n")
+    write("scripts/goes_on.sh", "set -u\ncargo test -p three\n")
+    write(".github/workflows/ci.yml", job("./scripts/called.sh; ./scripts/goes_on.sh"))
     assert g.workflow_commands(root) == [["cargo", "test", "-p", "one"]]
 
 
 def test_commands_on_one_line_are_taken_apart():
-    line = "cargo test -p a&&cargo test -p b -- --ignored; pytest x/y | tee log"
-    assert g.split_commands(line) == [
-        ["cargo", "test", "-p", "a"],
-        ["cargo", "test", "-p", "b", "--", "--ignored"],
-        ["pytest", "x/y"],
+    line = "cargo test -p b -- --ignored; cd x&&pytest x/y > log 2>&1;tee log # a || b"
+    commands = g.split_commands(line)
+    assert [words[:3] for words in commands] == [
+        ["cargo", "test", "-p"],
+        ["pytest", "x/y", ">"],
         ["tee", "log"],
     ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "TEST || true",
+        "TEST||true",
+        "TEST ||",
+        "TEST && true || true",
+        "true && TEST || true",
+        "(TEST && true) || true",
+        "true || TEST",
+        "TEST | tee log",
+        "TEST |& tee log",
+        "TEST && true | tee log",
+        "TEST & wait",
+        "TEST && true & wait",
+        "TEST && true",
+        "TEST && true; true",
+        "TEST &&",
+        "echo $(TEST)",
+    ],
+)
+def test_a_command_whose_failure_can_be_passed_over_is_left_out(line):
+    commands = g.split_commands(line.replace("TEST", "cargo test -p a"))
+    assert not any(words[:1] == ["cargo"] for words in commands)
 
 
 @pytest.mark.parametrize(
