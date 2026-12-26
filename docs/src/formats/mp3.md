@@ -102,7 +102,8 @@ the tags at both ends of the file, and none of their bytes is served as audio
 
 Audio can happen to hold what a tag begins with. So musefs looks at the frames too
 ([#857](https://github.com/Sohex/musefs/issues/857)): if a run of two or more goes from before the
-supposed tag to just where that ends, there is no tag. At low bitrates a frame is shorter than
+supposed tag to just where that ends, there is no tag. An appended tag of 12 KiB or more is taken
+for one without that look, as nothing that long comes about by chance. At low bitrates a frame is shorter than
 an ID3v1 tag, so several may lie in what looks like one. This goes for free-format files as well. They do not state the length of a frame, but all of theirs are
 of one.
 

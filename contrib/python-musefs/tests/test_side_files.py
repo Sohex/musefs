@@ -132,3 +132,30 @@ def test_a_database_that_is_called_like_a_side_file_keeps_its_locks(
             connect(str(tmp_path / "s.db"))
         _assert_locked(path)
     holder.close()
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_a_database_is_left_open_once_however_often_it_is_looked_at(
+    tmp_path, monkeypatch, unreadable
+):
+    path = tmp_path / "s.db-wal"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE t (x)")
+    conn.close()
+    opened = []
+    real = os.open
+    monkeypatch.setattr(os, "open", lambda *args: opened.append(args) or real(*args))
+
+    def fail(*_):
+        raise OSError("no")
+
+    if unreadable:
+        monkeypatch.setattr(os, "read", fail)
+    for _ in range(5):
+        assert store._may_be_sqlites(str(path), "-wal") == unreadable
+    assert len(opened) == 1
+    # Another file in its place is looked at anew.
+    monkeypatch.undo()
+    path.unlink()
+    path.write_bytes(bytes(64))
+    assert store._may_be_sqlites(str(path), "-wal")

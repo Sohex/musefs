@@ -1,6 +1,7 @@
 //! What a scan or a revalidate is told to leave alone (`--exclude`).
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -114,7 +115,11 @@ impl Exclusion {
             .file_name()
             .ok_or_else(invalid)?;
         let what = if trimmed.contains(&b'/') {
-            What::Path(resolve(given)?.ok_or_else(invalid)?)
+            let path = resolve(given).map_err(|e| {
+                let said = format!("cannot tell where --exclude {} is: {e}", given.display());
+                std::io::Error::new(e.kind(), said)
+            })?;
+            What::Path(path.ok_or_else(invalid)?)
         } else {
             // `.` and `..` have no name.
             What::Name(characters(name))
@@ -142,13 +147,26 @@ fn resolve(path: &Path) -> std::io::Result<Option<PathBuf>> {
         match part {
             Component::Normal(name) => {
                 let next = resolved.join(name);
-                if let Ok(target) = std::fs::read_link(&next) {
-                    if links.next().is_none() {
-                        return Ok(None);
+                match std::fs::read_link(&next) {
+                    Ok(target) => {
+                        if links.next().is_none() {
+                            return Ok(None);
+                        }
+                        ahead.push(target);
                     }
-                    ahead.push(target);
-                } else {
-                    resolved = next;
+                    // There, and no link; or not there.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::InvalidInput
+                                | ErrorKind::NotFound
+                                | ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        resolved = next;
+                    }
+                    // It may be a link to anywhere.
+                    Err(e) => return Err(e),
                 }
             }
             Component::ParentDir => {
@@ -310,6 +328,36 @@ mod tests {
         symlink("b", root.join("a")).unwrap();
         symlink("a", root.join("b")).unwrap();
         assert!(Exclusions::new(&[root.join("a/x")]).is_err());
+    }
+
+    /// It may be a link, and what is stored of where it leads would go unprotected.
+    #[test]
+    fn a_path_that_may_not_be_looked_at_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        symlink("/no/music", locked.join("link")).unwrap();
+        let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
+        mode(0o000).unwrap();
+        let through = Exclusions::new(&[locked.join("link/x")]);
+        let itself = Exclusions::new(std::slice::from_ref(&locked));
+        let as_root = std::fs::read_dir(&locked).is_ok();
+        mode(0o755).unwrap();
+        assert!(itself.is_ok());
+        if as_root {
+            eprintln!("skipping the rest: permissions are not enforced");
+            return;
+        }
+        let said = through.unwrap_err().to_string();
+        assert!(
+            said.contains("--exclude") && said.contains("link/x"),
+            "{said}"
+        );
+        assert!(said.contains("ermission denied"), "{said}");
+        // What is no folder has nothing below it, and that is known.
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        assert!(Exclusions::new(&[dir.path().join("file/x")]).is_ok());
     }
 
     #[test]

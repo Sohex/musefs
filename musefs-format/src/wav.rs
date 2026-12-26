@@ -143,10 +143,14 @@ fn chunks_from<R: Read + Seek>(
     Ok(out)
 }
 
+/// 64 MiB in blocks of 4 KiB: as much as is read of the metadata of any file. A recorder can
+/// have made the file as long as the disk allowed.
+const MOST_PAST_FORM: u32 = 16 * 1024;
+
 /// Is there a `data` chunk among the chunks from `pos` to the end of the file, which are
 /// past the form? They are no part of it, but players that do not go by its size play it.
 /// Reads all of what is there but the payloads, a block at a time, since it can be a long
-/// run of zeros, which are chunks of no length.
+/// run of zeros, which are chunks of no length. [`MOST_PAST_FORM`] blocks are the most.
 fn data_past_form<R: Read + Seek>(
     r: &mut R,
     mut pos: u64,
@@ -154,7 +158,10 @@ fn data_past_form<R: Read + Seek>(
     order: ByteOrder,
 ) -> io::Result<bool> {
     let mut block = [0; 4096];
-    while let Some(left @ 1..) = file_len.checked_sub(pos) {
+    for _ in 0..MOST_PAST_FORM {
+        let Some(left @ 1..) = file_len.checked_sub(pos) else {
+            break;
+        };
         let len = usize_from(left.min(4096));
         let block = &mut block[..len];
         r.seek(SeekFrom::Start(pos))?;
@@ -1589,6 +1596,50 @@ mod tests {
         assert_eq!(both(&[file, vec![0x5A; 64]].concat()), Err(EMPTY_DATA));
         let file = wav(&[fmt, empty, (b"junk", vec![0x5A; 64])]);
         assert_eq!(both(&file), Err(EMPTY_DATA));
+    }
+
+    /// Zeros, with a `data` chunk at one place, that count how much is read of them.
+    struct Zeros {
+        data: u64,
+        pos: u64,
+        read: u64,
+    }
+
+    impl Read for Zeros {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(0);
+            if let Some(at) = self.data.checked_sub(self.pos).map(usize_from)
+                && at < buf.len()
+            {
+                buf[at..at + 4].copy_from_slice(b"data");
+            }
+            self.pos += buf.len() as u64;
+            self.read += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    impl Seek for Zeros {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(pos) = pos else {
+                panic!("not from the start")
+            };
+            self.pos = pos;
+            Ok(pos)
+        }
+    }
+
+    /// A recorder may have made the file as long as the disk allowed.
+    #[test]
+    fn the_look_past_the_form_ends() {
+        let limit = 64 << 20;
+        for (data, found) in [(limit - 8, true), (limit, false)] {
+            let (pos, read) = (0, 0);
+            let mut zeros = Zeros { data, pos, read };
+            let seen = data_past_form(&mut zeros, 0, 1 << 40, ByteOrder::Little).unwrap();
+            assert_eq!(seen, found, "{data}");
+            assert_eq!(zeros.read, limit);
+        }
     }
 
     /// The form's size may leave out a second `data`, which players find all the same.

@@ -23,7 +23,9 @@ Only files named `.wav` are probed. Of those:
 | More than one `data` chunk, or an empty one with something after it | Refused as **damaged** ([#860](https://github.com/Sohex/musefs/issues/860)). |
 
 A second `data` chunk counts where the size in the `RIFF` header leaves it out as well: FFmpeg
-plays that one. Anything else behind that size is ignored.
+plays that one. Anything else behind that size is ignored. musefs reads up to 64 MiB of what is
+there to find it, not counting the chunks it can skip. One that lies behind more than that, of zeros
+say, is ignored as well.
 
 ### RIFX
 

@@ -3,9 +3,12 @@
 //! link to a song, the song is gone. So the store is not opened beside a file with such a
 //! name that is not SQLite's.
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::{DbError, Result};
 
@@ -45,6 +48,10 @@ pub(crate) fn check(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The files that are not closed again, each once, and whether it may be SQLite's. While one is
+/// open, no other file gets its inode.
+static LEFT_OPEN: Mutex<BTreeMap<(u64, u64), (File, bool)>> = Mutex::new(BTreeMap::new());
+
 /// Whether the file at `path`, if there is one, is what SQLite left or keeps there.
 fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -64,19 +71,25 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
         // Not written to yet. Nor opened, as it could be a new database, with locks on it.
         return true;
     }
-    let mut head = Vec::new();
-    let read = std::fs::File::open(path).and_then(|mut file| {
-        let read = file.by_ref().take(32).read_to_end(&mut head);
-        // A database, whatever its name, or what may be one. This process may have locks on it,
-        // as above, so it stays open. Nothing else has any that closing it could drop.
-        if read.is_err() || head.starts_with(DATABASE_MAGIC) {
-            std::mem::forget(file);
-        }
-        read
-    });
-    if read.is_err() {
+    let mut left_open = LEFT_OPEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inode = (meta.dev(), meta.ino());
+    if let Some((_, may_be)) = left_open.get(&inode) {
+        return *may_be;
+    }
+    let Ok(mut file) = File::open(path) else {
         // SQLite cannot open it either, and says so.
         return true;
+    };
+    let mut head = Vec::new();
+    let read = file.by_ref().take(32).read_to_end(&mut head);
+    // A database, whatever its name, or what may be one. This process may have locks on it, as
+    // above, so it stays open. Nothing else has any that closing it could drop.
+    if read.is_err() || head.starts_with(DATABASE_MAGIC) {
+        let may_be = read.is_err();
+        left_open.insert(inode, (file, may_be));
+        return may_be;
     }
     // Zeros: reset, or lost in a power cut. A journal gets its first 12 bytes last, once the
     // rest is on the disk.
@@ -166,6 +179,36 @@ mod tests {
                 assert_locked(&other);
             }
         }
+    }
+
+    /// How often this process has the file open.
+    fn times_open(path: &Path) -> Option<usize> {
+        let open = std::fs::read_dir("/proc/self/fd").ok()?;
+        let target =
+            |fd: std::io::Result<std::fs::DirEntry>| std::fs::read_link(fd.ok()?.path()).ok();
+        Some(open.filter_map(target).filter(|to| to == path).count())
+    }
+
+    #[test]
+    fn a_database_is_left_open_once_however_often_it_is_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for name in ["a.db-wal", "b.db-wal"] {
+            let other = dir.join(name);
+            Connection::open(&other)
+                .unwrap()
+                .execute_batch("CREATE TABLE t (x)")
+                .unwrap();
+            for _ in 0..5 {
+                assert!(!may_be_sqlites(&other, "-wal"), "{name}");
+            }
+            assert!(times_open(&other).is_none_or(|times| times == 1), "{name}");
+        }
+        // Another file in its place is looked at anew.
+        let other = dir.join("a.db-wal");
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, [0; 64]).unwrap();
+        assert!(may_be_sqlites(&other, "-wal"));
     }
 
     /// Before its first commit there is nothing in it, and so nothing to tell it by.

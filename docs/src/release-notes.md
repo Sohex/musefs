@@ -323,7 +323,8 @@ A few files need more than that:
   Where the audio happened to spell an ID3v1 tag, 1.3.0 left out the last 128 bytes. The
   revalidate puts them back.
 - **WAVs over 64 MiB with tags behind the audio.** 1.3.0 did not read those. They reach a
-  file already in the store only through `musefs scan --force <file>`.
+  file already in the store only through `musefs scan --force <file>`. That replaces the
+  tags you edited in the store with those of the file, so note them first.
 - **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
   so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
   and `revalidate` exits `2` while any remain. Until they are removed, the mount

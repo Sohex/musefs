@@ -67,7 +67,8 @@ a converter. musefs scans them rather than skipping them:
   128 bytes from the end, and none of it is dropped. A tag stays, and is served as part
   of the audio, behind a last frame that is damaged, or longer than 2 MiB or so (more
   than any frame stored uncompressed), and by chance in one file of 65,536.
-- Neither tag survives into the synthesized file — see the lossy edge below.
+- Neither tag survives into the synthesized file, but for an ID3v1 tag that stays with the
+  audio as above. See the lossy edges below.
 
 ## Lossy edges
 
@@ -76,7 +77,8 @@ a converter. musefs scans them rather than skipping them:
   ingested first (above), so they come back as Vorbis comments and `PICTURE`
   blocks — the served file is a stock FLAC that starts at `fLaC`. This matches
   how MP3's original ID3v2 tag is treated.
-- A trailing ID3v1 tag is **dropped without being read**. Unlike the leading
+- A trailing ID3v1 tag that is told from the audio (above) is **dropped without being
+  read**. Unlike the leading
   tag, its fields are never parsed into tags — it is only excluded from the
   audio length so its 128 bytes are not served as audio. This mirrors MP3, where
   ID3v1 is likewise not read; populate those tags through the store instead.

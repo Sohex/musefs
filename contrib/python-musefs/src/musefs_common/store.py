@@ -114,6 +114,11 @@ _WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
 _JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
 
 
+# The files that are not closed again, and whether each may be SQLite's. While one is open, no
+# other file gets its inode.
+_LEFT_OPEN = {}
+
+
 def _may_be_sqlites(path, suffix):
     """Whether the file at ``path``, if there is one, is what SQLite left or keeps there.
     The same rules as ``musefs-db/src/side_files.rs``, which has the reasons."""
@@ -128,6 +133,9 @@ def _may_be_sqlites(path, suffix):
         return meta.st_size == 3 or meta.st_size % 4096 == 0
     if meta.st_size == 0:
         return True  # It could be a new database, so it is not opened either.
+    inode = (meta.st_dev, meta.st_ino)
+    if inode in _LEFT_OPEN:
+        return _LEFT_OPEN[inode]
     try:
         file = os.open(path, os.O_RDONLY)
     except OSError:
@@ -137,9 +145,12 @@ def _may_be_sqlites(path, suffix):
     try:
         head = os.read(file, 32)
     except OSError:
+        _LEFT_OPEN[inode] = True
         return True
-    if not head.startswith(b"SQLite format 3\0"):
-        os.close(file)
+    if head.startswith(b"SQLite format 3\0"):
+        _LEFT_OPEN[inode] = False
+        return False
+    os.close(file)
     magic, blank = (_WAL_MAGIC, 32) if suffix == "-wal" else (_JOURNAL_MAGIC, 12)
     return head.startswith(magic) or not any(head[:blank])
 

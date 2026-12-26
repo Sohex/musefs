@@ -3267,8 +3267,11 @@ fn synthesize_strips_the_readable_prefix_of_a_garbled_second_mdia() {
     ))
     .unwrap();
     scan.moov = child_box_bytes(&buf, b"moov").remove(0);
+    assert!(buf.ends_with(b"AUDIODATA"));
+    scan.mdat_payload_offset = buf.len() as u64 - 9;
     let layout = synthesize_layout(&scan, &[TagInput::new("title", "New")], &[], &[]).unwrap();
     let served = serve_unstreamed(&layout, &buf);
+    assert!(served.ends_with(b"AUDIODATA"));
     assert_eq!(
         read_tags(&served),
         vec![("title".to_string(), "New".to_string())]
