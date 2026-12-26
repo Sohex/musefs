@@ -4,6 +4,8 @@ let it write over one that is a hard link to a song."""
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -96,3 +98,17 @@ def test_one_of_sqlites_that_has_another_name_is_not_opened(tmp_path, suffix):
     os.link(side, tmp_path / "copy")
     with pytest.raises(ForeignSideFile):
         connect(str(tmp_path / "s.db"))
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+def test_a_database_that_is_called_like_a_side_file_keeps_its_locks(tmp_path, suffix):
+    path = tmp_path / f"s.db{suffix}"
+    holder = sqlite3.connect(path)
+    holder.executescript("CREATE TABLE t (x); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+    with pytest.raises(ForeignSideFile):
+        connect(str(tmp_path / "s.db"))
+    # Another process, as the locks are for those.
+    code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], 0).execute('BEGIN IMMEDIATE')"
+    other = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True)
+    assert "database is locked" in other.stderr
+    holder.close()

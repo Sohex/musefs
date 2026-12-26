@@ -128,8 +128,9 @@ musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
   leaves out files. Upper and lower case differ.
 - With a slash it is the **path** of one folder or file, as it would be for a target:
   `./incoming` is the one in the current folder. `*` and `?` mean nothing special here. A
-  slash at the end makes no path of a name: `incoming/` is the same as `incoming`. If there is
-  nothing at the path, a warning says so.
+  slash at the end makes no path of a name: `incoming/` is the same as `incoming`. Links in it
+  are followed, also to a drive that is not mounted. If there is nothing at the path, a warning
+  says so.
 
 You need it mostly when you scan a whole drive, rather than a folder on it. At the top of a
 drive there are often folders that only root, or another user, may read, and

@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{CoreError, Result};
 
@@ -114,7 +114,7 @@ impl Exclusion {
             .file_name()
             .ok_or_else(invalid)?;
         let what = if trimmed.contains(&b'/') {
-            What::Path(resolve(given)?)
+            What::Path(resolve(given)?.ok_or_else(invalid)?)
         } else {
             // `.` and `..` have no name.
             What::Name(characters(name))
@@ -126,22 +126,50 @@ impl Exclusion {
     }
 }
 
-/// `path` with the links in it followed, as far as it is there: the drive it is on may not
-/// be, and what is stored of it is to be left alone all the same.
-fn resolve(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    for there in path.ancestors() {
-        if let Ok(resolved) = std::fs::canonicalize(there) {
-            let rest = path.strip_prefix(there).unwrap_or(Path::new(""));
-            return Ok(if rest == Path::new("") {
-                resolved
-            } else {
-                resolved.join(rest)
-            });
+/// `path` with the links in it followed, whether or not it is there: the drive it is on may
+/// not be, and what is stored of it is to be left alone all the same. `None` if the links go
+/// round in a circle.
+fn resolve(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut resolved = PathBuf::from("/");
+    let mut ahead = vec![std::path::absolute(path)?];
+    let mut links = 0..MOST_LINKS;
+    while let Some(path) = ahead.pop() {
+        let mut parts = path.components();
+        let Some(part) = parts.next() else {
+            continue;
+        };
+        ahead.push(parts.as_path().to_path_buf());
+        match part {
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                if let Ok(target) = std::fs::read_link(&next) {
+                    if links.next().is_none() {
+                        return Ok(None);
+                    }
+                    ahead.push(target);
+                } else {
+                    resolved = next;
+                }
+            }
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::RootDir => resolved = PathBuf::from("/"),
+            Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    Ok(path)
+    // As far as it is there, by the names it has on the disk: the case can differ.
+    for there in resolved.ancestors() {
+        if let Ok(named) = std::fs::canonicalize(there) {
+            let rest = resolved.strip_prefix(there).unwrap_or(Path::new(""));
+            return Ok(Some(named.components().chain(rest.components()).collect()));
+        }
+    }
+    Ok(Some(resolved))
 }
+
+/// As many as Linux follows.
+const MOST_LINKS: u32 = 40;
 
 /// A character of a name, or a byte that is part of none.
 type Character = std::result::Result<char, u8>;
@@ -249,6 +277,39 @@ mod tests {
         }
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert!(excludes("./src", here.join("src/lib.rs").to_str().unwrap()));
+    }
+
+    /// As when the drive that a link leads to is not mounted. What is stored of it goes by
+    /// where it leads.
+    #[test]
+    fn a_link_that_leads_nowhere_is_followed_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("music")).unwrap();
+        for (target, link) in [
+            (root.join("music/usb"), "absolute"),
+            ("music/usb".into(), "relative"),
+            ("../music/usb".into(), "music/up"),
+            ("absolute/".into(), "twice"),
+            ("music/gone/../usb".into(), "back"),
+        ] {
+            symlink(target, root.join(link)).unwrap();
+            let exclusions = Exclusions::new(&[root.join(link).join("private")]).unwrap();
+            let found = |path| exclusions.find(&root.join(path), &root.join("music"));
+            assert!(found("music/usb/private/a.flac").is_some(), "{link}");
+            assert!(found("music/usb/a.flac").is_none(), "{link}");
+            let exclusions = Exclusions::new(&[root.join(link)]).unwrap();
+            let found = |path| exclusions.find(&root.join(path), &root.join("music"));
+            assert!(found("music/usb/a.flac").is_some(), "{link}");
+        }
+        // Without a link, too.
+        let exclusions = Exclusions::new(&[root.join("music/gone/../usb/./x")]).unwrap();
+        let found = exclusions.find(&root.join("music/usb/x"), &root);
+        assert!(found.is_some());
+
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+        assert!(Exclusions::new(&[root.join("a/x")]).is_err());
     }
 
     #[test]

@@ -1846,6 +1846,22 @@ fn what_is_excluded_is_neither_updated_nor_pruned() {
     }
 }
 
+/// A link that leads to a drive that is not mounted: the tracks go by where that was.
+#[test]
+fn a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned() {
+    let library = Excluding::new(&["a.flac", "usb/private/b.flac", "usb/c.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let link = library.root.with_file_name("link");
+    std::os::unix::fs::symlink("music/usb", &link).unwrap();
+    std::fs::remove_dir_all(library.root.join("usb")).unwrap();
+    let private = link.join("private");
+    let exclude = ["--exclude", private.to_str().unwrap()];
+    let prune = ["revalidate", ".", "--prune", "--recursive", "--confirm"];
+    let (code, said) = library.run(&[&prune[..], &exclude].concat());
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(library.tracks(), ["a.flac", "usb/private/b.flac"]);
+}
+
 #[test]
 fn an_exclusion_that_cannot_be_meant_changes_nothing() {
     let library = Excluding::new(&["x/a.flac", "b.flac"]);
@@ -1963,4 +1979,11 @@ fn a_snapshot_is_where_it_was_asked_for_whatever_its_name() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(user_version(&dir.path().join("file:old.db")), before);
     assert!(!dir.path().join("old.db").exists());
+}
+
+#[test]
+#[should_panic(expected = "database does not exist")]
+fn a_test_whose_mount_does_not_start_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    common::Mounted::new(&dir.path().join("none.db"), &[]);
 }

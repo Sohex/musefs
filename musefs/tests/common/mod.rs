@@ -1,8 +1,9 @@
 //! What the tests that run the binary share. Not every one uses all of it.
 #![allow(dead_code)]
 
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 pub fn musefs() -> Command {
@@ -68,12 +69,20 @@ impl Mounted {
         // Where `fusermount3` is.
         command.env("PATH", std::env::var_os("PATH").unwrap());
         command.arg("mount").arg(dir.path()).arg("--db").arg(db);
-        let child = command.args(flags).stderr(Stdio::null()).spawn().unwrap();
-        let mounted = Mounted { child, dir };
+        let mut said = tempfile::tempfile().unwrap();
+        command.args(flags).stderr(said.try_clone().unwrap());
+        let child = command.spawn().unwrap();
+        let mut mounted = Mounted { child, dir };
         let start = Instant::now();
         let before = rustix::fs::stat(mounted.dir.path().parent().unwrap()).unwrap();
         while rustix::fs::stat(mounted.dir.path()).unwrap().st_dev == before.st_dev {
-            assert!(start.elapsed() < Duration::from_secs(120), "no mount");
+            let ended = mounted.child.try_wait().unwrap();
+            if ended.is_some() || start.elapsed() > Duration::from_secs(120) {
+                let mut stderr = String::new();
+                said.rewind().unwrap();
+                said.read_to_string(&mut stderr).unwrap();
+                panic!("no mount, {ended:?}: {stderr}");
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         mounted
@@ -86,6 +95,10 @@ impl Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
+        // One that has ended has given up its number, which another process may have by now.
+        if self.child.try_wait().is_ok_and(|ended| ended.is_some()) {
+            return;
+        }
         let pid = rustix::process::Pid::from_child(&self.child);
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         let _ = self.child.wait();

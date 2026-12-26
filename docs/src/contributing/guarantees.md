@@ -219,6 +219,7 @@ files move or drives come back.
   sets titles.
 - `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
 - `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
+- `musefs/tests/cli_process.rs::a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
   a table of cases, with something else writing between the look and the delete.
 - `contrib/python-musefs/tests/test_prune_cases.py::test_prune_missing_deletes_what_the_shared_table_says`:

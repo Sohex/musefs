@@ -17,6 +17,9 @@ const WAL_MAGIC: [[u8; 4]; 2] = [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x
 /// How a rollback journal begins.
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
+/// How a database begins.
+const DATABASE_MAGIC: &[u8] = b"SQLite format 3\0";
+
 pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
     let mut path = database.as_os_str().to_os_string();
     path.push(suffix);
@@ -58,7 +61,15 @@ fn may_be_sqlites(path: &Path, suffix: &str) -> bool {
         return meta.len() == 3 || meta.len().is_multiple_of(4096);
     }
     let mut head = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| file.take(32).read_to_end(&mut head));
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        let read = file.by_ref().take(32).read_to_end(&mut head);
+        // A database, whatever its name. This process may have locks on it, as above, so it
+        // stays open. Nothing else has any that closing it could drop.
+        if head.starts_with(DATABASE_MAGIC) {
+            std::mem::forget(file);
+        }
+        read
+    });
     if read.is_err() {
         // SQLite cannot open it either, and says so.
         return true;
@@ -119,11 +130,38 @@ mod tests {
             .unwrap();
         std::fs::hard_link(&other, side_file(&store, "-wal")).unwrap();
         assert!(refusals(&store).iter().all(Option::is_some));
+        assert_locked(&other);
+        drop(holder);
+    }
+
+    /// Whether this process still has SQLite's locks on the file, where that can be seen.
+    fn assert_locked(path: &Path) {
         if let Ok(locks) = std::fs::read_to_string("/proc/locks") {
-            let held = format!(":{} ", std::fs::metadata(&other).unwrap().ino());
+            let held = format!(":{} ", std::fs::metadata(path).unwrap().ino());
             assert!(locks.lines().any(|line| line.contains(&held)), "{locks}");
         }
-        drop(holder);
+    }
+
+    #[test]
+    fn a_database_that_is_called_like_a_side_file_keeps_its_locks() {
+        for suffix in SIDE_FILES {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("s.db");
+            let other = side_file(&store, suffix);
+            let holder = Connection::open(&other).unwrap();
+            holder.execute_batch("CREATE TABLE t (x)").unwrap();
+            holder
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+                .unwrap();
+            assert_locked(&other);
+            let _ = may_be_sqlites(&other, suffix);
+            assert_locked(&other);
+            if suffix != "-shm" {
+                assert!(!may_be_sqlites(&other, suffix), "{suffix}");
+                assert_eq!(refusals(&store), vec![Some(other.clone()); 3], "{suffix}");
+                assert_locked(&other);
+            }
+        }
     }
 
     #[test]
