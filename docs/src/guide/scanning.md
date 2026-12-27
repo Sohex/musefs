@@ -155,7 +155,9 @@ move along with its file: if you moved a song out of such a folder, `scan` says 
 as a new one with the tags in the file. To keep the tags you gave it, run that scan without
 `--exclude`. With `-v`, a line says how much
 each one left out. A target that is itself left out is an error, and so is a link to one, one
-whose own name is left out, or one inside another target that leaves it out.
+whose own name is left out, or one inside another target that leaves it out. What a link of that name leads to is only
+known by the link: give the path of the link, not its name, if another target names the folder
+behind it.
 
 ### Files musefs does not serve
 

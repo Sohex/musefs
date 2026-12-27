@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
@@ -56,7 +56,7 @@ from .ownership import (
     untouched,
     why_kept,
 )
-from .scanning import scan_present
+from .scanning import scan_present, why_unread
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,8 @@ class LidarrStats(SyncStats):
     """``kept`` has the path of each track that was left as another tool has it, and why."""
 
     kept: list[tuple[str, str]] = field(default_factory=list)
+    # The files that were left out, by their real paths. Nothing is to go by those.
+    unread: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         return f"{super().summary()} kept={len(self.kept)}"
@@ -170,6 +172,18 @@ def scan_if_enabled(
     return named
 
 
+def _not_as_stored(config: SyncConfig, paths: set[str]) -> list[str]:
+    """Those of ``paths`` whose row is not of the file as it is, though it was scanned:
+    ``musefs`` could not read it to its end, or not make sense of it. The mount refuses
+    those."""
+    conn = connect(config.db_path)
+    try:
+        ids = {path: track_id_for_path(conn, realpath_key(path)) for path in sorted(paths)}
+        return [path for path, i in ids.items() if i is not None and not matches_file(conn, i)]
+    finally:
+        conn.close()
+
+
 def _has_store(config: SyncConfig) -> bool:
     """Whether a scan has made the store yet. Opening one that is not there would leave an
     empty file in its place."""
@@ -247,6 +261,7 @@ def sync_records(
     albums_by_id: dict[int, dict],
     artists_by_id: dict[int, dict],
     art_by_album_id: dict[int, ArtImage] | None = None,
+    unread: Collection[str] = (),
     scanner=run_scan,
     warning_printer=print,
 ) -> LidarrStats:
@@ -257,6 +272,9 @@ def sync_records(
 
     A track that another tool has changed is left as it is, unless ``config.tags`` says to
     replace its tags.
+
+    ``unread`` are the real paths of files that ``musefs`` could not read. The event is not
+    about those, and of their rows only which albums use them is noted.
     """
     files_by_key = track_files_by_key(track_files)
     records, skipped_paths = records_for_paths(
@@ -283,7 +301,11 @@ def sync_records(
         # Those of the other albums too, which can still use the file. It is up to their own
         # syncs to say that they do not.
         for path, track_id in track_ids_for_paths(conn, list(uses)).items():
-            for album, use in read_track(conn, track_id).uses.items():
+            row = read_track(conn, track_id)
+            if path in unread:
+                uses[path] = _uses_of_unread(row, uses[path])
+                continue
+            for album, use in row.uses.items():
                 if not any(now.is_same_album(use) for now in uses[path].values()):
                     uses[path][album] = use
         to_write = []
@@ -317,6 +339,24 @@ def sync_records(
     _log_invalid(stats.invalid, warning_printer=warning_printer)
     _log_kept(stats.kept, warning_printer=warning_printer)
     return stats
+
+
+def _uses_of_unread(row, now: dict[str, Use]) -> dict[str, Use]:
+    """What to note of the albums that use a file that could not be read. The tracks that the
+    row has for one stay with its tags, which are not written either. One that is new is
+    added, for the row not to go with the others."""
+    if not row.noted:
+        return {}
+    noted = {
+        album: replace(use, left=use.left and not any(map(use.is_same_album, now.values())))
+        for album, use in row.uses.items()
+    }
+    new = {
+        album: use
+        for album, use in now.items()
+        if not any(map(use.is_same_album, row.uses.values()))
+    }
+    return noted | new
 
 
 def _as_scanned(config: SyncConfig, records, scanner) -> dict:
@@ -799,7 +839,7 @@ def _usable(conn, records, stats: LidarrStats) -> dict:
     """The records whose files the mount serves with the tags they are to have, by the id of
     their row. A row alone does not show that: the file can be damaged since, or its tags
     have been refused."""
-    refused = {key for key, _ in stats.invalid}
+    refused = {key for key, _ in stats.invalid} | set(stats.unread)
     kept = {path for path, _ in stats.kept}
     usable = {}
     for record in records:
@@ -1060,14 +1100,28 @@ def sync_event_with_payloads(
         "artists_by_id": artists_by_id,
         "art_by_album_id": art_by_album_id,
     }
-    # What the store has of a file that could not be looked at stays as it is.
+    unread = set()
+    if config.autoscan:
+        for path in _not_as_stored(config, set(event.paths) - missing):
+            missing.add(path)
+            print(
+                f"musefs-lidarr-sync: skipped, musefs could not take it in: {path!a}",
+                file=sys.stderr,
+            )
+        # The rest that Lidarr has for these albums, which this event is not about.
+        others = {track_file["path"] for track_file in track_files} - set(event.paths)
+        gone = {path for path in others if why_unread(path)}
+        unread = missing | gone | set(_not_as_stored(config, others - gone))
+    unread = {realpath_key(path) for path in unread}
     stats = sync_records(
         config=config,
         event=replace(event, paths=[path for path in event.paths if path not in missing]),
+        unread=unread,
         scanner=scanner,
         **payloads,
     )
     stats.skipped += len(missing)
+    stats.unread = sorted(unread)
     sync_rename_prune(config=config, event=event, stats=stats, scanner=scanner, **payloads)
     with contextlib.closing(connect(config.db_path)) as conn:
         paths = [realpath_key(track_file["path"]) for track_file in track_files]

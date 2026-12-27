@@ -103,9 +103,13 @@ impl Exclusions {
             .iter()
             .filter_map(|target| std::fs::canonicalize(target).ok())
             .collect();
-        for target in &real {
-            for root in target.ancestors().filter(|&above| real.contains(above)) {
-                self.check_target(target, root)?;
+        // By each path that leads there, not only the last: what is left out can be a link,
+        // and then the target lies elsewhere, under none of the names on the way.
+        for target in targets {
+            for path in resolve(target).ok().flatten().unwrap_or_default() {
+                for root in path.ancestors().filter(|&above| real.contains(above)) {
+                    self.check_target(&path, root)?;
+                }
             }
         }
         Ok(())
@@ -575,6 +579,22 @@ mod tests {
         std::fs::create_dir_all(&album).unwrap();
         let link = dir.path().join("favorites");
         std::os::unix::fs::symlink(&album, &link).unwrap();
+        // Left out as a link, which leads to a folder of another name.
+        let drive = dir.path().join("drive/2");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::create_dir(root.join("more")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("drive"), root.join("more/incoming")).unwrap();
+        let behind = root.join("more/incoming/2");
+        let to_behind = dir.path().join("new");
+        std::os::unix::fs::symlink(&behind, &to_behind).unwrap();
+        let by_name = Exclusions::new(&["incoming".into()]).unwrap();
+        for inner in [&behind, &to_behind, &root.join("../music/more/incoming/2")] {
+            for targets in [[root.clone(), inner.clone()], [inner.clone(), root.clone()]] {
+                let err = by_name.check_all(&targets).unwrap_err();
+                assert!(matches!(err, CoreError::ExcludedTarget { .. }), "{err:?}");
+            }
+            by_name.check_all(std::slice::from_ref(inner)).unwrap();
+        }
         for exclude in [PathBuf::from("incoming"), root.join("incoming")] {
             let by_path = exclude.is_absolute();
             let exclusions = Exclusions::new(&[exclude]).unwrap();

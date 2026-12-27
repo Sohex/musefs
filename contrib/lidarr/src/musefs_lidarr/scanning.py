@@ -11,14 +11,20 @@ def _nothing(path: str, why: str) -> None:
     pass
 
 
-def _why_not(path: str) -> str | None:
-    """Why there is nothing to scan at ``path``, or None if there is."""
+def why_unread(path: str) -> str | None:
+    """Why ``musefs`` cannot read the file at ``path``, or None if it can."""
     try:
-        os.stat(path)
+        # Without waiting, should it be a pipe. That it is there says nothing: it may have
+        # to be left alone, or its disk fail.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            os.read(fd, 1)
+        finally:
+            os.close(fd)
     except (FileNotFoundError, NotADirectoryError):
         return "not there"
-    except OSError as exc:  # it can well be there
-        return f"cannot be reached ({exc.strerror})"
+    except OSError as exc:
+        return f"cannot be read ({exc.strerror})"
     return None
 
 
@@ -28,7 +34,7 @@ def scan_present(runner, binary: str, db_path: str, paths, *, on_missing=_nothin
     is told of each, and why."""
 
     def there(paths):
-        missing = {path: why for path in paths if (why := _why_not(path))}
+        missing = {path: why for path in paths if (why := why_unread(path))}
         for path, why in sorted(missing.items()):
             on_missing(path, why)
         return [path for path in paths if path not in missing]

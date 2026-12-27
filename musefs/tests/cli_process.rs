@@ -1111,6 +1111,29 @@ fn a_target_in_what_another_leaves_out_is_refused_before_anything_is_written() {
             }
         }
     }
+    // What is left out can itself be a link, and what is in it then lies elsewhere.
+    let (more, drive) = (
+        library.root.join("more"),
+        library.root.with_file_name("drive"),
+    );
+    std::fs::create_dir(&more).unwrap();
+    std::fs::rename(library.root.join("incoming"), &drive).unwrap();
+    std::os::unix::fs::symlink(&drive, more.join("incoming")).unwrap();
+    let behind = "more/incoming/album";
+    assert_eq!(library.run(&["scan", behind]).0, Some(0));
+    conn.execute_batch("UPDATE tags SET value = 'Mine'")
+        .unwrap();
+    for command in [&["scan", "--force"][..], &["revalidate"]] {
+        let targets = [".", behind, "--follow-symlinks", "--exclude", "incoming"];
+        let args = [command, &targets[..]].concat();
+        let (code, said) = library.run(&args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("is a target, but"), "{args:?}: {said}");
+        let sql = "SELECT count(*) FROM tags WHERE value <> 'Mine'";
+        let others: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(others, 0, "{args:?}");
+    }
+    std::fs::rename(&drive, library.root.join("incoming")).unwrap();
     // What none of them leaves out can be in both.
     let args = ["scan", ".", favorites, "--exclude", "other"];
     assert_eq!(library.run(&args).0, Some(0));

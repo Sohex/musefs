@@ -1,4 +1,4 @@
-import errno
+import contextlib
 import io
 import os
 import sqlite3
@@ -34,7 +34,13 @@ from musefs_common.store import (
 from musefs_lidarr.errors import ConfigError, LidarrApiError
 from musefs_lidarr.events import EventType, LidarrEvent
 from musefs_lidarr.import_link import LinkMode
-from musefs_lidarr.mapping import MANAGED_KEY, MANAGED_VALUE, records_for_paths, written_value
+from musefs_lidarr.mapping import (
+    MANAGED_KEY,
+    MANAGED_VALUE,
+    Use,
+    records_for_paths,
+    written_value,
+)
 from musefs_lidarr.ownership import TagMode, as_before_2_0_0, as_scanned, note_written, read_track
 from musefs_lidarr.sync import (
     LidarrStats,
@@ -264,70 +270,138 @@ def test_scan_if_enabled_scans_the_files_that_are_there(tmp_path, a_file, capsys
     assert len(scanned) == 2
 
 
-@pytest.mark.parametrize("how", ["gone", "out of reach"])
+def _as_a_scan_leaves_it(db_path, path):
+    now = os.stat(path)
+    with contextlib.closing(connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE tracks SET backing_size = ?, backing_mtime_ns = ?, backing_ctime_ns = ? "
+            "WHERE backing_path = ?",
+            (now.st_size, now.st_mtime_ns, now.st_ctime_ns, path_param(realpath_key(str(path)))),
+        )
+        conn.commit()
+
+
+SKIPPED = {
+    "gone": "not there",
+    "in a folder that may not be entered": "cannot be read (Permission denied)",
+    "not to be read": "cannot be read (Permission denied)",
+    "damaged": "musefs could not take it in",
+}
+
+
+@pytest.mark.parametrize("how", SKIPPED)
 @pytest.mark.parametrize("mode", list(TagMode))
+@pytest.mark.parametrize("asked", ["for both", "for the other"])
 def test_what_is_stored_of_a_file_that_cannot_be_scanned_stays(
-    how, mode, db_path, make_track, tmp_path, monkeypatch, capsys
+    how, mode, asked, db_path, make_track, tmp_path, capsys
 ):
-    """The sync said that it skips it, and gave it Lidarr's tags all the same."""
+    """The sync said that it skips it, and gave it Lidarr's tags all the same, or noted the
+    new release's ids for it."""
+    if how not in ("gone", "damaged") and os.geteuid() == 0:
+        pytest.skip("root may read everything")
     paths = {name: tmp_path / name / "a.flac" for name in ("here", "away")}
-    ids = {}
-    for name, path in paths.items():
+    files, ids = [], {}
+    for n, (name, path) in enumerate(paths.items(), 1):
         path.parent.mkdir()
         path.write_bytes(b"")
         ids[name] = make_track(str(path))
-    conn = connect(db_path)
-    for track_id in ids.values():
-        replace_tags(conn, track_id, [("title", "Before"), (MANAGED_KEY, MANAGED_VALUE)])
-    conn.commit()
+        files.append({"id": n, "albumId": 20, "artistId": 10, "path": str(path)})
+
+    def stored(name):
+        with contextlib.closing(connect(db_path)) as conn:
+            return tags_for_track(conn, ids[name])
+
+    def sync(title, paths_now, scanner):
+        return sync_event_with_payloads(
+            config=SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, tags=mode),
+            rows_before={},
+            event=LidarrEvent(
+                event_type=EventType.ALBUM_DOWNLOAD, raw_type="AlbumDownload", paths=paths_now
+            ),
+            track_files=files,
+            tracks=[
+                {"trackFileId": n, "title": title, "foreignTrackId": f"{title} {n}"}
+                for n in (1, 2)
+            ],
+            albums_by_id={20: {"id": 20, "title": "Album", "foreignAlbumId": "group"}},
+            artists_by_id={10: {"id": 10, "artistName": "Artist", "foreignArtistId": "artist"}},
+            scanner=scanner,
+        )
+
+    def scans(_binary, _db, targets, **_kwargs):
+        for target in targets:
+            if how != "damaged" or target != str(paths["away"]) or not away:
+                _as_a_scan_leaves_it(db_path, target)
+
+    away = False
+    with contextlib.closing(connect(db_path)) as conn:
+        for track_id in ids.values():
+            replace_tags(conn, track_id, [(MANAGED_KEY, MANAGED_VALUE)])
+        conn.commit()
+    # As it was written once, and nothing in the way.
+    first = sync("Before", [str(path) for path in paths.values()], scans)
+    before = stored("away")
+    capsys.readouterr()
+
+    away = True
+    path = paths["away"]
     if how == "gone":
-        paths["away"].unlink()
+        path.unlink()
+    elif how == "damaged":
+        path.write_bytes(b"no song")
+    elif how == "not to be read":
+        path.chmod(0)
     else:
-        stat = os.stat
+        path.parent.chmod(0)
+    try:
+        now = [str(paths["here"])] + ([str(path)] if asked == "for both" else [])
+        stats = sync("After", now, scans)
+    finally:
+        path.parent.chmod(0o755)
+    assert stored("away") == before
+    err = capsys.readouterr().err
+    if asked == "for both":
+        assert stats.skipped == 1
+        assert f"skipped, {SKIPPED[how]}: '{path}'" in err
+    else:
+        assert stats.skipped == 0
+    if mode is TagMode.REPLACE:
+        assert (first.synced, stats.synced) == (2, 1)
+        assert ("title", "After") in [(tag.key, tag.value) for tag in stored("here")]
 
-        def refuse(path, *args, **kwargs):
-            if path == str(paths["away"]):
-                raise PermissionError(errno.EACCES, "Permission denied", path)
-            return stat(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, "stat", refuse)
-    files = [
-        {"id": n, "albumId": 20, "artistId": 10, "path": str(path)}
-        for n, path in enumerate(paths.values(), 1)
+def test_an_album_that_is_new_to_an_unread_file_is_noted(db_path, make_track, tmp_path):
+    """If not, an upgrade of the other album takes the row that this one uses."""
+    path = str(tmp_path / "gone.flac")
+    track_id = make_track(path)
+    noted = [
+        Use("first", "artist", 1, (), ("old",), False).mark(),
+        Use("second", "artist", 1, (), ("old too",), True).mark(),
     ]
-    scanned = []
-
-    def scanner(_binary, _db, targets, **_kwargs):
-        scanned.append(targets)
-
-    stats = sync_event_with_payloads(
-        config=SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, tags=mode),
+    with contextlib.closing(connect(db_path)) as conn:
+        marks = [MANAGED_VALUE, *noted]
+        replace_tags(conn, track_id, [(MANAGED_KEY, mark) for mark in marks])
+        conn.commit()
+    albums = {n: {"id": n, "foreignAlbumId": name} for n, name in ((2, "second"), (3, "third"))}
+    sync_event_with_payloads(
+        config=SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK),
         rows_before={},
         event=LidarrEvent(
-            event_type=EventType.ALBUM_DOWNLOAD,
-            raw_type="AlbumDownload",
-            paths=[file["path"] for file in files],
+            event_type=EventType.ALBUM_DOWNLOAD, raw_type="AlbumDownload", paths=[path]
         ),
-        track_files=files,
-        tracks=[{"trackFileId": n, "title": "After"} for n in (1, 2)],
-        albums_by_id={20: {"id": 20, "title": "Album"}},
-        artists_by_id={10: {"id": 10, "artistName": "Artist"}},
-        scanner=scanner,
+        track_files=[{"id": n, "albumId": n, "artistId": 10, "path": path} for n in albums],
+        tracks=[{"trackFileId": n, "title": "T", "foreignTrackId": f"new {n}"} for n in albums],
+        albums_by_id=albums,
+        artists_by_id={10: {"id": 10, "foreignArtistId": "artist"}},
+        scanner=lambda *_args, **_kwargs: None,
     )
-    assert scanned[:2] == [[str(paths["here"])]] * 2
-    titles = {
-        name: {row.key: row.value for row in tags_for_track(conn, track_id)}["title"]
-        for name, track_id in ids.items()
+    with contextlib.closing(connect(db_path)) as conn:
+        uses = read_track(conn, track_id).uses
+    assert {name: (use.tracks, use.left) for name, use in uses.items()} == {
+        "first": (("old",), False),
+        "second": (("old too",), False),
+        "third": (("new 3",), False),
     }
-    conn.close()
-    assert titles["away"] == "Before"
-    if mode is TagMode.REPLACE:
-        assert titles["here"] == "After"
-        assert (stats.synced, stats.skipped) == (1, 1)
-    else:
-        assert stats.skipped == 1
-    why = "not there" if how == "gone" else "cannot be reached (Permission denied)"
-    assert f"skipped, {why}: '{paths['away']}'" in capsys.readouterr().err
 
 
 def test_a_file_that_goes_while_it_is_scanned_does_not_stop_the_rest(tmp_path, a_file, capsys):
@@ -568,6 +642,8 @@ def test_sync_event_with_payloads_scans_then_syncs(
 
     def fake_scan(binary, db_path_arg, targets, *, revalidate, timeout=None):
         calls.append(("revalidate" if revalidate else "scan", binary, db_path_arg, targets))
+        for target in targets:
+            _as_a_scan_leaves_it(db_path_arg, target)
 
     def fake_prune(*, config, event, **_payloads):
         calls.append(("prune", config, event.previous_paths))
