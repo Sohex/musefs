@@ -88,7 +88,7 @@ impl Survey {
         let is_its_own = |path: &Path, stamp: &BackingStamp| {
             at.get(path).is_some_and(|&n| {
                 let had = BackingStamp::from_track(&tracks[n]);
-                had.ino.is_some() && (had.ino, had.size) == (stamp.ino, stamp.size)
+                had.ino.is_some() && had.ino == stamp.ino
             })
         };
         let mut sought: HashSet<u64> = without.keys().map(|&n| tracks[n].backing_size).collect();

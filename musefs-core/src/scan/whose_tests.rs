@@ -7,15 +7,36 @@ use super::whose::{Bytes, Fate, FileFact, Plan, Rules, There, TrackFact, decide}
 /// One world: at each path perhaps a track, as (inode, bytes), and perhaps a file, by its inode.
 type Path = (Option<(Option<u64>, Option<u8>)>, Option<u64>);
 
+/// What goes for a whole world.
+#[derive(Debug, Clone, Copy, Default)]
+struct Kind {
+    /// The filesystem keeps no inode numbers.
+    without_inodes: bool,
+    /// A file at the path of a track without an inode number has the size and time it had.
+    looks_same: bool,
+    /// The full hash of this track is that of no file.
+    differs: Option<usize>,
+}
+
+/// The songs from 3 on are larger.
+fn size_of(song: Option<u8>) -> u64 {
+    if song.is_some_and(|song| song > 2) {
+        2
+    } else {
+        1
+    }
+}
+
 /// In the place of a file: the path cannot be looked at.
 const OUT_OF_REACH: u64 = 99;
 
 struct World {
     tracks: Vec<TrackFact>,
     files: Vec<FileFact>,
+    kind: Kind,
 }
 
-fn world(paths: &[Path], bytes: &[Option<u8>]) -> World {
+fn world(paths: &[Path], bytes: &[Option<u8>], kind: Kind) -> World {
     let (mut tracks, mut files) = (Vec::new(), Vec::new());
     for (n, (track, file)) in paths.iter().enumerate() {
         let path = PathBuf::from(format!("/{n}"));
@@ -27,8 +48,8 @@ fn world(paths: &[Path], bytes: &[Option<u8>]) -> World {
             let bytes = bytes[usize::try_from(*ino).unwrap()];
             files.push(FileFact {
                 path: path.clone(),
-                ino: Some(*ino),
-                size: 1,
+                ino: (!kind.without_inodes).then_some(*ino),
+                size: size_of(bytes),
                 bytes: bytes.map_or(Bytes::Unread, |song| Bytes::Known(song.to_string())),
             });
         }
@@ -36,23 +57,30 @@ fn world(paths: &[Path], bytes: &[Option<u8>]) -> World {
             tracks.push(TrackFact {
                 path,
                 ino: *ino,
-                size: 1,
+                size: size_of(*song),
                 fingerprint: song.map(|song| song.to_string()),
                 there,
-                looks_same: false,
+                looks_same: kind.looks_same
+                    && ino.is_none()
+                    && matches!(there, There::File(f) if files[f].size == size_of(*song)),
                 untouched: false,
             });
         }
     }
-    World { tracks, files }
+    World {
+        tracks,
+        files,
+        kind,
+    }
 }
 
 fn plan(world: &World, rules: Rules) -> Plan {
+    let differs = world.kind.differs.map(|n| PathBuf::from(format!("/{n}")));
     decide(
         &world.tracks,
         &world.files,
         rules,
-        &mut |_, _| true,
+        &mut |n, _| Some(&world.tracks[n].path) != differs.as_ref(),
         &mut |_| true,
     )
 }
@@ -69,12 +97,17 @@ fn reversed(world: &World) -> World {
     World {
         tracks,
         files: world.files.iter().rev().cloned().collect(),
+        kind: world.kind,
     }
 }
 
 /// What is wrong with a plan, if anything. This goes by the facts, and by who has what in the end.
 fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
-    let World { tracks, files } = world;
+    let World {
+        tracks,
+        files,
+        kind,
+    } = world;
     let mut has: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     let mut holds: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     // Those whose file it is, though they cannot go there.
@@ -116,6 +149,10 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
         {
             return Some(format!("{n} goes to other bytes"));
         }
+        let differs = kind.differs.map(|n| PathBuf::from(format!("/{n}")));
+        if matches!(fate, Fate::Moves(_)) && Some(&track.path) == differs.as_ref() {
+            return Some(format!("{n} goes to a file with another full hash"));
+        }
         // No other track that is left without a file has as good a claim to this one.
         if let Fate::Moves(f) = fate {
             if track.there == There::Unsure {
@@ -134,7 +171,9 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
             if let Some(rival) = rival.filter(|_| !rules.confirmed) {
                 return Some(format!("{n} gets what may be the file of {rival}"));
             }
-            let unread = (0..files.len()).any(|f| song(f).is_none() && has[f].is_empty());
+            let unread = (0..files.len()).any(|other| {
+                song(other).is_none() && has[other].is_empty() && files[other].size == track.size
+            });
             if !by_inode(track) && unread {
                 return Some(format!(
                     "{n} gets a copy, and its file may be the unread one"
@@ -154,10 +193,17 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
             continue;
         }
         for (f, file) in files.iter().enumerate() {
-            let by_inode = track.ino.is_some() && track.ino == file.ino;
+            // With another size too it was retagged as well, or it is another file with a number
+            // that was free again. That is not recognised.
+            let by_inode = track.ino.is_some() && track.ino == file.ino && track.size == file.size;
             let by_bytes = song(f).is_some() && song(f) == track.fingerprint;
-            let not_known = song(f).is_none() || track.fingerprint.is_none();
+            let not_known =
+                (song(f).is_none() || track.fingerprint.is_none()) && file.size == track.size;
             let is_own_path = track.there == There::File(f);
+            // Without a number, that is all there is to say that it was never touched.
+            if is_own_path && track.looks_same && song(f) != track.fingerprint {
+                return Some(format!("{n} is lost, and its file looks as it did"));
+            }
             if !(by_inode || by_bytes || not_known && !is_own_path) {
                 continue;
             }
@@ -165,7 +211,7 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
             let is_of_another = has[f].iter().chain(&claims[f]).any(|&by| {
                 by != n
                     && (!by_inode
-                        || tracks[by].ino == file.ino
+                        || tracks[by].ino.is_some() && tracks[by].ino == file.ino
                         || tracks[by].there == There::File(f))
             });
             if !is_of_another {
@@ -174,6 +220,16 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
                     file.path.display()
                 ));
             }
+        }
+    }
+    // A file that was changed where it is, whatever its size.
+    for (n, track) in tracks.iter().enumerate() {
+        if let There::File(f) = track.there
+            && track.ino.is_some()
+            && track.ino == files[f].ino
+            && plan[n] != Fate::Stays
+        {
+            return Some(format!("{n} loses the file that is where it was"));
         }
     }
     // Where each inode number is known, and there once at most, and all can be read, nothing is
@@ -186,6 +242,7 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
     };
     if numbers(tracks.iter().map(|t| t.ino).collect())
         && numbers(files.iter().map(|f| f.ino).collect())
+        && kind.differs.is_none()
     {
         for (n, track) in tracks.iter().enumerate() {
             let its = files.iter().position(|file| file.ino == track.ino);
@@ -202,14 +259,14 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
     None
 }
 
-fn check(paths: &[Path], bytes: &[Option<u8>]) {
-    let world = world(paths, bytes);
+fn check(paths: &[Path], bytes: &[Option<u8>], kind: Kind) {
+    let world = world(paths, bytes, kind);
     let other = reversed(&world);
     for (prune, confirmed) in [(false, false), (true, false), (true, true)] {
         let rules = Rules { prune, confirmed };
         let plan = plan(&world, rules);
         if let Some(wrong) = wrong(&world, &plan, rules) {
-            panic!("{wrong}\n{paths:?}\nbytes {bytes:?}\n{rules:?}\n{plan:?}");
+            panic!("{wrong}\n{paths:?}\nbytes {bytes:?} {kind:?}\n{rules:?}\n{plan:?}");
         }
         let named = |world: &World, plan: &Plan| {
             let mut all: Vec<_> = (plan.iter().zip(&world.tracks))
@@ -224,23 +281,17 @@ fn check(paths: &[Path], bytes: &[Option<u8>]) {
             all.sort_by(|a, b| a.0.cmp(&b.0));
             all
         };
-        let turned = decide(
-            &other.tracks,
-            &other.files,
-            rules,
-            &mut |_, _| true,
-            &mut |_| true,
-        );
+        let turned = self::plan(&other, rules);
         assert_eq!(
             named(&world, &plan),
             named(&other, &turned),
-            "it turns on the order\n{paths:?}\nbytes {bytes:?}\n{rules:?}"
+            "it turns on the order\n{paths:?}\nbytes {bytes:?} {kind:?}\n{rules:?}"
         );
     }
 }
 
 /// Every library with `count` paths, of these.
-fn every(count: usize, at_a_path: &[Path], bytes: &[Vec<Option<u8>>]) {
+fn every(count: usize, at_a_path: &[Path], bytes: &[Vec<Option<u8>>], kind: Kind) {
     let total = at_a_path.len().pow(u32::try_from(count).unwrap());
     for bytes in bytes {
         for mut n in 0..total {
@@ -249,7 +300,7 @@ fn every(count: usize, at_a_path: &[Path], bytes: &[Vec<Option<u8>>]) {
                 paths.push(at_a_path[n % at_a_path.len()]);
                 n /= at_a_path.len();
             }
-            check(&paths, bytes);
+            check(&paths, bytes, kind);
         }
     }
 }
@@ -279,12 +330,61 @@ fn no_library_of_three_paths_loses_a_track_that_may_have_a_file() {
             bytes.extend(songs.map(|c| vec![a, b, c]));
         }
     }
-    every(3, &paths, &bytes);
+    every(3, &paths, &bytes, Kind::default());
 }
 
 /// Enough for two hard links that go to the names of two others.
 #[test]
 fn no_library_of_four_paths_with_one_song_loses_a_track_that_may_have_a_file() {
     let paths = paths_of(&[Some(0), Some(1), None], &[Some(1)], 2);
-    every(4, &paths, &[vec![Some(1); 2], vec![Some(1), None]]);
+    every(
+        4,
+        &paths,
+        &[vec![Some(1); 2], vec![Some(1), None]],
+        Kind::default(),
+    );
+}
+
+/// Songs of two sizes, so that a track can have one as large as another and not its own.
+#[test]
+fn no_library_with_files_of_two_sizes_loses_a_track_that_may_have_a_file() {
+    let songs = [Some(1), Some(3)];
+    let paths = paths_of(&[Some(0), Some(1), None], &[Some(1), Some(3), None], 2);
+    let bytes: Vec<_> = (songs.iter())
+        .flat_map(|a| [Some(1), Some(3), None].map(|b| vec![*a, b]))
+        .collect();
+    every(3, &paths, &bytes, Kind::default());
+}
+
+/// As it is after an upgrade, or on a drive that keeps no inode numbers, or both.
+#[test]
+fn no_library_without_inode_numbers_loses_a_track_that_may_have_a_file() {
+    let songs = [Some(1), Some(2), None];
+    let bytes: Vec<_> = (songs.iter())
+        .flat_map(|a| songs.map(|b| vec![*a, b]))
+        .collect();
+    for (without_inodes, inodes) in [(true, &[None][..]), (false, &[None, Some(0)])] {
+        for looks_same in [false, true] {
+            let kind = Kind {
+                without_inodes,
+                looks_same,
+                differs: None,
+            };
+            every(3, &paths_of(inodes, &songs, 2), &bytes, kind);
+        }
+    }
+}
+
+/// A file is known not to be that of a track by its full hash, whatever else agrees.
+#[test]
+fn no_library_gives_a_track_a_file_with_another_full_hash() {
+    let paths = paths_of(&[Some(0), Some(1), None], &[Some(1), Some(2)], 2);
+    let bytes = [vec![Some(1), Some(1)], vec![Some(1), Some(2)]];
+    for differs in 0..3 {
+        let kind = Kind {
+            differs: Some(differs),
+            ..Kind::default()
+        };
+        every(3, &paths, &bytes, kind);
+    }
 }

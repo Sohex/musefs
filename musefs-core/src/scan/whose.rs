@@ -190,7 +190,9 @@ pub(super) fn decide(
             continue;
         };
         own[f] = Some(n);
-        if track.untouched || is_the_file(track, &files[f]) {
+        // Whatever its size: it was changed where it is.
+        let is_its_own = track.ino.is_some() && track.ino == files[f].ino;
+        if track.untouched || is_its_own {
             fate[n] = Some(Fate::Stays);
             owner[f] = Some(n);
         }

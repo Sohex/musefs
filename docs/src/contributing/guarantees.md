@@ -233,6 +233,9 @@ files move or drives come back.
   them, or in a folder that cannot be listed, counts as gone.
 - A track without a fingerprint, or whose file was both moved and retagged, is not recognised
   at its new path.
+- A file at the path of its track, with the inode number that it had, is still that file, whatever
+  is in it. If the file went to another drive and a new one got its name and its freed number, the
+  new one keeps the track.
 - Files that are the same, byte for byte, are told apart by inode number. Where the inode number is
   not kept, has changed with a copy, or is that of more tracks without a file than there are hard
   links, musefs cannot say whose is whose once several tracks have lost theirs. It moves none, and

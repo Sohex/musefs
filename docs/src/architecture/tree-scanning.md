@@ -419,10 +419,10 @@ once, for all of its targets, before it writes anything:
    from it, and a dry run says them.
 
 `decide` goes from what is certain to what is not. A file with the inode number of the track at its
-path is that track's. Then each file goes to the track that had its inode number, if there are links
-enough for all tracks that had it. A copy in the place of a file keeps the track. Of the rest, a
-file goes to the one track that had its bytes, if no other could have had them. All else is in
-doubt, and stays as it is.
+path is that track's, whatever its size: it was changed where it is. Then each file goes to the
+track that had its inode number, if there are links enough for all tracks that had it. A copy in
+the place of a file keeps the track. Of the rest, a file goes to the one track that had its bytes,
+if no other could have had them. All else is in doubt, and stays as it is.
 
 Before a track is deleted for being in the way of another, or its title goes to a file with other
 bytes, `may_be_its_file` asks the facts again whether any file could still be its own: by inode

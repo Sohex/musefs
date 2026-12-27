@@ -129,8 +129,13 @@ impl Whole {
                 }
                 Some((n, _)) => {
                     let why = if let Some(&by) = held_at.get(&f) {
+                        let own = if matches!(fates[n], Fate::Held(_)) {
+                            "that of its own track is held up too"
+                        } else {
+                            "its own is not to be found"
+                        };
                         format!(
-                            "its file is the one that was {}, and its own is not to be found; \
+                            "its file is the one that was {}, and {own}; \
                              `musefs revalidate --prune{}` deletes its track, for the other to \
                              take its place",
                             tracks[by].backing_path.display(),

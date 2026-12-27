@@ -2177,7 +2177,18 @@ impl Targets {
             walked
         };
         let within: HashSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
-        let is_excluded = |path: &Path| opts.exclude.protects(path, root);
+        // By the target that it is in, and by any if it is in none. The first pass is not to
+        // say it for all.
+        let is_excluded = |path: &Path| {
+            let targets = || {
+                let paths = self.0.paths.iter().map(|(target, _)| target.as_path());
+                std::iter::once(root).chain(paths)
+            };
+            match targets().find(|target| path.starts_with(target)) {
+                Some(target) => opts.exclude.protects(path, target),
+                None => targets().any(|target| opts.exclude.protects(path, target)),
+            }
+        };
         let rows = if rows.is_empty() {
             db.list_tracks()?
         } else {
@@ -2224,6 +2235,12 @@ impl Targets {
             })
             .map(|(n, _)| n)
             .collect()
+    }
+
+    /// None of these is made after all.
+    fn give_back(&self, chains: &[usize]) {
+        let mut done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        done.retain(|n| !chains.contains(n));
     }
 
     fn taken(&self) -> Taken {
@@ -3747,7 +3764,6 @@ fn run_pipeline(
         let failures = Arc::clone(failures);
         let unsupported = Arc::clone(unsupported);
         let inodes = Arc::clone(inodes);
-        let unread = aside.as_ref().map(|aside| Arc::clone(&aside.unread));
         workers.push(std::thread::spawn(move || {
             loop {
                 let i = cursor.fetch_add(1, Ordering::Relaxed);
@@ -3763,13 +3779,6 @@ fn run_pipeline(
                 #[cfg(test)]
                 fire_after_resolve(path);
                 let probe = probe_file_caught(&abs_path, window, tier, &inodes);
-                if let (Some(unread), Ok(ProbeOutcome::Failed(_) | ProbeOutcome::Raced) | Err(_)) =
-                    (&unread, &probe)
-                {
-                    (unread.lock())
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(abs_path.clone());
-                }
                 match probe {
                     Ok(ProbeOutcome::Probed(probed, stamp, checksums)) => {
                         // Reject an over-cap file here, before its payload is
@@ -4675,7 +4684,8 @@ fn revalidate_pass<M>(
         opts.targets
             .plan(db, root, rows, walked, &mut hidden, opts, inodes)?
     } else {
-        Arc::default()
+        // Another pass may have moved one from here, which a preview finds gone.
+        opts.targets.0.whole.get().cloned().unwrap_or_default()
     };
     let here: HashSet<&Path> = if whole.chains.is_empty() {
         HashSet::new()
@@ -4763,7 +4773,10 @@ fn revalidate_pass<M>(
             .iter()
             .filter(|(_, read)| !displaced.contains(&read.id));
         let paths = stay.map(|(path, read)| goes.get(&read.id).unwrap_or(path));
-        refuse_if_all_gone(root, paths.filter(|path| in_reach(path)))?;
+        if let Err(refused) = refuse_if_all_gone(root, paths.filter(|path| in_reach(path))) {
+            opts.targets.give_back(&mine);
+            return Err(refused);
+        }
     }
     for n in mine {
         let chain = &whole.chains[n];

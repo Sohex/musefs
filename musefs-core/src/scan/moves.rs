@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use musefs_db::{ChecksumWrite, Db, Track};
 
@@ -47,9 +46,6 @@ impl Found {
 pub(super) struct Aside<'a> {
     when: &'a dyn Fn(&Unit) -> Result<bool>,
     pub(super) found: Vec<Found>,
-    /// The files that it could not read. What is in them is not known, so each can be that
-    /// of any track.
-    pub(super) unread: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl<'a> Aside<'a> {
@@ -57,7 +53,6 @@ impl<'a> Aside<'a> {
         Aside {
             when,
             found: Vec::new(),
-            unread: Arc::default(),
         }
     }
 

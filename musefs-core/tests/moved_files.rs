@@ -97,6 +97,8 @@ struct World {
     one_of: BTreeMap<u64, Vec<String>>,
     /// The files that have had several names.
     linked: BTreeSet<u64>,
+    /// The inode numbers that several tracks had before the last command.
+    shared: BTreeSet<u64>,
     locked: Option<PathBuf>,
     /// Whether the commands follow links.
     follow: bool,
@@ -128,6 +130,7 @@ impl World {
             unknown: BTreeSet::new(),
             one_of: BTreeMap::new(),
             linked: BTreeSet::new(),
+            shared: BTreeSet::new(),
             locked: None,
             follow: false,
         };
@@ -362,6 +365,10 @@ impl World {
     /// The titles of the tracks that have no fingerprint, or no inode number.
     fn note_unknown(&mut self) {
         self.note_linked();
+        let mut had = BTreeSet::new();
+        let tracks = self.db.list_tracks().unwrap().into_iter();
+        let inodes = tracks.filter_map(|track| track.backing_ino);
+        self.shared = inodes.filter(|ino| !had.insert(*ino)).collect();
         for track in self.db.list_tracks().unwrap() {
             if track.fingerprint.is_none() || track.backing_ino.is_none() {
                 let title = title(&self.db, track.id);
@@ -416,12 +423,8 @@ impl World {
                 // And one that is the same to the byte is as good as the one that was named.
                 // Until the file that was named is gone, though, its name is for that one alone.
                 // Of hard links nothing says which was which, so there it can be either.
-                let shared = |file: u64| {
-                    let tracks = self.db.list_tracks().unwrap();
-                    let mut others = tracks.iter().filter(|other| other.id != track.id);
-                    others.any(|other| other.backing_ino == Some(file))
-                };
-                let linked = had.is_some_and(|file| linked.contains(&file) || shared(file));
+                let linked =
+                    had.is_some_and(|file| linked.contains(&file) || self.shared.contains(&file));
                 // Of two titles for a file with one name, one has lost its link.
                 let lost_its_link = had.is_some_and(|file| {
                     let links = self.files().into_iter().filter(|path| inode(path) == file);
@@ -2376,4 +2379,63 @@ fn a_track_of_an_older_store_keeps_the_file_that_nobody_has_touched() {
     prune_each(&world, &[world.root()], |o| o.prune_confirmed = true);
     let want = [("b.wav", "b.wav"), ("c.wav", "c.wav")];
     assert_eq!(titles(&world), pairs(&want));
+}
+
+/// A song is copied, and then its tags are changed in the file, which makes that larger. The
+/// copy has the bytes that the track had, but the file is still where it was.
+#[test]
+fn a_file_that_was_changed_in_its_place_keeps_its_track_whatever_copy_there_is() {
+    for scan in [true, false] {
+        let world = library(&[("a.wav", 3), ("c.wav", 7)]);
+        if !title_by_name(&world, &["a.wav", "c.wav"]) {
+            return;
+        }
+        std::fs::copy(world.at("a.wav"), world.at("copy.wav")).unwrap();
+        let mut bytes = std::fs::read(world.at("a.wav")).unwrap();
+        bytes.extend(b"LIST\x04\0\0\0INFO");
+        let riff = u32::try_from(bytes.len() - 8).unwrap();
+        bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+        std::fs::write(world.at("a.wav"), bytes).unwrap();
+        if scan {
+            world.scan();
+        }
+        prune_each(&world, &[world.root()], |_| {});
+        let track = world.db.get_track_by_path(&world.at("a.wav")).unwrap();
+        let track = track.expect("it is where it was");
+        assert_eq!(title(&world.db, track.id).as_deref(), Some("a.wav"));
+        assert!(serves(&track), "{scan}");
+        let copy = world.db.get_track_by_path(&world.at("copy.wav")).unwrap();
+        assert_eq!(copy.is_some(), scan);
+        assert_eq!(copy.and_then(|copy| title(&world.db, copy.id)), None);
+    }
+}
+
+/// An excluded name counts below a target, and not above it, whichever target is first.
+#[test]
+fn a_target_below_an_excluded_name_is_not_excluded_for_the_others() {
+    for targets in [["out/x", "in/y"], ["in/y", "out/x"]] {
+        let songs = [("out/x/a.wav", 3), ("out/x/b.wav", 6), ("in/y/c.wav", 7)];
+        let world = library(&songs);
+        std::fs::rename(world.at("out/x/a.wav"), world.at("in/y/a.wav")).unwrap();
+        let exclude = Exclusions::new(&[PathBuf::from("out")]).unwrap();
+        prune_each(&world, &targets.map(|name| world.at(name)), |o| {
+            o.exclude = exclude.clone();
+        });
+        let want = [("out/x/b.wav", 6), ("in/y/a.wav", 3), ("in/y/c.wav", 7)];
+        assert_eq!(stored(&world), titled(&want), "{targets:?}");
+    }
+}
+
+/// The only file of a target went to another. So there is nothing left to lose in the first,
+/// which a dry run is not to take for a drive that is away.
+#[test]
+fn a_target_whose_files_all_went_to_another_is_not_refused() {
+    for targets in [["x", "y"], ["y", "x"]] {
+        let world = library(&[("x/a.wav", 3), ("y/b.wav", 6)]);
+        std::fs::rename(world.at("x/a.wav"), world.at("y/a.wav")).unwrap();
+        let done = prune_each(&world, &targets.map(|name| world.at(name)), |_| {});
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
+        let want = [("y/a.wav", 3), ("y/b.wav", 6)];
+        assert_eq!(stored(&world), titled(&want), "{targets:?}");
+    }
 }
