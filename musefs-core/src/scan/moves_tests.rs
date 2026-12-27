@@ -1,6 +1,6 @@
 //! Between the look at the files and the write, anything can happen to either.
 
-use super::moves::{self, Plan, Search};
+use super::moves::{self, Loose, Plan, Search};
 use super::*;
 
 /// Two songs that have swapped names, a third whose name went to a fourth, and what a
@@ -36,8 +36,16 @@ impl Swapped {
         rename("parked", "2.wav");
         rename("4.wav", "3.wav");
         let inodes = InodeKeeping::default();
-        let none = |_| Ok(std::rc::Rc::default());
-        let mut search = Search::new(&db, &root, &opts, &inodes, &|_| false, &none);
+        let none = Loose {
+            db: &db,
+            root: &root,
+            here: HashMap::new(),
+            others: None,
+            is_settled: &|_| false,
+            is_past: &|_| false,
+            strays: &|_| Ok(Vec::new()),
+        };
+        let mut search = Search::new(&db, &root, &opts, &inodes, &none);
         search.look(&["1.wav", "2.wav", "3.wav"].map(|name| root.join(name)));
         let plan = search.settle(&mut |_, _| Ok(true)).unwrap();
         assert_eq!(plan.chains.len(), 2);
@@ -204,4 +212,38 @@ fn a_drive_that_goes_after_the_moves_loses_no_more_tracks() {
     let stats = revalidate_with(&db, &root, &opts).unwrap();
     assert_eq!((stats.pruned, stats.moved.len(), stats.kept), (1, 1, 3));
     assert_eq!(db.list_tracks().unwrap().len(), 3);
+}
+
+/// Someone tags the track that is in the way, so that is kept. The file of the other is known
+/// to be there, which `--confirm` says nothing against.
+#[test]
+fn a_track_that_is_held_up_outlasts_a_confirmed_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, store) = (dir.path().join("music"), dir.path().join("musefs.db"));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let db = Db::open(&store).unwrap();
+    for song in 1..=3 {
+        std::fs::write(root.join(format!("{song}.wav")), wav(song)).unwrap();
+    }
+    let mut opts = ScanOptions::default();
+    scan_directory_with(&db, &root, &opts).unwrap();
+    std::fs::rename(root.join("2.wav"), root.join("1.wav")).unwrap();
+    let in_the_way = root.join("1.wav");
+    AFTER_KNOWN_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let other = Db::open(&store).unwrap();
+            let track = other.get_track_by_path(&in_the_way).unwrap().unwrap();
+            let tag = Tag::new("title", "new", 0);
+            other.replace_tags(track.id, &[tag]).unwrap();
+        }));
+    });
+    (opts.prune, opts.prune_confirmed) = (true, true);
+    let stats = revalidate_with(&db, &root, &opts).unwrap();
+    AFTER_KNOWN_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!((stats.pruned, stats.failed), (0, 1));
+    assert_eq!(db.list_tracks().unwrap().len(), 3);
+    // Then nobody is in between, and it goes through.
+    let stats = revalidate_with(&db, &root, &opts).unwrap();
+    assert_eq!((stats.pruned, stats.moved.len(), stats.failed), (1, 1, 0));
 }

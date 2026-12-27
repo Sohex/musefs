@@ -479,6 +479,8 @@ pub fn run_scan(
     opts.checksum = checksum.into();
     opts.strictness = match_mode.into();
     opts.force = force;
+    let paths = targets.iter().filter_map(|t| std::fs::canonicalize(t).ok());
+    opts.targets = musefs_core::Targets::new(paths.map(|path| (path, Vec::new())).collect());
     let mut undone = 0u64;
     for target in targets {
         reporter.start_target();

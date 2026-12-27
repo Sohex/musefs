@@ -227,7 +227,7 @@ fn auto_rejects_forged_fingerprint_match() {
 }
 
 #[test]
-fn ambiguous_fingerprint_match_inserts_fresh() {
+fn ambiguous_fingerprint_match_inserts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     // Two files with identical content + tags => they share a fingerprint.
     let a1 = write_a_flac(dir.path(), "a1.flac", &[0xAA; 64]);
@@ -239,11 +239,12 @@ fn ambiguous_fingerprint_match_inserts_fresh() {
     std::fs::remove_file(&a1).unwrap();
     std::fs::remove_file(&a2).unwrap();
     write_a_flac(dir.path(), "b.flac", &[0xAA; 64]);
-    scan_directory_with(&db, dir.path(), &full_opts(MatchStrictness::Auto)).unwrap();
+    let stats = scan_directory_with(&db, dir.path(), &full_opts(MatchStrictness::Auto)).unwrap();
 
+    // With a track of its own, the next prune would take the two for deleted.
     let tracks = db.list_tracks().unwrap();
-    assert_eq!(tracks.len(), 3, "ambiguous match inserts fresh");
-    assert!(tracks.iter().any(|t| t.backing_path.ends_with("b.flac")));
+    assert_eq!((tracks.len(), stats.failed), (2, 1));
+    assert!(!tracks.iter().any(|t| t.backing_path.ends_with("b.flac")));
 }
 
 use musefs_core::revalidate_with;

@@ -69,7 +69,7 @@ The reasons are:
 | `rejected` | The store refused the file's rows on a constraint. |
 | `io` | The file could not be opened or read. |
 | `checksum-failed` | The full-file hash `--checksum=full` asks for could not be computed. |
-| `unclear-whose` | The file at the path of a track may be that of another one ([more](maintenance.md#files-that-were-renamed-or-moved)). |
+| `unclear-whose` | The file at the path of a track may be that of another one, or a new file may be that of any of several tracks ([more](maintenance.md#files-that-were-renamed-or-moved)). |
 | `panicked` | A bug in a parser, caught. The rest of the scan goes on. |
 
 Nothing partial is stored for a failed file, so the mount never shows a track

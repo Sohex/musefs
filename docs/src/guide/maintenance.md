@@ -60,15 +60,22 @@ both moved and retagged is a new file to them.
 If you delete a song and give its name to another, the deleted one's track is in the way.
 `--prune` deletes that track and moves the other one there. Without `--prune` both stay as they
 are, the file counts as failed, under `unclear-whose`, and the mount does not serve it: it
-would be one song under the title of another. The same happens, with `--prune` too, while the
+would be one song under the title of another. That goes for a copy of the same song as well,
+since the two can have been tagged differently. The same happens, with `--prune` too, while the
 missing file may be in a folder that is left out or be one that cannot be read, whether that
 one has a track or not. The message
 says what to do.
 
-Two files that are the same, byte for byte, are told apart by their inode numbers, which a
-rename keeps. After a move to another drive, or on a filesystem that
-[does not keep them](installation.md), nothing tells them apart. If both files are gone then and
-one turns up elsewhere, neither track is moved.
+Two files that are the same, byte for byte, are told apart by their inode numbers, which a rename
+keeps. After a move to another drive, or on a filesystem that [does not keep
+them](installation.md), nothing tells them apart. Nor does anything tell hard links apart, which
+share one number: if there are fewer of them than tracks, it is not known whose they are. If both
+files are gone then and one turns up elsewhere, neither track is moved. A prune keeps both until
+you add `--confirm`. That does not delete a track whose file is known to be at another path.
+`scan` does not add such a file either, and counts it as failed, under `unclear-whose`: with a
+track of its own it would look like a new file, and the next prune would delete the other two.
+After `revalidate --prune --confirm` it is added like any other. To add it without that, and give
+up what those tracks have, use `scan --force` with its path.
 
 ### What a prune keeps
 
