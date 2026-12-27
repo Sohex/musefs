@@ -122,6 +122,17 @@ the mount's own gauges with what they should be. Every case prints the longest w
 cargo test -p musefs-fuse --test slow_disks -- --ignored --nocapture --test-threads=1
 ```
 
+### Files that move
+
+`musefs-core/tests/moved_files.rs` renames, swaps, renumbers, deletes and adds files at random,
+some of them the same to the byte and some locked, runs the commands between, and checks that
+each file still has the title it was given, which it knows by the inode. A dry run
+has to say what the run then does. It takes other seeds, and more of them:
+
+```bash
+MUSEFS_MOVES_SEED=1000 MUSEFS_MOVES_SEEDS=500 cargo test -p musefs-core --test moved_files
+```
+
 ### Commands at size
 
 `musefs/tests/at_size.rs` runs each command on 1,000 files and on 8,000, prints what it

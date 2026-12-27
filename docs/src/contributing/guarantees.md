@@ -227,12 +227,18 @@ files move or drives come back.
 **Limits**
 
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
-- A copy that is scanned while the original's drive is offline looks like a move, and
+- A copy that is scanned or revalidated while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
-- A prune takes a renamed file for a deleted one, if no `scan` has come before it
-  ([#889](https://github.com/Sohex/musefs/issues/889)).
-- The tags stay with the name when a file takes the name of another one that has a track, as
-  after renumbering an album ([#890](https://github.com/Sohex/musefs/issues/890)).
+- A prune finds files that have moved within the targets of the command. One that is outside
+  them, or in a folder that cannot be listed, counts as gone.
+- A track without a fingerprint, or whose file was both moved and retagged, is not recognised
+  at its new path.
+- Files that are the same, byte for byte, are told apart by inode number, size and modification
+  time. Where the inode number is not kept, or has changed with a copy, musefs cannot say whose is
+  whose once several tracks have lost theirs. It moves none, and `--confirm` deletes them. `scan`
+  does not look at the files it knows, and can take a new copy for the one that was renamed.
+- A song that musefs has not seen, under the name of one that is gone, looks like a new version
+  of that one, and is served with its tags.
 - A drive that is offline and has left files in its folder that are not hidden does not
   look offline, unless the folder is a target by itself.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
@@ -246,6 +252,10 @@ files move or drives come back.
 
 **Tests**
 
+- `musefs-core/tests/moved_files.rs::a_track_goes_with_its_file`: random libraries whose
+  files are renamed, swapped, renumbered, deleted and added, with scans, revalidates, prunes and
+  dry runs between, some with files that are the same or cannot be read. The judge knows each
+  file by its inode, and the titles that it was given.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.

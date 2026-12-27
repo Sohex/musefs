@@ -88,13 +88,25 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
     let all = i64::try_from(FILES).unwrap();
     let tracks = "SELECT count(*) FROM tracks";
     let unscanned = "SELECT count(*) FROM tags WHERE value = 'edited'";
+    // Something for a prune to find under another name.
+    let renamed = dir.path().join("renamed.db");
+    std::fs::copy(&whole, &renamed).unwrap();
+    let conn = Connection::open(&renamed).unwrap();
+    conn.execute_batch(
+        "UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB) WHERE id > 30;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    drop(conn);
+    let astray = "SELECT count(*) FROM tracks WHERE CAST(backing_path AS TEXT) LIKE '%.gone'";
     // Something for a scan to put back, for a prune to delete, and for a vacuum to free.
     let edited = dir.path().join("edited.db");
     std::fs::copy(&whole, &edited).unwrap();
     let conn = Connection::open(&edited).unwrap();
     conn.execute_batch(
         "UPDATE tags SET value = 'edited' WHERE key = 'title';
-         UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB) WHERE id > 30;
+         UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB),
+             fingerprint = NULL WHERE id > 30;
          CREATE TABLE t (x); INSERT INTO t VALUES (zeroblob(400000)); DROP TABLE t;
          PRAGMA wal_checkpoint(TRUNCATE);",
     )
@@ -121,7 +133,7 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
     let pages = "SELECT freelist_count FROM pragma_freelist_count";
     let version = "SELECT user_version FROM pragma_user_version";
     let owed = "SELECT count(*) FROM tracks WHERE backing_size = 0";
-    let commands: [(&str, Option<&Path>, Vec<&str>, Done); 5] = [
+    let commands: [(&str, Option<&Path>, Vec<&str>, Done); 6] = [
         ("scan", None, vec!["scan", library], &|db| {
             number(db, tracks) == all
         }),
@@ -136,6 +148,12 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
             Some(&edited),
             vec!["revalidate", "--prune", "--confirm", library],
             &|db| number(db, tracks) == 30,
+        ),
+        (
+            "move",
+            Some(&renamed),
+            vec!["revalidate", "--prune", library],
+            &|db| number(db, tracks) == all && number(db, astray) == 0,
         ),
         ("vacuum", Some(&edited), vec!["vacuum"], &|db| {
             number(db, tracks) == all && number(db, pages) == 0

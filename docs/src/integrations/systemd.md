@@ -28,8 +28,9 @@ of files that changed on disk, and deletes the rows of files that are gone or
 that this version [refuses as
 unsupported](../guide/scanning.md#files-musefs-does-not-serve), taking their
 curated tags with them. It adds no new files; run `musefs scan` over the library
-for those, and also after you rename or move files, before the timer next runs: a prune
-[takes a renamed file for a deleted one](../guide/maintenance.md#what-a-prune-keeps). If the library, or part of it, is on a drive that is not mounted, those
+for those. [Files that you rename or move](../guide/maintenance.md#files-that-were-renamed-or-moved)
+within the library keep their tracks; after moving some out of it, run `musefs scan` where
+they are now before the timer next runs. If the library, or part of it, is on a drive that is not mounted, those
 tracks are kept and the unit fails. It fails too as long as there is no store, which
 the first `musefs scan` makes. It also fails, and keeps them, after you delete a
 whole folder: run the prune by hand with `--recursive` then, as [the maintenance

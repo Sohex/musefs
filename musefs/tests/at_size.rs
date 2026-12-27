@@ -135,6 +135,27 @@ fn times(n: usize) -> Vec<(&'static str, Duration)> {
     let full = ["revalidate", "--checksum", "full"];
     step("revalidate, full hashes", 0, &full, all, &store);
 
+    // Every folder gets another name, and then all files but one that of the next.
+    let rename = |from: &Path, to: &Path| std::fs::rename(from, to).unwrap();
+    let moved = library.with_file_name("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for entry in std::fs::read_dir(&library).unwrap() {
+        let entry = entry.unwrap();
+        rename(&entry.path(), &moved.join(entry.file_name()));
+    }
+    rename(&moved, &library.join("moved"));
+    let prune = ["revalidate", "--prune", "--recursive"];
+    step("revalidate, renamed folders", 0, &prune, all, &store);
+    let mut files: Vec<_> = walk(&library).into_iter().filter(|p| p.is_file()).collect();
+    files.sort();
+    let spare = library.join("spare.flac");
+    rename(files.last().unwrap(), &spare);
+    for pair in files.windows(2).rev() {
+        rename(&pair[0], &pair[1]);
+    }
+    rename(&spare, &files[0]);
+    step("revalidate, renumbered", 0, &["revalidate"], all, &store);
+
     let nowhere = tempfile::tempdir().unwrap();
     step(
         "mount --dry-run",

@@ -408,6 +408,13 @@ keeps](guide/maintenance.md#what-a-prune-keeps) lists the cases. A scheduled pru
 no change, but now fails on such a day, and after you delete a folder until you run it
 with the flag.
 
+**Renamed files keep their tracks.** With 1.3.0 a prune deleted the track of a file you had
+renamed, unless a `scan` came first, and after renumbering an album the tags stayed with the
+names, so that songs played under the titles of others. Now `revalidate`, and `scan` where there is a new path,
+[follow the files](guide/maintenance.md#files-that-were-renamed-or-moved). What an earlier
+renumbering has mixed up already they cannot know: check such albums, and tag them again or
+run `scan --force` over them.
+
 If you give `revalidate` a folder and another folder inside it, it now takes only the
 outer one and says so. Of an inner folder without any of its files it keeps the tracks,
 unless you add `--confirm`. If a target does not exist, a prune does nothing for the

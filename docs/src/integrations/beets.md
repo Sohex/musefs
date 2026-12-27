@@ -177,7 +177,7 @@ A few plugins ignore that gate or are redundant in this mode:
   [the external-writer contract](../architecture/store.md#the-external-writer-contract)
   and [path templates](../guide/mounting.md#path-templates).
 - **Pruning is a deliberate act.** The plugin never prunes on its own. Pruning
-  track rows whose backing file is gone from disk (renames/moves/deletes) is owned
+  track rows whose backing file is gone from disk is owned
   entirely by `musefs revalidate --prune`, reachable from beets as `beet musefs
   --revalidate` (which forwards to the pruning revalidate pass). Plain `beet
   musefs` and the passive end-of-command reconcile (`beet import` / `beet
@@ -185,7 +185,7 @@ A few plugins ignore that gate or are redundant in this mode:
   network share, an offline drive, a momentary realpath divergence — can never
   mass-delete plugin metadata. Run `beet musefs --revalidate` (or `musefs
   revalidate --prune`) while the library is available to clear stale rows left
-  by a move or an on-disk delete. It keeps the tracks of a folder that is gone or
+  by an on-disk delete. It keeps the tracks of a folder that is gone or
   empty, and says so, since an unmounted library looks the same; see [what takes a flag
   of its own](../guide/maintenance.md#what-a-prune-keeps).
 - **Removals are not auto-pruned.** `beet remove` / `beet remove -d` does not

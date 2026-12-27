@@ -17,7 +17,7 @@ see the [Release notes](release-notes.md).
 ### Added
 
 - **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
-  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
+  name at any depth (`lost+found`, `'.Trash-*'`) or by its path. No file in it is read, and tracks in
   it are neither updated nor pruned, nor moved to another file. [More in the guide](guide/scanning.md#leaving-folders-out).
 
 - **Two gauges**: `musefs_trees`, and `musefs_header_bytes_held`, which counts what open files
@@ -1006,6 +1006,22 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **A prune no longer deletes the track of a file that was only renamed**
+  ([#889](https://github.com/Sohex/musefs/issues/889)). `revalidate`, with or without `--prune`,
+  now looks for the files of missing tracks in its targets and moves the tracks there. The
+  systemd timer ran such a prune every day. `--dry-run` lists the moves too.
+
+- **Songs no longer play under the titles of others after an album was renumbered**
+  ([#890](https://github.com/Sohex/musefs/issues/890)), or two files swapped. The tags stayed
+  with the name; now `revalidate` takes them along with the file, and so does `scan` if there is
+  a new path among them. If it is not clear
+  whose a file is, the tracks stay as they are, the file is not served, and the run exits with
+  `2`.
+
+- **A prune keeps the track of a file that may be in an excluded folder**
+  ([#893](https://github.com/Sohex/musefs/issues/893)): if one of its size is there, or one
+  without a track that cannot be read. `--confirm` deletes it.
 
 - **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their

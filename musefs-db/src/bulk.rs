@@ -125,6 +125,12 @@ impl BulkWriter<'_> {
         get_track_by_path_in(&self.tx, path)
     }
 
+    /// Delete the row `track` was read from, and what cascades from it, if it is as it was
+    /// read. Returns whether it went. See [`Db::delete_track_if`].
+    pub fn delete_track_as_read(&mut self, track: &Track) -> Result<bool> {
+        crate::tracks::delete_track_as_read_in(&self.tx, track)
+    }
+
     pub fn replace_tags(&mut self, track_id: i64, tags: &[Tag]) -> Result<()> {
         replace_tags_in(&self.tx, track_id, tags)
     }

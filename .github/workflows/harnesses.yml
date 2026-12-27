@@ -59,6 +59,12 @@ jobs:
           echo "== from seed $seed"
           MUSEFS_MIGRATE_SEED="$seed" MUSEFS_MIGRATE_STORES=10000 \
             cargo test --release -p musefs-cli --test migrate_safety
+      - name: 5,000 random libraries whose files move
+        run: |
+          seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+          echo "== from seed $seed"
+          MUSEFS_MOVES_SEED="$seed" MUSEFS_MOVES_SEEDS=5000 \
+            cargo test --release -p musefs-core --test moved_files
 
   decoders:
     runs-on: ubuntu-latest

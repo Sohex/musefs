@@ -2493,3 +2493,159 @@ fn a_test_whose_mount_does_not_start_says_why() {
     let dir = tempfile::tempdir().unwrap();
     common::Mounted::new(&dir.path().join("none.db"), &[]);
 }
+
+/// Give the track of `file` a title of someone's own.
+fn retitle(library: &Excluding, file: &str, title: &str) {
+    let conn = rusqlite::Connection::open(&library.db).unwrap();
+    let path = library
+        .root
+        .join(file)
+        .into_os_string()
+        .into_encoded_bytes();
+    let changed = conn.execute(
+        "UPDATE tags SET value = ?1 WHERE key = 'title' AND track_id =
+             (SELECT id FROM tracks WHERE backing_path = ?2)",
+        rusqlite::params![title, path],
+    );
+    assert_eq!(changed.unwrap(), 1);
+}
+
+fn title(library: &Excluding, file: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(&library.db).unwrap();
+    let path = library
+        .root
+        .join(file)
+        .into_os_string()
+        .into_encoded_bytes();
+    conn.query_row(
+        "SELECT value FROM tags WHERE key = 'title' AND track_id =
+             (SELECT id FROM tracks WHERE backing_path = ?1)",
+        [path],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// The command of the systemd timer, after someone has renamed a file (#889).
+#[test]
+fn a_prune_does_not_delete_the_track_of_a_renamed_file() {
+    let library = Excluding::new(&["a.flac", "b.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    retitle(&library, "a.flac", "mine");
+    std::fs::rename(library.root.join("a.flac"), library.root.join("new.flac")).unwrap();
+    let (code, said) = library.run(&["revalidate", ".", "--prune", "--dry-run"]);
+    let from = library.root.join("a.flac");
+    let to = library.root.join("new.flac");
+    let move_of = format!("would move {} to {}\n", from.display(), to.display());
+    assert!(
+        said.contains(&move_of) && !said.contains("would prune"),
+        "{said}"
+    );
+    assert!(
+        said.contains(" 1 unchanged, 1 would be moved, 0 would be pruned"),
+        "{said}"
+    );
+    assert_eq!(
+        (code, library.tracks()),
+        (Some(0), vec!["a.flac".into(), "b.flac".into()])
+    );
+    let (code, said) = library.run(&["revalidate", ".", "--prune"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains(" 1 unchanged, 1 moved, 0 pruned, 0 failed"),
+        "{said}"
+    );
+    assert_eq!(library.tracks(), ["b.flac", "new.flac"]);
+    assert_eq!(title(&library, "new.flac").as_deref(), Some("mine"));
+}
+
+/// With targets of its own for each folder, the first is not to delete what is in the second.
+#[test]
+fn a_file_that_went_from_one_target_to_another_keeps_its_track() {
+    for targets in [["one", "two"], ["two", "one"]] {
+        let library = Excluding::new(&["one/a.flac", "one/b.flac", "two/c.flac"]);
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        retitle(&library, "one/a.flac", "mine");
+        let to = library.root.join("two/a.flac");
+        std::fs::rename(library.root.join("one/a.flac"), to).unwrap();
+        let prune = [&["revalidate"][..], &targets, &["--prune"]].concat();
+        let dry_run = [&prune[..], &["--dry-run"]].concat();
+        let (code, said) = library.run(&dry_run);
+        assert_eq!(
+            (code, said.matches("would move ").count()),
+            (Some(0), 1),
+            "{said}"
+        );
+        assert_eq!(library.run(&prune).0, Some(0));
+        assert_eq!(library.tracks(), ["one/b.flac", "two/a.flac", "two/c.flac"]);
+        assert_eq!(title(&library, "two/a.flac").as_deref(), Some("mine"));
+    }
+}
+
+/// The second target cannot be got to from the one around it, and the first is not to delete
+/// what is in it.
+#[test]
+fn a_file_that_went_to_a_target_that_another_does_not_get_to_keeps_its_track() {
+    use std::os::unix::fs::PermissionsExt;
+    let library = Excluding::new(&["one/a.flac", "one/b.flac", "two/c.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let (locked, deep) = (library.root.join("two/locked"), "two/locked/deep");
+    std::fs::create_dir_all(library.root.join(deep)).unwrap();
+    let to = library.root.join(deep).join("a.flac");
+    std::fs::rename(library.root.join("one/a.flac"), to).unwrap();
+    let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o311);
+    let (_, said) = library.run(&["revalidate", "--prune", "one", "two", deep]);
+    mode(0o755);
+    let now = ["one/b.flac", "two/c.flac", "two/locked/deep/a.flac"];
+    assert_eq!(library.tracks(), now, "{said}");
+}
+
+/// The folder is not read, but what is as large as what is missing is seen in it (#893).
+#[test]
+fn a_file_that_was_moved_into_an_excluded_folder_keeps_its_track() {
+    let library = Excluding::new(&["a.flac", "b.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    retitle(&library, "a.flac", "mine");
+    std::fs::create_dir(library.root.join("incoming")).unwrap();
+    let to = library.root.join("incoming/a.flac");
+    std::fs::rename(library.root.join("a.flac"), &to).unwrap();
+    let prune = ["revalidate", ".", "--prune", "--exclude", "incoming"];
+    let (code, said) = library.run(&prune);
+    assert_eq!(code, Some(2), "{said}");
+    let why = format!(
+        "because {} is left out",
+        library.root.join("incoming").display()
+    );
+    assert!(
+        said.contains(&why) && said.contains("add --confirm"),
+        "{said}"
+    );
+    assert_eq!(library.tracks(), ["a.flac", "b.flac"]);
+    // Once it is to be read, the track is found to be there.
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    assert_eq!(library.tracks(), ["b.flac", "incoming/a.flac"]);
+    assert_eq!(title(&library, "incoming/a.flac").as_deref(), Some("mine"));
+}
+
+/// What was deleted lets the others of the album move up only when a prune may delete its
+/// track. Until then the message says so.
+#[test]
+fn a_file_with_the_name_of_a_deleted_one_is_not_served_under_its_title() {
+    let library = Excluding::new(&["1.flac", "2.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    retitle(&library, "1.flac", "one");
+    retitle(&library, "2.flac", "two");
+    std::fs::rename(library.root.join("2.flac"), library.root.join("1.flac")).unwrap();
+    let (code, said) = library.run(&["revalidate", "."]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(
+        said.contains("1 failed") && said.contains("--prune` deletes its track"),
+        "{said}"
+    );
+    let (code, said) = library.run(&["revalidate", ".", "--prune"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("1 moved, 1 pruned"), "{said}");
+    assert_eq!(library.tracks(), ["1.flac"]);
+    assert_eq!(title(&library, "1.flac").as_deref(), Some("two"));
+}

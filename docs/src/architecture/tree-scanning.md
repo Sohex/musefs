@@ -404,7 +404,32 @@ ID3v1 trailer out, and that is the shape an earlier probe stored when it cut
 such a file's audio short at the ceiling. The re-probe refreshes the bounds and
 leaves curated tags and art alone, and a corrected row no longer matches. New
 files are ignored: `revalidate` only touches rows that already exist in the
-store. Deletion is opt-in via `--prune`, which removes tracks under the scanned
+store.
+
+A track goes with what is in its file, not with the path. A changed file whose fingerprint is
+that of another track is not written with the rest but set aside (`moves::Aside`), and all of
+those are settled together once the others are done (`scan/moves.rs`). `Search` works out where
+the file of each track concerned is by now. It reads a file without a track only if it is as
+large as a missing one, and in other targets those that have changed too. Of files with the same
+bytes, each goes to the track that had its inode. `settle` then makes a plan of rings and chains of moves, where each
+track goes to where its file is, and `make` carries out each in one transaction, after it has
+read the files again and with the rows as they were read. The old rows are parked at a path
+that no file can have, since `backing_path` is unique. A track in the way whose own file is
+nowhere is deleted in the same transaction if this is a prune, and otherwise holds the chain up.
+What cannot be told is left as it is: the rows then do not match the files, so the mount refuses
+them. `scan` does all of this too and runs once more over the new paths and those that were
+freed. By then it is known that they are of no other track, or not of which, so each gets one of
+its own (`WritePolicy::AddNew`). `--force`
+sets nothing aside.
+
+A prune that finds none of a target's files is refused before the first move is made.
+
+For a prune, `Targets` has the files of all targets of the command, so that a pass does not
+delete what the next one would have found, and `moves::Hidden` the sizes of what is left out or
+unreadable. A track whose file may be there is kept without `--confirm`, and so is one without a
+fingerprint if a file without a track is as large.
+
+Deletion is opt-in via `--prune`, which removes tracks under the scanned
 root whose backing file is gone, or is present but refused as unsupported (a
 chained Ogg that an older binary stored, for example,
 [#747](https://github.com/Sohex/musefs/issues/747); [the full
@@ -427,7 +452,7 @@ the pass. `ingest_unit` looks
 at the file again as well, and stores nothing of one that has been replaced since it was
 read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
-would delete. For several roots, `Previewed` takes along what the ones before would have
+would delete or move. For several roots, `Previewed` takes along what the ones before would have
 done. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its
 *canonical* backing path, a file scanned via `--follow-symlinks` whose real

@@ -285,8 +285,9 @@ pub enum Command {
         match_mode: MatchMode,
     },
     /// Refresh tracks already in the store: re-probe files whose backing bytes
-    /// changed while preserving curated tags and art. Files not yet in the
-    /// store are ignored. Never deletes anything unless `--prune`.
+    /// changed while preserving curated tags and art. A track whose file was renamed or
+    /// moved within the targets goes with it. Other files not yet in the store are
+    /// ignored. Never deletes anything unless `--prune`.
     Revalidate {
         /// One or more files or directories to revalidate (directories recurse).
         #[arg(required = true, num_args = 1..)]
@@ -297,7 +298,8 @@ pub enum Command {
         /// Delete tracks whose backing file is gone from a folder that still has
         /// something in it, or whose file this build refuses as unsupported (such as a
         /// chained Ogg an older musefs stored), with their tags and art links; then GC
-        /// orphaned art. See `--recursive` and `--confirm` for the rest.
+        /// orphaned art. A file that was moved within the targets is not gone. If another
+        /// one has the name of one that is, the track goes too. See `--recursive` and `--confirm` for the rest.
         #[arg(long, env = "MUSEFS_PRUNE", value_parser = clap::builder::BoolishValueParser::new())]
         prune: bool,
         /// With `--prune`, also delete the tracks whose folder is gone along with the
@@ -307,11 +309,13 @@ pub enum Command {
         /// With `--prune`, vouch that the storage is there: also delete tracks where
         /// all that is left is an empty folder, or one with only hidden files, or where no
         /// file under the target is left. They are kept otherwise, since that is what a
-        /// drive that is not mounted looks like.
+        /// drive that is not mounted looks like. Also delete tracks whose file may have been
+        /// moved, to where musefs cannot tell: one of its size is in an excluded folder, or
+        /// could not be read, or can be that of several tracks.
         #[arg(long, requires = "prune")]
         confirm: bool,
-        /// With `--prune`, list the tracks it would delete, and why, and write
-        /// nothing to the store: no refresh either. Takes about as long.
+        /// With `--prune`, list the tracks it would delete, and why, and those that would
+        /// go with a renamed file, and write nothing to the store: no refresh either. Takes about as long.
         #[arg(long, requires = "prune")]
         dry_run: bool,
         /// Probe worker threads (0 = available parallelism). 1 = sequential.
@@ -321,8 +325,9 @@ pub enum Command {
         /// files and directories are logged and skipped.
         #[arg(long, env = "MUSEFS_FOLLOW_SYMLINKS", value_parser = clap::builder::BoolishValueParser::new())]
         follow_symlinks: bool,
-        /// Leave a folder or file alone: neither read it nor touch what is stored of it. A
-        /// name, at any depth, with `*` for any characters and `?` for one, or a path if
+        /// Leave a folder or file alone: read no file in it, and touch nothing that is
+        /// stored of it. A prune does look at the names and sizes in it, before it deletes the
+        /// track of a file that may have been moved there. A name, at any depth, with `*` for any characters and `?` for one, or a path if
         /// there is a slash in it other than at its end: `new/` is a name, and `./new` a path. Can be
         /// repeated.
         #[arg(long, value_name = "NAME|PATH")]
@@ -421,6 +426,19 @@ impl std::fmt::Display for Unread {
         }
         if *raced > 0 {
             write!(f, ", {raced} changed while being read")?;
+        }
+        Ok(())
+    }
+}
+
+/// The part of a summary that says how many tracks went with a renamed file, if any did.
+struct Moved(usize, &'static str);
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(tracks, what) = self;
+        if *tracks > 0 {
+            write!(f, " {tracks} {what},")?;
         }
         Ok(())
     }
@@ -536,6 +554,11 @@ impl Outermost<'_> {
     }
 }
 
+fn all_of(targets: &[Outermost<'_>]) -> musefs_core::Targets {
+    let with_nested = |t: &Outermost<'_>| Some((t.path.clone()?, t.nested.clone()));
+    musefs_core::Targets::new(targets.iter().filter_map(with_nested).collect())
+}
+
 /// The targets that lie in no other one, each with the canonical paths of those inside it.
 ///
 /// Those are part of its pass. In one of their own they were counted twice, and a prune
@@ -642,6 +665,7 @@ pub fn run_revalidate(
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
     let targets = outermost(targets, prune, || reporter.looked())?;
+    opts.targets = all_of(&targets);
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -663,10 +687,11 @@ pub fn run_revalidate(
         if !quiet {
             progress::suspend(|| {
                 println!(
-                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed{} in {}",
+                    "revalidated {}: {} updated, {} unchanged,{} {} pruned, {} failed{} in {}",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
+                    Moved(stats.moved.len(), "moved"),
                     stats.pruned,
                     stats.failed,
                     Unread(stats.unread, stats.raced),
@@ -713,6 +738,7 @@ pub fn run_prune_preview(
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
     let targets = outermost(targets, true, || reporter.looked())?;
+    opts.targets = all_of(&targets);
     let count = targets.len();
     let mut undone = 0u64;
     let mut refused = 0usize;
@@ -732,16 +758,24 @@ pub fn run_prune_preview(
         };
         undone += stats.failed + stats.raced + stats.unread + stats.kept;
         progress::suspend(|| {
+            for track in &stats.moved {
+                println!(
+                    "would move {} to {}",
+                    track.from.display(),
+                    track.to.display()
+                );
+            }
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
             }
             if !quiet {
                 println!(
-                    "dry run of {}: {} would be updated, {} unchanged, {} would be pruned, \
+                    "dry run of {}: {} would be updated, {} unchanged,{} {} would be pruned, \
                      {} failed{} in {}; nothing was written",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
+                    Moved(stats.moved.len(), "would be moved"),
                     stats.pruned,
                     stats.failed,
                     Unread(stats.unread, stats.raced),

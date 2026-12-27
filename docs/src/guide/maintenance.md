@@ -14,7 +14,8 @@ inode on a filesystem whose inode numbers musefs records — which, after
 also re-probes, once, a FLAC or Ogg file over 64 MiB whose stored audio stops
 short of the end of the file, which is how an earlier scan stored a large file
 with a lot of embedded art: served cut short, with nothing to say so. Other
-unchanged files are skipped, and files not yet in the store are ignored
+unchanged files are skipped. A file that was renamed or moved keeps its track, tags and all
+([below](#files-that-were-renamed-or-moved)). Other files not yet in the store are ignored
 (ingesting new files is `scan`'s job — see [Scanning](scanning.md)).
 
 The one thing about art it does refresh is what a file declares about its own
@@ -29,7 +30,7 @@ schema v4 migration could not carry over
 musefs revalidate /path/to/music --db library.db          # refresh changed rows
 musefs revalidate /path/to/music --db library.db --prune  # also delete gone or refused tracks
 musefs revalidate /path/to/music --db library.db --prune --recursive  # and the tracks of deleted folders
-musefs revalidate /path/to/music --db library.db --prune --dry-run  # list what --prune would delete
+musefs revalidate /path/to/music --db library.db --prune --dry-run  # list what --prune would delete and move
 ```
 
 If there is no store at `--db`, it fails and makes none; `musefs scan` does that.
@@ -45,6 +46,29 @@ a file that fails to parse, or cannot be read, keeps its row. Without
 `--prune`, a revalidate that meets one says so. Pruning is opt-in because it
 removes a track's curated metadata along with its row, so a transient mount blip or an
 unplugged drive can't silently drop your edits.
+
+### Files that were renamed or moved
+
+A track belongs to what is in its file, not to the name. `revalidate` looks for the file of
+each track that is missing, among the files without a track and those that have changed, and
+points the track at it. That goes for a renamed file or folder, for two files that swapped
+names, and for an album that was renumbered. [`scan`](scanning.md#content-checksums-and-move-re-identification)
+does so too when it comes to a new path, and adds new files as well, but it does not look at
+files that it knows: two that swapped names take a `revalidate`. They know a file by its fingerprint, so one that was
+both moved and retagged is a new file to them.
+
+If you delete a song and give its name to another, the deleted one's track is in the way.
+`--prune` deletes that track and moves the other one there. Without `--prune` both stay as they
+are, the file counts as failed, under `unclear-whose`, and the mount does not serve it: it
+would be one song under the title of another. The same happens, with `--prune` too, while the
+missing file may be in a folder that is left out or be one that cannot be read, whether that
+one has a track or not. The message
+says what to do.
+
+Two files that are the same, byte for byte, are told apart by their inode numbers, which a
+rename keeps. After a move to another drive, or on a filesystem that
+[does not keep them](installation.md), nothing tells them apart. If both files are gone then and
+one turns up elsewhere, neither track is moved.
 
 ### What a prune keeps
 
@@ -92,10 +116,16 @@ once more, while nothing else can write to the store. It keeps the track if the 
 back, or if the track has been tagged, scanned or given another file since the prune of
 that target began. Without `--confirm` it also keeps it if a folder above the file has become a link.
 
-It does not look for files that have moved. One that was renamed since the last `scan`
-counts as gone, and its track goes with the tags you gave it, so
-[run `scan` first](#when-to-run-it)
-([#889](https://github.com/Sohex/musefs/issues/889)).
+Before it deletes anything it looks for [files that have moved](#files-that-were-renamed-or-moved),
+in all the targets you gave it. If it may not look somewhere, it keeps the track, unless you add
+`--confirm`: when a file as large as the missing one is in a folder that
+[`--exclude`](scanning.md#leaving-folders-out) leaves out, or cannot be read,
+or could be the file of more than one track. The same goes for a track without a fingerprint,
+as all of them are after an [upgrade](#upgrading-the-store-musefs-migrate) until the first
+`revalidate`, if there is a new file of its size. It only looks at the sizes in a folder that is left
+out, so a deleted song of which a snapshot or the trash has a copy keeps its track too. What it
+does not consider is that a file may be in a folder it cannot list, or outside the targets. Give
+it the whole library, or run `scan` where the files are now, before you prune a part of it.
 
 This is clunky, and partly on purpose. Music collections overwhelmingly grow rather
 than shrink, so removing something from the store is rare, and the rough edges help to
@@ -115,12 +145,14 @@ the folder above the deleted one as the target instead of the whole library.
 ### Previewing a prune
 
 To see what a prune would delete first, add `--dry-run`. It prints a line for each
-track, with the reason, and a summary, and writes nothing to the store:
+track, with the reason, one for each that would move, and a summary, and writes nothing to
+the store:
 
 ```text
 would prune /path/to/music/a.wav: unsupported WAV: RF64/BW64 (64-bit sizes)
 would prune /path/to/music/b.flac: the file is gone
-dry run of /path/to/music: 3 would be updated, 940 unchanged, 2 would be pruned, 1 failed in 2 seconds; nothing was written
+would move /path/to/music/c.flac to /path/to/music/d.flac
+dry run of /path/to/music: 3 would be updated, 940 unchanged, 1 would be moved, 2 would be pruned, 1 failed in 2 seconds; nothing was written
 ```
 
 It reads the files the prune would, so it takes about as long. Give it the same
@@ -143,7 +175,8 @@ It shares `scan`'s probe flags — `--jobs N`, `--follow-symlinks`, `--quiet` /
 `-q`, and `--checksum` (a row missing a checksum that tier computes is
 re-probed to fill it, whether or not its file changed) — and shows the same
 live progress indicator. The per-target summary reads
-`revalidated <target>: U updated, C unchanged, P pruned, F failed in <duration>`.
+`revalidated <target>: U updated, C unchanged, P pruned, F failed in <duration>`, with
+`M moved` before the pruned ones if there are any.
 
 ### When to run it
 
@@ -151,12 +184,8 @@ Run `revalidate` after the contents of your backing library change on disk —
 files re-encoded, retagged at the source, or deleted — to bring the store's
 structural data back in sync without disturbing your curated metadata. To pick
 up newly-added files run `scan` (which is additive); to drop rows for deleted
-files add `--prune`. After moving files, run `scan` first so they retarget, then
-`revalidate --prune` — see [Move re-identification](scanning.md#content-checksums-and-move-re-identification).
-Where a file has taken the name of another, as after renumbering an album, that does not
-help: the tags stay with the name
-([#890](https://github.com/Sohex/musefs/issues/890)). Move such files to a new folder and run
-`scan`, and then to where they belong and run it again.
+files add `--prune`. After moving files run `revalidate` too, with where they are now among its
+targets.
 
 Run it too after replacing the storage under the backing path — a swapped drive,
 or a network or FUSE mount replaced by another — even when the files look the

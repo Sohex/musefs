@@ -221,6 +221,25 @@ pub(crate) fn set_track_checksums_in(
     Ok(())
 }
 
+/// Delete the row `track` was read from, if it is as it was read. Returns whether it went.
+pub(crate) fn delete_track_as_read_in(conn: &rusqlite::Connection, track: &Track) -> Result<bool> {
+    let deleted = conn.execute(
+        "DELETE FROM tracks WHERE id = ?1 AND backing_path = ?2
+            AND backing_size = ?3 AND backing_mtime_ns = ?4 AND backing_ctime_ns = ?5
+            AND backing_ino = ?6 AND content_version = ?7",
+        params![
+            track.id,
+            crate::models::path_to_col(&track.backing_path),
+            track.backing_size,
+            track.backing_mtime_ns,
+            track.backing_ctime_ns,
+            crate::models::ino_to_col(track.backing_ino),
+            track.content_version
+        ],
+    )?;
+    Ok(deleted > 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn retarget_track_in(
     conn: &rusqlite::Connection,
@@ -292,6 +311,12 @@ impl<M> Db<M> {
 
     pub fn get_track_by_path(&self, path: &std::path::Path) -> Result<Option<Track>> {
         get_track_by_path_in(&self.conn, path)
+    }
+
+    /// All tracks whose stored fingerprint equals `fp` (rows with NULL
+    /// fingerprint never match). Used by the scan refind to find move candidates.
+    pub fn tracks_by_fingerprint(&self, fp: &str) -> Result<Vec<Track>> {
+        tracks_by_fingerprint_in(&self.conn, fp)
     }
 
     pub fn list_tracks(&self) -> Result<Vec<Track>> {
@@ -535,28 +560,9 @@ impl Db<ReadWrite> {
         if !still() {
             return Ok(false);
         }
-        let deleted = tx.execute(
-            "DELETE FROM tracks WHERE id = ?1 AND backing_path = ?2
-                AND backing_size = ?3 AND backing_mtime_ns = ?4 AND backing_ctime_ns = ?5
-                AND backing_ino = ?6 AND content_version = ?7",
-            params![
-                track.id,
-                crate::models::path_to_col(&track.backing_path),
-                track.backing_size,
-                track.backing_mtime_ns,
-                track.backing_ctime_ns,
-                crate::models::ino_to_col(track.backing_ino),
-                track.content_version
-            ],
-        )?;
+        let deleted = delete_track_as_read_in(&tx, track)?;
         tx.commit()?;
-        Ok(deleted > 0)
-    }
-
-    /// All tracks whose stored fingerprint equals `fp` (rows with NULL
-    /// fingerprint never match). Used by the scan refind to find move candidates.
-    pub fn tracks_by_fingerprint(&self, fp: &str) -> Result<Vec<Track>> {
-        tracks_by_fingerprint_in(&self.conn, fp)
+        Ok(deleted)
     }
 
     /// Set the scanner-owned checksums for a track. Each column is written

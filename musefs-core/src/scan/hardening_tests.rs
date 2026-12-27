@@ -354,7 +354,7 @@ fn a_followed_link_that_cannot_be_resolved_is_a_walk_error() {
 
     let failures = FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(
+    let Walked { skips, .. } = collect_audio_with(
         dir.path(),
         &[],
         &Exclusions::default(),
@@ -393,7 +393,7 @@ fn followed_links_are_discovered_by_their_targets() {
     });
 
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(
+    let Walked { skips, .. } = collect_audio_with(
         library.path(),
         &[],
         &Exclusions::default(),
@@ -928,7 +928,7 @@ fn collect_audio_records_an_unreadable_subdir_in_the_failure_tally() {
 
     let failures = super::FailureTally::default();
     let mut out = Vec::new();
-    let (skips, _) = collect_audio_with(
+    let Walked { skips, .. } = collect_audio_with(
         dir.path(),
         &[],
         &Exclusions::default(),
@@ -2519,7 +2519,7 @@ fn a_nested_target_that_is_no_file_is_left_out() {
     let nested = [fifo, file.clone(), root.join("gone.flac")];
     let exclude = Exclusions::default();
     let mut found = Vec::new();
-    let (_, doubles) =
+    let Walked { doubles, .. } =
         collect_audio_with(&root, &nested, &exclude, &mut found, false, None, &failures).unwrap();
     assert_eq!(
         doubles,
@@ -2564,7 +2564,7 @@ fn nested_targets_are_walked_once_wherever_they_are() {
     let mut walks = Vec::new();
     for follow in [false, true] {
         let (mut out, failures) = (Vec::new(), FailureTally::default());
-        let (_, doubles) = collect_audio_with(
+        let Walked { doubles, .. } = collect_audio_with(
             &root,
             &nested,
             &Exclusions::default(),

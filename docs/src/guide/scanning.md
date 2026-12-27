@@ -69,6 +69,7 @@ The reasons are:
 | `rejected` | The store refused the file's rows on a constraint. |
 | `io` | The file could not be opened or read. |
 | `checksum-failed` | The full-file hash `--checksum=full` asks for could not be computed. |
+| `unclear-whose` | The file at the path of a track may be that of another one ([more](maintenance.md#files-that-were-renamed-or-moved)). |
 | `panicked` | A bug in a parser, caught. The rest of the scan goes on. |
 
 Nothing partial is stored for a failed file, so the mount never shows a track
@@ -150,7 +151,9 @@ drive, scan that one, and you need no `--exclude`.
 
 It is about what this run reads. Tracks that are in the store already stay there, and in the
 mount. [`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and
-neither updates nor prunes such tracks. Give both the same. Nor does a track that is left out
+neither updates nor prunes such tracks. Give both the same. It keeps the track of a missing file
+if one of that size is in what is left out ([what a prune
+keeps](maintenance.md#what-a-prune-keeps)). Nor does a track that is left out
 move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
 as a new one with the tags in the file. To keep the tags you gave it, run that scan without
 `--exclude`. With `-v`, a line says how much
@@ -244,11 +247,17 @@ them; until then `--match=auto` confirms a move by fingerprint alone, and
 **Move re-identification workflow.** After moving or reorganizing your backing
 library, run a normal `musefs scan` on the new locations. For each file not
 already in the store, the scanner looks up rows whose fingerprint matches and
-whose old path is gone, and retargets the unique match in place — its `id`,
-tags, and art are preserved. Move recovery only applies to rows that were
+whose own file is gone from the old path, and retargets the unique match in place — its `id`,
+tags, and art are preserved. The old path may have another file by now, as after renumbering an
+album: a file at a path the store knows is not taken for a new version of the one that was
+there if it is the file of another track that has lost its own. `scan` begins at the new paths
+and follows from there, and then adds what is at the paths that this leaves without a track.
+Files that only swapped names among each other have no new path, and take a `revalidate`. If a deleted song's track is in the way, or it is not
+clear whose a file is, [the tracks stay as they are](maintenance.md#files-that-were-renamed-or-moved)
+and the file counts as failed. `scan --force` gives each file the tags that are in it and does
+none of this for the paths it knows. Move recovery only applies to rows that were
 fingerprinted before the move. Rows scanned under `--checksum=none` have no
-fingerprint, and once their files move nothing can give them one: `revalidate`
-ignores files at new paths, and the old ones are gone. Run a fingerprint-tier
+fingerprint, and once their files move nothing can give them one. Run a fingerprint-tier
 `musefs revalidate` over them *before* moving the files, while each row still
 points at its file.
 
@@ -270,10 +279,10 @@ went bad on the disk.
 before it moves the row. A copy of a file that is still there gets a track of its own. If
 the original's drive is offline when you scan the copy, musefs cannot tell that from a
 move: the track goes to the copy, with the tags you edited. Once the drive is back, a
-scan gives the original a new track, with the tags in the file. Bring the drive back
+scan gives the original a new track, with the tags in the file. `revalidate` does the same with
+a copy that it finds in its targets. Bring the drive back
 before you scan if the original is to keep its tags.
 
-Run `scan` after a move and ideally **before** any `revalidate` — `revalidate`
-only refreshes already tracked rows, so a moved file must be re-seeded before
-the maintenance pass can see it. Use `revalidate --prune` only when you are
-ready to drop missing rows.
+`revalidate` follows moved files as well, within its targets. If you moved some out of the
+folder that you prune, run `scan` where they are now first. Use `revalidate --prune` only when
+you are ready to drop missing rows.
