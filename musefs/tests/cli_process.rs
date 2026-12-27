@@ -1031,6 +1031,61 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     assert!(!missing.exists());
 }
 
+/// A mistyped path made an empty store there, and said that all was well with it.
+#[test]
+fn a_revalidate_of_a_store_that_is_not_there_fails_and_makes_none() {
+    let (dir, library, _) = library_with_one_flac();
+    std::os::unix::fs::symlink("nowhere/scan.db", dir.path().join("dangling.db")).unwrap();
+    for name in ["mistyped.db", "dangling.db", "nowhere/scan.db"] {
+        let db = dir.path().join(name);
+        for flags in [&[][..], &["--prune"], &["--prune", "--dry-run"]] {
+            let out = musefs()
+                .arg("revalidate")
+                .arg(&library)
+                .args(flags)
+                .arg("--db")
+                .arg(&db)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name} {flags:?}: {stderr}");
+            assert!(stderr.contains("database not found"), "{stderr}");
+            assert!(stderr.contains(name), "{stderr}");
+            assert_eq!(out.stdout, b"");
+            assert!(!db.exists());
+        }
+    }
+}
+
+/// As `touch` leaves one, or a program that opened it and was stopped.
+#[test]
+fn migrate_says_that_an_empty_store_is_empty() {
+    let (dir, library, _) = library_with_one_flac();
+    let db = dir.path().join("empty.db");
+    std::fs::write(&db, "").unwrap();
+    let out = musefs()
+        .args(["migrate", "--yes", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("empty.db is empty"), "{stderr}");
+    assert!(stderr.contains("musefs scan"), "{stderr}");
+    assert_eq!(out.stdout, b"");
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
+    assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 2);
+    // As it says, a scan makes it a store.
+    let out = musefs()
+        .arg("scan")
+        .arg(&library)
+        .arg("--db")
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+}
+
 #[test]
 fn scan_missing_target_fails_with_nonzero_exit_and_stderr() {
     let dir = tempfile::tempdir().unwrap();

@@ -299,6 +299,48 @@ mod tests {
         drop(holder);
     }
 
+    /// The log of a run that was cut off has its latest changes, also if a backup made a hard
+    /// link to it. Moved away, as the refusal said to do with any file, they were lost. A copy
+    /// in its place keeps them, and the backup as it was.
+    #[test]
+    fn a_store_whose_log_is_a_hard_link_opens_with_all_in_it_as_the_refusal_says() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
+        let live = dir.join("live.db");
+        let writer = Db::open(&live).unwrap();
+        writer
+            .conn
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO art (sha256, byte_len, data)
+                 VALUES (printf('%064d', 1), 1, x'00')",
+            )
+            .unwrap();
+        // As a power cut leaves it.
+        let store = dir.join("s.db");
+        let log = side_file(&store, "-wal");
+        std::fs::copy(&live, &store).unwrap();
+        std::fs::copy(side_file(&live, "-wal"), &log).unwrap();
+        let backup = dir.join("backup");
+        std::fs::hard_link(&log, &backup).unwrap();
+        let before = std::fs::read(&backup).unwrap();
+
+        let said = Db::open(&store).unwrap_err().to_string();
+        assert!(said.contains(log.to_str().unwrap()), "{said}");
+        assert!(said.contains("may hold its latest changes"), "{said}");
+        assert!(said.contains("put a copy of it in its place"), "{said}");
+
+        let copy = dir.join("copy");
+        std::fs::copy(&log, &copy).unwrap();
+        std::fs::rename(&copy, &log).unwrap();
+        let opened = Db::open(&store).unwrap();
+        let arts: i64 = (opened.conn)
+            .query_row("SELECT count(*) FROM art", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(arts, 1);
+        drop(opened);
+        assert_eq!(std::fs::read(&backup).unwrap(), before);
+    }
+
     /// Whether this process still has SQLite's locks on the file, where that can be seen.
     fn assert_locked(path: &Path) {
         if let Ok(locks) = std::fs::read_to_string("/proc/locks") {

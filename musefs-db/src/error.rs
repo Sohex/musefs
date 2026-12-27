@@ -72,8 +72,10 @@ pub enum DbError {
     /// SQLite would write over the file at `path`, or delete it, for its name alone.
     #[error(
         "opening the store would destroy {}: it has the name of a file that SQLite keeps \
-         beside the store, but is something else, or a link. Move it away. If it is a link \
-         to such a file of a store in use, stop what uses the store first",
+         beside the store, but is something else, a link, or has another name too (a hard \
+         link). If it is something else, such as a song, move it away. If it is the store's \
+         own, which a backup can have linked to, do not: it may hold its latest changes. Stop \
+         what uses the store, and if the file is still there, put a copy of it in its place",
         path.display()
     )]
     ForeignSideFile { path: std::path::PathBuf },

@@ -39,7 +39,9 @@ owner or attributes.
   name changes the other. musefs itself writes only to the store, and to the files that
   SQLite keeps beside it, for which SQLite goes by the name alone (`library.db-wal`,
   `-shm` and `-journal`). If a hard link or a symlink has such a name, neither
-  musefs nor a plugin opens the store. Nor do they beside any other file that they can tell is
+  musefs nor a plugin opens the store. That can be the store's own, to which a backup has
+  made a hard link: it may hold the latest changes, so what they say is to put a copy in its
+  place, not to move it away. Nor do they beside any other file that they can tell is
   not SQLite's, by how it begins or, for `-shm`, by its size, since SQLite's locks would be
   lost if they opened it. So a file with no other name can pass for SQLite's: a `-shm` of a
   multiple of 4096 bytes, or a `-wal` or `-journal` that begins with zeros. musefs looks right
@@ -58,6 +60,8 @@ owner or attributes.
   for the plugins.
 - `musefs-db/src/side_files.rs::however_the_path_is_written_what_is_beside_the_store_is_seen`
 - `musefs-db/src/migrate.rs::what_is_put_beside_the_store_after_it_was_opened_is_seen`
+- `musefs-db/src/side_files.rs::a_store_whose_log_is_a_hard_link_opens_with_all_in_it_as_the_refusal_says`,
+  and `contrib/python-musefs/tests/test_side_files.py::test_a_log_that_is_a_hard_link_keeps_its_changes_as_the_refusal_says`
 - `musefs/tests/migrate_killed.rs::a_kill_leaves_a_store_or_a_snapshot_that_is_whole`: what
   SQLite itself leaves there does not keep the store shut.
 - `musefs-fuse/tests/read_consistency.rs::write_ops_are_refused_on_read_only_mount`

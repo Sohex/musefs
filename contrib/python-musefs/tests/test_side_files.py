@@ -113,6 +113,31 @@ def test_one_of_sqlites_that_has_another_name_is_not_opened(tmp_path, suffix):
         connect(str(tmp_path / "s.db"))
 
 
+def test_a_log_that_is_a_hard_link_keeps_its_changes_as_the_refusal_says(tmp_path):
+    writer = _store(tmp_path / "live.db")
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    writer.execute("INSERT INTO t VALUES (1)")
+    writer.commit()
+    # As a power cut leaves it.
+    log = tmp_path / "s.db-wal"
+    shutil.copy(tmp_path / "live.db", tmp_path / "s.db")
+    shutil.copy(tmp_path / "live.db-wal", log)
+    os.link(log, tmp_path / "backup")
+    before = log.read_bytes()
+    with pytest.raises(ForeignSideFile) as refused:
+        connect(str(tmp_path / "s.db"))
+    assert "may hold its latest changes" in str(refused.value)
+    assert "put a copy of it in its place" in str(refused.value)
+
+    shutil.copy(log, tmp_path / "copy")
+    os.replace(tmp_path / "copy", log)
+    conn = connect(str(tmp_path / "s.db"))
+    assert conn.execute("SELECT x FROM t").fetchall() == [(1,)]
+    conn.close()
+    writer.close()
+    assert (tmp_path / "backup").read_bytes() == before
+
+
 def _assert_locked(path):
     # Another process, as the locks are for those.
     code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"

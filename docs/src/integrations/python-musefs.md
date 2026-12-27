@@ -353,8 +353,10 @@ for a custom write loop)
 **Exceptions**
 
 - `ForeignSideFile(path)` — from `connect`: SQLite would destroy the file at `path`, for
-  it has the name of one that SQLite keeps beside the DB, but is something else. A
-  `sqlite3.OperationalError`.
+  it has the name of one that SQLite keeps beside the DB, but is something else, a link, or
+  has another name too. If it is the DB's own, to which a backup can have made a hard link,
+  do not move it away, as the latest changes can be in it: put a copy in its place, while
+  nothing uses the DB. A `sqlite3.OperationalError`.
 - `SchemaMismatch(found)` — schema-version skew; `.found` is the DB's version.
   The message names which side is behind and the fix: a store newer than the
   plugin means upgrading the plugin, an older one means upgrading musefs and running

@@ -30,7 +30,8 @@ unsupported](../guide/scanning.md#files-musefs-does-not-serve), taking their
 curated tags with them. It adds no new files; run `musefs scan` over the library
 for those, and also after you rename or move files, before the timer next runs: a prune
 [takes a renamed file for a deleted one](../guide/maintenance.md#what-a-prune-keeps). If the library, or part of it, is on a drive that is not mounted, those
-tracks are kept and the unit fails. It also fails, and keeps them, after you delete a
+tracks are kept and the unit fails. It fails too as long as there is no store, which
+the first `musefs scan` makes. It also fails, and keeps them, after you delete a
 whole folder: run the prune by hand with `--recursive` then, as [the maintenance
 page](../guide/maintenance.md#what-a-prune-keeps) describes. Do not put
 `--recursive` or `--confirm` in the unit, where nobody has checked that the drives are

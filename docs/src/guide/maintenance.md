@@ -32,6 +32,8 @@ musefs revalidate /path/to/music --db library.db --prune --recursive  # and the 
 musefs revalidate /path/to/music --db library.db --prune --dry-run  # list what --prune would delete
 ```
 
+If there is no store at `--db`, it fails and makes none; `musefs scan` does that.
+
 By default `revalidate` never deletes anything. Pass `--prune` to delete tracks
 whose backing file is gone from disk (scoped to the revalidated root) and
 garbage-collect any art left unreferenced. It also deletes a track whose file is

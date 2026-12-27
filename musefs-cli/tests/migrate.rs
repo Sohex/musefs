@@ -553,3 +553,13 @@ fn an_explicit_revalidate_that_cannot_run_fails_after_upgrading() {
     let err = run_migrate(&migrate_args).unwrap_err().to_string();
     assert!(err.contains("--revalidate was not run"), "a retry: {err}");
 }
+
+#[test]
+fn an_empty_file_is_no_store_to_migrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("empty.db");
+    std::fs::write(&db, "").unwrap();
+    let said = run_migrate(&args(&db)).unwrap_err().to_string();
+    assert!(said.contains("is empty"), "{said}");
+    assert_eq!(std::fs::read(&db).unwrap(), b"");
+}

@@ -20,6 +20,11 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   in `skipped_invalid`. The limits are in `musefs_common.constants`, and
   [listed](https://sohex.github.io/musefs/architecture/store.html#what-one-track-can-hold).
 
+- **`ForeignSideFile`**, a `sqlite3.OperationalError`: `connect` raises it rather than have
+  SQLite write over a file that has the name of one of its own beside the store, such as a
+  hard link to a song. If that is the store's own log, to which a backup has made a hard
+  link, the message says how to keep what is in it.
+
 - **Picard 3 is supported** (musefs #833), by the same plugin folder as Picard 2. It
   goes in another place, `plugins3`:
   [where](https://sohex.github.io/musefs/integrations/picard.html#install).

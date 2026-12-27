@@ -526,7 +526,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   included. Now musefs and the plugins do not open a store beside a file with such a name
   that has another name too, or that they can tell is not SQLite's, and say which one it is.
   What they can tell has [limits](docs/src/contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
-  `migrate` looks again once you have answered its question.
+  `migrate` looks again once you have answered its question. If the file is the store's own,
+  to which a backup has made a hard link, the message says how to keep what is in it.
+
+- **`revalidate` fails if the store is not there.** With a mistyped `--db` it made an empty
+  store at that path, said that nothing had changed and exited with `0`. It now exits with
+  `1`, as `mount`, `vacuum` and a `--dry-run` do, and makes none.
+
+- **`migrate` says so if the store is an empty file**, where it stopped with
+  `no such table: main.art`.
 
 - **`migrate` refuses a store whose tables someone has altered**, as with a foreign key of
   their own. It rebuilt them as musefs has them, which could delete rows of other tables.

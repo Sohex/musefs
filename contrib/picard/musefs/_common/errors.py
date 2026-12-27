@@ -55,7 +55,11 @@ class ForeignSideFile(sqlite3.OperationalError):  # noqa: N818
         self.path = path
         super().__init__(
             f"opening the musefs DB would destroy {path}: it has the name of a file that "
-            f"SQLite keeps beside the DB, but is something else, or a link; move it away"
+            f"SQLite keeps beside the DB, but is something else, a link, or has another name "
+            f"too (a hard link). If it is something else, such as a song, move it away. If it "
+            f"is the DB's own, which a backup can have linked to, do not: it may hold its "
+            f"latest changes. Stop what uses the DB, and if the file is still there, put a "
+            f"copy of it in its place"
         )
 
 

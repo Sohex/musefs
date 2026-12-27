@@ -599,6 +599,18 @@ fn outermost(targets: &[PathBuf], prune: bool, looked: impl Fn()) -> Result<Vec<
         .collect())
 }
 
+/// Refuse to revalidate a store that is not there. To open it would make an empty one at what
+/// is a mistyped path, and that has nothing to refresh, so all would seem well.
+fn ensure_there_to_revalidate(db_path: &Path) -> Result<()> {
+    // Why it cannot be told is for the open to say.
+    anyhow::ensure!(
+        db_path.try_exists().unwrap_or(true),
+        "database not found: {} (nothing to revalidate; `musefs scan` creates one)",
+        db_path.display()
+    );
+    Ok(())
+}
+
 /// Open the DB once and revalidate each target, preserving curated metadata.
 /// Returns how much it left undone: files that failed or changed while they were read,
 /// what the walk could not read, and tracks that a prune kept because their folder is
@@ -618,6 +630,7 @@ pub fn run_revalidate(
     exclude: &[PathBuf],
 ) -> Result<u64> {
     let exclude = exclusions(exclude, targets)?;
+    ensure_there_to_revalidate(db_path)?;
     let db =
         Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
@@ -689,11 +702,7 @@ pub fn run_prune_preview(
     exclude: &[PathBuf],
 ) -> Result<u64> {
     let exclude = exclusions(exclude, targets)?;
-    anyhow::ensure!(
-        db_path.exists(),
-        "database does not exist: {}",
-        db_path.display()
-    );
+    ensure_there_to_revalidate(db_path)?;
     let db = Db::open_readonly(db_path)
         .with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
@@ -1406,6 +1415,13 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             db.display()
         ),
         checked => checked?,
+    }
+    // There is nothing in one of version 0, or the check would have named it.
+    if from == 0 {
+        anyhow::bail!(
+            "{} is empty: there is nothing to migrate, and `musefs scan` makes a store of it",
+            db.display()
+        );
     }
 
     // Refuse a store somebody else is using before reporting anything, so the
