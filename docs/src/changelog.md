@@ -1019,6 +1019,11 @@ see the [Release notes](release-notes.md).
 - **`revalidate` fails if the store is not there.** With a mistyped `--db` it made an empty
   store at that path, said that nothing had changed and exited with `0`. It now exits with
   `1`, as `mount`, `vacuum` and a `--dry-run` do, and makes none.
+  An empty file is no store either, for any of the four: only `scan` makes one of it.
+
+- **`scan` refuses a target that lies in what another one leaves out**, as `revalidate` does:
+  `scan library favorites --exclude incoming`, where `favorites` leads into
+  `library/incoming`. It scanned that after all, and with `--force` replaced the tags there.
 
 - **`migrate` says so if the store is an empty file**, where it stopped with
   `no such table: main.art`.
@@ -1463,10 +1468,14 @@ see the [Release notes](release-notes.md).
   - The identity check left out names `LIKE 'sqlite_%'`, where `_` stands for any
     character. A table named `sqliteMetadata` with a cascade from `tracks` passed, and was
     emptied. It is a `GLOB` now.
-  - `Db::open` checks the version and the schema before it sets the journal mode, which
-    stays with the file. A database that it refused was left in WAL mode.
-  - A repair corrects a picture's digest and length (`Rejections::refiled`) and deletes
-    it only where another row has that digest for other bytes. A link that moves to
+  - `Db::open` checks the version, the schema and the foreign keys before it sets the journal
+    mode, which stays with the file. A database that it refused was left in WAL mode, and so
+    was one whose upgrade failed.
+  - `Db::open_existing` makes no store, and refuses an empty database with
+    `DbError::EmptyStore`, as `Db::open_readonly` does.
+  - A repair corrects a picture's digest and length (`Rejections::refiled`), also where the
+    new schema would take the row, since it cannot tell that the digest is of other bytes
+    (`Rejections::mislabelled`). So none is deleted for its digest. A link that moves to
     another row keeps its own type and dimensions, as it moves after V4 has put those on
     the link. `Rejections::deleted` counts what goes, and the report before the question
     says how many rows are deleted, corrected and moved.

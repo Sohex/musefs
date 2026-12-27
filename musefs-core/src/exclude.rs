@@ -1,5 +1,6 @@
 //! What a scan or a revalidate is told to leave alone (`--exclude`).
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
@@ -86,6 +87,28 @@ impl Exclusions {
         self.check_name(target)?;
         // Why one cannot be resolved is for its scan to say.
         std::fs::canonicalize(target).map_or(Ok(()), |real| self.check_target(&real, &real))
+    }
+
+    /// [`Exclusions::check`] for each of `targets`, and refuse one inside another that leaves
+    /// it out. In a pass of its own it would be read after all, since what is above a target
+    /// does not count for that.
+    pub fn check_all(&self, targets: &[PathBuf]) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        for target in targets {
+            self.check(target)?;
+        }
+        let real: HashSet<PathBuf> = targets
+            .iter()
+            .filter_map(|target| std::fs::canonicalize(target).ok())
+            .collect();
+        for target in &real {
+            for root in target.ancestors().filter(|&above| real.contains(above)) {
+                self.check_target(target, root)?;
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a target whose own name, as it is given, is left out. It may be a link, and then
@@ -541,5 +564,34 @@ mod tests {
         let said = crate::warn_limit::log_capture::messages_containing(named);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("not-there"), "{said:?}");
+    }
+
+    /// A target inside another that leaves it out, by way of a link or not, in either order.
+    #[test]
+    fn a_target_that_another_leaves_out_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("music");
+        let album = root.join("incoming/album");
+        std::fs::create_dir_all(&album).unwrap();
+        let link = dir.path().join("favorites");
+        std::os::unix::fs::symlink(&album, &link).unwrap();
+        for exclude in [PathBuf::from("incoming"), root.join("incoming")] {
+            let by_path = exclude.is_absolute();
+            let exclusions = Exclusions::new(&[exclude]).unwrap();
+            for inner in [&album, &link] {
+                for targets in [[root.clone(), inner.clone()], [inner.clone(), root.clone()]] {
+                    let err = exclusions.check_all(&targets).unwrap_err();
+                    assert!(matches!(err, CoreError::ExcludedTarget { .. }), "{err:?}");
+                }
+                // By itself, what is above it does not count for a name.
+                assert_eq!(
+                    exclusions.check_all(std::slice::from_ref(inner)).is_err(),
+                    by_path
+                );
+            }
+            exclusions.check_all(std::slice::from_ref(&root)).unwrap();
+        }
+        let other = Exclusions::new(&["other".into()]).unwrap();
+        other.check_all(&[root, album, link]).unwrap();
     }
 }

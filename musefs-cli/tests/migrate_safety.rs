@@ -283,7 +283,15 @@ impl Store {
                 );
                 self.did("a tag of no track", Fate::NeedsRepair);
             }
-            2 | 3 => {
+            2 => {
+                let own = picture(self.picture_bytes(), "image/png", 333);
+                // Of a picture that is in the store, or in none.
+                let sha = digest(&[&own.data[..], b"before it was resized"].concat());
+                let art = self.art(&sha, &own);
+                self.link(track, art, own);
+                self.did("a picture under the digest of another", Fate::Upgrades);
+            }
+            3 => {
                 let own = picture(self.picture_bytes(), "image/png", 333);
                 let sha = match rng.below(3) {
                     0 => digest(&own.data).to_uppercase(),
@@ -530,7 +538,7 @@ fn one_store(seed: u64) {
         args.clear();
     }
 
-    for repair in [false, true] {
+    for repair in [rng.one_in(4), true] {
         let mut args = args.clone();
         if repair {
             args.push("--repair");
@@ -548,6 +556,15 @@ fn one_store(seed: u64) {
         Db::open(&db).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(user_version(&db), LATEST_VERSION, "{what}");
         assert_eq!(Content::read(&db), kept, "{what}");
+        if repair {
+            let conn = Connection::open(&db).unwrap();
+            let mut art = conn.prepare("SELECT sha256, data FROM art").unwrap();
+            let art = art.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            for row in art {
+                let (sha, data): (String, Vec<u8>) = row.unwrap();
+                assert_eq!(sha, digest(&data), "{what}");
+            }
+        }
         let mut now = bystanders(&dir, &db);
         assert!(now.remove(&to).is_some(), "{what}: no snapshot");
         assert_eq!(now, beside, "{what}");

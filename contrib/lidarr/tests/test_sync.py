@@ -1,3 +1,4 @@
+import errno
 import io
 import os
 import sqlite3
@@ -25,6 +26,7 @@ from musefs_common.store import (
     merge_tags,
     replace_tags,
     replace_track_art,
+    tags_for_track,
     track_ids_by_tag,
     upsert_art,
 )
@@ -257,9 +259,75 @@ def test_scan_if_enabled_scans_the_files_that_are_there(tmp_path, a_file, capsys
 
     scan_if_enabled(config=config, paths=[gone, str(a_file)], runner=runner)
     assert scanned == [[str(a_file)]] * 2
-    assert f"not scanned, not there: '{gone}'" in capsys.readouterr().err
+    assert f"skipped, not there: '{gone}'" in capsys.readouterr().err
     scan_if_enabled(config=config, paths=[gone], runner=runner)
     assert len(scanned) == 2
+
+
+@pytest.mark.parametrize("how", ["gone", "out of reach"])
+@pytest.mark.parametrize("mode", list(TagMode))
+def test_what_is_stored_of_a_file_that_cannot_be_scanned_stays(
+    how, mode, db_path, make_track, tmp_path, monkeypatch, capsys
+):
+    """The sync said that it skips it, and gave it Lidarr's tags all the same."""
+    paths = {name: tmp_path / name / "a.flac" for name in ("here", "away")}
+    ids = {}
+    for name, path in paths.items():
+        path.parent.mkdir()
+        path.write_bytes(b"")
+        ids[name] = make_track(str(path))
+    conn = connect(db_path)
+    for track_id in ids.values():
+        replace_tags(conn, track_id, [("title", "Before"), (MANAGED_KEY, MANAGED_VALUE)])
+    conn.commit()
+    if how == "gone":
+        paths["away"].unlink()
+    else:
+        stat = os.stat
+
+        def refuse(path, *args, **kwargs):
+            if path == str(paths["away"]):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", refuse)
+    files = [
+        {"id": n, "albumId": 20, "artistId": 10, "path": str(path)}
+        for n, path in enumerate(paths.values(), 1)
+    ]
+    scanned = []
+
+    def scanner(_binary, _db, targets, **_kwargs):
+        scanned.append(targets)
+
+    stats = sync_event_with_payloads(
+        config=SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, tags=mode),
+        rows_before={},
+        event=LidarrEvent(
+            event_type=EventType.ALBUM_DOWNLOAD,
+            raw_type="AlbumDownload",
+            paths=[file["path"] for file in files],
+        ),
+        track_files=files,
+        tracks=[{"trackFileId": n, "title": "After"} for n in (1, 2)],
+        albums_by_id={20: {"id": 20, "title": "Album"}},
+        artists_by_id={10: {"id": 10, "artistName": "Artist"}},
+        scanner=scanner,
+    )
+    assert scanned[:2] == [[str(paths["here"])]] * 2
+    titles = {
+        name: {row.key: row.value for row in tags_for_track(conn, track_id)}["title"]
+        for name, track_id in ids.items()
+    }
+    conn.close()
+    assert titles["away"] == "Before"
+    if mode is TagMode.REPLACE:
+        assert titles["here"] == "After"
+        assert (stats.synced, stats.skipped) == (1, 1)
+    else:
+        assert stats.skipped == 1
+    why = "not there" if how == "gone" else "cannot be reached (Permission denied)"
+    assert f"skipped, {why}: '{paths['away']}'" in capsys.readouterr().err
 
 
 def test_a_file_that_goes_while_it_is_scanned_does_not_stop_the_rest(tmp_path, a_file, capsys):

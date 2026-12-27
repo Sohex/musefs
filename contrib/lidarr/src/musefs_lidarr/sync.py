@@ -136,9 +136,10 @@ def _writing(config: SyncConfig):
 
 def scan_if_enabled(
     *, config: SyncConfig, paths: list[str], runner=run_scan, warning_printer=print
-) -> None:
+) -> set[str]:
     """Run ``musefs scan``, then ``musefs revalidate``, over ``paths`` when autoscan
-    is on and paths exist.
+    is on and paths exist. Return those that it had to leave out, since they are not there
+    or cannot be reached.
 
     ``scan`` adds the files the store does not have and leaves the rest alone, so
     one replaced since it was scanned would fail to open in the mount;
@@ -146,17 +147,14 @@ def scan_if_enabled(
     committed) is logged and tolerated — the import went through, so writing the
     tags Lidarr has for the files that did land beats writing none (#647).
     """
-    if not config.autoscan or not paths:
-        return
-
     named = set()
+    if not config.autoscan or not paths:
+        return named
 
-    def missing(path):
+    def missing(path, why):
         if path not in named:
             named.add(path)
-            warning_printer(
-                f"musefs-lidarr-sync: not scanned, not there: {path!a}", file=sys.stderr
-            )
+            warning_printer(f"musefs-lidarr-sync: skipped, {why}: {path!a}", file=sys.stderr)
 
     for revalidate in (False, True):
         result = scan_present(
@@ -169,6 +167,7 @@ def scan_if_enabled(
         )
         if result is not None and result.partial:
             warning_printer(f"musefs-lidarr-sync: {result.warning()}", file=sys.stderr)
+    return named
 
 
 def _has_store(config: SyncConfig) -> bool:
@@ -1046,7 +1045,7 @@ def sync_event_with_payloads(
 ) -> LidarrStats:
     """Scan, write tags, then prune what a rename or an upgrade left behind, for one
     event; return its stats."""
-    scan_if_enabled(config=config, paths=event.paths, runner=scanner)
+    missing = scan_if_enabled(config=config, paths=event.paths, runner=scanner)
     if not _has_store(config):
         if config.autoscan:  # none of the files is there, which the scan has said
             return LidarrStats(skipped=len(event.paths))
@@ -1061,12 +1060,14 @@ def sync_event_with_payloads(
         "artists_by_id": artists_by_id,
         "art_by_album_id": art_by_album_id,
     }
+    # What the store has of a file that could not be looked at stays as it is.
     stats = sync_records(
         config=config,
-        event=event,
+        event=replace(event, paths=[path for path in event.paths if path not in missing]),
         scanner=scanner,
         **payloads,
     )
+    stats.skipped += len(missing)
     sync_rename_prune(config=config, event=event, stats=stats, scanner=scanner, **payloads)
     with contextlib.closing(connect(config.db_path)) as conn:
         paths = [realpath_key(track_file["path"]) for track_file in track_files]

@@ -1460,9 +1460,27 @@ fn gated(found: i64) -> crate::error::DbError {
     }
 }
 
-/// Refuse a store of another version by name, for an open that cannot migrate it. One
-/// of version 0 is no store at all, which [`validate_identity`] says.
+/// Refuse a database that has nothing in it. [`validate_identity`] would say of it that
+/// something altered it.
+pub(crate) fn check_not_empty(conn: &Connection) -> Result<()> {
+    // Both by one statement, or a store being created could show its old version with its
+    // new tables.
+    let empty: bool = conn.query_row(
+        "SELECT user_version = 0 AND NOT EXISTS (SELECT 1 FROM sqlite_master) \
+         FROM pragma_user_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if empty {
+        return Err(crate::error::DbError::EmptyStore);
+    }
+    Ok(())
+}
+
+/// Refuse a store of another version by name, for an open that cannot migrate it, and an
+/// empty one.
 pub(crate) fn check_version(conn: &Connection) -> Result<()> {
+    check_not_empty(conn)?;
     let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if found > LATEST_VERSION {
         return Err(crate::error::DbError::StoreTooNew {
@@ -2323,9 +2341,10 @@ fn columns(conn: &Connection, table: &str) -> crate::Result<Vec<String>> {
     Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Refuse what [`migrate`] and [`validate_identity`] would, as far as the version and the
-/// schema show it, and write nothing. For an open that has yet to change anything.
-pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<()> {
+/// Refuse what [`migrate`] and [`validate_identity`] would, and write nothing. For an open
+/// that has yet to change anything. Returns whether [`validate_identity`] is still to be
+/// asked, which it is for a store that has something left to migrate.
+pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<bool> {
     // One read, or a store that another process is creating could show its old version
     // with its new tables.
     let tx = conn.unchecked_transaction()?;
@@ -2340,9 +2359,11 @@ pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<()> {
         return Err(gated(found));
     }
     if found == LATEST_VERSION {
-        validate_objects(&tx)
+        validate_identity(&tx)?;
+        Ok(false)
     } else {
-        check_ours(&tx, found)
+        check_ours(&tx, found)?;
+        Ok(true)
     }
 }
 

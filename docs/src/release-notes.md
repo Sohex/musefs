@@ -213,9 +213,9 @@ not want first.
 An art row with a wrong digest or length can only have come from a tool other than
 musefs or its plugins. Its image is fine, so `--repair` keeps it and corrects the row, or
 moves its links to the row that already holds the same image. Each link keeps its own
-type, dimensions and description. The
-[maintenance guide](guide/maintenance.md#rows-the-new-schema-refuses) names the one case
-where the picture is deleted.
+type, dimensions and description. A digest that is another image's does not stop the upgrade;
+`migrate` says how many there are, and `--repair` corrects those
+[too](guide/maintenance.md#rows-the-new-schema-refuses).
 
 **4. Revalidate afterwards.** Accept `migrate`'s offer to revalidate your
 library, or run `musefs revalidate /path/to/music --db library.db` yourself. The

@@ -169,9 +169,28 @@ pub(crate) fn literal(path: &Path) -> PathBuf {
 }
 
 impl Db<ReadWrite> {
+    /// Open the store at `path`, and make one there if there is none.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Db> {
-        let p = path.as_ref().to_path_buf();
-        let mut conn = Connection::open(side_files::check(&p)?)?;
+        Self::open_with(path.as_ref(), rusqlite::OpenFlags::default())
+    }
+
+    /// Open the store at `path`, for what has no use for a new one. A database without
+    /// anything in it is refused with [`DbError::EmptyStore`], and left as it is.
+    pub fn open_existing<P: AsRef<Path>>(path: P) -> Result<Db> {
+        let create = rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        Self::open_with(
+            path.as_ref(),
+            rusqlite::OpenFlags::default().difference(create),
+        )
+    }
+
+    fn open_with(path: &Path, flags: rusqlite::OpenFlags) -> Result<Db> {
+        let p = path.to_path_buf();
+        let mut conn = Connection::open_with_flags(side_files::check(&p)?, flags)?;
+        if !flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_CREATE) {
+            conn.busy_timeout(Duration::from_secs(5))?;
+            schema::check_not_empty(&conn)?;
+        }
         Self::configure(&mut conn, true)?;
         Ok(Db {
             conn,
@@ -203,15 +222,19 @@ impl Db<ReadWrite> {
         conn.busy_timeout(Duration::from_secs(5))?;
         bound_lengths(conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        let mut unchecked = true;
         if wal {
             // The journal mode stays with the file, so not in one that is refused.
-            schema::check_before_open(conn)?;
+            unchecked = schema::check_before_open(conn)?;
             // journal_mode returns the resulting mode; query_row consumes it
             // (pragma_update would error on a result-returning pragma).
             let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         }
         schema::migrate(conn)?;
-        schema::validate_identity(conn)?;
+        // Once is enough: it reads the whole store.
+        if unchecked {
+            schema::validate_identity(conn)?;
+        }
         Ok(())
     }
 
@@ -394,6 +417,18 @@ mod tests {
         for version in 1..latest {
             cases.push((format!("ours at {version}"), Box::new(ours(version))));
         }
+        // Whole by its tables, and with a row that belongs to nothing.
+        let orphaned = move |path: &std::path::Path| {
+            ours(latest)(path);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.pragma_update(None, "foreign_keys", false).unwrap();
+            conn.execute(
+                "INSERT INTO tags (track_id, key, value) VALUES (999, 'a', 'b')",
+                [],
+            )
+            .unwrap();
+        };
+        cases.push(("an orphan".to_owned(), Box::new(orphaned)));
         for (what, make) in cases {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("a.db");
@@ -410,6 +445,35 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{what}");
         }
+    }
+
+    /// An open for a store that is to be there makes none, not even out of an empty file.
+    #[test]
+    fn open_existing_makes_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        Db::open_existing(&path).unwrap_err();
+        assert!(!path.exists());
+        std::fs::write(&path, "").unwrap();
+        for err in [
+            Db::open_existing(&path).err(),
+            Db::open_readonly(&path).err(),
+        ] {
+            assert!(matches!(err, Some(DbError::EmptyStore)), "{err:?}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        // Something else's is still said to be that.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE theirs (a)").unwrap();
+        drop(conn);
+        let err = Db::open_existing(&path).err();
+        assert!(
+            matches!(err, Some(DbError::SchemaMismatch { .. })),
+            "{err:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        drop(Db::open(&path).unwrap());
+        Db::open_existing(&path).unwrap();
     }
 
     /// By name, as an open that could migrate it does.
@@ -442,7 +506,7 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(matches!(
             Db::open_readonly(&empty),
-            Err(DbError::SchemaMismatch { .. })
+            Err(DbError::EmptyStore)
         ));
         assert_eq!(std::fs::read(&empty).unwrap(), b"");
     }

@@ -250,6 +250,7 @@ files move or drives come back.
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
 - `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
+- `musefs/tests/cli_process.rs::a_target_in_what_another_leaves_out_is_refused_before_anything_is_written`
 - `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
 - `musefs/tests/cli_process.rs::a_track_that_is_excluded_by_way_of_a_dangling_link_is_not_pruned`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_deletes_what_the_shared_table_says`:
@@ -290,8 +291,8 @@ or one of another version, is left as it was by every other command too.
 - A snapshot of a store that is damaged is damaged too.
 - The tests kill the process, not the machine. For a power cut, this relies on SQLite,
   and on the disk keeping what it says it has written.
-- `--repair` deletes one row of a path stored twice, and a picture whose digest another
-  row has for other bytes
+- `--repair` deletes one row of a path stored twice, and what is wrong with more than how
+  it is filed
   ([rows the new schema refuses](../guide/maintenance.md#rows-the-new-schema-refuses)).
 
 **Tests**
@@ -307,6 +308,9 @@ or one of another version, is left as it was by every other command too.
 - `musefs-db/src/schema.rs::a_store_of_an_older_version_holds_only_what_is_musefss`
 - `musefs-db/src/lib.rs::open_leaves_a_database_it_refuses_as_it_was`
 - `musefs-db/src/migrate.rs::pictures_with_each_others_digests_both_get_their_own`
+- `musefs-db/src/migrate.rs::a_digest_of_other_bytes_is_told_and_repaired`
+- `musefs-db/src/lib.rs::open_existing_makes_no_store`
+- `musefs/tests/cli_process.rs::nothing_but_a_scan_makes_a_store_of_an_empty_file`
 
 ### What a writer accepts, the mount can open
 

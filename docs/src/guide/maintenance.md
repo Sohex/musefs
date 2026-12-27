@@ -313,7 +313,7 @@ If any are found, the command reports them per table and stops:
   art: 1 row(s)
   1 art row(s) hold a picture under a digest or length that is not its own: --repair corrects them
 In all, --repair deletes 1 row(s), corrects 1 picture(s) and moves 0 picture link(s).
-They were written before the constraint that now refuses them, or by a writer with the constraints turned off.
+The refused rows were written before the constraint that now refuses them, or by a writer with the constraints turned off.
 musefs: refusing to upgrade library.db: 2 row(s) would be rejected. Pass --repair to delete 1 and correct 1, or fix them yourself first. The upgrade changes nothing until this is resolved
 ```
 
@@ -341,9 +341,13 @@ the image. musefs and the `contrib` plugins have always written them so, and a r
 fails this was written by another tool. The image itself is fine, so `--repair` **keeps
 it** and works out the right digest and length from its bytes. If another row already
 holds the same image, the links move to that row and the refused one goes. Every link
-keeps its own type, dimensions and description. The one picture that is deleted, with
-its links, is one whose digest belongs to a row with *other* bytes, where no row holds
-the same image: two rows cannot have one digest.
+keeps its own type, dimensions and description.
+
+A digest can also look right and be that of *another* image, as when a tool resizes a cover
+and stores it under the digest from before. The new schema cannot tell, so that does not stop
+the upgrade. But `migrate` compares each digest with the image, says how many are wrong,
+and `--repair` corrects them too. Without it they stay as they are, and a later `scan --force`
+fails for a file whose own picture has that digest.
 
 **One path stored twice.** Before 2.0.0 a track's path was text, and a tool that
 bound it as bytes could add a second row for a file musefs already had: SQLite
@@ -504,7 +508,7 @@ The two offers decline themselves unless you ask for them:
 | Flag | Effect |
 | ---- | ------ |
 | `--yes` / `-y` | Upgrade without asking. Required off a terminal. |
-| `--repair` | Delete rows the new schema refuses, and correct pictures filed under a wrong digest or length. Nothing is deleted without it; refuses alongside `--no-snapshot`. |
+| `--repair` | Delete rows the new schema refuses, and correct pictures filed under a wrong digest or length, also where the schema would take them. Nothing is deleted without it; refuses alongside `--no-snapshot`. |
 | `--snapshot PATH` | Write the snapshot here instead of beside the store. |
 | `--no-snapshot` | Take no snapshot. The upgrade is then not reversible. |
 | `--vacuum` / `--vacuum=false` | Compact afterwards, or do not. Omit to be asked. On a store already upgraded it does nothing and says so; run `musefs vacuum`. |

@@ -1057,6 +1057,103 @@ fn a_revalidate_of_a_store_that_is_not_there_fails_and_makes_none() {
     }
 }
 
+/// Nor does one of an empty file. Only `scan` makes a store.
+#[test]
+fn nothing_but_a_scan_makes_a_store_of_an_empty_file() {
+    let (dir, library, _) = library_with_one_flac();
+    let db = dir.path().join("empty.db");
+    std::fs::write(&db, "").unwrap();
+    let library = library.to_str().unwrap();
+    for args in [
+        &["revalidate", library][..],
+        &["revalidate", library, "--prune"],
+        &["revalidate", library, "--prune", "--dry-run"],
+        &["vacuum"],
+        &["mount", "--dry-run"],
+        &["mount", dir.path().to_str().unwrap()],
+    ] {
+        let out = musefs().args(args).arg("--db").arg(&db).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("no store in it yet"), "{args:?}: {stderr}");
+        assert!(stderr.contains("empty.db"), "{args:?}: {stderr}");
+        assert_eq!(std::fs::read(&db).unwrap(), b"", "{args:?}");
+    }
+    let scan = musefs().args(["scan", library, "--db"]).arg(&db).output();
+    assert_eq!(scan.unwrap().status.code(), Some(0));
+}
+
+/// A target can lie in what another leaves out by way of a link too. Its own pass would
+/// read it, and `--force` would write over what is stored of it.
+#[test]
+fn a_target_in_what_another_leaves_out_is_refused_before_anything_is_written() {
+    let library = Excluding::new(&["incoming/album/a.flac", "b.flac"]);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let favorites = library.root.with_file_name("favorites");
+    std::os::unix::fs::symlink("music/incoming/album", &favorites).unwrap();
+    let favorites = favorites.to_str().unwrap();
+    let conn = rusqlite::Connection::open(&library.db).unwrap();
+    conn.execute_batch(
+        "DELETE FROM tags; INSERT INTO tags (track_id, key, value) \
+         SELECT id, 'title', 'Mine' FROM tracks",
+    )
+    .unwrap();
+    for exclude in ["incoming", "./incoming"] {
+        for command in [&["scan", "--force"][..], &["scan"], &["revalidate"]] {
+            for targets in [[".", favorites], [favorites, "."]] {
+                let args = [command, &targets[..], &["--exclude", exclude]].concat();
+                let (code, said) = library.run(&args);
+                assert_eq!(code, Some(1), "{args:?}: {said}");
+                assert!(said.contains("is a target, but"), "{args:?}: {said}");
+                let sql = "SELECT count(*) FROM tags WHERE value = 'Mine'";
+                let mine: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(mine, 2, "{args:?}");
+            }
+        }
+    }
+    // What none of them leaves out can be in both.
+    let args = ["scan", ".", favorites, "--exclude", "other"];
+    assert_eq!(library.run(&args).0, Some(0));
+}
+
+/// The new schema takes a digest that is another picture's, so it is up to `--repair`.
+#[test]
+fn migrate_tells_of_a_picture_under_the_digest_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    conn.execute(
+        "INSERT INTO art (sha256, mime, byte_len, data) VALUES (?1, 'image/png', 1, X'01')",
+        ["c".repeat(64)],
+    )
+    .unwrap();
+    drop(conn);
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&db, &copy).unwrap();
+    let digests = |db: &Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn.prepare("SELECT sha256 FROM art ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    // Of that one byte.
+    let own = "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a";
+    for (db, extra, digest) in [
+        (&db, &[][..], "c".repeat(64)),
+        (&copy, &["--repair"], own.to_owned()),
+    ] {
+        let out = migrate(db, extra);
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {said}");
+        assert!(
+            said.contains("1 picture(s) in this store are filed under a digest that is not"),
+            "{said}"
+        );
+        assert!(!said.contains("not valid under"), "{said}");
+        assert_eq!(said.contains("repaired: "), !extra.is_empty(), "{said}");
+        assert_eq!(digests(db)[1], digest, "{extra:?}");
+    }
+}
+
 /// As `touch` leaves one, or a program that opened it and was stopped.
 #[test]
 fn migrate_says_that_an_empty_store_is_empty() {
@@ -1508,7 +1605,7 @@ fn migrate_reports_duplicates_and_relinks_then_what_the_repair_did() {
     );
     assert!(
         stdout.contains(
-            "  1 picture link(s) point at a refused art row with a correctly filed copy of \
+            "  1 picture link(s) point at a wrongly filed art row with a correctly filed copy of \
              the same image"
         ),
         "{stdout}"
@@ -1527,13 +1624,13 @@ fn migrate_reports_duplicates_and_relinks_then_what_the_repair_did() {
             .unwrap_or_else(|| panic!("no {needle:?} in: {stdout}"))
     };
     let planned = position(
-        "--repair: 2 row(s) the new schema refuses will be deleted as part of the upgrade, \
+        "--repair: 2 row(s) will be deleted as part of the upgrade, \
          and 1 picture link(s) moved onto a correctly filed copy of the same image; if the \
          upgrade fails, they are kept.",
     );
     let migrated = position("migrated ");
     let done = position(
-        "repaired: deleted 2 row(s) the new schema refused, and 1 picture link(s) moved onto \
+        "repaired: deleted 2 row(s), and 1 picture link(s) moved onto \
          a correctly filed copy of the same image",
     );
     assert!(planned < migrated && migrated < done, "{stdout}");
@@ -2270,6 +2367,8 @@ fn an_exclusion_that_cannot_be_meant_changes_nothing() {
         &["scan", x, "--exclude", x][..],
         &["scan", x, "--exclude", root],
         &["revalidate", ".", x, "--exclude", "x"],
+        &["scan", ".", x, "--exclude", "x"],
+        &["scan", x, ".", "--force", "--exclude", x],
         &["revalidate", "x/a.flac", "--exclude", x],
     ] {
         let (code, said) = library.run(args);

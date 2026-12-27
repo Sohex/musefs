@@ -1412,6 +1412,18 @@ fn read_mp3_tail(file: &std::fs::File, file_len: u64) -> std::io::Result<Option<
     Ok(None)
 }
 
+/// Take a file that ends sooner than it says, or than it did a moment ago, for one that
+/// failed: the disk is not at fault. The s2 check of [`probe_file`] tells the two apart. Any
+/// other error of a read stays one.
+fn or_too_short(path: &Path, probed: std::io::Result<ProbeBody>) -> std::io::Result<ProbeBody> {
+    match probed {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Ok(ProbeBody::Failed(skipped(path, &e.to_string())))
+        }
+        probed => probed,
+    }
+}
+
 /// Bounded probe of one backing file: open once, fstat before and after the
 /// probe, and report `Raced` when the file moved mid-probe — so the stored
 /// stamp, the probed bytes and the derived checksums provably share one inode
@@ -1447,14 +1459,7 @@ fn probe_file(
     #[cfg(test)]
     fire_after_s1();
 
-    let probed = match probe_body(path, &file, s1.size, window) {
-        // It ends sooner than it says, or than it did a moment ago, which the s2 check below
-        // tells apart. Either way the disk is not at fault.
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            ProbeBody::Failed(skipped(path, &e.to_string()))
-        }
-        probed => probed?,
-    };
+    let probed = or_too_short(path, probe_body(path, &file, s1.size, window))?;
     // Inside the sandwich: the s2 check below covers the checksum reads too.
     let settled = match probed {
         ProbeBody::Failed(f) => Err(f),

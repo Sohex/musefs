@@ -347,6 +347,9 @@ from the old one. A store whose
 third-party tool bumped the schema) is refused up front with a distinct
 "store is newer than this binary" error rather than silently treated as
 already-migrated — an older binary must not risk misreading a newer contract.
+Only the schemas of releases are upgraded: a store that a development build of 2.0.0 made or
+upgraded can have a version 4 that differs, and is refused. Scan anew, or upgrade the
+snapshot from before it again.
 
 **Migrations announce themselves.** The opposite direction — an open that finds
 an *older* store and upgrades it in place — is irreversible (the store stops

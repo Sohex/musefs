@@ -59,6 +59,8 @@ pub struct Rejections {
     duplicates: Vec<DuplicatePath>,
     relinked: u64,
     refiled: u64,
+    deleted: u64,
+    mislabelled: u64,
 }
 
 impl Rejections {
@@ -80,8 +82,8 @@ impl Rejections {
         self.relinked
     }
 
-    /// Those of the refused `art` rows that a repair gives the digest and the length
-    /// their bytes have, instead of deleting them. No other row holds the same bytes.
+    /// The `art` rows that a repair gives the digest and the length their bytes have,
+    /// instead of deleting them. No other row holds the same bytes.
     pub fn refiled(&self) -> u64 {
         self.refiled
     }
@@ -91,9 +93,22 @@ impl Rejections {
         self.tables.iter().map(|t| t.rejected).sum()
     }
 
-    /// The refused rows a repair deletes: all but [`Rejections::refiled`].
+    /// The rows a repair deletes: the refused ones but [`Rejections::refiled`], and those
+    /// of [`Rejections::mislabelled`] whose picture another row has.
     pub fn deleted(&self) -> u64 {
-        self.total() - self.refiled
+        self.deleted
+    }
+
+    /// The `art` rows with a digest that is not that of their bytes, which the new schema
+    /// takes all the same: it cannot tell. A repair puts them right too. They are not
+    /// counted as refused.
+    pub fn mislabelled(&self) -> u64 {
+        self.mislabelled
+    }
+
+    /// Whether a repair would change anything.
+    pub fn needs_repair(&self) -> bool {
+        !self.is_empty() || self.mislabelled > 0
     }
 
     /// Whether the store migrates as it stands.
@@ -107,8 +122,10 @@ impl Rejections {
 struct Findings {
     /// Rowids each rebuilt table refuses, in the order a repair deletes them.
     refused: Vec<(&'static str, Vec<i64>)>,
-    /// `art` rows refused only for how their bytes are filed. Not in `refused`.
+    /// `art` rows with nothing wrong but how their bytes are filed. Not in `refused`.
     misfiled: Vec<Misfiled>,
+    /// How many of those the new schema takes as they are.
+    mislabelled: u64,
     /// How many links move from one of those to the row that has the bytes already.
     relinked: u64,
     duplicates: Vec<DuplicatePath>,
@@ -129,10 +146,13 @@ struct Misfiled {
 
 impl Findings {
     fn report(&self) -> Rejections {
+        let mislabelled = usize::try_from(self.mislabelled).expect("a count of rows held here");
         let misfiled = |table| match table {
-            "art" => self.misfiled.len(),
+            "art" => self.misfiled.len() - mislabelled,
             _ => 0,
         };
+        let refiled = self.misfiled.iter().filter(|m| m.twin.is_none()).count();
+        let refused: usize = self.refused.iter().map(|(_, rowids)| rowids.len()).sum();
         Rejections {
             tables: self
                 .refused
@@ -145,7 +165,9 @@ impl Findings {
                 .collect(),
             duplicates: self.duplicates.clone(),
             relinked: self.relinked,
-            refiled: self.misfiled.iter().filter(|m| m.twin.is_none()).count() as u64,
+            refiled: refiled as u64,
+            deleted: (refused + self.misfiled.len() - refiled) as u64,
+            mislabelled: self.mislabelled,
         }
     }
 
@@ -655,28 +677,41 @@ impl PendingMigration {
         Ok(found)
     }
 
-    /// Those of the refused `art` rows that only their digest or their length is wrong
+    /// The `art` rows that the new schema takes with a digest that is not that of their
+    /// bytes. They are taken out of the probe's table, for [`Self::misfiled`] to file them
+    /// again: what is left there under a digest are the bytes it is of.
+    fn mislabelled(&self) -> Result<Vec<i64>> {
+        let mut found = Vec::new();
+        let mut rows = self
+            .conn
+            .prepare("SELECT id, sha256, data FROM probe.art")?;
+        let mut rows = rows.query([])?;
+        while let Some(row) = rows.next()? {
+            let own = crate::art::sha256_hex(row.get_ref(2)?.as_blob().map_err(from_sql(2))?);
+            if own != row.get_ref(1)?.as_str().map_err(from_sql(1))? {
+                found.push(row.get(0)?);
+            }
+        }
+        let mut take_out = self.conn.prepare("DELETE FROM probe.art WHERE id = ?1")?;
+        for id in &found {
+            take_out.execute([id])?;
+        }
+        Ok(found)
+    }
+
+    /// Those of `candidates`, rows of `art`, that only their digest or their length is wrong
     /// with. They are put in the probe's table, so that their links are no orphans.
-    fn misfiled(&self, refused: &[i64]) -> Result<Vec<Misfiled>> {
+    fn misfiled(&self, candidates: &[i64]) -> Result<Vec<Misfiled>> {
         let mut keep = self.conn.prepare(
             "INSERT OR IGNORE INTO probe.art (rowid, id, sha256, byte_len, data) \
              SELECT rowid, id, ?2, length(data), data FROM main.art WHERE rowid = ?1",
         )?;
-        // By the digest first, which the table has an index on. A row that is filed under
-        // the digest of bytes it does not hold is in the way, and then it is by the bytes.
-        let mut holder = self.conn.prepare(
-            "SELECT held.id, held.data = mine.data FROM probe.art held, probe.art mine \
-             WHERE held.sha256 = ?1 AND mine.id = ?2",
-        )?;
-        let mut any = self.conn.prepare(
-            "SELECT held.id FROM probe.art held JOIN probe.art mine \
-             ON held.byte_len = mine.byte_len AND held.data = mine.data \
-             WHERE mine.id = ?1 AND held.id <> mine.id ORDER BY held.id",
-        )?;
-        // The rows that go, whose links have moved. None is a twin for the next.
-        let mut leaving = HashSet::new();
+        // Each row there is under the digest of its bytes, or under a stand-in.
+        let mut holder = self
+            .conn
+            .prepare("SELECT id FROM probe.art WHERE sha256 = ?1")?;
         let mut found: Vec<Misfiled> = Vec::new();
-        for &id in refused {
+        for &id in candidates {
             let stand_in = self.free_digest(id)?;
             if keep.execute(rusqlite::params![id, stand_in])? == 0 {
                 continue;
@@ -686,52 +721,22 @@ impl PendingMigration {
                     .query_row("SELECT data FROM probe.art WHERE id = ?1", [id], |r| {
                         Ok(crate::art::sha256_hex(r.get_ref(0)?.as_blob()?))
                     })?;
-            let held: Option<(i64, bool)> = holder
-                .query_row(rusqlite::params![digest, id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
-            let row = match held {
-                None => {
-                    self.conn.execute(
-                        "UPDATE probe.art SET sha256 = ?2 WHERE id = ?1",
-                        rusqlite::params![id, digest],
-                    )?;
-                    Misfiled {
-                        id,
-                        stand_in,
-                        digest,
-                        twin: None,
-                    }
-                }
-                Some((twin, true)) => Misfiled {
-                    id,
-                    digest: stand_in.clone(),
-                    stand_in,
-                    twin: Some(twin),
-                },
-                Some((_, false)) => {
-                    let twin = any
-                        .query_map([id], |r| r.get(0))?
-                        .find(|held| !matches!(held, Ok(held) if leaving.contains(held)))
-                        .transpose()?;
-                    if twin.is_none() {
-                        self.conn
-                            .execute("DELETE FROM probe.art WHERE id = ?1", [id])?;
-                        continue;
-                    }
-                    Misfiled {
-                        id,
-                        digest: stand_in.clone(),
-                        stand_in,
-                        twin,
-                    }
-                }
-            };
-            if row.twin.is_some() {
-                leaving.insert(id);
+            let twin: Option<i64> = holder.query_row([&digest], |r| r.get(0)).optional()?;
+            if twin.is_none() {
+                self.conn.execute(
+                    "UPDATE probe.art SET sha256 = ?2 WHERE id = ?1",
+                    rusqlite::params![id, digest],
+                )?;
             }
-            found.push(row);
+            found.push(Misfiled {
+                id,
+                digest: match twin {
+                    Some(_) => stand_in.clone(),
+                    None => digest,
+                },
+                stand_in,
+                twin,
+            });
         }
         Ok(found)
     }
@@ -798,7 +803,8 @@ impl PendingMigration {
                 .iter_mut()
                 .find(|(table, _)| *table == "art")
                 .expect("art is probed");
-            let misfiled = self.misfiled(art)?;
+            let mislabelled = self.mislabelled()?;
+            let misfiled = self.misfiled(&[&art[..], &mislabelled].concat())?;
             let kept: HashSet<i64> = misfiled.iter().map(|row| row.id).collect();
             art.retain(|id| !kept.contains(id));
             let mut relinked = 0;
@@ -822,6 +828,7 @@ impl PendingMigration {
             Ok(Findings {
                 refused: out,
                 misfiled,
+                mislabelled: mislabelled.len() as u64,
                 relinked,
                 duplicates: self.duplicates()?,
             })
@@ -928,7 +935,8 @@ impl PendingMigration {
     /// named by the probe; the cascade may take more.
     ///
     /// Two cases are decided rather than deleted wholesale. A picture whose bytes are
-    /// sound and whose digest or length is wrong gets the right ones. If another row holds
+    /// sound and whose digest or length is wrong gets the right ones, also where the schema
+    /// cannot tell ([`Rejections::mislabelled`]). If another row holds
     /// the same bytes already, its links move there, and keep their own type and size.
     /// And where two `tracks` rows share a path ([`DuplicatePath`]), the one
     /// carrying tags or art links keeps it; if both carry some, this refuses
@@ -973,8 +981,7 @@ impl PendingMigration {
     /// becomes an ordinary [`Db`], so it picks up what [`Db::open`] sets that the
     /// pre-flight had no use for. Write-ahead logging, which is what keeps a
     /// reader and a writer off each other's backs: the mode every musefs store
-    /// is in, restored whether or not the migration succeeded, so a refused
-    /// upgrade leaves the store in the mode it found it in. And the length limit,
+    /// is in. A refused upgrade leaves the store in the mode it found it in. And the length limit,
     /// which a store past V4's constraints can carry.
     ///
     /// Whatever was asked of the user since the store was opened, another program can have put
@@ -983,24 +990,36 @@ impl PendingMigration {
     pub fn apply(mut self) -> Result<Db> {
         side_files::check(&self.database)?;
         side_files::reserve(&self.database, "-journal")?;
+        let before: String = (self.conn).query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         let _: String = self
             .conn
             .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
         let plan = self.repair.take();
         let migrated = side_files::reserve(&self.database, "-journal")
             .and_then(|()| migrate_with(&mut self.conn, plan.as_ref(), false));
-        let restored = ["-journal", "-wal"]
-            .into_iter()
-            .try_for_each(|suffix| side_files::reserve(&self.database, suffix))
-            .and_then(|()| {
-                let set = |r: &rusqlite::Row| r.get::<_, String>(0);
-                Ok(self.conn.query_row("PRAGMA journal_mode = WAL", [], set)?)
-            });
-        migrated?;
-        restored?;
+        if migrated.is_ok() || before == "wal" {
+            let restored = ["-journal", "-wal"]
+                .into_iter()
+                .try_for_each(|suffix| side_files::reserve(&self.database, suffix))
+                .and_then(|()| {
+                    let set = |r: &rusqlite::Row| r.get::<_, String>(0);
+                    Ok(self.conn.query_row("PRAGMA journal_mode = WAL", [], set)?)
+                });
+            migrated?;
+            restored?;
+        } else {
+            migrated?;
+        }
         schema::validate_identity(&self.conn)?;
         crate::bound_lengths(&self.conn)?;
         Ok(Db::from_migrated(self.conn, self.path))
+    }
+}
+
+/// A value that is not of the type its column is to have.
+fn from_sql(column: usize) -> impl Fn(rusqlite::types::FromSqlError) -> rusqlite::Error {
+    move |e| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Null, Box::new(e))
     }
 }
 
@@ -1712,6 +1731,7 @@ mod apply_tests {
                 );
                 std::fs::remove_file(&side).unwrap();
                 PendingMigration::open(&path).unwrap().apply().unwrap();
+                assert_eq!(journal_mode(&path), "wal", "{mode} {suffix}");
             }
         }
     }
@@ -1733,10 +1753,15 @@ mod apply_tests {
         }
     }
 
-    /// An upgrade that fails part-way goes back to write-ahead logging too, so a
-    /// refused store is left in the mode it was found in.
+    /// An upgrade that fails part-way leaves the store in the journal mode it was found in.
     #[test]
-    fn a_failed_upgrade_leaves_the_store_in_wal() {
+    fn a_failed_upgrade_leaves_the_store_in_its_journal_mode() {
+        for mode in ["wal", "delete"] {
+            a_failed_upgrade_keeps(mode);
+        }
+    }
+
+    fn a_failed_upgrade_keeps(mode: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.db");
         store_at_v3_with_art(&path, 16);
@@ -1750,10 +1775,12 @@ mod apply_tests {
             [&"B".repeat(64)],
         )
         .unwrap();
+        conn.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))
+            .unwrap();
         drop(conn);
 
         PendingMigration::open(&path).unwrap().apply().unwrap_err();
-        assert_eq!(journal_mode(&path), "wal");
+        assert_eq!(journal_mode(&path), mode);
     }
 }
 
@@ -1776,7 +1803,7 @@ mod rejection_tests {
         conn.execute(
             "INSERT INTO art (sha256, mime, width, height, byte_len, data) \
              VALUES (?1, 'image/png', 1, 1, 1, X'00')",
-            [&"a".repeat(64)],
+            [crate::art::sha256_hex(&[0])],
         )
         .unwrap();
         conn.execute(
@@ -2076,6 +2103,7 @@ mod rejection_tests {
         assert_eq!(named, [("art", 1)], "the link is not lost: {found:?}");
         let counts = |r: &super::Rejections| (r.refiled(), r.relinked(), r.deleted());
         assert_eq!(counts(&found), (1, 0, 0));
+        assert!(found.needs_repair());
         assert_eq!(counts(&pending.repair().unwrap()), (1, 0, 0));
         let db = pending.apply().unwrap();
         let own = crate::art::sha256_hex(b"picture");
@@ -2212,25 +2240,23 @@ mod rejection_tests {
         assert_eq!(rows, 1);
     }
 
-    /// The digest a picture should have can be on a row with other bytes. That row is not
-    /// refused, so it keeps it, and the picture goes to a row with its bytes, or away.
+    /// The digest a picture should have can be on a row with other bytes. That one gets its
+    /// own as well, although the new schema would take it as it is, and nothing is deleted.
     #[test]
-    fn a_picture_whose_digest_is_taken_is_not_given_it() {
+    fn a_picture_whose_digest_is_taken_gets_it_and_the_other_its_own() {
         for has_twin in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("s.db");
             let conn = store_at_v3(&path);
             let own = crate::art::sha256_hex(b"picture");
-            add_picture(&conn, (&own, "image/jpeg", None), b"another");
+            let other = add_picture(&conn, (&own, "image/jpeg", None), b"another");
+            link_picture(&conn, other, "another");
             if has_twin {
                 add_picture(&conn, (&"c".repeat(64), "image/jpeg", None), b"picture");
             }
             for (sha, description) in [("A", "back"), ("B", "leaflet")] {
                 let art = add_picture(&conn, (&sha.repeat(64), "image/png", None), b"picture");
                 link_picture(&conn, art, description);
-                if sha == "A" {
-                    link_picture(&conn, art, "the same again");
-                }
             }
             drop(conn);
 
@@ -2238,15 +2264,56 @@ mod rejection_tests {
             // Unrepaired, these rows stop the upgrade, and so its rehearsal.
             pending.rehearse().unwrap_err();
             let plan = pending.repair().unwrap();
-            let expected = if has_twin { (0, 3, 2) } else { (0, 0, 5) };
-            assert_eq!((plan.refiled(), plan.relinked(), plan.deleted()), expected);
+            // The one that comes first gets the digest, and the rest go to it.
+            let more = u64::from(has_twin);
+            assert_eq!(plan.mislabelled(), 1 + more);
+            assert_eq!(plan.total(), 2);
+            assert_eq!((plan.refiled(), plan.relinked()), (2, 1));
+            assert_eq!(plan.deleted(), 1 + more);
             pending.rehearse().unwrap();
             let kept = pictures(&pending.apply().unwrap());
-            assert_eq!(kept.len(), if has_twin { 3 } else { 0 });
-            assert!(
-                kept.iter()
-                    .all(|p| p.1 == "c".repeat(64) && p.2 == b"picture")
+            let kept: Vec<_> = (kept.iter())
+                .map(|p| (p.0.as_str(), p.1.clone(), &p.2[..]))
+                .collect();
+            let another = crate::art::sha256_hex(b"another");
+            assert_eq!(
+                kept,
+                [
+                    ("another", another, &b"another"[..]),
+                    ("back", own.clone(), b"picture"),
+                    ("leaflet", own, b"picture"),
+                ]
             );
+        }
+    }
+
+    /// A digest that looks right and is that of another picture. The new schema cannot
+    /// tell, so it does not stop the upgrade, but it is said, and a repair corrects it.
+    #[test]
+    fn a_digest_of_other_bytes_is_told_and_repaired() {
+        for repair in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let conn = store_at_v3(&path);
+            let wrong = crate::art::sha256_hex(b"before it was resized");
+            let art = add_picture(&conn, (&wrong, "image/png", None), b"picture");
+            link_picture(&conn, art, "back");
+            drop(conn);
+
+            let pending = PendingMigration::open(&path).unwrap();
+            let found = pending.inspect_rejections().unwrap();
+            assert!(found.is_empty() && found.needs_repair(), "{found:?}");
+            assert_eq!((found.mislabelled(), found.refiled()), (1, 1));
+            assert_eq!((found.total(), found.deleted()), (0, 0));
+            if repair {
+                pending.repair().unwrap();
+            }
+            pending.rehearse().unwrap();
+            let kept = pictures(&pending.apply().unwrap());
+            let own = crate::art::sha256_hex(b"picture");
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].1, if repair { own } else { wrong });
+            assert_eq!(kept[0].2, b"picture");
         }
     }
 
@@ -2266,13 +2333,14 @@ mod rejection_tests {
             link_picture(&conn, art, "back");
             for n in 0..2 {
                 let digest = format!("{n:048x}{art:016x}");
-                add_picture(&conn, (&digest, "image/png", None), &[n]);
+                add_picture(&conn, (&digest, "image/png", None), &[n + 1]);
             }
             drop(conn);
 
             let pending = PendingMigration::open(&path).unwrap();
             let plan = pending.repair().unwrap();
-            let expected = if has_twin { (0, 1, 1) } else { (1, 0, 0) };
+            // The two that have those digests are given their own.
+            let expected = if has_twin { (2, 1, 1) } else { (3, 0, 0) };
             assert_eq!((plan.refiled(), plan.relinked(), plan.deleted()), expected);
             pending.rehearse().unwrap();
             let kept = pictures(&pending.apply().unwrap());
@@ -2288,7 +2356,7 @@ mod rejection_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.db");
         let conn = store_at_v3(&path);
-        // A digest alone is not refused, but a wrong length is.
+        // Refused for their length, so that this is about how the two are filed.
         conn.pragma_update(None, "ignore_check_constraints", true)
             .unwrap();
         for (data, other) in [(b"one", b"two"), (b"two", b"one")] {
@@ -2404,6 +2472,9 @@ mod rejection_tests {
             .unwrap()
             .rehearsal_size()
             .unwrap();
+        let clean = PendingMigration::open(&path).unwrap();
+        assert!(!clean.inspect_rejections().unwrap().needs_repair());
+        drop(clean);
         add_picture(
             &conn,
             (&"c".repeat(64), "image/jpeg", None),

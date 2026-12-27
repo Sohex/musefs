@@ -154,8 +154,8 @@ neither updates nor prunes such tracks. Give both the same. Nor does a track tha
 move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
 as a new one with the tags in the file. To keep the tags you gave it, run that scan without
 `--exclude`. With `-v`, a line says how much
-each one left out. A target that is itself left out is an error, and so is a link to one, or one
-whose own name is left out.
+each one left out. A target that is itself left out is an error, and so is a link to one, one
+whose own name is left out, or one inside another target that leaves it out.
 
 ### Files musefs does not serve
 

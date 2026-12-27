@@ -105,6 +105,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   Lidarr has deleted since it was asked, or a file that is gone when it is scanned, is
   named and passed over. If no file is there and no scan has made the store yet, the files are
   skipped. That failed, left an empty store behind, and advised a migration.
+  What the store has of a file that is skipped stays as it is, unless
+  `MUSEFS_LIDARR_AUTOSCAN=0` keeps the sync from looking: it got Lidarr's tags, and counted
+  as synced. A folder that may not be read is named as that, and not as gone.
 
 - **Lidarr: an upgrade deletes the old row only if the new file's row has its tracks.**
   Where two artists had one file, the row could be the other artist's, and the only one

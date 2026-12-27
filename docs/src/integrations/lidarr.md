@@ -133,7 +133,9 @@ If an artist fails, it is named, the others are still synced, and the exit code
 is 1. After three in a row it gives up, since then it is Lidarr, the store or
 `musefs` that does not work. What was synced stays, and you can run it again.
 An artist or album that is deleted in Lidarr meanwhile is no failure, nor is a file
-that is not there: it is named and skipped.
+that is not there or cannot be reached: it is named and skipped, and what the store has of
+it stays as it is. With `MUSEFS_LIDARR_AUTOSCAN=0` the sync does not look, and writes the tags
+of every file that has a track.
 
 Imports can go on meanwhile. Their syncs get their turn after the artist that is
 being synced; see [One sync at a time](#one-sync-at-a-time).

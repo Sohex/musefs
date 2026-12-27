@@ -20,6 +20,9 @@ pub enum DbError {
          store (the old store's curated tags and art do not carry over)"
     )]
     SchemaMismatch { object: String },
+    /// An empty database, which is one no scan has written to yet.
+    #[error("there is no store in it yet; `musefs scan` makes one")]
+    EmptyStore,
     #[error(
         "store schema version {found} is newer than this musefs build supports \
          (max {supported}); upgrade musefs to read this store"

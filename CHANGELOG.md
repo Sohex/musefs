@@ -532,6 +532,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`revalidate` fails if the store is not there.** With a mistyped `--db` it made an empty
   store at that path, said that nothing had changed and exited with `0`. It now exits with
   `1`, as `mount`, `vacuum` and a `--dry-run` do, and makes none.
+  An empty file is no store either, for any of the four: only `scan` makes one of it.
+
+- **`scan` refuses a target that lies in what another one leaves out**, as `revalidate` does:
+  `scan library favorites --exclude incoming`, where `favorites` leads into
+  `library/incoming`. It scanned that after all, and with `--force` replaced the tags there.
 
 - **`migrate` says so if the store is an empty file**, where it stopped with
   `no such table: main.art`.
@@ -767,7 +772,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [#761](https://github.com/Sohex/musefs/issues/761),
   [#852](https://github.com/Sohex/musefs/issues/852)). A picture under a wrong digest or
   length is corrected instead of deleted, or its links move to the row that already holds
-  the same image, each with its own type and dimensions; a path stored twice (as text and as bytes)
+  the same image, each with its own type and dimensions; that is so for a digest that is
+  another picture's too, which `migrate` now names, and which does not stop an upgrade
+  without `--repair`; a path stored twice (as text and as bytes)
   keeps the row carrying tags or picture links, and is refused for you to
   resolve when both do; and the deletes run inside the upgrade's transaction, so
   an upgrade that fails leaves the store unchanged. `migrate` reports the rows as

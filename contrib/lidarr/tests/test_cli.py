@@ -686,7 +686,7 @@ def test_files_that_are_not_there_are_no_failure_before_the_first_scan(made, tmp
     assert run_sync(argv, env, client_factory=lambda _: client) == 0
     out, err = capsys.readouterr()
     assert "synced=0 skipped=4" in out
-    assert err.count("not scanned, not there") == 4
+    assert err.count("skipped, not there") == 4
     assert "migrate" not in err
     assert db.exists() == (made == "empty")
 

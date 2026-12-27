@@ -404,9 +404,7 @@ pub struct MigrateArgs {
 fn exclusions(given: &[PathBuf], targets: &[PathBuf]) -> Result<Exclusions> {
     let exclude = Exclusions::new(given)?;
     // All of them before any is read.
-    for target in targets {
-        exclude.check(target)?;
-    }
+    exclude.check_all(targets)?;
     exclude.warn_of_missing();
     Ok(exclude)
 }
@@ -631,8 +629,8 @@ pub fn run_revalidate(
 ) -> Result<u64> {
     let exclude = exclusions(exclude, targets)?;
     ensure_there_to_revalidate(db_path)?;
-    let db =
-        Db::open(db_path).with_context(|| format!("opening database at {}", db_path.display()))?;
+    let db = Db::open_existing(db_path)
+        .with_context(|| format!("opening database at {}", db_path.display()))?;
     let reporter = ScanReporter::new(quiet);
     let mut opts = musefs_core::ScanOptions::default();
     opts.jobs = jobs;
@@ -940,8 +938,8 @@ pub fn run_mount(args: &MountArgs) -> Result<()> {
             );
         }
     }
-    let db =
-        Db::open(&args.db).with_context(|| format!("opening database at {}", args.db.display()))?;
+    let db = Db::open_existing(&args.db)
+        .with_context(|| format!("opening database at {}", args.db.display()))?;
     warn_if_revalidate_owed(&db, &args.db)?;
     let (config, fuse_config) = parse_mount_config(args);
     let template = config.template.clone();
@@ -1040,7 +1038,7 @@ pub fn run_vacuum(db: &Path) -> Result<()> {
         anyhow::bail!("database not found: {} (nothing to vacuum)", db.display());
     }
     let before = store_footprint(db);
-    let store = Db::open(db).with_context(|| format!("opening store {}", db.display()))?;
+    let store = Db::open_existing(db).with_context(|| format!("opening store {}", db.display()))?;
     store.vacuum()?;
     let after = store_footprint(db);
     println!("{}", vacuum_summary(db, before, after));
@@ -1470,6 +1468,13 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // Ordered here deliberately: a user who is going to be stopped should be
     // stopped before being asked about disk, snapshots or confirmation.
     let refused = pending.inspect_rejections()?;
+    if refused.mislabelled() > 0 {
+        println!(
+            "{} picture(s) in this store are filed under a digest that is not theirs. Another \
+             tool wrote them. That does not stop the upgrade, and --repair corrects it.",
+            refused.mislabelled()
+        );
+    }
     if !refused.is_empty() {
         println!(
             "{} rows in this store are not valid under the new schema:",
@@ -1499,9 +1504,11 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
                 );
             }
         }
+    }
+    if refused.needs_repair() {
         if refused.relinked() > 0 {
             println!(
-                "  {} picture link(s) point at a refused art row with a correctly filed copy \
+                "  {} picture link(s) point at a wrongly filed art row with a correctly filed copy \
                  of the same image: --repair moves them onto that copy instead of deleting \
                  them",
                 refused.relinked()
@@ -1521,8 +1528,10 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             refused.refiled(),
             refused.relinked()
         );
+    }
+    if !refused.is_empty() {
         println!(
-            "They were written before the constraint that now refuses them, or by a \
+            "The refused rows were written before the constraint that now refuses them, or by a \
              writer with the constraints turned off."
         );
         if !args.repair {
@@ -1557,10 +1566,10 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
 
     // Nothing else can write to the store, so what the repair will do is settled here.
     // It does it in the upgrade's own transaction.
-    let repair = if refused.is_empty() {
-        None
-    } else {
+    let repair = if args.repair && refused.needs_repair() {
         Some(pending.repair()?)
+    } else {
+        None
     };
     // What the check of the rows cannot see, such as a table that is not musefs's. After
     // the snapshot it would leave that behind, to be in the way of the next run.
@@ -1706,7 +1715,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // can go back to, and after the confirmation, so --repair alone never deletes.
     if let Some(plan) = &repair {
         println!(
-            "--repair: {} row(s) the new schema refuses will be deleted as part of the \
+            "--repair: {} row(s) will be deleted as part of the \
              upgrade{}; if the upgrade fails, they are kept.",
             plan.deleted(),
             also_repaired(plan)
@@ -1733,7 +1742,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     );
     if let Some(plan) = &repair {
         println!(
-            "repaired: deleted {} row(s) the new schema refused{}",
+            "repaired: deleted {} row(s){}",
             plan.deleted(),
             also_repaired(plan)
         );
