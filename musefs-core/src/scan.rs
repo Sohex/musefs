@@ -2085,6 +2085,17 @@ struct TargetsInner {
     looks: moves::Looks,
     /// The files of the store and the targets as the first scan of the command found them.
     stored: std::sync::OnceLock<Arc<Identities>>,
+    seen: std::sync::Mutex<SeenTo>,
+}
+
+/// The tracks that the passes of one command may have changed or deleted, as they were before.
+/// Whose a file is turns on what all of them had, and not on which pass was first.
+#[derive(Debug, Default)]
+struct SeenTo {
+    tracks: HashMap<i64, musefs_db::Track>,
+    /// Those with each fingerprint.
+    same: HashMap<String, BTreeSet<i64>>,
+    deleted: HashSet<i64>,
 }
 
 /// The files in all targets, by their size, and what is excluded there.
@@ -2148,6 +2159,50 @@ impl Targets {
     /// What was read of the files in them, if that can be of use to another pass.
     fn looks(&self) -> Option<&moves::Looks> {
         self.are_several().then_some(&self.0.looks)
+    }
+
+    /// A pass may give this track another file, or a preview would.
+    fn remember(&self, track: &musefs_db::Track) {
+        if let Some(mut seen) = self.seen()
+            && let Some(fingerprint) = &track.fingerprint
+        {
+            let as_begun = seen.tracks.entry(track.id);
+            as_begun.or_insert_with(|| track.clone());
+            let same = seen.same.entry(fingerprint.clone()).or_default();
+            same.insert(track.id);
+        }
+    }
+
+    /// A pass has deleted this track, or a preview would have.
+    fn delete(&self, track: &musefs_db::Track) {
+        self.remember(track);
+        if let Some(mut seen) = self.seen() {
+            seen.deleted.insert(track.id);
+        }
+    }
+
+    /// The track has gone to its file, so that is not to be looked for again.
+    fn forget(&self, track: i64) {
+        if let Some(mut seen) = self.seen() {
+            seen.tracks.remove(&track);
+        }
+    }
+
+    /// The tracks with this fingerprint that a pass has come to, as they were before, and
+    /// whether each is deleted.
+    fn remembered(&self, fingerprint: &str) -> Vec<(musefs_db::Track, bool)> {
+        let Some(seen) = self.seen() else {
+            return Vec::new();
+        };
+        let same = seen.same.get(fingerprint).into_iter().flatten();
+        same.filter_map(|id| Some((seen.tracks.get(id)?.clone(), seen.deleted.contains(id))))
+            .collect()
+    }
+
+    fn seen(&self) -> Option<std::sync::MutexGuard<'_, SeenTo>> {
+        let seen = || self.0.seen.lock();
+        self.are_several()
+            .then(|| seen().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     fn contain(&self, path: &Path) -> bool {
@@ -4618,18 +4673,20 @@ fn revalidate_pass<M>(
         let Some(track) = db.get_track_by_path(&unit.abs_path)? else {
             return Ok(false);
         };
+        if !moves::is_same_file(&track, unit.stamp) {
+            opts.targets.remember(&track);
+        }
         // Without a fingerprint of the file there is no telling yet.
         let Some(fingerprint) = &unit.fingerprint else {
             return Ok(true);
         };
-        if track.fingerprint.as_ref() == Some(fingerprint) {
-            // Unless it is a copy, and its own file is elsewhere now, or it is the file of
-            // another track with the same bytes.
-            if track.backing_ino.is_none() || moves::is_same_file(&track, unit.stamp) {
-                return Ok(false);
-            }
+        // Unless it is a copy, and its own file is elsewhere now, or it is the file of another
+        // track with the same bytes. Without an inode number only the second can be told.
+        let is_the_same = track.fingerprint.as_ref() == Some(fingerprint);
+        if is_the_same && moves::is_same_file(&track, unit.stamp) {
+            return Ok(false);
         }
-        if track.fingerprint.is_some() {
+        if track.fingerprint.is_some() && !(is_the_same && track.backing_ino.is_none()) {
             let its_own = usize::from(unit.stamp.size == track.backing_size);
             let changed = sizes.get(&track.backing_size).copied().unwrap_or(0);
             if changed > its_own || is_there_one(track.backing_size)? {
@@ -4642,12 +4699,14 @@ fn revalidate_pass<M>(
             return Ok(two(ids));
         }
         let tracks = db.tracks_by_fingerprint(fingerprint)?;
-        let ids: Vec<i64> = (tracks.iter().filter(|t| !is_past(t)))
+        let remembered = opts.targets.remembered(fingerprint);
+        let ids: BTreeSet<i64> = (tracks.iter().filter(|t| !is_past(t)))
+            .chain(remembered.iter().map(|(track, _)| track))
             .map(|t| t.id)
-            .take(2)
             .collect();
+        let ids: Vec<i64> = ids.into_iter().take(2).collect();
         let moved = two(&ids);
-        if tracks.len() > 1 {
+        if let [_, _] = ids[..] {
             of_several.borrow_mut().insert(fingerprint.clone(), ids);
         }
         Ok(moved)
@@ -4793,6 +4852,7 @@ fn revalidate_pass<M>(
             }
             if let (Some(track), Some(by)) = (chain.displaced, chain.moves.last()) {
                 let reason = PruneReason::Displaced(by.track.backing_path.clone());
+                opts.targets.delete(&track);
                 if writer.is_some() {
                     log::info!("pruned {}: {reason}", track.backing_path.display());
                 }
@@ -4803,6 +4863,7 @@ fn revalidate_pass<M>(
             }
             for m in chain.moves {
                 here.remove(&m.to.path);
+                opts.targets.forget(m.track.id);
                 moved.insert(m.track.id, m.to.path.clone());
                 moved_tracks.push(MovedTrack {
                     from: m.track.backing_path,
@@ -5045,6 +5106,7 @@ fn revalidate_pass<M>(
             } else if !still(path) {
                 return Ok(());
             }
+            opts.targets.delete(&track);
             pruned.push(PrunedTrack {
                 path: track.backing_path,
                 reason,

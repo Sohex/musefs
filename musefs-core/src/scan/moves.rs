@@ -8,8 +8,7 @@
 //! Where that is not clear, the tracks stay as they are, and the mount goes on refusing the
 //! files, since they are not the ones that it has the sizes and times of.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -90,7 +89,7 @@ pub(super) fn is_same_file(track: &Track, has: BackingStamp) -> bool {
     had.is_some() && had == identity(has)
 }
 
-/// Whether an unreadable file at the path of `track` is the one that it had.
+/// Whether the file at the path of `track` is the one that it had, by a look at it alone.
 fn is_in_its_place(track: &Track, has: BackingStamp) -> bool {
     let had = BackingStamp::from_track(track);
     (had.size, had.mtime_ns) == (has.size, has.mtime_ns)
@@ -188,8 +187,19 @@ type MayGo<'a, M> = dyn FnMut(&Search<'_, M>, &Track) -> Result<bool> + 'a;
 #[derive(Default)]
 struct Group {
     tracks: Vec<(Track, At)>,
+    /// Those of `tracks` that an earlier pass of the same command has deleted or given another
+    /// file. What was unclear with them is not clear for that.
+    seen_to: HashSet<i64>,
     /// None that is at home, by all that is known.
     files: Vec<PathBuf>,
+}
+
+/// The files of one size that could not be read.
+#[derive(Default)]
+struct Unread {
+    by_inode: HashMap<Identity, PathBuf>,
+    /// Whether there are some without an inode number to go by.
+    any_without: bool,
 }
 
 /// What [`is_same_file`] goes by.
@@ -349,6 +359,8 @@ pub(super) struct Search<'a, M> {
     /// The track at each of these paths, if there is one.
     own: BTreeMap<PathBuf, Option<Track>>,
     groups: BTreeMap<String, Group>,
+    /// The tracks that may have the file at their path, though it is known as that of another.
+    doubtful: HashMap<i64, PathBuf>,
     /// Files that could not be read.
     pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
 }
@@ -372,6 +384,7 @@ impl<'a, M> Search<'a, M> {
             open: Vec::new(),
             own: BTreeMap::new(),
             groups: BTreeMap::new(),
+            doubtful: HashMap::new(),
             unreadable: Vec::new(),
         }
     }
@@ -521,23 +534,51 @@ impl<'a, M> Search<'a, M> {
             let Some(fingerprint) = &found.fingerprint else {
                 continue;
             };
-            if self.own.contains_key(&path) {
+            if self.own.contains_key(&path) || (self.loose.is_settled)(&path) {
                 continue;
             }
             let own = self.track_at(&path)?;
-            // One with the same bytes as its own track had can still be another file.
-            let is_own = own.as_ref().is_some_and(|own| {
-                own.fingerprint.as_ref() == Some(fingerprint)
-                    && (own.backing_ino.is_none() || is_same_file(own, found.stamp))
+            // One with the same bytes as its own track had can still be another file. If it is
+            // not known what bytes that had, there is what a look at the file says.
+            let is_own = own.as_ref().is_some_and(|own| match &own.fingerprint {
+                Some(had) => {
+                    had == fingerprint
+                        && (own.backing_ino.is_none() || is_same_file(own, found.stamp))
+                }
+                None => is_in_its_place(own, found.stamp),
             });
+            // Size and time alone are not much to go by, if this is known as the file of another
+            // track. The two can have been hard links, or this one is gone.
+            let is_doubtful = is_own
+                && own.as_ref().is_some_and(|own| {
+                    own.backing_ino.is_none()
+                        && !BackingStamp::from_track(own).matches_live(&found.stamp)
+                })
+                && self.is_known_as_that_of_another(fingerprint, found.stamp)?;
+            if let Some(own) = own.as_ref().filter(|_| is_doubtful) {
+                self.doubtful.insert(own.id, path.clone());
+            }
+            let is_own = is_own && !is_doubtful;
             if !is_own {
                 if let Some(own) = &own {
                     self.want(own.backing_size, own.fingerprint.as_deref())?;
                 }
                 if !self.groups.contains_key(fingerprint) {
                     let mut group = Group::default();
+                    for (track, is_deleted) in self.opts.targets.remembered(fingerprint) {
+                        if !is_deleted && self.is_as_it_was(&track)? {
+                            continue;
+                        }
+                        let at = if is_deleted {
+                            At::Elsewhere
+                        } else {
+                            self.whereabouts(&track)
+                        };
+                        group.seen_to.insert(track.id);
+                        group.tracks.push((track, at));
+                    }
                     for track in self.db.tracks_by_fingerprint(fingerprint)? {
-                        if !(self.loose.is_past)(&track) {
+                        if !(self.loose.is_past)(&track) && !group.seen_to.contains(&track.id) {
                             let at = self.whereabouts(&track);
                             group.tracks.push((track, at));
                         }
@@ -552,14 +593,20 @@ impl<'a, M> Search<'a, M> {
                             *had.entry(identity).or_default() += 1;
                         }
                     }
+                    let mut asked = HashSet::new();
                     for (track, at) in &group.tracks {
                         // What is at its path can be the same and still not it.
                         if *at == At::Home && !self.has_another_inode(track) {
                             continue;
                         }
                         // Of hard links it takes all, to know if there is one for each track.
-                        let is_one_of_several = identity(BackingStamp::from_track(track))
-                            .is_some_and(|identity| had[&identity] > 1);
+                        let Some(identity) = identity(BackingStamp::from_track(track)) else {
+                            continue;
+                        };
+                        if !asked.insert(identity) {
+                            continue;
+                        }
+                        let is_one_of_several = had[&identity] > 1;
                         if is_one_of_several || !is_same_file(track, found.stamp) {
                             self.look_at_strays((self.loose.strays)(track)?);
                         }
@@ -572,6 +619,30 @@ impl<'a, M> Search<'a, M> {
             self.own.insert(path, own);
         }
         Ok(())
+    }
+
+    /// Whether no pass has changed this track, which is as an earlier one found it.
+    fn is_as_it_was(&self, track: &Track) -> Result<bool> {
+        let now = self.db.get_track(track.id)?;
+        Ok(now.is_some_and(|now| {
+            !(self.loose.is_past)(&now)
+                && now.fingerprint == track.fingerprint
+                && BackingStamp::from_track(&now) == BackingStamp::from_track(track)
+        }))
+    }
+
+    /// Whether a track had this very file, and does not have it at its path any more.
+    fn is_known_as_that_of_another(&self, fingerprint: &str, has: BackingStamp) -> Result<bool> {
+        let tracks = self.db.tracks_by_fingerprint(fingerprint)?.into_iter();
+        let tracks = tracks.filter(|track| !(self.loose.is_past)(track));
+        let remembered = self.opts.targets.remembered(fingerprint).into_iter();
+        Ok(tracks
+            .chain(remembered.map(|(track, _)| track))
+            .filter(|track| is_same_file(track, has))
+            .any(|track| {
+                let there = std::fs::symlink_metadata(&track.backing_path);
+                !there.is_ok_and(|there| is_same_file(&track, BackingStamp::from_metadata(&there)))
+            }))
     }
 
     /// The full hash of the file if that took reading, or why it is not known to be the
@@ -619,16 +690,26 @@ impl<'a, M> Search<'a, M> {
         let mut plan = Plan::default();
         let mut moves: BTreeMap<i64, Move> = BTreeMap::new();
         // Those that can be of another track than the one at their path.
-        let mut strays: HashMap<u64, Vec<&(PathBuf, BackingStamp)>> = HashMap::new();
-        for file in &self.unreadable {
-            let own = self.track_at(&file.0)?;
-            if !own.is_some_and(|own| is_in_its_place(&own, file.1)) {
-                strays.entry(file.1.size).or_default().push(file);
+        let mut strays: HashMap<u64, Unread> = HashMap::new();
+        for (path, stamp) in &self.unreadable {
+            let own = self.track_at(path)?;
+            // Without an inode number it can as well be another one.
+            if own.is_some_and(|own| own.backing_ino.is_some() && is_in_its_place(&own, *stamp)) {
+                continue;
+            }
+            let same = strays.entry(stamp.size).or_default();
+            match identity(*stamp) {
+                Some(identity) => {
+                    let first = same.by_inode.entry(identity);
+                    first.or_insert_with(|| path.clone());
+                }
+                None => same.any_without = true,
             }
         }
         for group in std::mem::take(&mut self.groups).into_values() {
             self.settle_group(group, &strays, &mut moves, &mut plan);
         }
+        plan.unsure.extend(std::mem::take(&mut self.doubtful));
         let mut plan = self.unblock(moves, plan, may_go)?;
         plan.unreadable = self.unreadable;
         Ok(plan)
@@ -637,31 +718,33 @@ impl<'a, M> Search<'a, M> {
     fn settle_group(
         &self,
         group: Group,
-        strays: &HashMap<u64, Vec<&(PathBuf, BackingStamp)>>,
+        strays: &HashMap<u64, Unread>,
         moves: &mut BTreeMap<i64, Move>,
         plan: &mut Plan,
     ) {
         let Group {
             mut tracks,
+            seen_to,
             mut files,
         } = group;
         let stamp_of = |path: &PathBuf| self.looked[path].as_ref().map(|found| found.stamp);
         // Each file goes to the track that had it, before any goes to one that it could be as
         // well. Hard links have one inode, so that can be more than one track. If each of them
-        // can have a link, it is no matter which, since they are one file. If not, nothing says
-        // whose the rest are.
+        // that has no other file can have a link, it is no matter which, since they are one file.
+        // If not, nothing says whose they are.
         let mut had: HashMap<Identity, Vec<usize>> = HashMap::new();
-        for (n, (track, _)) in tracks.iter().enumerate() {
-            if let Some(identity) = identity(BackingStamp::from_track(track)) {
+        for (n, (track, at)) in tracks.iter().enumerate() {
+            if let Some(identity) = identity(BackingStamp::from_track(track))
+                && (*at != At::Home || self.has_another_inode(track))
+            {
                 had.entry(identity).or_default().push(n);
             }
         }
-        for had in had.values_mut() {
-            had.retain(|&n| {
-                let (track, at) = &tracks[n];
-                *at != At::Home || self.has_another_inode(track)
-            });
-        }
+        let number: HashMap<i64, usize> = (tracks.iter().enumerate())
+            .map(|(n, (track, _))| (track.id, n))
+            .collect();
+        // The track at a path, if that had the same bytes.
+        let own_of = |path: &PathBuf| number.get(&self.own[path].as_ref()?.id).copied();
         let mut sure: HashMap<PathBuf, usize> = HashMap::new();
         let mut taken: HashSet<usize> = HashSet::new();
         files.sort_by_key(|path| (self.own[path].is_some(), path.clone()));
@@ -671,54 +754,82 @@ impl<'a, M> Search<'a, M> {
                 links.entry(identity).or_default().push(path);
             }
         }
-        for (identity, links) in links {
-            let had = had.get(&identity).map_or(&[][..], |had| &had[..]);
+        // Those with the same inode are settled together, and again if one of them has lost the
+        // file at its path to another, until nothing changes.
+        let mut in_doubt: HashSet<Identity> = HashSet::new();
+        let mut given: HashMap<Identity, Vec<usize>> = HashMap::new();
+        let mut open: VecDeque<Identity> = had.keys().copied().collect();
+        let mut waiting: HashSet<Identity> = open.iter().copied().collect();
+        while let Some(inode) = open.pop_front() {
+            waiting.remove(&inode);
+            let Some(had) = had.get(&inode) else { continue };
+            let links = links.get(&inode).map_or(&[][..], |links| &links[..]);
+            // One with a copy at its path can do with that, if there are not enough links.
+            let is_missing = |n: &usize| tracks[*n].1 != At::Home;
+            let to: Vec<usize> = if had.len() <= links.len() {
+                had.clone()
+            } else {
+                had.iter().copied().filter(is_missing).collect()
+            };
             let is_away = |n: &usize| {
                 let (track, at) = &tracks[*n];
                 *at == At::Elsewhere || self.has_another_inode(track)
             };
-            if had.len() <= links.len() && had.iter().all(is_away) {
-                taken.extend(had);
-                sure.extend(links.into_iter().cloned().zip(had.iter().copied()));
+            // The links that are known to be of these, and not of the track at their own path.
+            let theirs = if to.len() <= links.len() && to.iter().all(is_away) {
+                let theirs = &links[..to.len()];
+                if !to.is_empty() {
+                    given.insert(inode, to);
+                }
+                theirs
+            } else {
+                in_doubt.insert(inode);
+                given.remove(&inode);
+                links
+            };
+            for own in theirs.iter().filter_map(|path| own_of(path)) {
+                if tracks[own].1 != At::Elsewhere {
+                    tracks[own].1 = At::Elsewhere;
+                    if let Some(lost) = identity(BackingStamp::from_track(&tracks[own].0))
+                        && waiting.insert(lost)
+                    {
+                        open.push_back(lost);
+                    }
+                }
             }
         }
-        // These are the file of one of several tracks, and it is not known which.
-        let one_of = |path: &PathBuf| {
-            let had = had.get(&stamp_of(path).and_then(identity)?)?;
-            let is_missing = had.iter().any(|n| tracks[*n].1 != At::Home);
-            (is_missing && !sure.contains_key(path)).then(|| (path.clone(), had.clone()))
-        };
-        let one_of: HashMap<PathBuf, Vec<usize>> = files.iter().filter_map(one_of).collect();
-        // The file at the path of one of these could be its own, but is that of another.
-        for (n, (track, at)) in tracks.iter_mut().enumerate() {
-            let path = &track.backing_path;
-            if sure.get(path).is_some_and(|other| *other != n) || one_of.contains_key(path) {
-                *at = At::Elsewhere;
-            }
+        for (inode, to) in given {
+            taken.extend(&to);
+            sure.extend(links[&inode].iter().copied().cloned().zip(to));
         }
         let mut unsure = tracks
             .iter()
             .enumerate()
             .any(|(n, (_, at))| *at == At::Unsure && !taken.contains(&n));
-        let mut rest: Vec<usize> = (0..tracks.len())
+        let mut rest: BTreeSet<usize> = (0..tracks.len())
             .filter(|n| tracks[*n].1 == At::Elsewhere && !taken.contains(n))
             .collect();
         // One that cannot be read is its track's by its inode, and then none of these is. If
         // there is no inode to go by, these can be copies of it.
         rest.retain(|n| {
             let track = &tracks[*n].0;
-            let strays = strays.get(&track.backing_size).into_iter().flatten();
-            for (path, stamp) in strays {
-                if is_same_file(track, *stamp) {
-                    plan.unsure.insert(track.id, path.clone());
-                    return false;
-                }
-                unsure |= track.backing_ino.is_none() || stamp.ino.is_none();
+            let Some(strays) = strays.get(&track.backing_size) else {
+                return true;
+            };
+            let its_own = identity(BackingStamp::from_track(track));
+            if let Some(path) = its_own.and_then(|its_own| strays.by_inode.get(&its_own)) {
+                plan.unsure.insert(track.id, path.clone());
+                return false;
             }
+            unsure |= track.backing_ino.is_none() || strays.any_without;
             true
         });
-        let number: HashMap<i64, usize> = (tracks.iter().enumerate())
-            .map(|(n, (track, _))| (track.id, n))
+        // Those of `rest` that each of the files in doubt can be of.
+        let mut one_of: HashMap<Identity, BTreeSet<usize>> = (in_doubt.into_iter())
+            .map(|identity| {
+                let can_be = had[&identity].iter().copied();
+                (identity, can_be.filter(|n| rest.contains(n)).collect())
+            })
             .collect();
         let mut may_be_any = false;
         // The files that some of these had go first, before any copy. Then a name that no track
@@ -732,26 +843,26 @@ impl<'a, M> Search<'a, M> {
         for path in files {
             let own = self.own[&path].as_ref();
             let found = self.looked[&path].as_ref().expect("a group is of files");
-            let can_be = match one_of.get(&path) {
-                Some(had) => Cow::Owned(had.iter().copied().filter(|n| rest.contains(n)).collect()),
-                None => Cow::Borrowed(&rest),
-            };
+            let can_be = stamp_of(&path)
+                .and_then(identity)
+                .and_then(|identity| one_of.get(&identity))
+                .unwrap_or(&rest);
+            let mut can_be = can_be.iter().copied();
             // A copy in the place of its file is as good, unless the track goes elsewhere.
-            let stays = |own: &Track| {
-                let own = number.get(&own.id);
-                own.is_some_and(|n| tracks[*n].1 != At::Elsewhere && !taken.contains(n))
-            };
-            let one = match (sure.get(&path), &can_be[..]) {
-                (Some(n), _) => Some(*n),
-                _ if own.is_some_and(stays) => continue,
-                (None, []) if !unsure || own.is_none() => continue,
-                (None, [n]) if !unsure => Some(*n),
-                (None, _) => None,
+            let stays = own_of(&path)
+                .is_some_and(|own| tracks[own].1 != At::Elsewhere && !taken.contains(&own));
+            let one = match (sure.get(&path), can_be.next(), can_be.next()) {
+                (Some(n), ..) => Some(*n),
+                _ if stays => continue,
+                (None, None, _) if !unsure || own.is_none() => continue,
+                (None, Some(n), None) if !unsure => Some(n),
+                _ => None,
             };
             let undecided = one.is_none();
             let why = if let Some(n) = one {
                 let track = &tracks[n].0;
-                if let Ok(content_hash) = self.confirm(track, found) {
+                let is_seen_to = seen_to.contains(&track.id);
+                if !is_seen_to && let Ok(content_hash) = self.confirm(track, found) {
                     let there = &track.backing_path;
                     let left_behind = match self.looked.get(there) {
                         Some(Some(found)) => Some(found.stamp),
@@ -767,14 +878,22 @@ impl<'a, M> Search<'a, M> {
                         content_hash,
                     };
                     moves.insert(track.id, to);
-                    rest.retain(|other| *other != n);
+                    rest.remove(&n);
+                    let its_own = identity(BackingStamp::from_track(track));
+                    if let Some(one_of) = its_own.and_then(|its_own| one_of.get_mut(&its_own)) {
+                        one_of.remove(&n);
+                    }
                     continue;
                 }
                 plan.unsure.insert(track.id, path.clone());
-                format!(
-                    "it may be {}, renamed, but its full hash does not show that",
-                    track.backing_path.display()
-                )
+                let was = track.backing_path.display();
+                if is_seen_to {
+                    format!(
+                        "it may be {was}, renamed, and the track of that has gone or has another"
+                    )
+                } else {
+                    format!("it may be {was}, renamed, but its full hash does not show that")
+                }
             } else {
                 if !may_be_any {
                     let unsure = rest.iter().map(|n| (tracks[*n].0.id, path.clone()));
@@ -804,27 +923,25 @@ impl<'a, M> Search<'a, M> {
         may_go: &mut MayGo<'_, M>,
     ) -> Result<Plan> {
         let own = |to: &Found| self.own[&to.path].as_ref();
-        let mut goes: HashSet<i64> = HashSet::new();
-        loop {
-            let mut blocked = None;
-            for (id, m) in &moves {
-                let Some(own) = own(&m.to) else { continue };
-                if moves.contains_key(&own.id) || goes.contains(&own.id) {
-                    continue;
-                }
-                // Those that may be elsewhere go with `--confirm`, but not if it is known where.
-                let is_free = !plan.held.contains_key(&own.id)
-                    && (self.opts.prune_confirmed || !plan.unsure.contains_key(&own.id));
-                if is_free && may_go(self, own)? {
-                    goes.insert(own.id);
-                } else {
-                    blocked = Some(*id);
-                    break;
-                }
-            }
-            let Some(m) = blocked.and_then(|id| moves.remove(&id)) else {
-                break;
+        // The move to the path of each track. That is next if its track stays.
+        let to_that_of: HashMap<i64, i64> = (moves.iter())
+            .filter_map(|(id, m)| Some((own(&m.to)?.id, *id)))
+            .collect();
+        let mut open: Vec<i64> = moves.keys().copied().collect();
+        while let Some(id) = open.pop() {
+            let Some(own) = moves.get(&id).and_then(|m| own(&m.to)) else {
+                continue;
             };
+            if moves.contains_key(&own.id) {
+                continue;
+            }
+            // Those that may be elsewhere go with `--confirm`, but not if it is known where.
+            let is_free = !plan.held.contains_key(&own.id)
+                && (self.opts.prune_confirmed || !plan.unsure.contains_key(&own.id));
+            if is_free && may_go(self, own)? {
+                continue;
+            }
+            let Some(m) = moves.remove(&id) else { continue };
             let why = format!(
                 "its file is the one that was {}, and its own is not to be found; `musefs \
                  revalidate --prune{}` deletes its track, for the other to take its place",
@@ -832,8 +949,9 @@ impl<'a, M> Search<'a, M> {
                 if self.opts.prune { " --confirm" } else { "" }
             );
             plan.left.insert(m.to.path.clone(), why);
-            plan.held.insert(m.track.id, m.to.path.clone());
-            plan.unsure.insert(m.track.id, m.to.path);
+            plan.held.insert(id, m.to.path.clone());
+            plan.unsure.insert(id, m.to.path);
+            open.extend(to_that_of.get(&id));
         }
         let taken: HashSet<&Path> = moves.values().map(|m| m.to.path.as_path()).collect();
         for m in moves.values() {
