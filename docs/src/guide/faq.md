@@ -19,11 +19,12 @@ keep working.
 
 **Can I write through the mount?**
 No — and it's not planned. Out-of-band editing against the store *is* the
-design: it's what guarantees your originals can never be corrupted.
+design: it's what keeps your originals [as they are](../contributing/guarantees.md#the-files-of-the-library-stay-as-they-are).
 
 **Is it fast enough for a big library on a NAS?**
 That's the design target: synthesized headers are cached, blocking reads run
-on a worker pool so a slow disk never stalls the filesystem, and read-ahead,
+on a worker pool, with reads first, so a slow disk
+[does not hold up the rest](../contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount), and read-ahead,
 cache TTLs, and poll intervals are all [tunable](tuning.md#tuning). In
 `structure-only` mode on kernel 6.9+, reads can bypass the daemon entirely
 via FUSE passthrough (needs `CAP_SYS_ADMIN`).

@@ -285,11 +285,17 @@ still serve.
   zero as *unknown*, not *none* — blocks still follow. musefs reads a zero
   count by discovering the run the way the format itself defines it: metadata
   blocks continue until one sets the last-block flag (and a `STREAMINFO` flagged
-  last ends the run at packet 0). A *nonzero* count is taken at its word — the
-  mapping requires a count it gives to be accurate, and reserves zero for the
-  unknown case. A row scanned before this fix keeps its wrong `audio_offset`
+  last ends the run at packet 0). A *nonzero* count has to be right, as the mapping
+  requires: every packet it counts is a metadata block, and the last of them, no other,
+  sets the last-block flag, as `flac`, FFmpeg and GStreamer write it. A file where it is
+  not is refused as damaged ([#858](https://github.com/Sohex/musefs/issues/858)). Its
+  audio would be replaced as metadata, or its metadata played as audio. A row that 1.3.0
+  stored of such a file fails to open, and a revalidate cannot correct it. The file has to be
+  replaced.
+
+  A row of a file with a *zero* count, scanned before 2.0.0, keeps its wrong `audio_offset`
   until a revalidate re-probes the file, which the first default-tier revalidate
-  after the 2.0.0 upgrade does. Until then it serves exactly as it did under
+  after the upgrade does. Until then it serves exactly as it did under
   1.3.0: the serve path re-parses only the stored header region, and there a run
   of unknown length may end where the region does, which for such a row is right
   after the mapping packet. A `--checksum=none` revalidate skips an unchanged file

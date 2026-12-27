@@ -19,7 +19,7 @@ and numbers).
 | `--trust-backing-mtime` | disabled | Serve `getattr` from the metadata cache without re-statting the backing file. Worth setting only where a `stat` is expensive — NFS, SMB, a spun-down array — since the cache hit otherwise pays one synchronous round trip per track on every traversal after the first. `open` and every read that reaches musefs keep validating, so the flag lets no byte of a changed backing file through musefs; what goes stale is the size/mtime a `stat` reports for a backing file changed without a corresponding store update, until the next `open`. It has no bearing on pages the kernel already cached under `--keep-cache` (see that row). See [freshness](../architecture/tree-scanning.md#freshness-two-version-counters). |
 | `--max-readahead-kib` | `512` | *Kernel* read-ahead window (clamped to the kernel maximum). Distinct from `--read-ahead-budget-mib` (the daemon-level read-ahead, which is the effective one): this kernel knob does **not** speed up musefs streaming, since reads reach the daemon in fixed FUSE-sized chunks regardless. On HDD, values well above the default can even hurt. Leave at the default unless your own profiling shows otherwise. |
 | `--max-background` | `64` | Max outstanding background (read-ahead/async) requests the kernel keeps in flight. Does **not** bound foreground reads (those scale with client concurrency), so it has little effect on read throughput; left for completeness. |
-| `--workers` | `0` (auto: 2× CPUs) | Worker threads for offloaded FUSE ops (reads, metadata synthesis). The auto default oversizes the pool because the work is I/O-bound. Each worker lazily opens its own read-only SQLite connection, so **steady-state memory scales with this** (see [Memory footprint](#memory-footprint)); lower it on memory-constrained or many-core hosts. A saturated pool slows metadata ops rather than failing them: over the 4096-job admission cap a `lookup`, `getattr` or `open` runs on the thread that submitted it, and `musefs_pool_over_cap_total` counts the jobs that met the cap. Reads are gated separately and are refused with `EAGAIN` once 1024 are in flight (see [Admission to the worker pool](../architecture/serving.md#admission-to-the-worker-pool)). |
+| `--workers` | `0` (auto: 2× CPUs) | Worker threads for offloaded FUSE ops (reads, metadata synthesis). The auto default oversizes the pool because the work is I/O-bound. Each worker lazily opens its own read-only SQLite connection, so **steady-state memory scales with this** (see [Memory footprint](#memory-footprint)); lower it on memory-constrained or many-core hosts. With two or more, one worker is always left for reads; with `1`, a file that takes long to open holds up playback. A saturated pool slows metadata ops rather than failing them: over the 4096-job admission cap a `lookup`, `getattr` or `open` runs on the thread that submitted it, and `musefs_pool_over_cap_total` counts the jobs that met the cap. Reads are gated separately and are refused with `EAGAIN` once 1024 are in flight (see [Admission to the worker pool](../architecture/serving.md#admission-to-the-worker-pool)). |
 
 Filename case-folding (`--case-insensitive`) is platform behaviour rather than
 a performance knob — see [Platform support](installation.md#platform-support).
@@ -95,6 +95,11 @@ Gauges in the metrics surface below size a live mount:
 - `musefs_tree_nodes` (live virtual-tree inodes: files plus directories) and
   `musefs_inode_paths` (directory paths kept for their inodes; those of directories that
   are gone stay until they outnumber the live ones) track the tree's share.
+
+- `musefs_trees` is the number of those trees: 1, but for the moments when a refresh has
+  just replaced one.
+- `musefs_header_bytes_held` is what the headers of files take, those in the header cache
+  (`musefs_cache_header_bytes`, up to 64 MiB) and those that only open files still hold.
 
 ## Metrics
 

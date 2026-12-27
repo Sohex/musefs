@@ -1,6 +1,10 @@
 //! The MPEG audio frame header (ISO/IEC 11172-3 §2.4.1.3, 13818-3 §2.4.2.3), as far
 //! as it takes to find where the next frame begins.
 
+use std::ops::RangeInclusive;
+
+use crate::convert::usize_from;
+
 /// Bytes in a frame header.
 pub(super) const HEADER_LEN: usize = 4;
 
@@ -53,6 +57,97 @@ pub(super) fn may_open(bytes: &[u8]) -> bool {
             .is_none_or(|b2| b2 >> 4 != 0xF && b2 >> 2 & 3 != 3)
 }
 
+/// The longest frame looked for: 5,760 bytes is one at 640 kbit/s and 8 kHz, the most
+/// that LAME makes in free format. With a stated length 2,881 are the most.
+pub(super) const LONGEST: usize = 6 * 1024;
+
+/// How far back from its end [`runs_through`] looks at the audio at least: two frames.
+pub(super) const SEARCH_LEN: u64 = 2 * LONGEST as u64;
+
+/// Is there a run of frames that starts before `before` and ends exactly where `audio`
+/// does, each beginning where the one before it ends and all of one stream?
+///
+/// It takes two frames, wherever `before` is among them: a second one is what tells a
+/// header from bytes that look like one. In a file that ends in a tag, some 1 in 700 last
+/// frames hold four bytes that would do. Frames can be far shorter than a tag, so more than
+/// one may lie inside it.
+pub(super) fn runs_through(audio: &[u8], before: usize) -> bool {
+    runs_to(audio, before, audio.len()..=audio.len())
+}
+
+/// The same for a run that ends at any of `ends`. It takes one pass for them all.
+pub(super) fn runs_to(audio: &[u8], before: usize, ends: RangeInclusive<usize>) -> bool {
+    // By where a frame starts, the stream of a run from there to an end.
+    let mut runs: Vec<Option<[u8; 2]>> = vec![None; audio.len()];
+    for at in (0..audio.len()).rev() {
+        let Some(header) = parse(&audio[at..]) else {
+            continue;
+        };
+        let next = at + usize_from(header.frame_len);
+        let goes_on = runs.get(next) == Some(&Some(header.stream));
+        if goes_on && at < before {
+            return true;
+        }
+        if goes_on || ends.contains(&next) {
+            runs[at] = Some(header.stream);
+        }
+    }
+    (ends.start().saturating_sub(LONGEST)..*ends.end())
+        .filter(|&last| parse_free(&audio[last..]).is_some())
+        .any(|last| (ends.clone()).any(|end| free_runs_through(&audio[..end], last, before)))
+}
+
+/// The same for frames that state no length, of which the last starts at `last`: they are
+/// all of one length, but for their padding.
+fn free_runs_through(audio: &[u8], last: usize, before: usize) -> bool {
+    let Some((stream, padding)) = audio.get(last..).and_then(parse_free) else {
+        return false;
+    };
+    let unpadded = (audio.len() - last).saturating_sub(padding);
+    if unpadded <= HEADER_LEN {
+        return false;
+    }
+    let mut starts = vec![last];
+    while !starts.is_empty() {
+        let mut earlier = Vec::new();
+        for at in starts {
+            for padding in [0, slot(stream)] {
+                let start = at.checked_sub(unpadded);
+                let Some(start) = start.and_then(|start| start.checked_sub(padding)) else {
+                    continue;
+                };
+                if parse_free(&audio[start..]) == Some((stream, padding)) {
+                    if start < before {
+                        return true;
+                    }
+                    earlier.push(start);
+                }
+            }
+        }
+        earlier.dedup();
+        starts = earlier;
+    }
+    false
+}
+
+/// The bytes of a frame's padding, by the stream.
+fn slot(stream: [u8; 2]) -> usize {
+    if stream[0] >> 1 & 3 == 3 { 4 } else { 1 }
+}
+
+/// What a free-format header, one that states no bitrate, has of [`Header::stream`],
+/// and the length of its padding.
+fn parse_free(bytes: &[u8]) -> Option<([u8; 2], usize)> {
+    let &[_, b1, b2, _] = bytes.first_chunk::<HEADER_LEN>()?;
+    let stream = stream_of(b1, b2);
+    let padding = slot(stream) * usize::from(b2 >> 1 & 1);
+    (may_open(bytes) && b2 >> 4 == 0).then_some((stream, padding))
+}
+
+fn stream_of(b1: u8, b2: u8) -> [u8; 2] {
+    [b1 & 0x1E, b2 & 0x0C]
+}
+
 /// Parse a frame header, or `None` where the bytes are not one that states its
 /// frame's length.
 pub(super) fn parse(bytes: &[u8]) -> Option<Header> {
@@ -86,7 +181,7 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Header> {
         samples_over_8 * bitrate / sample_rate + padding
     };
     Some(Header {
-        stream: [b1 & 0x1E, b2 & 0x0C],
+        stream: stream_of(b1, b2),
         frame_len,
     })
 }
@@ -94,6 +189,35 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Header> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One pass for many ends finds what one for each does.
+    #[test]
+    fn a_run_to_any_of_some_ends_is_one_to_one_of_them() {
+        // Frames of 24 bytes, and of free format, 100 bytes long.
+        for (header, len) in [([0xFF, 0xF3, 0x14, 0], 24), ([0xFF, 0xFB, 0x00, 0], 100)] {
+            let mut frame = header.to_vec();
+            frame.resize(len, 0xAA);
+            for frames in 1..5 {
+                let mut audio = vec![0; 30];
+                audio.extend(frame.repeat(frames));
+                audio.extend([0x55; 40]);
+                let whole = 30 + frames * len;
+                for before in [0, 30, 31, 30 + len, whole] {
+                    for (from, to) in [(0, 40), (39, 40), (40, 40), (40, 60), (41, 60), (60, 80)] {
+                        let ends = whole - 40 + from..=(whole - 40 + to).min(audio.len());
+                        let each = (ends.clone()).any(|end| runs_through(&audio[..end], before));
+                        let what = format!("{header:?} {frames} {before} {ends:?}");
+                        assert_eq!(runs_to(&audio, before, ends), each, "{what}");
+                    }
+                }
+            }
+        }
+        // It is not always no.
+        let mut audio = [&[0xFF, 0xF3, 0x14, 0][..], &[0xAA; 20]].concat().repeat(2);
+        audio.extend([0x55; 40]);
+        assert!(runs_to(&audio, 1, 48..=60));
+        assert!(!runs_to(&audio, 1, 49..=60));
+    }
 
     /// Frame lengths worked out by hand from the standard's formula.
     #[test]

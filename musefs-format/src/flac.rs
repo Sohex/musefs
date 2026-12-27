@@ -266,16 +266,22 @@ pub fn has_leading_id3(data: &[u8]) -> bool {
 /// Gated on a *leading* ID3v2 tag, which is what makes the trailer plausible in
 /// the first place: a stock FLAC then pays no tail read at all. An audio frame has to
 /// end where the trailer starts, or no audio be there: audio may happen to spell `TAG`
-/// 128 bytes from the end, and no byte of it may be dropped.
+/// 128 bytes from the end, and no byte of it may be dropped. Nor may a frame end where
+/// the file does (#857): the start of a frame can happen to pass for a whole one. A real
+/// trailer can happen to end one too, once in 65,536 files, and is then served as the
+/// audio's end, as it is in the original.
 fn audio_end(file_len: u64, audio_offset: u64, has_id3: bool, tail: Option<&[u8]>) -> u64 {
     if has_id3
-        && let Some((before, trailer)) = tail.and_then(<[u8]>::split_last_chunk::<128>)
+        && let Some(tail) = tail
+        && let Some((before, trailer)) = tail.split_last_chunk::<128>()
         && trailer.starts_with(b"TAG")
         && let Some(audio_len) = file_len.checked_sub(audio_offset + 128)
     {
         let audio_len = usize::try_from(audio_len).unwrap_or(usize::MAX);
-        let audio = &before[before.len().saturating_sub(audio_len)..];
-        if audio_len == 0 || frame::ends_in_a_frame(audio) {
+        let from = before.len().saturating_sub(audio_len);
+        if audio_len == 0
+            || frame::ends_in_a_frame(&before[from..]) && !frame::ends_in_a_frame(&tail[from..])
+        {
             return file_len - 128;
         }
     }
@@ -333,6 +339,19 @@ use crate::layout::{RegionLayout, Segment};
 
 /// Inclusive maximum body length of a FLAC metadata block (24-bit length field).
 pub const MAX_BLOCK_BODY: u64 = 0x00FF_FFFF;
+
+/// The body length of the comment block that synthesis makes of `tags`, given as key and
+/// value. A key no FLAC can have is left out, there and here.
+pub fn comment_block_len<'a>(tags: impl IntoIterator<Item = (&'a str, &'a str)>) -> u64 {
+    let front = 4 + crate::vorbiscomment::VENDOR.len() + 4;
+    (tags.into_iter())
+        .filter(|(key, _)| crate::vorbiscomment::is_valid_flac_key(key))
+        .map(|(key, value)| {
+            let key = crate::tagmap::key_to_vorbis(key).unwrap_or(key);
+            (4 + key.len() + 1 + value.len()) as u64
+        })
+        .fold(front as u64, u64::saturating_add)
+}
 
 /// FLAC mandates a single STREAMINFO metadata block, first in the sequence, with
 /// a fixed 34-byte body.

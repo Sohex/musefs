@@ -37,13 +37,13 @@ mod imp {
             }
         }
 
-        /// Drop the backing registration for `fh` (fires the backing-close ioctl
-        /// via `BackingId`'s Drop). A no-op for plain handles not in the map.
-        pub fn remove(&self, fh: u64) {
+        /// Take the backing registration for `fh` out, for the caller to drop: `BackingId`'s
+        /// Drop fires the backing-close ioctl. `None` for plain handles not in the map.
+        pub fn take(&self, fh: u64) -> Option<BackingId> {
             self.backing
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&fh);
+                .remove(&fh)
         }
 
         /// Telemetry: `(sticky-disabled, live backing registrations)`. The map
@@ -128,9 +128,12 @@ mod imp {
             PassthroughState
         }
 
-        // Mirrors the Linux signature (which uses `self`); the stub doesn't.
+        // Mirrors the Linux signature (which uses `self`); the stub doesn't. There is never
+        // a registration to take.
         #[allow(clippy::unused_self)]
-        pub fn remove(&self, _fh: u64) {}
+        pub fn take(&self, _fh: u64) -> Option<std::convert::Infallible> {
+            None
+        }
 
         /// No passthrough off Linux; telemetry is absent.
         #[allow(clippy::unused_self)]

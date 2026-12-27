@@ -6,7 +6,8 @@ Documentation=https://github.com/Sohex/musefs
 Type=oneshot
 EnvironmentFile=-%h/.config/musefs/musefs.conf
 Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin
-# Scan target(s) are not env-configurable; set your library path here.
+# Scan target(s) are not env-configurable; set your library path here. So is a folder to
+# leave out, such as one this user may not read, which makes the unit fail: --exclude lost+found
 ExecStart=musefs revalidate %h/Music --prune
 
 # --- Sandbox -------------------------------------------------------------

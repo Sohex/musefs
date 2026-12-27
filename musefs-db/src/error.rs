@@ -20,6 +20,9 @@ pub enum DbError {
          store (the old store's curated tags and art do not carry over)"
     )]
     SchemaMismatch { object: String },
+    /// An empty database, which is one no scan has written to yet.
+    #[error("there is no store in it yet; `musefs scan` makes one")]
+    EmptyStore,
     #[error(
         "store schema version {found} is newer than this musefs build supports \
          (max {supported}); upgrade musefs to read this store"
@@ -68,6 +71,22 @@ pub enum DbError {
         table: &'static str,
         field: &'static str,
         expected: &'static str,
+    },
+    /// SQLite would write over the file at `path`, or delete it, for its name alone.
+    #[error(
+        "opening the store would destroy {}: it has the name of a file that SQLite keeps \
+         beside the store, but is something else, a link, or has another name too (a hard \
+         link). If it is something else, such as a song, move it away. If it is the store's \
+         own, which a backup can have linked to, do not: it may hold its latest changes. Stop \
+         what uses the store, and if the file is still there, put a copy of it in its place",
+        path.display()
+    )]
+    ForeignSideFile { path: std::path::PathBuf },
+    /// Where the store is cannot be told from its path, or not what is beside it.
+    #[error("cannot tell what is at {}", path.display())]
+    StorePath {
+        path: std::path::PathBuf,
+        source: std::io::Error,
     },
     /// Two `tracks` rows name one backing path, once as text and once as bytes,
     /// and both carry tags or art links. The 2.0.0 upgrade gives a path one row,

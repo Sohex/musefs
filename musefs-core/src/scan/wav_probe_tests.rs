@@ -173,11 +173,9 @@ fn an_oversize_wavl_waveform_is_refused_by_name_too() {
     }
 }
 
-/// Tags in front of the audio are read however large the file; tags behind audio
-/// that runs past the probe ceiling are not. That loss is documented and accepted
-/// (`docs/src/formats/wav.md`), not a regression to chase (#777).
+/// Tags on both sides of the audio are read however large the file, and the audio is not.
 #[test]
-fn tags_behind_audio_past_the_probe_ceiling_are_not_read() {
+fn tags_behind_audio_past_the_probe_ceiling_are_read() {
     let info = |id: &[u8; 4], value: &[u8; 4]| {
         let mut list = b"LIST\x10\0\0\0INFO".to_vec();
         list.extend_from_slice(id);
@@ -216,14 +214,11 @@ fn tags_behind_audio_past_the_probe_ceiling_are_not_read() {
     };
     assert_eq!(scan(1 << 20), ["Tail", "Head"], "within the ceiling");
     let past = u32::try_from(MAX_PROBE_BYTES + (1 << 20)).unwrap();
-    assert_eq!(scan(past), ["Head"], "past it");
+    assert_eq!(scan(past), ["Tail", "Head"], "past it");
 }
 
-/// The past-the-ceiling WAV fallback is for `.wav` files alone. An oversize file
-/// under another supported extension can reach that fallback too: the Ogg arm
-/// widens on any parse error until the probe cap, so a mislabelled `.ogg` holding
-/// RIFF/WAVE bytes gets there. It must stay unparseable, not be ingested as a WAV
-/// on the strength of a front it was never named for.
+/// A mislabelled `.ogg` holding RIFF/WAVE bytes stays unparseable, however long the Ogg arm
+/// widens its window over it.
 #[test]
 fn an_oversize_non_wav_holding_riff_bytes_is_not_taken_for_a_wav() {
     use std::io::Write;
@@ -309,4 +304,46 @@ fn scan_single_wav_file_ingests_it() {
     let stats = crate::scan_directory(&db, &path).unwrap();
     assert_eq!(stats.scanned, 1);
     assert_eq!(stats.skipped, 0);
+}
+
+/// A disk that fails says nothing about the file, so that is an error and no verdict.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_read_is_no_verdict_on_the_file() {
+    // Nothing is mapped at its start, and reading there fails with EIO.
+    let failing = std::fs::File::open("/proc/self/mem").unwrap();
+    for name in ["x.wav", "x.m4a", "x.mp3", "x.flac", "x.ogg"] {
+        let path = Path::new(name);
+        let probed = or_too_short(path, probe_body(path, &failing, 1 << 20, WINDOW));
+        let err = probed.err();
+        assert_eq!(err.and_then(|e| e.raw_os_error()), Some(5), "{name}");
+    }
+}
+
+/// One that is cut short while it is read is read again, whatever the format. One that was
+/// too short all along has a verdict.
+#[test]
+fn a_file_cut_short_during_the_probe_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["x.wav", "x.m4a", "x.mp3", "x.flac", "x.ogg"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let cut = path.clone();
+        set_after_s1_hook(move || {
+            let file = std::fs::File::options().write(true).open(&cut).unwrap();
+            file.set_len(5).unwrap();
+        });
+        let inodes = InodeKeeping::default();
+        let raced = probe_file(&path, WINDOW, ChecksumTier::None, &inodes);
+        clear_after_s1_hook();
+        assert!(
+            matches!(raced, Ok(ProbeOutcome::Raced)),
+            "{name}: {raced:?}"
+        );
+        let settled = probe_file(&path, WINDOW, ChecksumTier::None, &inodes);
+        assert!(
+            matches!(settled, Ok(ProbeOutcome::Failed(_))),
+            "{name}: {settled:?}"
+        );
+    }
 }

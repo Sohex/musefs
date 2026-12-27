@@ -44,6 +44,7 @@
 
 - [Getting set up](contributing/setup.md)
 - [Guarantees](contributing/guarantees.md)
+- [Review briefs](contributing/review-briefs.md)
 - [Test tiers](contributing/testing.md)
 - [Conventions & adding a format](contributing/conventions.md)
 - [Python plugins](contributing/plugins.md)

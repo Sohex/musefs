@@ -63,6 +63,7 @@ fn scan_ingests_flacs_into_a_fresh_db() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -103,6 +104,7 @@ fn scan_ingests_multiple_targets_under_one_db() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -133,6 +135,7 @@ fn scan_fails_fast_on_a_bad_target() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     );
     assert!(result.is_err());
 }
@@ -161,6 +164,7 @@ fn scan_returns_per_file_failed_count() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -196,6 +200,7 @@ fn scan_with_progress_ingests_all_files() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -219,6 +224,7 @@ fn quiet_scan_still_ingests_all_files() {
         true,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
 
@@ -242,6 +248,7 @@ fn revalidate_with_progress_reports_unchanged() {
         false,
         ChecksumMode::Fingerprint,
         MatchMode::Auto,
+        &[],
     )
     .unwrap();
     let failed = run_revalidate(
@@ -254,10 +261,38 @@ fn revalidate_with_progress_reports_unchanged() {
         false,
         false,
         ChecksumMode::Fingerprint,
+        &[],
     )
     .unwrap();
     assert_eq!(failed, 0);
 
     let db = musefs_db::Db::open(&db_path).unwrap();
     assert_eq!(db.list_tracks().unwrap().len(), 20);
+}
+
+#[test]
+fn a_store_that_is_not_there_is_not_revalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mistyped.db");
+    let targets = [dir.path().to_path_buf()];
+    let tier = ChecksumMode::Fingerprint;
+    let ran = run_revalidate(
+        &db,
+        &targets,
+        false,
+        false,
+        false,
+        1,
+        false,
+        true,
+        tier,
+        &[],
+    );
+    let previewed =
+        musefs_cli::run_prune_preview(&db, &targets, false, false, 1, false, true, tier, &[]);
+    for result in [ran, previewed] {
+        let said = result.unwrap_err().to_string();
+        assert!(said.contains("database not found"), "{said}");
+        assert!(!db.exists());
+    }
 }

@@ -125,14 +125,17 @@ def test_a_file_synced_from_picard_is_served_with_its_tags(tmp_path, select):
         p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and Path(p) != PLUGIN.parent
     )
     env.update(HOME=str(home), QT_QPA_PLATFORM="offscreen", PYTHONSAFEPATH="1")
-    run = subprocess.run(
-        [sys.executable, str(DRIVER), str(song), str(db), _musefs(), str(cover), select],
-        cwd=str(home),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=90,
-    )
+    try:
+        run = subprocess.run(
+            [sys.executable, str(DRIVER), str(song), str(db), _musefs(), str(cover), select],
+            cwd=str(home),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired as e:
+        pytest.fail("Picard hangs:\n" + (e.stdout or b"").decode(errors="replace"))
     output = run.stdout.decode(errors="replace")
     assert run.returncode == 0, output
     assert "DRIVER: musefs: synced=1 skipped=0 art_linked=1" in output, output

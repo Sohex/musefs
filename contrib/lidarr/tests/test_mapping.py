@@ -2,13 +2,15 @@ import pytest
 from musefs_common import ArtImage, realpath_key
 from musefs_common.contract import normalize_rows
 
-from musefs_lidarr.errors import MappingError
+from musefs_lidarr import mapping
 from musefs_lidarr.mapping import (
     SkippedPath,
+    Use,
     _album_cover_url,
     build_pairs,
-    match_track_file,
     records_for_paths,
+    track_files_by_key,
+    written_value,
 )
 
 
@@ -34,24 +36,47 @@ def test_build_pairs_maps_core_tags(sample_artist, sample_album, sample_track):
     }
 
 
-def test_match_track_file_by_realpath(sample_track_file):
+def test_track_files_by_the_path_the_store_has(sample_track_file, tmp_path):
+    link = tmp_path / "link.flac"
+    link.symlink_to(sample_track_file["path"])
+    other = {"id": 31, "path": str(link)}
     key = realpath_key(sample_track_file["path"])
-
-    assert match_track_file(key, [sample_track_file]) == sample_track_file
-
-
-def test_match_track_file_zero_match_returns_none(sample_track_file, tmp_path):
-    key = realpath_key(tmp_path / "other.flac")
-
-    assert match_track_file(key, [sample_track_file]) is None
+    assert track_files_by_key([sample_track_file, other]) == {key: [sample_track_file, other]}
 
 
-def test_match_track_file_multiple_matches_fails(sample_track_file):
-    key = realpath_key(sample_track_file["path"])
-    duplicate = dict(sample_track_file, id=31)
+def test_a_path_of_two_track_files_is_skipped_and_the_rest_are_not(
+    sample_track_file, sample_track, sample_album, sample_artist, tmp_path
+):
+    double = [dict(sample_track_file, id=n, path=str(tmp_path / "double.flac")) for n in (31, 32)]
+    records, skipped = records_for_paths(
+        paths=[double[0]["path"], sample_track_file["path"]],
+        track_files=[sample_track_file, *double],
+        tracks=[sample_track],
+        albums_by_id={20: sample_album},
+        artists_by_id={10: sample_artist},
+    )
+    assert [record.key for record in records] == [realpath_key(sample_track_file["path"])]
+    assert [(s.path, s.reason) for s in skipped] == [
+        (double[0]["path"], "multiple Lidarr track files match: 31, 32")
+    ]
 
-    with pytest.raises(MappingError, match="multiple Lidarr track files"):
-        match_track_file(key, [sample_track_file, duplicate])
+
+def test_each_path_is_resolved_once(
+    monkeypatch, sample_track_file, sample_track, sample_album, sample_artist
+):
+    """With 1,000 files it was a million times, 22 s on a local disk (#868)."""
+    files = [dict(sample_track_file, id=n, path=f"/m/{n}.flac") for n in range(1000)]
+    resolved = []
+    monkeypatch.setattr(mapping, "realpath_key", lambda path: resolved.append(path) or path)
+    records, _ = records_for_paths(
+        paths=[file["path"] for file in files],
+        track_files=files,
+        tracks=[dict(sample_track, trackFileId=n) for n in range(1000)],
+        albums_by_id={20: sample_album},
+        artists_by_id={10: sample_artist},
+    )
+    assert len(records) == 1000
+    assert len(resolved) == 2000  # once for each path, and once for each track file
 
 
 def test_records_for_paths_builds_record(
@@ -178,7 +203,9 @@ def test_records_for_paths_marks_records_as_lidarr_managed(
     )
 
     pairs = records[0].pairs
-    assert pairs.count((MANAGED_KEY, MANAGED_VALUE)) == 1
+    # And how many tracks the file has, with room for the digest of what is written.
+    marks = [value for key, value in pairs if key == MANAGED_KEY]
+    assert marks == [MANAGED_VALUE, " ".join(["1", "0" * 64, "0" * 64])]
 
 
 def test_records_for_paths_returns_reason_for_missing_linked_tracks(
@@ -263,3 +290,26 @@ def test_an_album_with_no_monitored_release_gets_no_release_id(
     keys = [key for key, _ in build_pairs(track={}, album=album, artist=sample_artist)]
     assert "musicbrainz_albumid" not in keys
     assert "musicbrainz_releasegroupid" in keys
+
+
+def test_a_mark_is_read_as_it_was_made_and_nothing_else_is():
+    use = Use("group", "artist é", 2, ("r1", "r2"), ("t1",))
+    good = use.mark()
+    assert Use.parse(good) == use
+    for other in (
+        ["", "1", written_value(1), "[", "[]", "[1,2,3,4,5,6]", '["a","b",1,"cd",[],false]']
+        + [
+            good.replace(*change)
+            for change in [
+                ('"group"', "[]"),
+                ('"group"', "null"),
+                ('"r1"', "{}"),
+                ('"t1"', "1"),
+                (",2,", ",true,"),
+                (",2,", ',"2",'),
+                ("false", "0"),
+            ]
+        ]
+        + ["[" * 100_000]
+    ):
+        assert Use.parse(other) is None, other

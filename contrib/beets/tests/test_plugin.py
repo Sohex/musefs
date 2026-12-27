@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -6,12 +7,15 @@ pytest.importorskip("beets")
 
 from beets.library import Item  # noqa: E402
 from conftest import FakeItem, insert_track  # noqa: E402
-from musefs_common import (
+from musefs_common import (  # noqa: E402
     MAX_TAG_VALUE_LEN,
-    connect,  # noqa: E402
+    ScanResult,
+    connect,
+    merge_tags,
     path_value,
 )
 
+from beetsplug import _core  # noqa: E402
 from beetsplug._core import map_fields  # noqa: E402
 from beetsplug.musefs import MusefsPlugin  # noqa: E402
 
@@ -155,7 +159,8 @@ def test_command_autoscan_scans_matched_files(
     cmd, opts, args = _musefs_cmd(plugin, ["title:Song"])  # a query -> matched files
     cmd.func(FakeLib([item]), opts, args)
 
-    assert calls == [([real], False, True, False)]  # scanned the matched file, not the directory
+    # The matched file, not the directory; without --force, which wipes others' tags (#844).
+    assert calls == [([real], False, False, False), ([real], True, False, False)]
     conn = connect(db_path)
     try:
         assert conn.execute("SELECT value FROM tags WHERE key='title'").fetchone()[0] == "Song"
@@ -170,9 +175,92 @@ def test_command_full_sync_scans_directory(db_path, fake_item, monkeypatch):
     lib = FakeLib([fake_item(os.fsencode("/music/a.flac"))], directory=b"/music")
     cmd.func(lib, opts, args)
 
-    assert calls == [
-        (["/music"], False, True, False)
-    ]  # one force-scan of the whole music directory
+    assert calls == [(["/music"], False, False, False), (["/music"], True, False, False)]
+
+
+def test_only_restore_backing_forces_and_only_the_files_it_syncs(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
+    gone = fake_item(b"/gone/b.flac")
+    plugin, calls = _autoscan_plugin(db_path, monkeypatch)
+    for argv, first in (([], ["/music"]), (["title:Song"], [real])):
+        calls.clear()
+        cmd, opts, args = _musefs_cmd(plugin, ["--restore-backing", *argv])
+        cmd.func(FakeLib([item, gone]), opts, args)
+        assert calls == [
+            (first, False, False, False),
+            (first, True, False, False),
+            ([real], False, True, False),
+        ]
+
+
+def test_a_folder_in_the_place_of_a_file_is_not_a_file(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    """`musefs` takes in all that is in a folder, which with `--force` resets it."""
+    real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
+    folder, link = tmp_path / "folder.flac", tmp_path / "link.flac"
+    folder.mkdir()
+    link.symlink_to(folder)
+    items = [item, *(fake_item(os.fsencode(path)) for path in (folder, link))]
+    plugin, calls = _autoscan_plugin(db_path, monkeypatch)
+    for argv in (["--restore-backing"], ["--restore-backing", "--revalidate"], ["--revalidate"]):
+        cmd, opts, args = _musefs_cmd(plugin, [*argv, "title:Song"])
+        cmd.func(FakeLib(items), opts, args)
+    plugin._pending = items
+    plugin.config._data["restore_backing"] = True
+    plugin._reconcile_pending()
+    assert calls and all(call[0] == [real] for call in calls)
+
+
+@pytest.mark.parametrize("how", ["command", "hook"])
+def test_only_what_was_restored_forgets_what_is_to_be_deleted(
+    how, db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    """A file that is gone, or that the forced scan could not read, still has the tag that
+    beets dropped, and nothing brought back the file's own."""
+    tracks = [
+        _real_track(tmp_path, make_track, fake_item, f"{name}.flac", title="Song")
+        for name in ("a", "b", "bad", "c", "gone")
+    ]
+    conn = connect(db_path)
+    for _, tid, item in tracks:
+        merge_tags(conn, tid, [("comment", "from beets")], [])
+        item["musefs_managed_keys"] = '["comment", "title"]'
+    conn.commit()
+    conn.close()
+    (tmp_path / "gone.flac").unlink()
+    plugin, _ = _autoscan_plugin(db_path, monkeypatch)
+    plugin.config._data.update(restore_backing=True, write_path=False)
+    forced = []
+
+    def scan(binary, db, targets, *, force=False, **kwargs):
+        forced.extend(targets if force else [])
+        partial = force and any("bad" in target for target in targets)
+        return ScanResult(binary, "", partial=partial, returncode=2 if partial else 0)
+
+    monkeypatch.setattr(plugin, "_run_scan", MusefsPlugin._run_scan.__get__(plugin))
+    monkeypatch.setattr("beetsplug.musefs.run_scan", scan)
+    items = [item for *_, item in tracks]
+    if how == "command":
+        cmd, opts, args = _musefs_cmd(plugin, [])
+        cmd.func(FakeLib(items), opts, args)
+    else:
+        plugin._pending = items
+        plugin._reconcile_pending()
+    assert not [path for path in forced if "gone" in path]
+    managed = {os.path.basename(real)[:-5]: _core.read_managed(i)[0] for real, _, i in tracks}
+    kept, forgotten = ["comment", "title"], ["title"]
+    assert managed == {"a": forgotten, "b": forgotten, "bad": kept, "c": forgotten, "gone": kept}
+    conn = connect(db_path)
+    left = {os.path.basename(r)[:-5] for r, tid, _ in tracks if "comment" in _keys(conn, tid)}
+    conn.close()
+    assert left == {"a", "b", "c"}, "the others' tag is deleted, as beets dropped it"
+
+
+def _keys(conn, tid):
+    return {key for (key,) in conn.execute("SELECT key FROM tags WHERE track_id = ?", (tid,))}
 
 
 def test_command_dry_run_skips_autoscan(db_path, fake_item, monkeypatch):
@@ -236,6 +324,23 @@ def test_command_revalidate_forwards_to_scan(db_path, fake_item, monkeypatch):
     assert calls == [(["/music"], True, False, True)]  # revalidate forwarded + prune
 
 
+def test_command_revalidate_with_a_query_says_what_it_keeps(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    """A prune goes by what is under its target, and a file that is gone is not one."""
+    real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
+    plugin, calls = _autoscan_plugin(db_path, monkeypatch)
+    said = []
+    monkeypatch.setattr("beetsplug.musefs.ui.print_", said.append)
+    cmd, opts, args = _musefs_cmd(plugin, ["--revalidate", "title:Song"])
+    cmd.func(FakeLib([item]), opts, args)
+    assert not [line for line in said if "missing" in line]
+    cmd.func(FakeLib([item, fake_item(b"/gone/b.flac")]), opts, args)
+    assert calls == [([real], True, False, True)] * 2
+    assert "musefs: 1 file(s) are missing and were not read" in said
+    assert [line for line in said if "without a query" in line]
+
+
 def test_command_revalidate_dry_run_skips_scan(db_path, fake_item, monkeypatch):
     """--revalidate is destructive (it prunes via the scanner), so dry-run must
     not run the scan at all."""
@@ -259,7 +364,7 @@ def test_reconcile_at_cli_exit_syncs_recorded_items(
     plugin._record(item=item)  # an import/write hook fired during the command
     plugin._reconcile_pending()  # cli_exit
 
-    assert calls == [([real], False, True, False)]
+    assert calls == [([real], False, False, False), ([real], True, False, False)]
     conn = connect(db_path)
     try:
         assert (
@@ -426,14 +531,14 @@ def test_a_record_that_was_not_written_claims_no_keys(db_path, tmp_path, monkeyp
         raising=False,
     )
     assert plugin._sync(db_path, [item]).synced == 0
-    assert not getattr(item, "musefs_managed", "")
+    assert not getattr(item, "musefs_managed_keys", "")
 
     if why == "no track":
         tid = _seed_track_with_tag(db_path, real, "composer", "keep")
     item["composer"] = ""
     assert plugin._sync(db_path, [item]).synced == 1
     assert _text_tags(db_path, tid)["composer"] == "keep"
-    assert "composer" not in item.musefs_managed.split(",")
+    assert "composer" not in json.loads(item.musefs_managed_keys)
 
 
 def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch):
@@ -456,14 +561,13 @@ def test_sync_merges_keeps_unmanaged_and_persists(db_path, tmp_path, monkeypatch
         }),
         raising=False,
     )
-    plugin._sync(db_path, [item], dry_run=False, restore_backing=False)
+    plugin._sync(db_path, [item], dry_run=False)
 
     tags = _text_tags(db_path, tid)
     assert tags["artist"] == "New"  # M wins
     assert tags["comment"] == "keep"  # unmanaged B persists (merge, not replace)
-    # Managed set persisted via store(). Split, not a substring test: "artist"
-    # is a substring of "albumartist".
-    assert set(item.musefs_managed.split(",")) == {"artist"}
+    # Managed set persisted via store().
+    assert json.loads(item.musefs_managed_keys) == ["artist"]
 
 
 def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch):
@@ -475,7 +579,10 @@ def test_reconcile_path_merges_and_sticky_deletes(db_path, tmp_path, monkeypatch
     tid = _seed_track_with_tag(db_path, real, "grouping", "old")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = "grouping,title"  # grouping managed before; now dropped
+    item["musefs_managed_keys"] = json.dumps([
+        "grouping",
+        "title",
+    ])  # grouping managed before; now dropped
     plugin = MusefsPlugin()
     monkeypatch.setattr(
         plugin,
@@ -506,7 +613,7 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
     tid = _seed_track_with_tag(db_path, real, "grouping", "frombacking")
 
     item = FakeItem(str(p).encode(), title="T")
-    item["musefs_managed"] = "grouping,title"
+    item["musefs_managed_keys"] = json.dumps(["grouping", "title"])
     plugin = MusefsPlugin()
     monkeypatch.setattr(
         plugin,
@@ -514,8 +621,8 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
         FakeConfigView({"db": db_path, "fields": {}, "write_path": False, "restore_backing": True}),
         raising=False,
     )
-    plugin._sync(db_path, [item], dry_run=False, restore_backing=True)
+    plugin._sync(db_path, [item], dry_run=False, restored={os.fsdecode(item.path)})
 
     tags = _text_tags(db_path, tid)
     assert tags["grouping"] == "frombacking"  # backing value left in place
-    assert set(item.musefs_managed.split(",")) == {"title"}  # tombstones cleared
+    assert json.loads(item.musefs_managed_keys) == ["title"]  # tombstones cleared

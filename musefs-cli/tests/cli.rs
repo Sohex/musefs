@@ -1,9 +1,10 @@
-use clap::Parser;
+mod common;
+
 use musefs_cli::{Cli, Command, MountArgs};
 
 #[test]
 fn parses_scan_and_mount_invocations() {
-    let cli = Cli::parse_from(["musefs", "scan", "/music", "--db", "/tmp/m.db"]);
+    let cli = common::parse_from::<Cli>(["musefs", "scan", "/music", "--db", "/tmp/m.db"]).unwrap();
     match cli.command {
         Command::Scan { targets, db, .. } => {
             assert_eq!(targets, vec![std::path::PathBuf::from("/music")]);
@@ -13,7 +14,7 @@ fn parses_scan_and_mount_invocations() {
         _ => unreachable!(),
     }
 
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -21,7 +22,8 @@ fn parses_scan_and_mount_invocations() {
         "/tmp/m.db",
         "--template",
         "$album/$title",
-    ]);
+    ])
+    .unwrap();
     match cli.command {
         Command::Mount(args) => {
             assert_eq!(
@@ -41,7 +43,7 @@ fn parses_scan_and_mount_invocations() {
 fn parses_mode_and_tuning_flags() {
     use musefs_cli::CliMode;
 
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -49,7 +51,8 @@ fn parses_mode_and_tuning_flags() {
         "/tmp/m.db",
         "--mode",
         "structure-only",
-    ]);
+    ])
+    .unwrap();
     match cli.command {
         Command::Mount(args) => assert_eq!(args.mode, CliMode::StructureOnly),
         Command::Scan { .. } => panic!("expected mount"),
@@ -57,7 +60,8 @@ fn parses_mode_and_tuning_flags() {
     }
 
     // Mode defaults to synthesis; tuning knobs have conservative defaults.
-    let cli = Cli::parse_from(["musefs", "mount", "/mnt/x", "--db", "/tmp/m.db"]);
+    let cli =
+        common::parse_from::<Cli>(["musefs", "mount", "/mnt/x", "--db", "/tmp/m.db"]).unwrap();
     match cli.command {
         Command::Mount(args) => {
             assert_eq!(args.mode, CliMode::Synthesis);
@@ -73,7 +77,7 @@ fn parses_mode_and_tuning_flags() {
     }
 
     // Tuning flags parse to their given values.
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -88,7 +92,8 @@ fn parses_mode_and_tuning_flags() {
         "--max-background",
         "128",
         "--keep-cache",
-    ]);
+    ])
+    .unwrap();
     match cli.command {
         Command::Mount(args) => {
             assert_eq!(args.poll_interval_ms, 500);
@@ -104,7 +109,7 @@ fn parses_mode_and_tuning_flags() {
 
 #[test]
 fn scan_parses_checksum_and_strictness_flags() {
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "scan",
         "/lib",
@@ -114,7 +119,8 @@ fn scan_parses_checksum_and_strictness_flags() {
         "full",
         "--match",
         "strict",
-    ]);
+    ])
+    .unwrap();
     match cli.command {
         Command::Scan {
             checksum,
@@ -129,7 +135,7 @@ fn scan_parses_checksum_and_strictness_flags() {
     }
 
     // Unset is `auto`, the escalating default.
-    let cli = Cli::parse_from(["musefs", "scan", "/lib", "--db", "/tmp/m.db"]);
+    let cli = common::parse_from::<Cli>(["musefs", "scan", "/lib", "--db", "/tmp/m.db"]).unwrap();
     let Command::Scan { match_mode, .. } = cli.command else {
         panic!("expected scan");
     };
@@ -153,7 +159,7 @@ fn scan_help_lists_m4b_format() {
 
 #[test]
 fn dry_run_does_not_require_a_mountpoint() {
-    let cli = Cli::try_parse_from(["musefs", "mount", "--db", "/tmp/m.db", "--dry-run"])
+    let cli = common::parse_from::<Cli>(["musefs", "mount", "--db", "/tmp/m.db", "--dry-run"])
         .expect("dry-run should parse without a mountpoint");
     match cli.command {
         Command::Mount(args) => {
@@ -167,14 +173,14 @@ fn dry_run_does_not_require_a_mountpoint() {
 
 #[test]
 fn mount_without_dry_run_still_requires_a_mountpoint() {
-    let err = Cli::try_parse_from(["musefs", "mount", "--db", "/tmp/m.db"])
+    let err = common::parse_from::<Cli>(["musefs", "mount", "--db", "/tmp/m.db"])
         .expect_err("a real mount must demand a mountpoint");
     assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 }
 
 #[test]
 fn boolish_mount_flags_work_as_bare_switches() {
-    let cli = Cli::try_parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -204,7 +210,7 @@ use std::time::Duration;
 fn mount_args(flags: &[&str]) -> MountArgs {
     let mut argv = vec!["musefs", "mount", "/mnt/x", "--db", "/tmp/x.db"];
     argv.extend_from_slice(flags);
-    let Command::Mount(args) = Cli::parse_from(argv).command else {
+    let Command::Mount(args) = common::parse_from::<Cli>(argv).unwrap().command else {
         panic!("expected mount");
     };
     args
@@ -277,7 +283,7 @@ fn parse_mount_config_saturating_readahead() {
 
 #[test]
 fn parses_repeatable_fallback_flag() {
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -287,7 +293,8 @@ fn parses_repeatable_fallback_flag() {
         "albumartist=Unknown Artist",
         "--fallback",
         "genre=Misc",
-    ]);
+    ])
+    .unwrap();
     match cli.command {
         Command::Mount(args) => assert_eq!(
             args.fallbacks,
@@ -331,7 +338,7 @@ fn fallback_keys_are_lowercased_to_match_template_fields() {
     // Regression for #504: template field names are case-insensitive (the
     // parser lowercases `$AlbumArtist` to `albumartist`), so a fallback keyed
     // with uppercase letters must be lowercased too or it could never match.
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -341,7 +348,8 @@ fn fallback_keys_are_lowercased_to_match_template_fields() {
         "AlbumArtist=Unknown Artist",
         "--fallback",
         "GENRE=Misc",
-    ]);
+    ])
+    .unwrap();
     let args = match cli.command {
         Command::Mount(args) => args,
         Command::Scan { .. } => panic!("expected mount"),
@@ -363,7 +371,7 @@ fn fallback_keys_are_lowercased_to_match_template_fields() {
 
 #[test]
 fn fallback_value_may_contain_equals_and_last_duplicate_wins() {
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -375,7 +383,8 @@ fn fallback_value_may_contain_equals_and_last_duplicate_wins() {
         "artist=first",
         "--fallback",
         "artist=second",
-    ]);
+    ])
+    .unwrap();
     let args = match cli.command {
         Command::Mount(args) => args,
         Command::Scan { .. } => panic!("expected mount"),
@@ -400,7 +409,7 @@ fn fallback_value_may_contain_equals_and_last_duplicate_wins() {
 
 #[test]
 fn fallback_without_equals_is_rejected() {
-    let err = Cli::try_parse_from([
+    let err = common::parse_from::<Cli>([
         "musefs",
         "mount",
         "/mnt/x",
@@ -419,13 +428,14 @@ fn mount_fails_on_missing_db_without_creating_it() {
     let db_path = dir.path().join("missing.db");
     let mount_dir = tempfile::tempdir().unwrap();
 
-    let cli = Cli::parse_from([
+    let cli = common::parse_from::<Cli>([
         "musefs",
         "mount",
         mount_dir.path().to_str().unwrap(),
         "--db",
         db_path.to_str().unwrap(),
-    ]);
+    ])
+    .unwrap();
     let args = match cli.command {
         Command::Mount(args) => args,
         Command::Scan { .. } => panic!("expected mount"),

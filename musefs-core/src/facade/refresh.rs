@@ -667,9 +667,8 @@ impl Musefs {
 
         match self.rebuild_incremental() {
             Ok(Some(out)) => {
-                // O(changed) cache maintenance: drop exactly the removed tracks. One that is
-                // hidden comes back when an open handle reads it, and goes for good once
-                // it is deleted.
+                // O(changed) cache maintenance: drop exactly the removed tracks. No other
+                // puts one back: see `uncache_if_gone`.
                 for &id in &out.removed {
                     self.cache.remove(id);
                     self.size_cache.remove(&id);

@@ -99,18 +99,26 @@ class MusefsPlugin(BeetsPlugin):
         # revalidation is the pruning maintenance pass (`musefs revalidate
         # --prune`). The plugin never prunes on its own; this is the only path
         # that removes rows.
+        restore_backing = bool(opts.restore_backing) or self._restore_backing()
         if (self._autoscan() or revalidate) and not opts.dry_run:
             # Full sync: one scan of the music dir. Query: scan only the matched
-            # files, so non-matched rows aren't re-seeded from their files.
-            targets = (
-                [os.fsdecode(i.path) for i in items] if query else [os.fsdecode(lib.directory)]
-            )
+            # files.
+            files = self._files(items) if query or restore_backing else []
+            if query and revalidate and len(files) < len(items):
+                # `musefs` prunes under a folder or a file, and these are neither now.
+                ui.print_(
+                    "musefs: the tracks of missing files are kept; to drop them, run "
+                    "`beet musefs --revalidate` without a query"
+                )
+            targets = files if query else [os.fsdecode(lib.directory)]
             if revalidate:
                 self._run_scan(db_path, targets, revalidate=True, prune=True)
             else:
-                self._run_scan(db_path, targets, force=True)
-        restore_backing = bool(opts.restore_backing) or self._restore_backing()
-        stats = self._sync(db_path, items, dry_run=opts.dry_run, restore_backing=restore_backing)
+                self._refresh(db_path, targets)
+            restored = self._reseed(db_path, files) if restore_backing else ()
+        else:
+            restored = self._files(items) if restore_backing else ()
+        stats = self._sync(db_path, items, dry_run=opts.dry_run, restored=restored)
         # ui.print_ (not self._log) so the summary always shows, not only at -v.
         ui.print_(f"musefs: {stats.summary()}")
 
@@ -145,9 +153,14 @@ class MusefsPlugin(BeetsPlugin):
             self._log.warning("musefs: no `musefs.db` configured; skipping sync")
             return
         try:
+            restore_backing = self._restore_backing()
+            files = self._files(items) if self._autoscan() or restore_backing else []
+            restored = files if restore_backing else ()
             if self._autoscan():
-                self._run_scan(db_path, [os.fsdecode(i.path) for i in items], force=True)
-            self._sync(db_path, items, restore_backing=self._restore_backing())
+                self._refresh(db_path, files)
+                if restore_backing:
+                    restored = self._reseed(db_path, files)
+            self._sync(db_path, items, restored=restored)
         except (ui.UserError, sqlite3.Error, OSError, subprocess.SubprocessError) as exc:
             # A passive cli_exit hook must never abort the beets operation for an
             # environmental failure (locked DB, vanished file, wedged scan); those
@@ -200,16 +213,60 @@ class MusefsPlugin(BeetsPlugin):
     def _bin(self):
         return self.config["bin"].get(str) or "musefs"
 
-    def _run_scan(self, db_path, targets, *, revalidate=False, force=False, prune=False):
-        """Run musefs once for the whole batch.
+    def _refresh(self, db_path, targets):
+        """Bring the store up to date with the files, and leave every tag in it: a scan
+        adds the files it does not have, and a revalidate, which deletes nothing without
+        ``prune``, takes in how the others have changed."""
+        self._run_scan(db_path, targets)
+        self._run_scan(db_path, targets, revalidate=True)
+
+    def _reseed(self, db_path, files):
+        """Replace the tags and pictures of ``files`` with what is embedded in them, for a
+        sync that is to bring those back. No other track is touched (#844).
+
+        Returns those it was done for. A scan says how many files it could not read, and not
+        in a form to go by which, so one with such a file is done again in halves."""
+        result = self._run_scan(db_path, files, force=True)
+        if result is None or not result.partial:
+            return files
+        done, again = [], [files]
+        while again:
+            half = again.pop()
+            if len(half) == 1:
+                continue
+            middle = len(half) // 2
+            for part in (half[:middle], half[middle:]):
+                if self._run_scan(db_path, part, force=True, quiet=True).partial:
+                    again.append(part)
+                else:
+                    done.extend(part)
+        return done
+
+    @staticmethod
+    def _files(items):
+        """The files of ``items`` that are there. ``musefs`` stops at one that is not, and
+        would leave the rest undone. Of a folder it takes all that is in it, which are not the
+        tracks that were asked for."""
+        paths = [os.fsdecode(item.path) for item in items]
+        there = [path for path in paths if os.path.isfile(path)]
+        if len(there) < len(paths):
+            ui.print_(f"musefs: {len(paths) - len(there)} file(s) are missing and were not read")
+        return there
+
+    def _run_scan(
+        self, db_path, targets, *, revalidate=False, force=False, prune=False, quiet=False
+    ):
+        """Run musefs once for ``targets``.
 
         ``force`` re-seeds existing tracks from their backing files. ``revalidate``
-        forwards to the new subcommand; ``prune`` deletes gone rows and GCs
-        orphaned art.
+        forwards to that subcommand; ``prune`` deletes gone rows and GCs
+        orphaned art. ``quiet`` does not report a partial scan.
 
         A partial scan (some file unparseable, the batch still committed) is not
         an error: it is reported and the sync goes on, so one bad file can't cost
         the whole library its tags (#647)."""
+        if not targets:
+            return None
         binary = self._bin()
         try:
             result = run_scan(
@@ -223,7 +280,7 @@ class MusefsPlugin(BeetsPlugin):
             )
         except ScanError as exc:
             raise self._scan_user_error(exc)
-        if result is not None and result.partial:
+        if result is not None and result.partial and not quiet:
             # ui.print_ (not self._log): beets hides plugin WARNINGs at default
             # verbosity, and files missing from the store is worth seeing.
             ui.print_(f"musefs: {result.warning()}")
@@ -238,12 +295,14 @@ class MusefsPlugin(BeetsPlugin):
                 f"musefs: binary '{exc.binary}' not found; set `musefs.bin` to "
                 f"the musefs executable path"
             )
+        if exc.kind == "timeout":
+            return ui.UserError(f"musefs: {exc}; the disk may be stuck")
         return ui.UserError(
             f"musefs: `{exc.binary} scan` failed for {exc.target} "
             f"(exit {exc.returncode}):\n{exc.stderr}"
         )
 
-    def _sync(self, db_path, items, dry_run=False, restore_backing=False):
+    def _sync(self, db_path, items, dry_run=False, restored=()):
         if not os.path.exists(db_path):
             raise ui.UserError(
                 f"musefs: DB not found at {db_path}; enable `musefs.autoscan` "
@@ -258,7 +317,7 @@ class MusefsPlugin(BeetsPlugin):
                 fields=self._fields(),
                 stats=stats,
                 write_path=self._write_path(),
-                restore_backing=restore_backing,
+                restored=set(restored),
                 log=self._log,
             )
             # Only a record that was written makes its keys ours to delete later. One

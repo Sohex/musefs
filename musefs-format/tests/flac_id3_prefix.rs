@@ -226,6 +226,28 @@ fn drops_no_audio_that_looks_like_a_trailer_behind_a_leading_tag() {
     assert_eq!(locate_audio(&file).unwrap().audio_length, 137);
 }
 
+/// #857: a frame that ends with the file, and whose start would do for a whole one.
+#[test]
+fn drops_no_audio_after_what_looks_like_a_whole_frame() {
+    let looks_whole = flac_frame(500);
+    let mut last = looks_whole.clone();
+    last.extend(b"TAG");
+    last.extend([0x55; 123]);
+    let last = close_flac_frame(last);
+    let audio = [flac_frame(40), last].concat();
+    assert!(audio[audio.len() - 128..].starts_with(b"TAG"));
+    let file = id3_then_flac(&blank_id3(16), &["TITLE=Whole"], &audio);
+    let len = file.len() as u64;
+    assert_eq!(
+        locate_audio(&file).unwrap().audio_length,
+        audio.len() as u64
+    );
+    let Extent::Complete(bounded) = locate_audio_bounded(&file, len, Some(&file)).unwrap() else {
+        panic!("the whole file is there");
+    };
+    assert_eq!(bounded.audio_length, audio.len() as u64);
+}
+
 #[test]
 fn still_rejects_a_tag_followed_by_junk() {
     let mut file = blank_id3(8);

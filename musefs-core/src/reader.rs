@@ -1,14 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use musefs_db::convert::usize_from;
 use musefs_db::{Db, Format};
 use musefs_format::flac::{self, MetadataBlock};
 use musefs_format::{BinaryTagInput, RegionLayout, Segment, mp3, mp4, wav};
-use quick_cache::Weighter;
-use quick_cache::sync::Cache;
+use quick_cache::sync::{Cache, DefaultLifecycle};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::error::{CoreError, Result};
 use crate::facade::Mode;
@@ -53,6 +53,31 @@ pub struct ResolvedFile {
     /// `content_version` guard in the read fast path so plain Inline/BackingAudio
     /// layouts pay no per-read cost (#502).
     pub streams_db_rowid: bool,
+    /// Counts `cache_bytes` for as long as anything holds this.
+    pub held: HeldBytes,
+}
+
+/// Bytes counted in a total for as long as this lives.
+#[derive(Debug, Default)]
+pub struct HeldBytes {
+    total: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl HeldBytes {
+    fn new(total: &Arc<AtomicU64>, bytes: u64) -> HeldBytes {
+        total.fetch_add(bytes, Ordering::Relaxed);
+        HeldBytes {
+            total: Arc::clone(total),
+            bytes,
+        }
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Weighs an entry by its resident inline bytes. The `.max(1)` is load-bearing:
@@ -74,6 +99,79 @@ impl Weighter<i64, Arc<ResolvedFile>> for CacheBytesWeighter {
 pub struct HeaderCache {
     cache: Cache<i64, Arc<ResolvedFile>, CacheBytesWeighter>,
     mode: Mode,
+    /// The layouts that are being built right now (#865).
+    builds: Mutex<HashMap<BuildKey, Arc<Build>>>,
+    /// The `cache_bytes` of every layout there is, in the cache or held by an open file.
+    held: Arc<AtomicU64>,
+}
+
+/// Parts the cache is split into, each with a lock and a share of the budget. An entry
+/// that is larger than a share is not kept at all, and by itself quick_cache makes more
+/// parts the more CPUs there are: with 32 of them, no M4A longer than an hour was kept
+/// (#865). The lock is only held to look an entry up or put one in, so a few will do.
+const CACHE_PARTS: usize = 4;
+
+/// What a layout is built from. A row that has changed since, to another file for one, is
+/// another build: nobody waits for the disk of a file that it does not need.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BuildKey {
+    track_id: i64,
+    content_version: i64,
+    row_stamp: BackingStamp,
+    backing_path: PathBuf,
+}
+
+/// A layout one request builds and others wait for.
+#[derive(Default)]
+struct Build {
+    state: Mutex<BuildState>,
+    over: Condvar,
+}
+
+#[derive(Default)]
+enum BuildState {
+    #[default]
+    Running,
+    Built(Arc<ResolvedFile>),
+    Failed,
+}
+
+impl Build {
+    fn wait(&self) -> Option<Arc<ResolvedFile>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .over
+            .wait_while(state, |state| matches!(state, BuildState::Running))
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            BuildState::Built(file) => Some(Arc::clone(file)),
+            BuildState::Running | BuildState::Failed => None,
+        }
+    }
+}
+
+/// The request that builds the layout of `key`. When it is done, or gives up, or
+/// panics, the others stop waiting.
+struct Builder<'a> {
+    cache: &'a HeaderCache,
+    key: BuildKey,
+    build: Arc<Build>,
+    built: Option<Arc<ResolvedFile>>,
+}
+
+impl Drop for Builder<'_> {
+    fn drop(&mut self) {
+        self.cache.builds().remove(&self.key);
+        *self
+            .build
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = match self.built.take() {
+            Some(file) => BuildState::Built(file),
+            None => BuildState::Failed,
+        };
+        self.build.over.notify_all();
+    }
 }
 
 /// Default resident-bytes budget for the header cache (64 MiB).
@@ -110,10 +208,26 @@ impl HeaderCache {
         HeaderCache::with_budget(mode, DEFAULT_CACHE_BUDGET)
     }
     pub fn with_budget(mode: Mode, budget: u64) -> HeaderCache {
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(CACHE_ESTIMATED_ITEMS)
+            .weight_capacity(budget)
+            .shards(CACHE_PARTS)
+            .build()
+            .expect("both capacities are given");
         HeaderCache {
-            cache: Cache::with_weighter(CACHE_ESTIMATED_ITEMS, budget, CacheBytesWeighter),
+            cache: Cache::with_options(
+                options,
+                CacheBytesWeighter,
+                DefaultHashBuilder::default(),
+                DefaultLifecycle::default(),
+            ),
             mode,
+            builds: Mutex::default(),
+            held: Arc::default(),
         }
+    }
+    fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<BuildKey, Arc<Build>>> {
+        self.builds.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Drop cached resolutions for tracks no longer present (`live` = current ids).
     pub fn retain(&self, live: &HashSet<i64>) {
@@ -149,17 +263,40 @@ impl HeaderCache {
         // alone — and an entry accepted on it alone carries the pre-move path
         // and stamp, which `open_handle` would open and validate against
         // verbatim (#679).
-        if let Some(hit) = self.cache.get(&track_id)
-            && hit.content_version == track.content_version
-            // Stored against stored (the cache entry and the row it was built
-            // from), so ordinary equality — see the note in `facade`'s
-            // size-cache hit.
-            && hit.row_stamp == row_stamp
-            && hit.backing_path.as_os_str() == std::ffi::OsStr::new(&track.backing_path)
-            // The entry's own stamp against the file: it may be one vouched for at
-            // a ctime the file has since moved on from.
-            && hit.stamp.matches_live(&live)
-        {
+        let fits = |hit: &Arc<ResolvedFile>| {
+            hit.content_version == track.content_version
+                // Stored against stored (the cache entry and the row it was built
+                // from), so ordinary equality — see the note in `facade`'s
+                // size-cache hit.
+                && hit.row_stamp == row_stamp
+                && hit.backing_path.as_os_str() == std::ffi::OsStr::new(&track.backing_path)
+                // The entry's own stamp against the file: it may be one vouched for at
+                // a ctime the file has since moved on from.
+                && hit.stamp.matches_live(&live)
+        };
+        if let Some(hit) = self.cache.get(&track_id).filter(fits) {
+            return Ok(hit);
+        }
+        // Several requests for one track at once build its layout once (#865). If that
+        // fails, or its row changed in between, each goes on by itself, so that it gets the
+        // error of its own attempt, and none waits for the attempts of all the others.
+        let mut builder = match self.join_build(BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp,
+            backing_path: track.backing_path.clone(),
+        }) {
+            Ok(builder) => Some(builder),
+            Err(other) => match other.wait().filter(fits) {
+                Some(built) => return Ok(built),
+                None => None,
+            },
+        };
+        // It may have been finished since the look above.
+        if let Some(hit) = self.cache.peek(&track_id).filter(fits) {
+            if let Some(builder) = &mut builder {
+                builder.built = Some(Arc::clone(&hit));
+            }
             return Ok(hit);
         }
         // Only ctime moved. Removing the file's other hard link does that and
@@ -173,7 +310,28 @@ impl HeaderCache {
         };
         let resolved = self.build(db, &track, stamp, &meta)?;
         self.cache.insert(track_id, resolved.clone());
+        if let Some(builder) = &mut builder {
+            builder.built = Some(Arc::clone(&resolved));
+        }
         Ok(resolved)
+    }
+    /// Be the one who builds the layout of `key`, or get the build to wait for.
+    fn join_build(&self, key: BuildKey) -> std::result::Result<Builder<'_>, Arc<Build>> {
+        use std::collections::hash_map::Entry;
+        match self.builds().entry(key) {
+            Entry::Occupied(other) => Err(Arc::clone(other.get())),
+            Entry::Vacant(place) => {
+                let build = Arc::default();
+                let key = place.key().clone();
+                place.insert(Arc::clone(&build));
+                Ok(Builder {
+                    cache: self,
+                    key,
+                    build,
+                    built: None,
+                })
+            }
+        }
     }
     /// Build a `ResolvedFile` for `track` (synthesis or passthrough). No lock held.
     fn build<M>(
@@ -418,7 +576,7 @@ impl HeaderCache {
             // invariant (served bytes are byte-identical to the named file)
             // still holds — the served bytes are simply *some* file's, not a
             // guaranteed-intended one. Documented, not enforced (#551).
-            backing_path: PathBuf::from(&track.backing_path),
+            backing_path: track.backing_path.clone(),
             stamp,
             row_stamp: BackingStamp::from_track(track),
             checksums: [track.fingerprint.clone(), track.content_hash.clone()],
@@ -426,6 +584,7 @@ impl HeaderCache {
             last_page: Mutex::new(None),
             cache_bytes,
             streams_db_rowid,
+            held: HeldBytes::new(&self.held, cache_bytes),
         }))
     }
     /// Current number of cached resolved-file entries.
@@ -435,6 +594,11 @@ impl HeaderCache {
     /// Current resident inline-byte weight.
     pub fn weight_bytes(&self) -> u64 {
         self.cache.weight()
+    }
+    /// The inline bytes of all layouts, those in the cache and those that only open files
+    /// still hold.
+    pub fn held_bytes(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
     }
     /// Configured resident-byte budget.
     pub fn budget_bytes(&self) -> u64 {
@@ -801,6 +965,7 @@ mod ogg_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 8,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
 
         // Read the whole virtual file; needs a Db only for ArtImage (unused here).
@@ -1176,6 +1341,7 @@ mod ogg_art_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
 
         // Full read.
@@ -1236,6 +1402,7 @@ mod ogg_art_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
         let got = read_at(&resolved, &db, 10, 50).unwrap();
         assert_eq!(got, image[10..60]);
@@ -1247,6 +1414,56 @@ mod cache_bound_tests {
     use super::*;
     use musefs_db::{Db, Format, NewTrack};
     use std::os::unix::fs::MetadataExt;
+
+    /// Whoever wants what a slow build makes waits for it. Whoever wants the track as it is
+    /// now does not.
+    #[test]
+    fn a_build_from_an_old_row_holds_up_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let stamp = BackingStamp::from_metadata(&meta);
+        let db_path = dir.path().join("m.db");
+        let db = Db::open(&db_path).unwrap();
+        let track_id = db
+            .upsert_track(&NewTrack {
+                backing_path: path.clone(),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 10,
+                backing_size: stamp.size,
+                backing_mtime_ns: stamp.mtime_ns,
+                backing_ctime_ns: stamp.ctime_ns,
+                backing_ino: stamp.ino,
+            })
+            .unwrap();
+        let cache = HeaderCache::new(Mode::StructureOnly);
+        let track = db.get_track(track_id).unwrap().unwrap();
+        let key = BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp: BackingStamp::from_track(&track),
+            backing_path: path,
+        };
+        let slow = cache.join_build(key.clone()).ok().unwrap();
+        assert!(cache.join_build(key).is_err(), "the same is built once");
+        db.replace_tags(track_id, &[musefs_db::Tag::new("title", "new", 0)])
+            .unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let resolved = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let db = Db::open(&db_path).unwrap();
+                done.send(cache.resolve(&db, track_id).unwrap()).unwrap();
+            });
+            let resolved = wait.recv_timeout(std::time::Duration::from_secs(5));
+            drop(slow);
+            resolved
+        });
+        let resolved = resolved.expect("it waited for the old build");
+        assert_ne!(resolved.content_version, track.content_version);
+        assert!(cache.builds().is_empty());
+    }
 
     #[test]
     fn header_cache_exposes_budget_and_starts_empty() {
@@ -1323,6 +1540,7 @@ mod cache_bound_tests {
             last_page: Mutex::new(None),
             cache_bytes: inline_len as u64,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         })
     }
 
@@ -1780,6 +1998,7 @@ mod binary_tag_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,
+            held: HeldBytes::default(),
         };
         // No BackingAudio segment, so read_at opens no file.
         let got = read_at(&resolved, &db, 1, 2).unwrap();
@@ -1819,6 +2038,7 @@ mod binary_tag_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 3,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
         // Matching stamp: the read succeeds.
         assert!(read_at(&resolved, &db, 0, total).is_ok());
@@ -1883,6 +2103,7 @@ mod binary_tag_serve_tests {
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,
+            held: HeldBytes::default(),
         };
         // Live content_version: art bytes are served.
         assert_eq!(read_at(&mk(live_cv), &db, 0, 4).unwrap(), vec![1, 2, 3, 4]);
@@ -2201,5 +2422,69 @@ mod warn_target_tests {
         let probe = format!("serve-warn target probe from {}", module_path!());
         super::serve_warn_target_probe(&probe);
         assert_eq!(target_of(&probe), "musefs_core::reader");
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    fn key(track_id: i64) -> BuildKey {
+        BuildKey {
+            track_id,
+            content_version: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            backing_path: PathBuf::new(),
+        }
+    }
+
+    /// The others get what the one has built, or go on by themselves if it has failed.
+    #[test]
+    fn a_build_is_shared_and_a_failure_is_not() {
+        let cache = HeaderCache::new(Mode::Synthesis);
+        for fails in [false, true] {
+            let mut builder = cache.join_build(key(7)).ok().expect("the first builds");
+            assert!(
+                cache.join_build(key(8)).is_ok(),
+                "another track has its own"
+            );
+            let other = cache.join_build(key(7)).err().expect("the second waits");
+            std::thread::scope(|threads| {
+                let waiting = threads.spawn(|| other.wait().map(|file| file.track_id));
+                if !fails {
+                    builder.built = Some(Arc::new(empty_file(7)));
+                }
+                drop(builder);
+                assert_eq!(waiting.join().unwrap(), (!fails).then_some(7));
+            });
+            assert!(cache.join_build(key(7)).is_ok(), "it is over");
+        }
+    }
+
+    fn empty_file(track_id: i64) -> ResolvedFile {
+        let stamp = BackingStamp::from_metadata(&std::fs::metadata("/").unwrap());
+        ResolvedFile {
+            layout: RegionLayout::validated(vec![Segment::Inline(vec![1])]).unwrap(),
+            total_len: 1,
+            track_id,
+            content_version: 1,
+            backing_path: PathBuf::new(),
+            stamp,
+            row_stamp: stamp,
+            checksums: [None, None],
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 1,
+            },
+            last_page: Mutex::new(None),
+            cache_bytes: 1,
+            streams_db_rowid: false,
+            held: HeldBytes::default(),
+        }
     }
 }

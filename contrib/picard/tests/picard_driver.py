@@ -9,6 +9,7 @@ reported success.
 Usage: picard_driver.py <file> <db> <musefs binary> <cover image> file|cluster
 """
 
+import faulthandler
 import logging
 import os
 import sys
@@ -17,6 +18,10 @@ import traceback
 AUDIO, DB, MUSEFS, COVER, SELECT = sys.argv[1:]
 STEP_MS = 100
 LIMIT_MS = 30_000
+
+# That limit needs a Picard that still handles its events. One that does not says where it is
+# stuck, and test_e2e.py ends it.
+faulthandler.dump_traceback_later(60)
 
 # Picard reads its own command line from here.
 sys.argv = ["picard", "--debug", "--stand-alone-instance", "--no-restore", "--no-player"]
@@ -177,8 +182,9 @@ def drive(tagger):
         # tick there would re-enter the step that made the call.
         QtCore.QTimer.singleShot(STEP_MS, tick)
 
-    tick()
+    # Before the first step, which may be the one that does not return.
     QtCore.QTimer.singleShot(LIMIT_MS, lambda: finish(1, "timed out"))
+    tick()
 
 
 original_run = picard_tagger.Tagger.run
@@ -187,7 +193,11 @@ original_run = picard_tagger.Tagger.run
 def run(self):
     from picard.config import get_config
 
-    get_config().setting["show_new_user_dialog"] = False  # it waits for a click
+    # What a first start shows waits for a click. Picard opens it a moment after its window,
+    # which on a slow machine is inside one of the steps here.
+    get_config().setting["show_new_user_dialog"] = False
+    if V3:
+        get_config().persist["setup_wizard_completed"] = True
     logging.getLogger("main").addHandler(Reports())
     QtCore.QTimer.singleShot(0, lambda: drive(self))
     return original_run(self)

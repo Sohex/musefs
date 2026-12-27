@@ -13,8 +13,8 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `TPE2`, `TDRC`, `TRCK`, …) via the shared vocabulary
   (`musefs-format/src/tagmap.rs`). NUL-separated multi-value frames yield one
   tag row per value and are re-emitted NUL-separated in a single frame.
-- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz album/artist
-  ids) round-trip through `TXXX` frames with their fixed, exact-case
+- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz album, artist
+  and album artist ids, and `releasetype`, the album type) round-trip through `TXXX` frames with their fixed, exact-case
   descriptions (e.g. `MusicBrainz Album Id`).
 - **Unmapped standard text frames** round-trip keyed by their own frame id: a
   `TSSE` comes back as the same frame inside the synthesized tag.
@@ -100,13 +100,26 @@ the tags at both ends of the file, and none of their bytes is served as audio
   them, as a writer that appends at end of file produces. At most one is
   recognised.
 
+Audio can happen to hold what a tag begins with. So musefs looks at the frames too
+([#857](https://github.com/Sohex/musefs/issues/857)): if a run of two or more goes from before the
+supposed tag to just where that ends, there is no tag. An appended tag of 12 KiB or more is taken
+for one without that look, as nothing that long comes about by chance. At low bitrates a frame is shorter than
+an ID3v1 tag, so several may lie in what looks like one. This goes for free-format files as well. They do not state the length of a frame, but all of theirs are
+of one.
+
+Padding can follow the last frame. So there is no ID3v1 tag either if a run ends within the
+supposed one, and only one byte, repeated, comes after. An ID3v1 tag is told by three bytes
+alone. If no run of frames ends where it starts, its title, artist, album, year and comment
+have to read as text too: no control characters before the first NUL of each.
+
 An appended tag has to begin after the audio's frame sync. A footer whose tag
 would start inside the prepended tags, or on the sync itself, describes bytes
 that are not after the audio, so it is not taken as an appended tag.
 
 The scan reads the file's last 138 bytes, enough for an ID3v1 trailer and the
-footer in front of it, and when a footer declares a tag it reads exactly the
-extent the footer declares, rather than the MPEG payload. That read is held to
+footer in front of it. When a footer declares a tag it reads the extent the footer
+declares, and for a tag that a frame could run through the last 12 KiB before its end,
+rather than the MPEG payload. That read is held to
 the same 64 MiB probe ceiling as the front of the file: a file whose appended
 tags reach further back than that fails the scan as unparseable.
 

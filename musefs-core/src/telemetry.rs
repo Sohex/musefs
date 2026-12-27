@@ -21,6 +21,10 @@ pub struct CoreTelemetry {
     pub cache_size_entries: u64,
     pub readahead_budget_bytes: u64,
     pub readahead_charged_bytes: u64,
+    /// Inline bytes of all layouts in memory, in the header cache or not.
+    pub header_bytes_held: u64,
+    /// Virtual trees in memory: the current one, and older ones still in use.
+    pub trees: u64,
     pub tree_nodes: u64,
     pub inode_paths: u64,
     pub refresh_generation: u64,
@@ -291,6 +295,18 @@ pub fn render_prometheus(
 
     gauge(
         &mut out,
+        "musefs_header_bytes_held",
+        "Inline bytes of all headers in memory; those above musefs_cache_header_bytes are held by open files alone.",
+        core.header_bytes_held,
+    );
+    gauge(
+        &mut out,
+        "musefs_trees",
+        "Virtual trees in memory: the current one, and older ones still in use.",
+        core.trees,
+    );
+    gauge(
+        &mut out,
         "musefs_tree_nodes",
         "Live virtual-tree inodes.",
         core.tree_nodes,
@@ -487,6 +503,8 @@ mod tests {
             cache_size_entries: 9,
             readahead_budget_bytes: 67_108_864,
             readahead_charged_bytes: 8192,
+            header_bytes_held: 5000,
+            trees: 1,
             tree_nodes: 42,
             inode_paths: 50,
             refresh_generation: 2,
@@ -594,6 +612,8 @@ mod tests {
         assert!(out.contains("musefs_readahead_budget_bytes 67108864\n"));
         assert!(out.contains("musefs_readahead_charged_bytes 8192\n"));
         assert!(out.contains("musefs_tree_nodes 42\n"));
+        assert!(out.contains("musefs_trees 1\n"));
+        assert!(out.contains("musefs_header_bytes_held 5000\n"));
         // counter type for hit/miss
         assert!(out.contains(
             "# TYPE musefs_cache_header_hits_total counter\nmusefs_cache_header_hits_total 100\n"

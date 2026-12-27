@@ -76,6 +76,9 @@ fn is_last_flac_metadata_block(packet: &[u8]) -> bool {
     packet.first().is_some_and(|b| b & FLAC_LAST_BLOCK != 0)
 }
 
+const MISCOUNTED: FormatError =
+    FormatError::Damaged("its first Ogg packet gives a wrong number of metadata packets");
+
 /// Reassemble exactly `want` packets, treating a short run as malformed.
 fn read_exactly(data: &[u8], want: usize) -> Result<Vec<page::ReadPacket>> {
     let pkts = page::read_packets(data, want)?;
@@ -88,8 +91,12 @@ fn read_exactly(data: &[u8], want: usize) -> Result<Vec<page::ReadPacket>> {
 /// Reassemble an OggFLAC header run: the mapping packet plus the metadata-block
 /// packets that follow it.
 ///
-/// A nonzero count is taken at its word: the mapping requires a count it gives to
-/// be the true number of following packets, and zero is its escape hatch for
+/// The mapping requires a count it gives to be the true number of following packets.
+/// One that is not would have audio replaced as metadata, or metadata played as audio, so
+/// each counted packet has to be a metadata block, and the last of them, no other, has to
+/// say that it is (#858).
+///
+/// Zero is the mapping's escape hatch for
 /// *unknown* — not a statement that there are none. Metadata packets still follow. Reading it as "none" put a file's real VORBIS_COMMENT (and any
 /// PICTURE, SEEKTABLE or CUESHEET) past `audio_offset`, so it was never ingested
 /// and was then replayed verbatim inside the synthesized stream, where a decoder
@@ -109,7 +116,21 @@ fn oggflac_header_packets(
 ) -> Result<Vec<page::ReadPacket>> {
     let declared = oggflac_following_packets(mapping)?;
     if declared > 0 {
-        return read_exactly(data, 1 + declared);
+        return page::read_packets_while(data, false, |out| {
+            let counted = out.len() - 1;
+            let last = &out[counted].data;
+            let block = if counted == 0 {
+                last.get(OGGFLAC_STREAMINFO_POS..).unwrap_or_default()
+            } else {
+                last
+            };
+            if !is_flac_metadata_block(block)
+                || is_last_flac_metadata_block(block) != (counted == declared)
+            {
+                return Err(MISCOUNTED);
+            }
+            Ok(counted < declared)
+        });
     }
     if mapping
         .get(OGGFLAC_STREAMINFO_POS)
@@ -521,8 +542,8 @@ pub fn read_metadata_bounded(prefix: &[u8], file_len: u64) -> Result<Extent<OggH
     }
     match read_header(prefix) {
         Ok(header) => Ok(Extent::Complete(header)),
-        // The one failure that more of the file cannot mend.
-        Err(FormatError::OggSharedHeaderPage) => Err(FormatError::OggSharedHeaderPage),
+        // The failures that more of the file cannot mend.
+        Err(e @ (FormatError::OggSharedHeaderPage | FormatError::Damaged(_))) => Err(e),
         // `read_header` cannot distinguish a truncated front from genuine
         // corruption, so we widen optimistically; a real error resurfaces via the
         // `Err(e)` arm once `prefix` reaches `file_len` (and the caller's retry
@@ -1318,7 +1339,7 @@ mod tests {
     #[test]
     fn read_pictures_oggflac_short_picture_packet_does_not_panic() {
         // Crafted OggFLAC: a structurally-valid mapping header declaring one
-        // following packet, where that packet is a 1-byte type-6 (PICTURE) block —
+        // following packet, where that packet is a 1-byte type-6 (PICTURE) block, the last —
         // too short for the 4-byte FLAC metadata block header. The `&pkt[4..]`
         // slice must not panic (issue #365).
         let mut mapping = vec![0x7F];
@@ -1333,7 +1354,7 @@ mod tests {
         mapping.extend_from_slice(&streaminfo);
 
         // One lacing byte yields this 1-byte packet: block type 6, no body.
-        let short_picture = vec![0x06u8];
+        let short_picture = vec![0x86u8];
 
         let (data, _) = crate::ogg::page::build_header(77, &[&mapping, &short_picture]);
 
@@ -1720,36 +1741,45 @@ mod tests {
         assert_eq!(read_tags(&data).unwrap(), Vec::new());
     }
 
+    /// #858: a count that does not fit is refused, by the first window that shows it.
     #[test]
-    fn oggflac_nonzero_count_wins_over_a_disagreeing_last_block_flag() {
-        // #723 settled that a nonzero count is taken at its word: only zero is the
-        // mapping's "unknown". Every fixture above has the count and the flags
-        // agree, so a count that deferred to the flags would pass them all.
+    fn oggflac_count_that_does_not_fit_is_refused() {
         let seektable = {
             let mut b = Vec::new();
             crate::flac::push_block_header(&mut b, 3, 18, false).unwrap();
             b.extend(std::iter::repeat_n(0xEEu8, 18));
             b
         };
-        let blocks = vec![seektable, vorbis_comment_block(true, "RealTitle")];
-
-        // More declared than STREAMINFO's last-block flag allows: the count reads
-        // on past it.
-        let (long, header_len) = oggflac_file(2, true, &blocks);
-        let h = read_header(&long).unwrap();
-        assert_eq!(h.packets.len(), 3, "mapping + both declared blocks");
-        assert_eq!(h.audio_offset, header_len as u64);
-        assert_eq!(
-            read_tags(&long).unwrap(),
-            vec![("title".to_string(), "RealTitle".to_string())]
-        );
-
-        // Fewer declared than the flags describe: the run ends at the count, so the
-        // VORBIS_COMMENT that sets the flag is not part of the header.
-        let (short, _) = oggflac_file(1, false, &blocks);
-        let h = read_header(&short).unwrap();
-        assert_eq!(h.packets.len(), 2, "mapping + SEEKTABLE, as declared");
-        assert_eq!(read_tags(&short).unwrap(), Vec::new());
+        let blocks = [seektable, vorbis_comment_block(true, "RealTitle")];
+        let last_too_soon = [vorbis_comment_block(true, "T"), blocks[1].clone()];
+        let never_last = [blocks[0].clone(), vorbis_comment_block(false, "T")];
+        let file = |count, flagged, blocks: &[Vec<u8>]| {
+            let (mut data, _) = oggflac_file(count, flagged, blocks);
+            // More of the file than any window has to see.
+            data.resize(data.len() + 200_000, 0);
+            let prefix = &data[..100_000];
+            let (whole, bounded) = (
+                read_header(prefix),
+                read_metadata_bounded(prefix, data.len() as u64),
+            );
+            match bounded {
+                Ok(Extent::Complete(header)) => assert_eq!(Ok(header), whole),
+                Ok(Extent::NeedMore { .. }) => panic!("asks for more"),
+                Err(e) => assert_eq!(Err(e), whole),
+            }
+            whole
+        };
+        assert_eq!(file(2, false, &blocks).unwrap().packets.len(), 3);
+        for (what, header) in [
+            ("one too many", file(3, false, &blocks)),
+            ("far too many", file(u16::MAX, false, &blocks)),
+            ("one too few", file(1, false, &blocks)),
+            ("STREAMINFO is last", file(2, true, &blocks)),
+            ("the first is last", file(2, false, &last_too_soon)),
+            ("none is last", file(2, false, &never_last)),
+        ] {
+            assert_eq!(header.unwrap_err(), MISCOUNTED, "{what}");
+        }
     }
 
     #[test]
