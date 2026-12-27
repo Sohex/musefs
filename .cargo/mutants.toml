@@ -640,4 +640,9 @@ exclude_re = [
     # as fs_name above. It has a name of its own so that this entry cannot also
     # hide the Linux body's mutant, which the tests kill.
     'musefs-db/src/migrate\.rs:\d+:\d+: replace no_replacing_rename_here -> ',
+
+    # moves::Search::explore looks for the other names of a file only when several
+    # tracks had its inode. With `>=` it does so for one as well, and comes back
+    # with the file that it already has: more work, and the same outcome.
+    'musefs-core/src/scan/moves\.rs:\d+:\d+: replace > with >= in Search<.*>::explore',
 ]

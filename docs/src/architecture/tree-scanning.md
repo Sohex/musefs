@@ -406,27 +406,28 @@ leaves curated tags and art alone, and a corrected row no longer matches. New
 files are ignored: `revalidate` only touches rows that already exist in the
 store.
 
-A track goes with what is in its file, not with the path. A changed file whose fingerprint is
-that of another track is not written with the rest but set aside (`moves::Aside`), and all of
-those are settled together once the others are done (`scan/moves.rs`). `Search` works out where
-the file of each track concerned is by now. It reads a file without a track only if it is as
-large as a missing one, and in other targets those that have changed too. Files with the
-same bytes, and the tracks that had such a file, are settled as one group: each file goes to the
-track that had its inode, if that is one track and not several hard links, and only then to one
-that it could be as well. A file that musefs refuses to serve has no fingerprint, but it is known
-not to be the one its track had, so that one is looked for too. `settle` then makes a plan of rings and chains of moves, where each
-track goes to where its file is, and `make` carries out each in one transaction, after it has
-read the files again and with the rows as they were read. The old rows are parked at a path
-that no file can have, since `backing_path` is unique. A track in the way whose own file is
-nowhere is deleted in the same transaction if this is a prune, and otherwise holds the chain up.
-What cannot be told is left as it is: the rows then do not match the files, so the mount refuses
-them. `scan` does all of this too and runs once more over the new paths and those that were
-freed. By then it is known that they are of no other track, so each gets one of its own
+A track goes with what is in its file, not with the path. A changed file whose fingerprint is that
+of another track is not written with the rest but set aside (`moves::Aside`), and all of those are
+settled together once the others are done (`scan/moves.rs`). `Search` works out where the file of
+each track concerned is by now. It reads a file without a track only if it is as large as a missing
+one, and in other targets those that have changed too. Files with the same bytes, and the tracks
+that had such a file, are settled as one group: each file goes to the track that had its inode, if
+that is one track and not several hard links, and only then to one that it could be as well. A file
+with the inode of several tracks can only be of one of these, also if the track at its path had the
+same bytes. One with an inode of its own keeps the track at its path if the bytes are the same,
+unless that track goes elsewhere. A file that musefs refuses to serve has no fingerprint, but it is
+known not to be the one its track had, so that one is looked for too. `settle` then makes a plan of
+rings and chains of moves, where each track goes to where its file is, and `make` carries out each
+in one transaction, after it has read the files again and with the rows as they were read. The old
+rows are parked at a path that no file can have, since `backing_path` is unique. A track in the way
+whose own file is nowhere is deleted in the same transaction if this is a prune, and otherwise
+holds the chain up. What cannot be told is left as it is: the rows then do not match the files, so
+the mount refuses them. `scan` does all of this too and runs once more over the new paths and those
+that were freed. By then it is known that they are of no other track, so each gets one of its own
 (`WritePolicy::AddNew`). One that can be of several gets none (`Plan::undecided`), or the next
 prune could not tell that it was ever in question. A scan reads no file that it knows, but if the
 file of a missing track seems to have a new inode, it looks for the old one among them, since the
-one it has come to may be a copy. `--force`
-sets nothing aside.
+one it has come to may be a copy. `--force` sets nothing aside.
 
 A prune that finds none of a target's files is refused before the first move is made.
 

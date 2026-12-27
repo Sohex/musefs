@@ -1,7 +1,7 @@
 //! A track goes with its file, whatever name that has by now (#889, #890, #893).
 //!
 //! Files get a title of someone's own. Then they are renamed, swapped, renumbered, deleted,
-//! copied, added and locked at random, and scans, revalidates and prunes run in between. What
+//! copied, linked, touched, added and locked at random, and scans, revalidates and prunes run in between. What
 //! is judged is the title that the store has for each file, which is known by its inode. That
 //! does not ask musefs which file is which.
 //!
@@ -90,6 +90,9 @@ struct World {
     lost: BTreeSet<String>,
     /// Those of tracks that have lost their fingerprint. Nothing is said of these.
     unknown: BTreeSet<String>,
+    /// The titles of a file of which a hard link was removed. One of them at least is of a name
+    /// that is there.
+    one_of: BTreeMap<u64, Vec<String>>,
     locked: Option<PathBuf>,
     /// Whether the commands follow links.
     follow: bool,
@@ -119,6 +122,7 @@ impl World {
             of_song: BTreeMap::new(),
             lost: BTreeSet::new(),
             unknown: BTreeSet::new(),
+            one_of: BTreeMap::new(),
             locked: None,
             follow: false,
         };
@@ -126,6 +130,21 @@ impl World {
             world.add(&format!("{}/{:02}.wav", n % 2, n / 2));
         }
         world.scan();
+        world.title_all();
+        world
+    }
+
+    /// One in which most files are the same as others: copies, and hard links.
+    fn of_same() -> World {
+        let mut world = World::new(4);
+        for (n, name) in ["0/c.wav", "1/c.wav"].into_iter().enumerate() {
+            write_song(&world.at(name), 1 + u32::try_from(n).unwrap());
+        }
+        for (of, name) in [("0/00.wav", "1/l.wav"), ("1/c.wav", "0/l.wav")] {
+            std::fs::hard_link(world.at(of), world.at(name)).unwrap();
+        }
+        world.scan();
+        world.revalidate(false); // the links gave the files a new ctime
         world.title_all();
         world
     }
@@ -147,6 +166,17 @@ impl World {
     fn scan(&self) {
         let opts = Self::options(|o| o.follow_symlinks = self.follow);
         scan_directory_with(&self.db, &self.root(), &opts).unwrap();
+    }
+
+    /// A scan of these targets, as one command.
+    fn scan_each(&self, targets: &[PathBuf]) {
+        let opts = Self::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = self.follow;
+        });
+        for target in targets {
+            scan_directory_with(&self.db, target, &opts).unwrap();
+        }
     }
 
     fn options(change: impl FnOnce(&mut ScanOptions)) -> ScanOptions {
@@ -217,6 +247,14 @@ impl World {
 
     fn remove(&mut self, path: &Path) {
         let titles = self.titles.remove(&inode(path)).unwrap_or_default();
+        if names(path) == 1 {
+            self.one_of.remove(&inode(path));
+        } else if titles.len() == names(path)
+            && !titles.iter().any(|(title, _)| self.unknown.contains(title))
+        {
+            let titles = titles.iter().map(|(title, _)| title.clone());
+            self.one_of.insert(inode(path), titles.collect());
+        }
         let titles = titles.into_iter().map(|(title, _)| title);
         if names(path) == 1 {
             self.lost.extend(titles);
@@ -256,7 +294,10 @@ impl World {
     fn note_unknown(&mut self) {
         for track in self.db.list_tracks().unwrap() {
             if track.fingerprint.is_none() {
-                self.unknown.extend(title(&self.db, track.id));
+                let title = title(&self.db, track.id);
+                self.one_of
+                    .retain(|_, titles| title.as_ref().is_none_or(|t| !titles.contains(t)));
+                self.unknown.extend(title);
             }
         }
     }
@@ -321,6 +362,22 @@ impl World {
         }
         let twice = songs.values().any(|n| *n > 1);
         if confirmed {
+            self.one_of.clear();
+        }
+        // Unless each name that is left has got another title.
+        for path in self.files() {
+            let given = self.titles.get(&inode(&path)).map_or(0, Vec::len);
+            if given >= names(&path) {
+                self.one_of.remove(&inode(&path));
+            }
+        }
+        for of_one in self.one_of.values() {
+            assert!(
+                of_one.iter().any(|title| titles.contains(title)),
+                "none of {of_one:?} is in the store any more"
+            );
+        }
+        if confirmed {
             // The user has said that these may go: any that can be of more than one file, or
             // whose file cannot be read. All others were found.
             let locked = self.locked.as_deref().map(inode);
@@ -383,10 +440,16 @@ fn rename_all(pairs: &[(PathBuf, PathBuf)]) {
     }
 }
 
+fn touch(path: &Path, seconds: usize) {
+    let seconds = std::time::Duration::from_secs(seconds.try_into().unwrap());
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + seconds).unwrap();
+}
+
 fn change(world: &mut World, rng: &mut Rng) -> String {
     let files = world.files();
     let one = files[rng.below(files.len())].clone();
-    let what = rng.below(11);
+    let what = rng.below(14);
     match what {
         0 => {
             let to = world.at(&format!("{}/n{}.wav", rng.below(2), rng.below(1 << 30)));
@@ -449,6 +512,35 @@ fn change(world: &mut World, rng: &mut Rng) -> String {
             world.songs += 1;
             write_unsupported(&one, world.songs);
         }
+        11 => touch(&one, rng.below(1 << 30)),
+        12 if files.len() > 5 => {
+            // One takes the name of another, which is gone then. If one is the same, of that,
+            // and sometimes another of its own names is gone too.
+            let others = files.iter().filter(|file| inode(file) != inode(&one));
+            let (same, others): (Vec<_>, Vec<_>) =
+                others.partition(|file| song_at(file) == song_at(&one));
+            let others = if same.is_empty() { others } else { same };
+            if let Some(link) = (files.iter())
+                .find(|file| **file != one && inode(file) == inode(&one))
+                .filter(|_| rng.below(2) == 0)
+            {
+                world.remove(link);
+            }
+            if !others.is_empty() {
+                let other = others[rng.below(others.len())];
+                world.remove(other);
+                std::fs::rename(one, other).unwrap();
+            }
+        }
+        13 => {
+            // A new file with the bytes of one takes the name of another.
+            let other = files[rng.below(files.len())].clone();
+            let song = song_at(&one);
+            let copy = other.with_extension("new");
+            write_song(&copy, song);
+            world.remove(&other);
+            std::fs::rename(copy, other).unwrap();
+        }
         7 if world.locked.is_none() => {
             set_mode(&one, 0);
             world.locked = Some(one);
@@ -496,7 +588,11 @@ fn a_track_goes_with_its_file() {
 fn one_world(seed: u64) -> std::thread::Result<()> {
     std::panic::catch_unwind(|| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut world = World::new(8);
+        let mut world = if seed.is_multiple_of(2) {
+            World::new(8)
+        } else {
+            World::of_same()
+        };
         let mut done = Vec::new();
         for _ in 0..12 {
             // One that is locked cannot be read by the changes either, and is the last.
@@ -505,7 +601,7 @@ fn one_world(seed: u64) -> std::thread::Result<()> {
                     done.push(change(&mut world, &mut rng));
                 }
             }
-            let command = rng.below(8);
+            let command = rng.below(10);
             world.follow = rng.below(3) == 0;
             done.push(format!(
                 "command {command}{}",
@@ -523,6 +619,8 @@ fn one_world(seed: u64) -> std::thread::Result<()> {
                 4 => world.prune(&files, ChecksumTier::Fingerprint),
                 5 => world.prune(&[world.root()], ChecksumTier::None),
                 7 => world.prune_confirmed(),
+                8 => world.scan_each(&folders),
+                9 => world.scan_each(&files),
                 _ => {
                     world.scan();
                     world.revalidate(true);
@@ -1639,5 +1737,161 @@ fn a_hard_link_does_not_get_the_title_of_a_song_that_is_deleted() {
     std::fs::copy(world.at("x.wav"), world.at("b.wav")).unwrap();
     world.revalidate(true);
     let want = [("x.wav", "a.wav"), ("c.wav", "b.wav"), ("d.wav", "Song 7")];
+    assert_eq!(titles(&world), pairs(&want));
+}
+
+/// Give each of these a title that is its name. Whether inode numbers are gone by here.
+fn title_by_name(world: &World, names: &[&str]) -> bool {
+    names.iter().all(|name| {
+        let track = world.db.get_track_by_path(&world.at(name)).unwrap();
+        let track = track.unwrap();
+        let tag = Tag::new("title", name, 0);
+        world.db.replace_tags(track.id, &[tag]).unwrap();
+        track.backing_ino.is_some()
+    })
+}
+
+/// Two that are the same swap names, and the one is another file by then, or looks like it.
+#[test]
+fn files_with_the_same_bytes_that_swap_names_keep_their_tracks_whatever_else_changed() {
+    for copied in [false, true] {
+        for prune in [false, true] {
+            let Some(world) = twins() else { return };
+            let [a, b] = ["a.wav", "b.wav"].map(|name| world.at(name));
+            rename_all(&[(a.clone(), b.clone()), (b, a)]);
+            if copied {
+                std::fs::copy(world.at("b.wav"), world.at("new")).unwrap();
+                std::fs::rename(world.at("new"), world.at("b.wav")).unwrap();
+            } else {
+                touch(&world.at("b.wav"), 1);
+            }
+            world.revalidate(prune);
+            let want = [("a.wav", "b.wav"), ("b.wav", "a.wav"), ("c.wav", "Song 6")];
+            assert_eq!(titles(&world), pairs(&want), "{copied} {prune}");
+        }
+    }
+}
+
+/// A new time alone does not make it another file.
+#[test]
+fn a_file_that_was_renamed_onto_one_that_is_the_same_and_touched_keeps_its_track() {
+    let Some(world) = twins() else { return };
+    std::fs::rename(world.at("a.wav"), world.at("b.wav")).unwrap();
+    touch(&world.at("b.wav"), 1);
+    world.revalidate(true);
+    let want = [("b.wav", "a.wav"), ("c.wav", "Song 6")];
+    assert_eq!(titles(&world), pairs(&want));
+}
+
+/// Of two hard links one is left, under the name of a file that is the same. It is known to be
+/// of one of those two, and not which.
+#[test]
+fn a_hard_link_over_a_file_that_is_the_same_costs_neither_track() {
+    let targets: [&[&str]; 4] = [
+        &[""],
+        &["0", "1"],
+        &["1", "0"],
+        &["0/a.wav", "0/b.wav", "1/c.wav"],
+    ];
+    for targets in targets {
+        for scan_first in [false, true] {
+            let world = library(&[
+                ("0/a.wav", 3),
+                ("1/c.wav", 3),
+                ("0/d.wav", 6),
+                ("1/e.wav", 7),
+            ]);
+            std::fs::hard_link(world.at("0/a.wav"), world.at("0/b.wav")).unwrap();
+            world.scan();
+            world.revalidate(false);
+            let names = ["0/a.wav", "0/b.wav", "1/c.wav", "0/d.wav", "1/e.wav"];
+            if !title_by_name(&world, &names) {
+                return;
+            }
+            std::fs::rename(world.at("0/a.wav"), world.at("1/c.wav")).unwrap();
+            std::fs::remove_file(world.at("0/b.wav")).unwrap();
+            if scan_first {
+                world.scan();
+            }
+            let there: Vec<PathBuf> = (targets.iter().map(|name| world.at(name)))
+                .filter(|path| path.exists())
+                .collect();
+            for _ in 0..2 {
+                prune_each(&world, &there, |_| {});
+                assert_eq!(titles(&world), pairs(&names.map(|n| (n, n))), "{targets:?}");
+            }
+            let c = world.db.get_track_by_path(&world.at("1/c.wav"));
+            assert!(!serves(&c.unwrap().unwrap()), "{targets:?}");
+        }
+    }
+}
+
+/// Every one of the names has to be known to see that there is one for each track.
+#[test]
+fn a_scan_finds_all_of_several_hard_links_that_were_renamed() {
+    for case in 0..3 {
+        let world = library(&[("a.wav", 3), ("c.wav", 6)]);
+        std::fs::hard_link(world.at("a.wav"), world.at("b.wav")).unwrap();
+        world.scan();
+        world.revalidate(false);
+        if !title_by_name(&world, &["a.wav", "b.wav"]) {
+            return;
+        }
+        rename(&world, &[("a.wav", "x.wav"), ("b.wav", "y.wav")]);
+        let targets = match case {
+            0 => ["x.wav", "y.wav"].map(|name| world.at(name)).to_vec(),
+            _ => vec![world.root()],
+        };
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = case == 2;
+        });
+        for target in &targets {
+            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+            assert_eq!(stats.failed, 0, "{case}");
+        }
+        let want = [("x.wav", "a.wav"), ("y.wav", "b.wav"), ("c.wav", "Song 6")];
+        assert_eq!(titles(&world), pairs(&want), "{case}");
+    }
+}
+
+/// Each of the two tracks that the link can be of has a copy at its path, so none is without a
+/// file, and the track whose name the link took stays there.
+#[test]
+fn a_hard_link_whose_tracks_all_have_a_copy_changes_nothing() {
+    let world = library(&[("a.wav", 3), ("c.wav", 3), ("d.wav", 6)]);
+    std::fs::hard_link(world.at("a.wav"), world.at("b.wav")).unwrap();
+    world.scan();
+    world.revalidate(false);
+    let names = ["a.wav", "b.wav", "c.wav", "d.wav"];
+    if !title_by_name(&world, &names) {
+        return;
+    }
+    for name in ["a.new", "b.new", "z.wav"] {
+        std::fs::copy(world.at("c.wav"), world.at(name)).unwrap();
+    }
+    std::fs::rename(world.at("a.wav"), world.at("c.wav")).unwrap();
+    for name in ["a", "b"] {
+        std::fs::rename(
+            world.at(&format!("{name}.new")),
+            world.at(&format!("{name}.wav")),
+        )
+        .unwrap();
+    }
+    let stats = world.revalidate(true);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(titles(&world), pairs(&names.map(|n| (n, n))));
+}
+
+/// The new inode is of no track, so it is a copy, and not the other file that is gone.
+#[test]
+fn a_copy_in_the_place_of_a_file_keeps_its_track() {
+    let Some(world) = twins() else { return };
+    std::fs::copy(world.at("b.wav"), world.at("new")).unwrap();
+    std::fs::rename(world.at("new"), world.at("b.wav")).unwrap();
+    std::fs::remove_file(world.at("a.wav")).unwrap();
+    let stats = world.revalidate(true);
+    assert_eq!(stats.failed, 0);
+    let want = [("b.wav", "b.wav"), ("c.wav", "Song 6")];
     assert_eq!(titles(&world), pairs(&want));
 }

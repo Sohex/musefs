@@ -233,11 +233,13 @@ files move or drives come back.
   them, or in a folder that cannot be listed, counts as gone.
 - A track without a fingerprint, or whose file was both moved and retagged, is not recognised
   at its new path.
-- Files that are the same, byte for byte, are told apart by inode number, size and modification
-  time. Where the inode number is not kept, has changed with a copy, or is that of more tracks
-  than there are hard links, musefs cannot say whose is whose once several tracks have lost
-  theirs. It moves none, and `--confirm` deletes them. `scan` gives such a file no track, unless
-  with `--force`.
+- Files that are the same, byte for byte, are told apart by inode number. Where the inode number is
+  not kept, has changed with a copy, or is that of more tracks than there are hard links, musefs
+  cannot say whose is whose once several tracks have lost theirs. It moves none, and `--confirm`
+  deletes them. `scan` gives such a file no track, unless with `--force`.
+- A copy with the same bytes in the place of a file, with an inode number that no track has, keeps
+  the track of that path. If it was another track's file, moved there from another drive, that
+  other track counts as deleted.
 - A song that musefs has not seen, under the name of one that is gone, looks like a new version
   of that one, and is served with its tags.
 - A drive that is offline and has left files in its folder that are not hidden does not
@@ -254,10 +256,10 @@ files move or drives come back.
 **Tests**
 
 - `musefs-core/tests/moved_files.rs::a_track_goes_with_its_file`: random libraries whose files are
-  renamed, swapped, renumbered, deleted and added, with scans, revalidates, prunes and dry runs
-  between, some with files that are the same or cannot be read. The judge knows each file by its
-  inode, and the titles that it was given, of which one with hard links has several. A title goes
-  to another file with the same bytes only when its own file is gone.
+  renamed, swapped, renumbered, touched, replaced, deleted and added, with scans, revalidates,
+  prunes and dry runs between, some with files that are the same or cannot be read. The judge knows
+  each file by its inode, and the titles that it was given, of which one with hard links has
+  several. A title goes to another file with the same bytes only when its own file is gone.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.

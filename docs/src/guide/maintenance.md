@@ -70,12 +70,15 @@ Two files that are the same, byte for byte, are told apart by their inode number
 keeps. After a move to another drive, or on a filesystem that [does not keep
 them](installation.md), nothing tells them apart. Nor does anything tell hard links apart, which
 share one number: if there are fewer of them than tracks, it is not known whose they are. If both
-files are gone then and one turns up elsewhere, neither track is moved. A prune keeps both until
-you add `--confirm`. That does not delete a track whose file is known to be at another path.
-`scan` does not add such a file either, and counts it as failed, under `unclear-whose`: with a
-track of its own it would look like a new file, and the next prune would delete the other two.
-After `revalidate --prune --confirm` it is added like any other. To add it without that, and give
-up what those tracks have, use `scan --force` with its path.
+files are gone then and one turns up elsewhere, neither track is moved. That holds for a link that
+took the name of a third file with the same bytes, too. A prune keeps both until you add
+`--confirm`. That does not delete a track whose file is known to be at another path. `scan` does
+not add such a file either, and counts it as failed, under `unclear-whose`: with a track of its own
+it would look like a new file, and the next prune would delete the other two. After `revalidate
+--prune --confirm` it is added like any other. To add it without that, and give up what those
+tracks have, use `scan --force` with its path.
+
+If a file is replaced by a copy with the same bytes, the copy keeps the track of that path.
 
 ### What a prune keeps
 
