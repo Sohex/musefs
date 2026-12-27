@@ -1,6 +1,7 @@
 //! Between the look at the files and the write, anything can happen to either.
 
-use super::moves::{self, Loose, Plan, Search};
+use super::moves;
+use super::whole::Whole;
 use super::*;
 
 /// Two songs that have swapped names, a third whose name went to a fourth, and what a
@@ -8,7 +9,7 @@ use super::*;
 struct Swapped {
     dir: tempfile::TempDir,
     db: Db,
-    plan: Plan,
+    plan: std::sync::Arc<Whole>,
 }
 
 fn wav(song: u8) -> Vec<u8> {
@@ -36,18 +37,17 @@ impl Swapped {
         rename("parked", "2.wav");
         rename("4.wav", "3.wav");
         let inodes = InodeKeeping::default();
-        let none = Loose {
-            db: &db,
-            root: &root,
-            here: HashMap::new(),
-            others: None,
-            is_settled: &|_| false,
-            is_past: &|_| false,
-            strays: &|_| Ok(Vec::new()),
+        let files = ["1.wav", "2.wav", "3.wav"].map(|name| root.join(name));
+        // The one whose name was taken is in the way until a prune deletes its track.
+        let opts = ScanOptions {
+            prune: true,
+            ..opts
         };
-        let mut search = Search::new(&db, &root, &opts, &inodes, &none);
-        search.look(&["1.wav", "2.wav", "3.wav"].map(|name| root.join(name)));
-        let plan = search.settle(&mut |_, _| Ok(true)).unwrap();
+        let hidden = &mut moves::Hidden::default();
+        let files = moves::with_stamps(files.to_vec()).collect();
+        let targets = &opts.targets;
+        let plan = targets.plan(&db, &root, Vec::new(), files, hidden, &opts, &inodes);
+        let plan = plan.unwrap();
         assert_eq!(plan.chains.len(), 2);
         Swapped { dir, db, plan }
     }
@@ -241,7 +241,7 @@ fn a_track_that_is_held_up_outlasts_a_confirmed_prune() {
     (opts.prune, opts.prune_confirmed) = (true, true);
     let stats = revalidate_with(&db, &root, &opts).unwrap();
     AFTER_KNOWN_HOOK.with(|hook| *hook.borrow_mut() = None);
-    assert_eq!((stats.pruned, stats.failed), (0, 1));
+    assert_eq!((stats.pruned, stats.raced), (0, 1));
     assert_eq!(db.list_tracks().unwrap().len(), 3);
     // Then nobody is in between, and it goes through.
     let stats = revalidate_with(&db, &root, &opts).unwrap();

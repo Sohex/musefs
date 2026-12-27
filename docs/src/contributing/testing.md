@@ -134,6 +134,13 @@ takes other seeds, and more of them:
 MUSEFS_MOVES_SEED=1000 MUSEFS_MOVES_SEEDS=500 cargo test -p musefs-core --test moved_files
 ```
 
+`musefs-core/src/scan/whose_tests.rs` tries the decision alone on every library of three paths, in
+about 15 seconds with `--release`:
+
+```bash
+cargo test --release -p musefs-core --lib whose_tests
+```
+
 ### Commands at size
 
 `musefs/tests/at_size.rs` runs each command on 1,000 files and on 8,000, prints what it

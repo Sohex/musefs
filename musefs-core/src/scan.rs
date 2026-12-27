@@ -2082,26 +2082,24 @@ pub struct Targets(Arc<TargetsInner>);
 struct TargetsInner {
     paths: Vec<(PathBuf, Vec<PathBuf>)>,
     found: std::sync::OnceLock<InTargets>,
-    looks: moves::Looks,
+    /// What is done of the files that were renamed, and which moves of it a pass has taken.
+    whole: std::sync::OnceLock<Arc<whole::Whole>>,
+    done: std::sync::Mutex<HashSet<usize>>,
     /// The files of the store and the targets as the first scan of the command found them.
     stored: std::sync::OnceLock<Arc<Identities>>,
-    seen: std::sync::Mutex<SeenTo>,
 }
 
-/// The tracks that the passes of one command may have changed or deleted, as they were before.
-/// Whose a file is turns on what all of them had, and not on which pass was first.
+/// What a preview takes for done, of the plan.
 #[derive(Debug, Default)]
-struct SeenTo {
-    tracks: HashMap<i64, musefs_db::Track>,
-    /// Those with each fingerprint.
-    same: HashMap<String, BTreeSet<i64>>,
-    deleted: HashSet<i64>,
+struct Taken {
+    tracks: HashSet<i64>,
+    files: HashSet<PathBuf>,
 }
 
-/// The files in all targets, by their size, and what is excluded there.
+/// The files in all targets, and what is excluded there.
 #[derive(Debug, Default)]
 struct InTargets {
-    files: moves::BySize,
+    files: Vec<(PathBuf, BackingStamp)>,
     left_out: Vec<PathBuf>,
 }
 
@@ -2144,9 +2142,7 @@ impl Targets {
         }
         let mut paths = db.list_backing_paths()?;
         if self.are_several() {
-            let found = self.found(opts).files.lock();
-            let found = found.unwrap_or_else(std::sync::PoisonError::into_inner);
-            let files = found.values().flat_map(|of_size| &of_size.files);
+            let files = self.found(opts).files.iter();
             paths.extend(files.map(|(path, _)| path.clone()));
         }
         let stored = Arc::new(identities(paths.into_iter(), opts));
@@ -2156,53 +2152,96 @@ impl Targets {
         Ok(stored)
     }
 
-    /// What was read of the files in them, if that can be of use to another pass.
-    fn looks(&self) -> Option<&moves::Looks> {
-        self.are_several().then_some(&self.0.looks)
-    }
-
-    /// A pass may give this track another file, or a preview would.
-    fn remember(&self, track: &musefs_db::Track) {
-        if let Some(mut seen) = self.seen()
-            && let Some(fingerprint) = &track.fingerprint
-        {
-            let as_begun = seen.tracks.entry(track.id);
-            as_begun.or_insert_with(|| track.clone());
-            let same = seen.same.entry(fingerprint.clone()).or_default();
-            same.insert(track.id);
-        }
-    }
-
-    /// A pass has deleted this track, or a preview would have.
-    fn delete(&self, track: &musefs_db::Track) {
-        self.remember(track);
-        if let Some(mut seen) = self.seen() {
-            seen.deleted.insert(track.id);
-        }
-    }
-
-    /// The track has gone to its file, so that is not to be looked for again.
-    fn forget(&self, track: i64) {
-        if let Some(mut seen) = self.seen() {
-            seen.tracks.remove(&track);
-        }
-    }
-
-    /// The tracks with this fingerprint that a pass has come to, as they were before, and
-    /// whether each is deleted.
-    fn remembered(&self, fingerprint: &str) -> Vec<(musefs_db::Track, bool)> {
-        let Some(seen) = self.seen() else {
-            return Vec::new();
+    /// What the command does of the files that were renamed. `walked` are those of the pass that
+    /// asks first, over `root`. If there are several, all have the same plan. `rows` are the
+    /// tracks as that pass began, or none if it has not read all.
+    #[allow(clippy::too_many_arguments)]
+    fn plan<M>(
+        &self,
+        db: &Db<M>,
+        root: &Path,
+        rows: Vec<musefs_db::Track>,
+        walked: Vec<(PathBuf, BackingStamp)>,
+        hidden: &mut moves::Hidden,
+        opts: &ScanOptions,
+        inodes: &InodeKeeping,
+    ) -> Result<Arc<whole::Whole>> {
+        let files = if self.are_several() {
+            let found = self.found(opts);
+            hidden.left_out.extend(found.left_out.iter().cloned());
+            if let Some(whole) = self.0.whole.get() {
+                return Ok(Arc::clone(whole));
+            }
+            found.files.clone()
+        } else {
+            walked
         };
-        let same = seen.same.get(fingerprint).into_iter().flatten();
-        same.filter_map(|id| Some((seen.tracks.get(id)?.clone(), seen.deleted.contains(id))))
+        let within: HashSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+        let is_excluded = |path: &Path| opts.exclude.protects(path, root);
+        let rows = if rows.is_empty() {
+            db.list_tracks()?
+        } else {
+            rows
+        };
+        let survey = survey::Survey::take(&rows, files, &is_excluded, opts, inodes);
+        let rules = whose::Rules {
+            prune: opts.prune,
+            confirmed: opts.prune_confirmed,
+        };
+        let whole = whole::Whole::plan(
+            survey,
+            rules,
+            // One outside the targets is not for this command to write to.
+            &|track, found| {
+                if within.contains(&found.path) {
+                    moves::confirm(track, found, opts)
+                } else {
+                    Err(())
+                }
+            },
+            &mut |track| {
+                let path = &track.backing_path;
+                !is_excluded(path)
+                    && (path.starts_with(root) || self.contain(path))
+                    && (opts.prune_confirmed
+                        || hidden.place_for(track.backing_size, opts).is_none())
+            },
+        );
+        let whole = Arc::new(whole);
+        if self.are_several() {
+            let _ = self.0.whole.set(Arc::clone(&whole));
+        }
+        Ok(whole)
+    }
+
+    /// The moves that this pass is to make: those to one of its files that no other has taken.
+    fn take(&self, whole: &whole::Whole, is_here: impl Fn(&Path) -> bool) -> Vec<usize> {
+        let mut done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let several = self.are_several();
+        (whole.chains.iter().enumerate())
+            .filter(|(n, chain)| {
+                chain.moves.iter().any(|m| is_here(&m.to.path)) && (!several || done.insert(*n))
+            })
+            .map(|(n, _)| n)
             .collect()
     }
 
-    fn seen(&self) -> Option<std::sync::MutexGuard<'_, SeenTo>> {
-        let seen = || self.0.seen.lock();
-        self.are_several()
-            .then(|| seen().unwrap_or_else(std::sync::PoisonError::into_inner))
+    fn taken(&self) -> Taken {
+        let mut taken = Taken::default();
+        let done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(whole) = self.0.whole.get() else {
+            return taken;
+        };
+        for chain in done.iter().map(|n| &whole.chains[*n]) {
+            taken
+                .tracks
+                .extend(chain.displaced.iter().map(|track| track.id));
+            for m in &chain.moves {
+                taken.tracks.insert(m.track.id);
+                taken.files.insert(m.to.path.clone());
+            }
+        }
+        taken
     }
 
     fn contain(&self, path: &Path) -> bool {
@@ -2216,7 +2255,7 @@ impl Targets {
     fn found(&self, opts: &ScanOptions) -> &InTargets {
         self.0.found.get_or_init(|| {
             let mut all = InTargets::default();
-            let mut by_size: HashMap<u64, moves::OfSize> = HashMap::new();
+            let mut names = HashSet::new();
             for (target, nested) in &self.0.paths {
                 let mut files = Vec::new();
                 if target.is_file() {
@@ -2237,12 +2276,12 @@ impl Targets {
                     opts.looked();
                     if let Ok(meta) = std::fs::metadata(&path) {
                         let stamp = BackingStamp::from_metadata(&meta);
-                        let same = by_size.entry(stamp.size).or_default();
-                        same.files.push((path, stamp));
+                        if names.insert(path.clone()) {
+                            all.files.push((path, stamp));
+                        }
                     }
                 }
             }
-            all.files = std::sync::Mutex::new(by_size);
             all
         })
     }
@@ -3497,23 +3536,24 @@ fn scan_directory_in(
     )?;
     if !aside.found.is_empty() {
         let mut new: BTreeSet<PathBuf> = aside.found.iter().map(|f| f.path.clone()).collect();
-        let none = moves::Loose {
-            db,
-            root,
-            here: HashMap::new(),
-            others: None,
-            is_settled: &|_| false,
-            is_past: &|_| false,
-            strays: &strays,
+        let files = walked.iter().filter_map(|path| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((path.clone(), BackingStamp::from_metadata(&meta)))
+        });
+        // A file target is one of these too.
+        let files = if root.is_file() {
+            moves::with_stamps(new.iter().cloned().collect()).collect()
+        } else {
+            files.collect()
         };
-        let mut search = moves::Search::new(db, root, opts, inodes, &none);
-        let unread = std::mem::take(
-            &mut *(aside.unread.lock()).unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        search.unreadable.extend(moves::with_stamps(unread));
-        search.begin_with(aside.found);
-        let plan = search.settle(&mut |_, _| Ok(false))?;
-        for chain in &plan.chains {
+        // With links followed, a file is walked once, but can have moved to its other name.
+        let here: HashSet<PathBuf> = walked.iter().chain(&new).cloned().collect();
+        let hidden = &mut moves::Hidden::default();
+        let whole = opts
+            .targets
+            .plan(db, root, Vec::new(), files, hidden, opts, inodes)?;
+        for n in opts.targets.take(&whole, |path| here.contains(path)) {
+            let chain = &whole.chains[n];
             let made = moves::make(db, chain, opts, inodes)?;
             for m in &chain.moves {
                 new.remove(&m.to.path);
@@ -3524,27 +3564,29 @@ fn scan_directory_in(
                     stats.raced += 1;
                 }
             }
+            // What has the old path of a track that went elsewhere has none itself now.
+            for path in chain.moves.iter().map(|m| &m.track.backing_path) {
+                if made && whole.freed.contains(path) && db.get_track_by_path(path)?.is_none() {
+                    new.insert(path.clone());
+                }
+            }
         }
-        for (path, why) in &plan.left {
+        for (path, why) in whole.left.iter().filter(|(path, _)| path.starts_with(root)) {
             unsettled(&failures, path, why);
             stats.failed += 1;
         }
         // With a track of its own it would look as if it were none of the files that are
         // missing, and a prune would delete the tracks that it can be of.
-        for (path, why) in &plan.undecided {
-            new.remove(path);
+        for (path, why) in &whole.undecided {
+            if !new.remove(path) {
+                continue;
+            }
             let why = format!(
                 "{why}. `musefs revalidate --prune --confirm` deletes those tracks, and the next \
                  scan adds this file"
             );
             unsettled(&failures, path, &why);
             stats.failed += 1;
-        }
-        // What has the old path of a track that went elsewhere has none itself now.
-        for path in plan.freed {
-            if db.get_track_by_path(&path)?.is_none() {
-                new.insert(path);
-            }
         }
         let rest = run_pipeline(
             Some(db),
@@ -4403,12 +4445,10 @@ pub fn preview_prune<M>(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     ));
-    let (stats, pruned, moved) = result?;
+    let (stats, pruned) = result?;
     before
         .pruned
         .extend(pruned.iter().map(|track| track.path.clone()));
-    before.updated.extend(moved.values().cloned());
-    before.moved.extend(moved);
     Ok((stats, pruned))
 }
 
@@ -4418,9 +4458,7 @@ pub fn preview_prune<M>(
 #[derive(Debug, Default)]
 pub struct Previewed {
     updated: BTreeSet<PathBuf>,
-    pruned: BTreeSet<PathBuf>,
-    /// The tracks that would have moved, and where to.
-    moved: HashMap<i64, PathBuf>,
+    pruned: HashSet<PathBuf>,
 }
 
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
@@ -4436,7 +4474,7 @@ fn revalidate_in(
 }
 
 /// One revalidate of `root`, writing through `writer`, or a preview of it without one.
-/// Also returns the tracks pruned, and where those that moved went. `before` is for a preview: see [`preview_prune`].
+/// Also returns the tracks pruned. `before` is for a preview: see [`preview_prune`].
 fn revalidate_pass<M>(
     db: &Db<M>,
     writer: Option<&Db>,
@@ -4444,7 +4482,7 @@ fn revalidate_pass<M>(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
     before: &Previewed,
-) -> Result<(RevalidateStats, Vec<PrunedTrack>, HashMap<i64, PathBuf>)> {
+) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
     // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
     // this canonical root for its `starts_with` scope check.
     opts.exclude.check_name(root)?;
@@ -4518,19 +4556,17 @@ fn revalidate_pass<M>(
 
     // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    // The tracks that the preview of another root has elsewhere by now, or deleted, or given
-    // what is in their file.
-    let is_past = |t: &musefs_db::Track| {
-        before.updated.contains(&t.backing_path)
-            || before.pruned.contains(&t.backing_path)
-            || before.moved.contains_key(&t.id)
+    // What the passes over other targets have done of the plan, which a preview has not written.
+    let taken = if writer.is_none() {
+        opts.targets.taken()
+    } else {
+        Taken::default()
     };
-    let existing: HashMap<PathBuf, Stored> = rows
-        .into_iter()
-        .filter(|t| !before.pruned.contains(&t.backing_path) && !before.moved.contains_key(&t.id))
+    let existing: HashMap<PathBuf, Stored> = (rows.iter())
+        .filter(|t| !taken.tracks.contains(&t.id) && !before.pruned.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
-                stamp: BackingStamp::from_track(&t),
+                stamp: BackingStamp::from_track(t),
                 id: t.id,
                 content_version: t.content_version,
                 format: t.format,
@@ -4541,7 +4577,7 @@ fn revalidate_pass<M>(
                     .audio_offset()
                     .saturating_add(t.bounds.audio_length()),
             };
-            (t.backing_path, stored)
+            (t.backing_path.clone(), stored)
         })
         .collect();
     // Legacy backfill (spec §1): FLAC tracks scanned under V1 have no structural
@@ -4561,14 +4597,12 @@ fn revalidate_pass<M>(
     #[cfg(test)]
     fire_hook(&AFTER_KNOWN_HOOK);
 
-    // What another root has moved here by now is as it was left.
-    let moved_here: HashSet<&Path> = before.moved.values().map(PathBuf::as_path).collect();
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
     let mut changed: Vec<PathBuf> = Vec::new();
-    // By their size, the files that have changed, and those that have no track.
-    let mut sizes: HashMap<u64, usize> = HashMap::new();
-    let mut loose: HashMap<u64, BTreeSet<PathBuf>> = HashMap::new();
+    // Those that have no track.
+    let mut loose: Vec<PathBuf> = Vec::new();
+    let mut walked: Vec<(PathBuf, BackingStamp)> = Vec::new();
     let looked = || opts.looked();
     for path in files {
         looked();
@@ -4583,6 +4617,7 @@ fn revalidate_pass<M>(
                 continue;
             }
         };
+        walked.push((path.clone(), BackingStamp::from_metadata(&meta)));
         // The walk yields canonical paths, followed or not (#766), so the walked
         // path is the stored `backing_path` it is looked up under.
         if let Some(row) = existing.get(&path).copied() {
@@ -4622,14 +4657,59 @@ fn revalidate_pass<M>(
                 unchanged += 1;
                 continue;
             }
-            *sizes.entry(meta.len()).or_default() += 1;
             changed.push(path);
-        } else if moved_here.contains(path.as_path()) {
+        } else if taken.files.contains(&path) {
             unchanged += 1;
         } else {
-            loose.entry(meta.len()).or_default().insert(path);
+            loose.push(path);
         }
     }
+
+    let in_reach = |path: &Path| path.starts_with(root) && opts.exclude.find(path, root).is_none();
+    // It is made before anything is written, and then stays as it is for the whole command.
+    let rows = if single { Vec::new() } else { rows };
+    let is_open = !changed.is_empty()
+        || !loose.is_empty()
+        || existing.keys().any(|path| in_reach(path) && is_gone(path));
+    let whole = if is_open {
+        opts.targets
+            .plan(db, root, rows, walked, &mut hidden, opts, inodes)?
+    } else {
+        Arc::default()
+    };
+    let here: HashSet<&Path> = if whole.chains.is_empty() {
+        HashSet::new()
+    } else {
+        (changed.iter().chain(&loose))
+            .map(PathBuf::as_path)
+            .collect()
+    };
+    let mine = opts.targets.take(&whole, |path| here.contains(path));
+    changed.retain(|path| {
+        if whole.goes_to.contains(path) {
+            return false;
+        }
+        if let Some(why) = whole.left.get(path) {
+            unsettled(&failures, path, why);
+            skip_failed += 1;
+            return false;
+        }
+        if whole.freed.contains(path) {
+            log::warn!(
+                "{} is another file now, which has no track; `musefs scan` adds it",
+                path.display()
+            );
+            return false;
+        }
+        if whole.undecided.contains_key(path) {
+            log::warn!(
+                "{} can be that of several tracks, and gets none",
+                path.display()
+            );
+            return false;
+        }
+        true
+    });
 
     if let Some(p) = &opts.progress {
         p.emit(ScanProgress::Walked {
@@ -4640,79 +4720,6 @@ fn revalidate_pass<M>(
     let mut pruned = Vec::new();
     let mut kept = Kept::default();
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
-    let in_reach = |path: &Path| path.starts_with(root) && opts.exclude.find(path, root).is_none();
-    let untracked_target = single && existing.is_empty() && !moved_here.contains(canon.as_path());
-    // The other targets may have what is missing from this one.
-    let is_missing = |(path, read): (&PathBuf, &Stored)| {
-        let sought = read.has_fingerprint && loose.contains_key(&read.stamp.size);
-        (sought || opts.prune && in_reach(path)) && is_gone(path)
-    };
-    let others = (opts.targets.are_several()
-        && (!changed.is_empty() || untracked_target || existing.iter().any(is_missing)))
-    .then(|| opts.targets.found(opts));
-    if let Some(others) = others {
-        hidden.left_out.extend(others.left_out.iter().cloned());
-    }
-    let is_settled = |path: &Path| before.updated.contains(path) || moved_here.contains(path);
-    let loose = moves::Loose {
-        db,
-        root,
-        here: loose,
-        others: others.map(|others| &others.files),
-        is_settled: &is_settled,
-        is_past: &is_past,
-        strays: &|_| Ok(Vec::new()),
-    };
-    let is_there_one =
-        |size: u64| Ok::<_, crate::error::CoreError>(loose.one(size, &|_| false)?.is_some());
-    // A file that is not the one its track had can be that of another track, or that one's
-    // file can be elsewhere under another name. To say so takes all of them, so they are
-    // written at the end. One that changed where it is matches neither, and is written now.
-    let of_several = std::cell::RefCell::new(HashMap::<String, Vec<i64>>::new());
-    let maybe_moved = |unit: &Unit| -> Result<bool> {
-        let Some(track) = db.get_track_by_path(&unit.abs_path)? else {
-            return Ok(false);
-        };
-        if !moves::is_same_file(&track, unit.stamp) {
-            opts.targets.remember(&track);
-        }
-        // Without a fingerprint of the file there is no telling yet.
-        let Some(fingerprint) = &unit.fingerprint else {
-            return Ok(true);
-        };
-        // Unless it is a copy, and its own file is elsewhere now, or it is the file of another
-        // track with the same bytes. Without an inode number only the second can be told.
-        let is_the_same = track.fingerprint.as_ref() == Some(fingerprint);
-        if is_the_same && moves::is_same_file(&track, unit.stamp) {
-            return Ok(false);
-        }
-        if track.fingerprint.is_some() && !(is_the_same && track.backing_ino.is_none()) {
-            let its_own = usize::from(unit.stamp.size == track.backing_size);
-            let changed = sizes.get(&track.backing_size).copied().unwrap_or(0);
-            if changed > its_own || is_there_one(track.backing_size)? {
-                return Ok(true);
-            }
-        }
-        // Two are enough for one of them to be another track.
-        let two = |ids: &[i64]| ids.iter().any(|id| *id != track.id);
-        if let Some(ids) = of_several.borrow().get(fingerprint) {
-            return Ok(two(ids));
-        }
-        let tracks = db.tracks_by_fingerprint(fingerprint)?;
-        let remembered = opts.targets.remembered(fingerprint);
-        let ids: BTreeSet<i64> = (tracks.iter().filter(|t| !is_past(t)))
-            .chain(remembered.iter().map(|(track, _)| track))
-            .map(|t| t.id)
-            .collect();
-        let ids: Vec<i64> = ids.into_iter().take(2).collect();
-        let moved = two(&ids);
-        if let [_, _] = ids[..] {
-            of_several.borrow_mut().insert(fingerprint.clone(), ids);
-        }
-        Ok(moved)
-    };
-    let mut aside = moves::Aside::new(&maybe_moved);
-    let total = changed.len() as u64;
     let mut scan = run_pipeline(
         writer,
         root,
@@ -4722,16 +4729,9 @@ fn revalidate_pass<M>(
         &failures,
         &unsupported,
         inodes,
-        Some(&mut aside),
+        None,
     )?;
-    let failed = std::mem::take(
-        &mut *(aside.unread.lock()).unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let aside = aside.found;
-    let refused_at = |refused: &std::sync::Mutex<Vec<Refused>>| -> HashSet<PathBuf> {
-        let refused = (refused.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        refused.iter().map(|refused| refused.path.clone()).collect()
-    };
+    hidden.unreadable.clone_from(&whole.unreadable);
 
     // Whether a track is the one that this pass began with. Someone may have tagged it
     // since, and it is their tags that a prune would take with it, or another scan may
@@ -4754,185 +4754,46 @@ fn revalidate_pass<M>(
         false
     };
 
-    // The sizes of the tracks whose file is not there, that one of the files without a track
-    // can be. For a file target, that can be the file itself.
-    let mut sought: BTreeSet<&PathBuf> = BTreeSet::new();
-    let mut can_be_loose: HashMap<u64, bool> = HashMap::new();
-    for (path, read) in existing.iter().filter(|(_, read)| read.has_fingerprint) {
-        let size = read.stamp.size;
-        let one = if let Some(one) = can_be_loose.get(&size) {
-            *one
-        } else {
-            let one = is_there_one(size)?;
-            can_be_loose.insert(size, one);
-            one
-        };
-        if one && is_gone(path) {
-            sought.insert(path);
-        }
-    }
-    // What has the path of a track and is no song can be there in the place of its file.
-    for path in &failed {
-        if existing.get(path).is_some_and(|read| read.has_fingerprint) {
-            sought.insert(path);
-        }
-    }
-    let refused_paths = refused_at(&unsupported);
-    let unread = failed.iter().filter(|path| !refused_paths.contains(*path));
-    hidden.unreadable = moves::with_stamps(unread.cloned().collect()).collect();
-    let mut unsure: HashMap<i64, PathBuf> = HashMap::new();
-    // Those whose file was found, but which could not go there. No flag deletes these.
-    let mut held: HashMap<i64, PathBuf> = HashMap::new();
-    let mut moved: HashMap<i64, PathBuf> = HashMap::new();
+    let mut held = whole.held.clone();
     let mut moved_tracks = Vec::new();
-    if !aside.is_empty() || !sought.is_empty() || untracked_target {
-        let mut here: BTreeSet<PathBuf> = aside.iter().map(|f| f.path.clone()).collect();
-        let mut search = moves::Search::new(db, root, opts, inodes, &loose);
-        search.unreadable.clone_from(&hidden.unreadable);
-        search.begin_with(aside);
-        if untracked_target {
-            search.look(std::slice::from_ref(&canon));
-        }
-        for path in sought {
-            if let Some(track) = db.get_track_by_path(path)? {
-                search.want(track.backing_size, track.fingerprint.as_deref())?;
+    let (goes, displaced) = (&whole.goes, &whole.displaced);
+    // An unmounted drive: see below. Whoever is told that nothing was deleted is to find it so.
+    if opts.prune && !opts.prune_confirmed && !mine.is_empty() {
+        let stay = existing
+            .iter()
+            .filter(|(_, read)| !displaced.contains(&read.id));
+        let paths = stay.map(|(path, read)| goes.get(&read.id).unwrap_or(path));
+        refuse_if_all_gone(root, paths.filter(|path| in_reach(path)))?;
+    }
+    for n in mine {
+        let chain = &whole.chains[n];
+        let made = match writer {
+            Some(writer) => moves::make(writer, chain, opts, inodes)?,
+            None => true,
+        };
+        if !made {
+            for m in &chain.moves {
+                changed_since(&failures, &m.to.path);
+                scan.raced += 1;
+                // Whatever has become of it, that was its file a moment ago.
+                held.insert(m.track.id, m.to.path.clone());
             }
+            continue;
         }
-        let plan = search.settle(&mut |search, track| {
-            if hidden.unreadable.len() < search.unreadable.len() {
-                hidden.unreadable.clone_from(&search.unreadable);
+        if let (Some(track), Some(by)) = (&chain.displaced, chain.moves.last()) {
+            let reason = PruneReason::Displaced(by.track.backing_path.clone());
+            if writer.is_some() {
+                log::info!("pruned {}: {reason}", track.backing_path.display());
             }
-            Ok(opts.prune
-                && !opts.exclude.protects(&track.backing_path, root)
-                && (track.backing_path.starts_with(root)
-                    || opts.targets.contain(&track.backing_path))
-                && (opts.prune_confirmed
-                    || (hidden.place_for(track.backing_size, opts).is_none()
-                        && (track.fingerprint.is_some() || !is_there_one(track.backing_size)?)))
-                // For a file target only its own track was read before. The others were just now.
-                && (single && track.backing_path != root || as_begun(track)))
-        })?;
-        hidden.unreadable = plan.unreadable;
-        // An unmounted drive: see below. Whoever is told that nothing was deleted is to find
-        // it so, and a file that is in another target is for the pass over that one.
-        if opts.prune && !opts.prune_confirmed && !plan.chains.is_empty() {
-            let moves = plan.chains.iter().flat_map(|chain| &chain.moves);
-            let goes: HashMap<i64, &PathBuf> = moves.map(|m| (m.track.id, &m.to.path)).collect();
-            let displaced = plan
-                .chains
-                .iter()
-                .filter_map(|chain| chain.displaced.as_ref());
-            let displaced: HashSet<i64> = displaced.map(|track| track.id).collect();
-            let stay = existing
-                .iter()
-                .filter(|(_, read)| !displaced.contains(&read.id));
-            let paths = stay.map(|(path, read)| *goes.get(&read.id).unwrap_or(&path));
-            refuse_if_all_gone(
-                root,
-                paths
-                    .chain(before.moved.values())
-                    .filter(|path| in_reach(path)),
-            )?;
+            pruned.push(PrunedTrack {
+                path: track.backing_path.clone(),
+                reason,
+            });
         }
-        for chain in plan.chains {
-            let made = match writer {
-                Some(writer) => moves::make(writer, &chain, opts, inodes)?,
-                None => true,
-            };
-            if !made {
-                for m in &chain.moves {
-                    here.remove(&m.to.path);
-                    changed_since(&failures, &m.to.path);
-                    scan.raced += 1;
-                    // Whatever has become of it, that was its file a moment ago.
-                    unsure.insert(m.track.id, m.to.path.clone());
-                    held.insert(m.track.id, m.to.path.clone());
-                }
-                continue;
-            }
-            if let (Some(track), Some(by)) = (chain.displaced, chain.moves.last()) {
-                let reason = PruneReason::Displaced(by.track.backing_path.clone());
-                opts.targets.delete(&track);
-                if writer.is_some() {
-                    log::info!("pruned {}: {reason}", track.backing_path.display());
-                }
-                pruned.push(PrunedTrack {
-                    path: track.backing_path,
-                    reason,
-                });
-            }
-            for m in chain.moves {
-                here.remove(&m.to.path);
-                opts.targets.forget(m.track.id);
-                moved.insert(m.track.id, m.to.path.clone());
-                moved_tracks.push(MovedTrack {
-                    from: m.track.backing_path,
-                    to: m.to.path,
-                });
-            }
-        }
-        for path in &plan.freed {
-            here.remove(path);
-            log::warn!(
-                "{} is another file now, which has no track; `musefs scan` adds it",
-                path.display()
-            );
-        }
-        // One whose own track has the file somewhere that could not be read would take its title.
-        for path in &here {
-            if let Some(track) = db.get_track_by_path(path)?
-                && track.fingerprint.is_some()
-                && let Some((unread, _)) = (hidden.unreadable.iter())
-                    .find(|(unread, stamp)| stamp.size == track.backing_size && unread != path)
-            {
-                unsure.insert(track.id, unread.clone());
-            }
-        }
-        for path in plan.undecided.keys() {
-            if here.remove(path) {
-                log::warn!(
-                    "{} can be that of several tracks, and gets none",
-                    path.display()
-                );
-            }
-        }
-        unsure.extend(plan.unsure);
-        held.extend(plan.held);
-        // What is left in another target is for the pass over that one to say.
-        let mut left = plan.left;
-        left.retain(|path, _| here.contains(path));
-        for path in &here {
-            // The file at the path of a track that may have moved would take its title.
-            if let Some(track) = existing.get(path)
-                && let Some(perhaps) = unsure.get(&track.id)
-                && !left.contains_key(path)
-            {
-                left.insert(
-                    path.clone(),
-                    format!("its track may be of {}, renamed", perhaps.display()),
-                );
-            }
-        }
-        for (path, why) in &left {
-            here.remove(path);
-            unsettled(&failures, path, why);
-            skip_failed += 1;
-        }
-        let rest = run_pipeline(
-            writer,
-            root,
-            here.into_iter().collect(),
-            &at_the_end(opts, total),
-            WritePolicy::StructuralOnly,
-            &failures,
-            &unsupported,
-            inodes,
-            None,
-        )?;
-        scan.scanned += rest.scanned;
-        scan.already_present += rest.already_present;
-        scan.failed += rest.failed;
-        scan.raced += rest.raced;
+        moved_tracks.extend(chain.moves.iter().map(|m| MovedTrack {
+            from: m.track.backing_path.clone(),
+            to: m.to.path.clone(),
+        }));
     }
     let mut refused = std::mem::take(
         &mut *unsupported
@@ -4941,6 +4802,8 @@ fn revalidate_pass<M>(
     );
     // With links followed the walk leads out of `root`, and a prune does not (#840).
     refused.retain(|refused| refused.path.starts_with(root));
+
+    let perhaps = |track: i64| whole.perhaps.get(&track).or_else(|| held.get(&track));
 
     #[cfg(test)]
     fire_hook(&AFTER_MOVES_HOOK);
@@ -4962,17 +4825,16 @@ fn revalidate_pass<M>(
             .collect();
         let mut dotted = HashSet::new();
         let mut links = HashMap::new();
-        let displaced: HashSet<PathBuf> = pruned.iter().map(|t| t.path.clone()).collect();
         for mut track in rows {
-            if writer.is_none() {
-                if before.pruned.contains(&track.backing_path)
-                    || displaced.contains(&track.backing_path)
-                {
-                    continue;
-                }
-                if let Some(to) = moved.get(&track.id).or(before.moved.get(&track.id)) {
-                    track.backing_path.clone_from(to);
-                }
+            // One that is displaced has gone with its move, or does so in the pass that makes it.
+            if displaced.contains(&track.id) || before.pruned.contains(&track.backing_path) {
+                continue;
+            }
+            if let Some(to) = goes
+                .get(&track.id)
+                .filter(|_| !held.contains_key(&track.id))
+            {
+                track.backing_path.clone_from(to);
             }
             let path = &track.backing_path;
             if !in_reach(path) {
@@ -5013,16 +4875,6 @@ fn revalidate_pass<M>(
         // files were all looked at first, and are again after their folder: a drive
         // that comes or goes meanwhile then shows in one or the other.
         let mut seen = HashMap::new();
-        // Of the tracks without a fingerprint nothing says whether a new file is theirs.
-        let given: HashSet<&PathBuf> = moved.values().chain(before.moved.values()).collect();
-        let mut perhaps: HashMap<u64, Option<PathBuf>> = HashMap::new();
-        for track in gone.iter().filter(|track| track.fingerprint.is_none()) {
-            if let std::collections::hash_map::Entry::Vacant(size) =
-                perhaps.entry(track.backing_size)
-            {
-                size.insert(loose.one(track.backing_size, &|path| given.contains(path))?);
-            }
-        }
         gone.retain(|track| {
             looked();
             let path = &track.backing_path;
@@ -5051,12 +4903,7 @@ fn revalidate_pass<M>(
                 return false;
             }
             if !opts.prune_confirmed {
-                let unknown = || match &track.fingerprint {
-                    None => perhaps[&track.backing_size].as_ref(),
-                    Some(_) => None,
-                };
-                let maybe = (unsure.get(&track.id).or_else(unknown))
-                    .map(|path| (path.clone(), FolderState::Perhaps));
+                let maybe = perhaps(track.id).map(|path| (path.clone(), FolderState::Perhaps));
                 if let Some((place, folder)) =
                     maybe.or_else(|| hidden.place_for(track.backing_size, opts))
                 {
@@ -5068,14 +4915,6 @@ fn revalidate_pass<M>(
                     kept.add(place, needs);
                     return false;
                 }
-            }
-            if let Some(there) = held.get(&track.id) {
-                log::warn!(
-                    "kept the track of {}: its file is {} now",
-                    path.display(),
-                    there.display()
-                );
-                return false;
             }
             is_gone(path) && as_begun(track)
         });
@@ -5094,6 +4933,15 @@ fn revalidate_pass<M>(
                          still: &dyn Fn(&Path) -> bool|
          -> Result<()> {
             let path = &track.backing_path;
+            // Whatever the reason, and whatever was confirmed: its file is there.
+            if let Some(there) = held.get(&track.id) {
+                log::warn!(
+                    "kept the track of {}: its file is {} now",
+                    path.display(),
+                    there.display()
+                );
+                return Ok(());
+            }
             if let Some(writer) = writer {
                 if !writer.delete_track_if(&track, || still(path))? {
                     log::info!(
@@ -5106,7 +4954,6 @@ fn revalidate_pass<M>(
             } else if !still(path) {
                 return Ok(());
             }
-            opts.targets.delete(&track);
             pruned.push(PrunedTrack {
                 path: track.backing_path,
                 reason,
@@ -5117,10 +4964,7 @@ fn revalidate_pass<M>(
             let Some(track) = db.get_track_by_path(&path)? else {
                 continue;
             };
-            if !as_begun(&track)
-                || opts.prune_confirmed && held.contains_key(&track.id)
-                || writer.is_none() && moved.contains_key(&track.id)
-            {
+            if !as_begun(&track) || goes.contains_key(&track.id) || displaced.contains(&track.id) {
                 continue;
             }
             // Its own file, that this version does not serve, or one that has come in the place
@@ -5129,14 +4973,8 @@ fn revalidate_pass<M>(
             let is_own = (had.size, had.mtime_ns) == (stamp.size, stamp.mtime_ns)
                 && (had.ino.is_none() || had.ino == stamp.ino);
             if !is_own && !opts.prune_confirmed {
-                let perhaps = match unsure.get(&track.id) {
-                    None if track.fingerprint.is_none() => {
-                        loose.one(track.backing_size, &|path| given.contains(path))?
-                    }
-                    known => known.cloned(),
-                };
-                let place = perhaps
-                    .map(|path| (path, FolderState::Perhaps))
+                let place = perhaps(track.id)
+                    .map(|path| (path.clone(), FolderState::Perhaps))
                     .or_else(|| hidden.place_for(track.backing_size, opts));
                 if let Some((place, folder)) = place {
                     let needs = PruneNeeds {
@@ -5191,7 +5029,7 @@ fn revalidate_pass<M>(
         unread: failures.unread(),
         moved: moved_tracks,
     };
-    Ok((stats, pruned, moved))
+    Ok((stats, pruned))
 }
 
 /// The most a correct FLAC or Ogg probe leaves between the end of the audio and the
@@ -5442,7 +5280,8 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
 }
 
 mod moves;
-#[cfg_attr(not(test), expect(dead_code, reason = "the passes do not use it yet"))]
+mod survey;
+mod whole;
 mod whose;
 
 #[cfg(test)]

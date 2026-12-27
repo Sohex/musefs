@@ -60,23 +60,28 @@ both moved and retagged is a new file to them.
 If you delete a song and give its name to another, the deleted one's track is in the way.
 `--prune` deletes that track and moves the other one there. Without `--prune` both stay as they
 are, the file counts as failed, under `unclear-whose`, and the mount does not serve it: it
-would be one song under the title of another. That goes for a copy of the same song as well,
-since the two can have been tagged differently. The same happens, with `--prune` too, while the
-missing file may be in a folder that is left out or be one that cannot be read, whether that
-one has a track or not. The message
-says what to do.
+would be one song under the title of another.
+
+musefs does that only if it is sure of both: that this is the very file the one track had, and
+that no file could still be the one of the track in the way. If not, it changes nothing, says so,
+and exits with `2`, also with `--prune`. `--confirm` settles it. That is so if
+
+- the file has the right bytes but another inode number. It is a copy then, or was moved to another
+  drive, or is on a filesystem that [does not keep inode numbers](installation.md);
+- the missing file may be in a folder that is left out, or be one that cannot be read;
+- there is another file with the bytes of the missing one, and nothing says whose it is.
 
 Two files that are the same, byte for byte, are told apart by their inode numbers, which a rename
-keeps. After a move to another drive, or on a filesystem that [does not keep
-them](installation.md), nothing tells them apart. Nor does anything tell hard links apart, which
-share one number: if there are fewer of them than tracks without a file, it is not known whose they
-are. If both files are gone then and one turns up elsewhere, neither track is moved. That holds for
-a link that took the name of a third file with the same bytes, too, in whatever order you give the
-targets. A prune keeps both until you add `--confirm`. That does not delete a track whose file is
-known to be at another path. `scan` does not add such a file either, and counts it as failed, under
-`unclear-whose`: with a track of its own it would look like a new file, and the next prune would
-delete the other two. After `revalidate --prune --confirm` it is added like any other. To add it
-without that, and give up what those tracks have, use `scan --force` with its path.
+keeps. Nothing tells hard links apart, which share one number: if there are fewer of them than
+tracks without a file, it is not known whose they are, and none of these tracks is moved or
+deleted until you add `--confirm`, which deletes them. A track whose file is known to be at another
+path is never deleted. `scan` does not add a file that can be that of several tracks, and counts it
+as failed: with a track of its own it would look like a new file, and the next prune would delete
+the others. After `revalidate --prune --confirm` it is added like any other. To add it without
+that, and give up what those tracks have, use `scan --force` with its path.
+
+All targets of a command are looked at before anything is changed. So the order in which you give
+them makes no difference, and `--dry-run` lists what a prune would do.
 
 If a file is replaced by a copy with the same bytes, the copy keeps the track of that path.
 

@@ -240,6 +240,8 @@ files move or drives come back.
 - A copy with the same bytes in the place of a file, with an inode number that no track has, keeps
   the track of that path. If it was another track's file, moved there from another drive, that
   other track counts as deleted.
+- A file that has only the bytes of a track, and not its inode number, does not take the name of
+  another track without `--confirm`. Until then neither is served.
 - A song that musefs has not seen, or a copy of one that still has its file, under the name of one
   that is gone, looks like a new version of that one, and is served with its tags.
 - A drive that is offline and has left files in its folder that are not hidden does not
@@ -261,6 +263,12 @@ files move or drives come back.
   each file by its inode, and the titles that it was given, of which one with hard links has
   several. A title goes to another file with the same bytes only when its own file is gone. The
   order of the targets is not to matter.
+- `musefs-core/src/scan/whose_tests.rs::no_library_of_three_paths_loses_a_track_that_may_have_a_file`:
+  every library of three paths, each with any track and any file. No track is deleted while a file
+  could be its own, none goes to other bytes or to a file that is as much another's, and the order
+  does not matter.
+- `musefs-core/src/scan/whose_tests.rs::no_library_of_four_paths_with_one_song_loses_a_track_that_may_have_a_file`:
+  the same for four paths whose songs are all the same.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.

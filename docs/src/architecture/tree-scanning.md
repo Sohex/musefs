@@ -406,43 +406,42 @@ leaves curated tags and art alone, and a corrected row no longer matches. New
 files are ignored: `revalidate` only touches rows that already exist in the
 store.
 
-A track goes with what is in its file, not with the path. A changed file whose fingerprint is that
-of another track is not written with the rest but set aside (`moves::Aside`), and all of those are
-settled together once the others are done (`scan/moves.rs`). `Search` works out where the file of
-each track concerned is by now. It reads a file without a track only if it is as large as a missing
-one, and in other targets those that have changed too. Files with the same bytes, and the tracks
-that had such a file, are settled as one group: each file goes to the track that had its inode, if
-that is one track and not several hard links, and only then to one that it could be as well. A file
-with the inode of several tracks can only be of one of these, also if the track at its path had the
-same bytes. If there are fewer links than such tracks, one with a copy at its path keeps that. One
-with an inode of its own keeps the track at its path if the bytes are the same, unless that track
-goes elsewhere. A file that musefs refuses to serve has no fingerprint, but it is known not to be
-the one its track had, so that one is looked for too. `settle` then makes a plan of rings and
-chains of moves, where each track goes to where its file is, and `make` carries out each in one
-transaction, after it has read the files again and with the rows as they were read. The old rows
-are parked at a path that no file can have, since `backing_path` is unique. A track in the way
-whose own file is nowhere is deleted in the same transaction if this is a prune, and otherwise
-holds the chain up. What cannot be told is left as it is: the rows then do not match the files, so
-the mount refuses them. `scan` does all of this too and runs once more over the new paths and those
-that were freed. By then it is known that they are of no other track, so each gets one of its own
-(`WritePolicy::AddNew`). One that can be of several gets none (`Plan::undecided`), or the next
-prune could not tell that it was ever in question. A scan reads no file that it knows, but if the
-file of a missing track seems to have a new inode, it looks for the old one among them, since the
-one it has come to may be a copy. `--force` sets nothing aside.
+A track goes with what is in its file, not with the path. What a command does about that is planned
+once, for all of its targets, before it writes anything:
 
-A prune that finds none of a target's files is refused before the first move is made.
+1. `Survey` (`scan/survey.rs`) looks at the store and at the files in all targets. Most files are
+   their tracks' own by a look alone. One is read only if a track that is without its file had one
+   as large.
+2. `decide` (`scan/whose.rs`) says what becomes of each track. It is given these facts and reads and
+   writes nothing, so it can be tried on every small library there is.
+3. `Whole` (`scan/whole.rs`) makes chains and rings of moves of that, and the lists of what is left
+   as it is, and why. `Targets` keeps it for the command. Each pass takes the moves to its own files
+   from it, and a dry run says them.
 
-The passes over several targets share what `Search` has read (`Targets::looks`), what the tracks
-were that a pass has deleted or given another file (`Targets::remembered`: a file that could be of
-two is not that of the other for it), and an index of the files in all of them by size and
-fingerprint (`moves::BySize`), so that a list of files is not gone through once for each file in
-it. A file that cannot be read still has an inode. If that is the one of a missing track, no copy
-gets the track.
+`decide` goes from what is certain to what is not. A file with the inode number of the track at its
+path is that track's. Then each file goes to the track that had its inode number, if there are links
+enough for all tracks that had it. A copy in the place of a file keeps the track. Of the rest, a
+file goes to the one track that had its bytes, if no other could have had them. All else is in
+doubt, and stays as it is.
 
-For a prune, `Targets` has the files of all targets of the command, so that a pass does not
-delete what the next one would have found, and `moves::Hidden` the sizes of what is left out or
-unreadable. A track whose file may be there is kept without `--confirm`, and so is one without a
-fingerprint if a file without a track is as large.
+Before a track is deleted for being in the way of another, or its title goes to a file with other
+bytes, `may_be_its_file` asks the facts again whether any file could still be its own: by inode
+number, by its bytes, or by its size if the bytes are not known. It does not rely on what was matched,
+so a mistake there leaves a track where it is and does not delete it. A track is also not deleted for
+a file that has only the right bytes, and not the inode number, without `--confirm`.
+
+`make` (`scan/moves.rs`) carries out each chain in one transaction, after it has read the files again
+and with the rows as they were read. The old rows are parked at a path that no file can have, since
+`backing_path` is unique. A prune that finds none of a target's files is refused before the first
+move is made.
+
+`scan` uses the same plan, but only once it comes to a new file with the fingerprint of a track that
+may have lost its own, which it sets aside (`moves::Aside`). It deletes no track, so what would take
+that is left. The new paths that are of no track, and those that were freed, get tracks of their own
+at the end (`WritePolicy::AddNew`). `--force` sets nothing aside.
+
+`moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
+whose file may be there is kept without `--confirm`.
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned
 root whose backing file is gone, or is present but refused as unsupported (a

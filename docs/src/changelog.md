@@ -1017,7 +1017,7 @@ see the [Release notes](release-notes.md).
   with the name; now `revalidate` takes them along with the file, and so does `scan` if there is
   a new path among them. If it is not clear
   whose a file is, the tracks stay as they are, the file is not served, and the run exits with
-  `2`.
+  `2`. `revalidate --prune --confirm` settles it.
 
 - **A prune keeps the track of a file that may be in an excluded folder**
   ([#893](https://github.com/Sohex/musefs/issues/893)): if one of its size is there, or one

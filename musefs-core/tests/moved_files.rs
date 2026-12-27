@@ -416,11 +416,21 @@ impl World {
                 // And one that is the same to the byte is as good as the one that was named.
                 // Until the file that was named is gone, though, its name is for that one alone.
                 // Of hard links nothing says which was which, so there it can be either.
-                let linked = had.is_some_and(|file| linked.contains(&file));
+                let shared = |file: u64| {
+                    let tracks = self.db.list_tracks().unwrap();
+                    let mut others = tracks.iter().filter(|other| other.id != track.id);
+                    others.any(|other| other.backing_ino == Some(file))
+                };
+                let linked = had.is_some_and(|file| linked.contains(&file) || shared(file));
+                // Of two titles for a file with one name, one has lost its link.
+                let lost_its_link = had.is_some_and(|file| {
+                    let links = self.files().into_iter().filter(|path| inode(path) == file);
+                    self.titles[&file].len() > links.count()
+                });
                 let same_song = self.of_song.get(&title) == Some(&song);
                 assert!(
                     (same_song && (had.is_none() || linked))
-                        || (is_new && self.lost.contains(&title)),
+                        || (is_new && (self.lost.contains(&title) || lost_its_link)),
                     "song {song} under {title:?}"
                 );
             }
@@ -473,7 +483,13 @@ impl World {
                 *same.entry(song_at(&path)).or_insert(0) += 1;
             }
             for (file, given) in &mut self.titles {
-                let in_doubt = |song: &u32| songs[song] > 1 || same.get(song) != Some(&1);
+                // Another that had the same file can have lost its link, and then has no file here.
+                let shared = |song: &u32| {
+                    let mut unknown = self.unknown.iter();
+                    unknown.any(|title| self.of_song.get(title) == Some(song))
+                };
+                let in_doubt =
+                    |song: &u32| songs[song] > 1 || same.get(song) != Some(&1) || shared(song);
                 given.retain(|(title, song)| {
                     let stays = titles.contains(title) || Some(*file) != locked && !in_doubt(song);
                     if !stays {
@@ -484,9 +500,40 @@ impl World {
             }
         }
         // So can a track that musefs knows nothing of.
-        let held_up = !self.unknown.is_disjoint(&titles);
-        for (title, _) in self.titles.values().flatten() {
-            if self.unknown.contains(title) {
+        // And one whose file was replaced by a copy, which has the name of another track by now:
+        // that is not sure enough to delete the other for it.
+        let files = self.files();
+        let inodes: BTreeSet<u64> = files.iter().map(|path| inode(path)).collect();
+        let tracks = self.db.list_tracks().unwrap();
+        let has_moved_copy = tracks.iter().any(|track| {
+            let song = title(&self.db, track.id).and_then(|title| self.of_song.get(&title));
+            !track.backing_ino.is_some_and(|ino| inodes.contains(&ino))
+                && files.iter().any(|path| {
+                    let is_of_another = |t: &musefs_db::Track| t.backing_path == **path;
+                    **path != track.backing_path
+                        && std::fs::read(path).is_ok()
+                        && Some(&song_at(path)) == song
+                        && tracks.iter().any(is_of_another)
+                })
+        });
+        let held_up = has_moved_copy || !self.unknown.is_disjoint(&titles);
+        // As many as it has names, if several had it: the link of each other one is gone.
+        for (file, had) in &self.titles {
+            let links = files.iter().filter(|path| inode(path) == *file).count();
+            let kept = had.iter().filter(|(title, _)| titles.contains(title));
+            assert!(
+                had.len() <= links || kept.count() >= links,
+                "of {had:?} fewer than {links} are in the store"
+            );
+        }
+        let surplus = |file: &u64, had: &[(String, u32)]| {
+            had.len() > files.iter().filter(|path| inode(path) == *file).count()
+        };
+        let all = self.titles.iter();
+        for (title, is_one_of) in
+            all.flat_map(|(file, had)| had.iter().map(move |(t, _)| (t, surplus(file, had))))
+        {
+            if self.unknown.contains(title) || is_one_of && !titles.contains(title) {
                 continue;
             }
             assert!(
@@ -1085,9 +1132,9 @@ fn a_scan_that_leaves_a_file_to_nobody_fails() {
     }
     let opts = World::options(|_| {});
     let stats = scan_directory_with(&world.db, &world.root(), &opts).unwrap();
-    assert_eq!((stats.scanned, stats.failed), (1, 1));
+    assert_eq!((stats.scanned, stats.failed), (0, 2));
     let now = stored(&world);
-    assert_eq!(now["a/new.wav"], (Some(9), None));
+    assert!(!now.contains_key("a/new.wav"));
     assert_eq!(now["a/03.wav"], (None, Some(title_of(9))));
     assert_eq!(now["a/02.wav"].1, Some(title_of(6)));
 }

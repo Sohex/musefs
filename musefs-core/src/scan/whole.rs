@@ -1,0 +1,202 @@
+//! What one command does about the files that were renamed: the [`Survey`] and what
+//! [`decide`] makes of it, as moves that can be carried out. Each pass takes its part of it,
+//! and a dry run says it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use musefs_db::Track;
+
+use super::moves::{Chain, Found, Move};
+use super::survey::Survey;
+use super::whose::{Bytes, Fate, Rules, There, decide};
+use crate::freshness::BackingStamp;
+
+/// The full hash of a file, if that took reading, or `Err` if it is not that of the track.
+type Confirm<'a> = dyn Fn(&Track, &Found) -> Result<Option<String>, ()> + 'a;
+
+/// The plan for all targets of a command.
+#[derive(Debug, Default)]
+pub(super) struct Whole {
+    pub(super) chains: Vec<Chain>,
+    /// Where each track of these is, or will be once the pass over its target has moved it.
+    pub(super) goes: HashMap<i64, PathBuf>,
+    pub(super) goes_to: HashSet<PathBuf>,
+    /// The tracks that are deleted along with these.
+    pub(super) displaced: HashSet<i64>,
+    /// The tracks that a file somewhere can be of, and where. They are kept without
+    /// `--confirm`.
+    pub(super) perhaps: HashMap<i64, PathBuf>,
+    /// The tracks whose file is known to be there, but that cannot go there. No flag deletes
+    /// them.
+    pub(super) held: HashMap<i64, PathBuf>,
+    /// The files with a track that stays as it is, and why. They are not served.
+    pub(super) left: BTreeMap<PathBuf, String>,
+    /// The files at the path of a track that goes elsewhere, that no track goes to.
+    pub(super) freed: Vec<PathBuf>,
+    /// The files without a track that can be of several, and why.
+    pub(super) undecided: BTreeMap<PathBuf, String>,
+    /// The files that could not be read.
+    pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
+}
+
+impl Whole {
+    /// `may_go` is as for [`decide`].
+    pub(super) fn plan(
+        survey: Survey,
+        rules: Rules,
+        confirm: &Confirm<'_>,
+        may_go: &mut dyn FnMut(&Track) -> bool,
+    ) -> Whole {
+        let Survey {
+            tracks,
+            track_facts,
+            files,
+            file_facts,
+        } = survey;
+        let mut hashes: HashMap<usize, Option<String>> = HashMap::new();
+        let fates = decide(
+            &track_facts,
+            &file_facts,
+            rules,
+            &mut |n, f| {
+                let Some(found) = &files[f].1 else {
+                    return false;
+                };
+                let hash = confirm(&tracks[n], found);
+                hash.is_ok_and(|hash| {
+                    hashes.insert(f, hash);
+                    true
+                })
+            },
+            &mut |n| may_go(&tracks[n]),
+        );
+
+        let mut whole = Whole::default();
+        let path_of = |f: usize| file_facts[f].path.clone();
+        // The track that has the path of each file, and the one that goes there.
+        let mut own: HashMap<usize, usize> = HashMap::new();
+        let mut comes: HashMap<usize, usize> = HashMap::new();
+        for (n, fate) in fates.iter().enumerate() {
+            if let There::File(f) = track_facts[n].there {
+                own.insert(f, n);
+            }
+            match fate {
+                Fate::Moves(f) => {
+                    comes.insert(*f, n);
+                }
+                Fate::Perhaps(f) => {
+                    whole.perhaps.insert(tracks[n].id, path_of(*f));
+                }
+                Fate::Held(f) => {
+                    whole.held.insert(tracks[n].id, path_of(*f));
+                }
+                Fate::Stays | Fate::Adopts | Fate::Displaced | Fate::Missing => {}
+            }
+        }
+        let held_at: HashMap<usize, usize> = (fates.iter().enumerate())
+            .filter_map(|(n, fate)| match fate {
+                Fate::Held(f) => Some((*f, n)),
+                _ => None,
+            })
+            .collect();
+        // What the tracks had whose file can be one of several.
+        let unclear: HashSet<&str> = (fates.iter().zip(&track_facts))
+            .filter(|(fate, _)| matches!(fate, Fate::Perhaps(_)))
+            .filter_map(|(_, fact)| fact.fingerprint.as_deref())
+            .collect();
+        for (f, fact) in file_facts.iter().enumerate() {
+            if fact.bytes == Bytes::Unread {
+                whole.unreadable.push((fact.path.clone(), files[f].0));
+            }
+            // What musefs does not serve is for the prune to see to.
+            if comes.contains_key(&f) || fact.bytes == Bytes::NoSong {
+                continue;
+            }
+            // Of one that is held up it is known which file it has.
+            let can_be_of = held_at.contains_key(&f)
+                || matches!(&fact.bytes, Bytes::Known(bytes) if unclear.contains(bytes.as_str()));
+            match own.get(&f).map(|&n| (n, fates[n])) {
+                Some((_, Fate::Stays | Fate::Adopts)) => {}
+                Some((_, Fate::Moves(_) | Fate::Displaced)) if !can_be_of => {
+                    whole.freed.push(fact.path.clone());
+                }
+                None if !can_be_of => {}
+                None | Some((_, Fate::Moves(_) | Fate::Displaced)) => {
+                    let why = "it can be that of more than one track, or of one that cannot be \
+                               looked at";
+                    whole.undecided.insert(fact.path.clone(), why.to_owned());
+                }
+                Some((n, _)) => {
+                    let why = if let Some(&by) = held_at.get(&f) {
+                        format!(
+                            "its file is the one that was {}, and its own is not to be found; \
+                             `musefs revalidate --prune{}` deletes its track, for the other to \
+                             take its place",
+                            tracks[by].backing_path.display(),
+                            if rules.prune { " --confirm" } else { "" }
+                        )
+                    } else {
+                        let perhaps = whole.perhaps.get(&tracks[n].id);
+                        match perhaps.filter(|path| **path != fact.path) {
+                            Some(path) => {
+                                format!("its track may be of {}, renamed", path.display())
+                            }
+                            None => "it may be the file of another track".to_owned(),
+                        }
+                    };
+                    whole.left.insert(fact.path.clone(), why);
+                }
+            }
+        }
+
+        // From each move to the one that is in its way. A chain has a first, that none is
+        // waiting for, but in a ring any will do.
+        let goes = |n: usize| match fates[n] {
+            Fate::Moves(f) => Some(f),
+            _ => None,
+        };
+        let next = |n: usize| own.get(&goes(n)?).copied().filter(|&n| goes(n).is_some());
+        let mut movers: Vec<usize> = comes.values().copied().collect();
+        movers.sort_by_key(|&n| &tracks[n].backing_path);
+        let waited_for: HashSet<usize> = movers.iter().filter_map(|&n| next(n)).collect();
+        let (rings, firsts): (Vec<usize>, Vec<usize>) =
+            movers.iter().partition(|n| waited_for.contains(n));
+        let mut done = vec![false; tracks.len()];
+        for first in firsts.into_iter().chain(rings) {
+            let mut moves = Vec::new();
+            let mut last = None;
+            let mut at = Some(first);
+            while let Some(n) = at.filter(|&n| !done[n]) {
+                done[n] = true;
+                let Some(f) = goes(n) else { break };
+                let Some(found) = files[f].1.clone() else {
+                    break;
+                };
+                let left_behind = match track_facts[n].there {
+                    There::File(there) => Some(files[there].0),
+                    _ => None,
+                };
+                let hash = hashes.remove(&f).flatten();
+                moves.push(Move::new(tracks[n].clone(), left_behind, found, hash));
+                last = Some(f);
+                at = next(n);
+            }
+            let displaced = last
+                .and_then(|f| own.get(&f))
+                .filter(|&&n| fates[n] == Fate::Displaced)
+                .map(|&n| tracks[n].clone());
+            for m in &moves {
+                whole.goes.insert(m.track.id, m.to.path.clone());
+                whole.goes_to.insert(m.to.path.clone());
+            }
+            whole
+                .displaced
+                .extend(displaced.iter().map(|track| track.id));
+            if !moves.is_empty() {
+                whole.chains.push(Chain { moves, displaced });
+            }
+        }
+        whole
+    }
+}

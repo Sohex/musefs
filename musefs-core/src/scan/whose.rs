@@ -16,6 +16,8 @@ type Identity = (u64, u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Bytes {
     Known(String),
+    /// Not read: no track that is without its file had one as large.
+    NotAsked,
     /// Read, and nothing that a track can have had.
     NoSong,
     Unread,
@@ -98,6 +100,7 @@ pub(super) fn may_be_its_file(
     n: usize,
     track: &TrackFact,
     files: &[FileFact],
+    by: &Index<'_>,
     owner: &[Option<usize>],
 ) -> Option<usize> {
     // Without an inode number, what is at its own path can be its file whoever claims it.
@@ -108,7 +111,7 @@ pub(super) fn may_be_its_file(
     {
         return Some(at);
     }
-    (0..files.len()).find(|&f| {
+    let can_be = |&&f: &&usize| {
         let file = &files[f];
         let unknown = file.bytes == Bytes::Unread
             || track.fingerprint.is_none() && file.bytes != Bytes::NoSong;
@@ -118,7 +121,49 @@ pub(super) fn may_be_its_file(
                 || unknown && file.size == track.size)
             // What is at its path is judged by itself.
             && (track.there != There::File(f) || is_the_file(track, file))
-    })
+    };
+    let same = track
+        .fingerprint
+        .as_deref()
+        .and_then(|had| by.bytes.get(had));
+    let as_large = if track.fingerprint.is_some() {
+        by.unread.get(&track.size)
+    } else {
+        by.size.get(&track.size)
+    };
+    let its_own = identity(track.ino, track.size).and_then(|had| by.inode.get(&had));
+    let places = [its_own, same, as_large].into_iter().flatten();
+    places.flatten().find(can_be).copied()
+}
+
+/// The files by what is known of them.
+#[derive(Default)]
+pub(super) struct Index<'a> {
+    inode: HashMap<Identity, Vec<usize>>,
+    bytes: HashMap<&'a str, Vec<usize>>,
+    size: HashMap<u64, Vec<usize>>,
+    unread: HashMap<u64, Vec<usize>>,
+}
+
+impl<'a> Index<'a> {
+    /// In this order, so that nothing turns on that of the files.
+    fn of(files: &'a [FileFact], order: &[usize]) -> Index<'a> {
+        let mut by = Index::default();
+        for &f in order {
+            let file = &files[f];
+            if let Some(identity) = identity(file.ino, file.size) {
+                by.inode.entry(identity).or_default().push(f);
+            }
+            if let Bytes::Known(bytes) = &file.bytes {
+                by.bytes.entry(bytes).or_default().push(f);
+            }
+            if file.bytes == Bytes::Unread {
+                by.unread.entry(file.size).or_default().push(f);
+            }
+            by.size.entry(file.size).or_default().push(f);
+        }
+        by
+    }
 }
 
 /// Say what becomes of each track. `confirm` compares the full hash of a file with that of a
@@ -153,6 +198,7 @@ pub(super) fn decide(
     // A name that no track has comes first: there none is in the way.
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by_key(|&f| (own[f].is_some(), &files[f].path));
+    let index = Index::of(files, &order);
 
     // Those that have the inode number of a track. Hard links share one, so which of them goes
     // to which track is no matter, but there have to be enough.
@@ -168,10 +214,22 @@ pub(super) fn decide(
             links.entry(identity).or_default().push(f);
         }
     }
-    for (identity, had) in had {
-        let Some(links) = links.get(&identity) else {
-            continue;
-        };
+    had.retain(|identity, _| links.contains_key(identity));
+    // One that has a copy at its path can do with that, if there are too few links. Not if the
+    // copy can itself be the file of another.
+    let known: BTreeSet<Identity> = had.keys().copied().collect();
+    let has_copy = |n: usize| match tracks[n].there {
+        There::File(f) => {
+            has_its_bytes(&tracks[n], &files[f])
+                && identity(files[f].ino, files[f].size).is_some_and(|its| !known.contains(&its))
+        }
+        _ => false,
+    };
+    for (identity, mut had) in had {
+        let links = &links[&identity];
+        if had.len() > links.len() {
+            had.retain(|&n| !has_copy(n));
+        }
         let is_clear = had.len() <= links.len()
             && had.iter().all(|&n| tracks[n].there != There::Unsure)
             && had
@@ -229,7 +287,7 @@ pub(super) fn decide(
             Bytes::Unread => {
                 unread.entry(files[f].size).or_insert(f);
             }
-            Bytes::NoSong => {}
+            Bytes::NoSong | Bytes::NotAsked => {}
         }
     }
     for (bytes, tracks_with) in same {
@@ -285,7 +343,7 @@ pub(super) fn decide(
         let is_clear = rules.confirmed
             || certain[by]
                 && fate[n].is_none()
-                && may_be_its_file(n, &tracks[n], files, &owner).is_none();
+                && may_be_its_file(n, &tracks[n], files, &index, &owner).is_none();
         if rules.prune && !is_held && is_clear && may_go(n) {
             fate[n] = Some(Fate::Displaced);
         } else {
@@ -307,11 +365,13 @@ pub(super) fn decide(
             continue;
         }
         let track = &tracks[n];
-        let perhaps = may_be_its_file(n, track, files, &owner);
+        let perhaps = may_be_its_file(n, track, files, &index, &owner);
         fate[n] = Some(match (track.there, perhaps) {
             (There::File(f), _) if held.contains(&f) => Fate::Missing,
             (_, Some(f)) if !rules.confirmed => Fate::Perhaps(f),
-            (There::File(f), _) if !in_doubt[f] && matches!(files[f].bytes, Bytes::Known(_)) => {
+            (There::File(f), _)
+                if !in_doubt[f] && matches!(files[f].bytes, Bytes::Known(_) | Bytes::NotAsked) =>
+            {
                 Fate::Adopts
             }
             (_, Some(f)) => Fate::Perhaps(f),
