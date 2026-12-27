@@ -5442,6 +5442,8 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
 }
 
 mod moves;
+#[cfg_attr(not(test), expect(dead_code, reason = "the passes do not use it yet"))]
+mod whose;
 
 #[cfg(test)]
 mod bounded_probe_tests;
@@ -5459,3 +5461,5 @@ mod scan_unit_tests;
 mod second_writer_tests;
 #[cfg(test)]
 mod wav_probe_tests;
+#[cfg(test)]
+mod whose_tests;
