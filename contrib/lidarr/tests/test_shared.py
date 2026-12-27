@@ -10,12 +10,20 @@ file that no album has or was kept for. With the real ``musefs``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
 
 import pytest
-from musefs_common import connect, merge_tags, path_value, tags_for_track, track_id_for_path
+from musefs_common import (
+    connect,
+    merge_tags,
+    path_value,
+    replace_tags,
+    tags_for_track,
+    track_id_for_path,
+)
 from test_overlap import Client, Lidarr
 from test_path_gate import _musefs_bin
 
@@ -133,6 +141,34 @@ class World:
             self.edited.discard(before)
             self.edited.add(f"edit {self.edits}")
 
+    def as_1_3_0_left_it(self):
+        """The rows as the plugin wrote them then: three ids under other names, and nothing
+        in the marker of who uses the file."""
+        names = {
+            "musicbrainz_trackid": "musicbrainz_releasetrackid",
+            "musicbrainz_releasetrackid": "musicbrainz_trackid",
+            "musicbrainz_releasegroupid": "musicbrainz_albumid",
+        }
+        with contextlib.closing(connect(self.db)) as conn:
+            for (track_id,) in conn.execute("SELECT id FROM tracks").fetchall():
+                tags = [
+                    (names.get(tag.key, tag.key), tag.value)
+                    for tag in tags_for_track(conn, track_id)
+                    if tag.key not in ("musicbrainz_albumid", MANAGED_KEY)
+                ]
+                replace_tags(conn, track_id, [*tags, (MANAGED_KEY, MANAGED_VALUE)])
+            conn.commit()
+
+    @contextlib.contextmanager
+    def unreadable(self, paths):
+        for path in paths:
+            os.chmod(path, 0)
+        try:
+            yield
+        finally:
+            for path in paths:
+                os.chmod(path, 0o644)
+
     def check(self):
         now = {}
         for album, of in self.lidarr.albums.items():
@@ -155,9 +191,12 @@ def test_a_file_stays_as_long_as_an_album_uses_it(seed, tags, tmp_path):
     world = World(tmp_path, tags)
     lidarr = world.lidarr
     world.sync("--all")
+    if seed % 2:
+        world.as_1_3_0_left_it()
     world.check()
     done = []
     steps = ["share"] * 4 + ["upgrade"] * 4 + ["edit"] * 4 + ["delete", "keep", "again", "all"]
+    steps += ["share unread"] * 2
     for _ in range(STEPS):
         what, album = rng.choice(steps), rng.choice(sorted(lidarr.albums))
         other = rng.choice(sorted(lidarr.albums))
@@ -165,6 +204,10 @@ def test_a_file_stays_as_long_as_an_album_uses_it(seed, tags, tmp_path):
         if what == "share" and other != album:
             world.share(album, other)
             world.import_(album)
+        elif what == "share unread" and other != album:
+            world.share(album, other)
+            with world.unreadable(world.files(other)):
+                world.sync("--all")
         elif what == "upgrade":
             lidarr.upgrade(album)
             world.import_(album)
@@ -217,6 +260,25 @@ def test_all_notes_who_uses_a_file_that_it_does_not_give_its_tags(other, tmp_pat
     world.lidarr.upgrade(1)
     world.import_(1)
     world.check()
+
+
+@pytest.mark.parametrize("before", ["1.3.0", "2.0.0"])
+@pytest.mark.parametrize("gone", [1, 2])
+def test_a_file_that_cannot_be_read_keeps_its_albums(before, gone, tmp_path):
+    """One album comes to share the files of another while nothing can read them. Then either
+    goes, and the other still has them."""
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    if before == "1.3.0":
+        world.as_1_3_0_left_it()
+    files = world.files(1)
+    world.edit(min(files))
+    world.share(2, 1)
+    with world.unreadable(files):
+        world.sync("--all")
+    world.delete(gone, files=True)
+    world.check()
+    assert files <= set(world.stored())
 
 
 def test_what_goes_with_an_artist_is_not_what_another_uses(tmp_path):

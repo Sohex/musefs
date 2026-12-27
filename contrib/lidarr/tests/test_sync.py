@@ -370,6 +370,37 @@ def test_what_is_stored_of_a_file_that_cannot_be_scanned_stays(
         assert ("title", "After") in [(tag.key, tag.value) for tag in stored("here")]
 
 
+def test_no_file_is_opened_outside_of_a_scan(db_path, make_track, a_file, monkeypatch):
+    """A read of a disk that hangs has no end, and the sync holds the lock on the store."""
+    make_track(str(a_file))
+    opened = []
+
+    def refuse(path, *args, **kwargs):
+        opened.append(path)
+        raise AssertionError(path)
+
+    def scan(_binary, _db, targets, **_kwargs):
+        for target in targets:
+            _as_a_scan_leaves_it(db_path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", refuse)
+        patch.setattr("builtins.open", refuse)
+        stats = sync_event_with_payloads(
+            config=SyncConfig(db_path=db_path, link_mode=LinkMode.SYMLINK, tags=TagMode.REPLACE),
+            rows_before={},
+            event=LidarrEvent(
+                event_type=EventType.ALBUM_DOWNLOAD, raw_type="AlbumDownload", paths=[str(a_file)]
+            ),
+            track_files=[{"id": 1, "albumId": 20, "artistId": 10, "path": str(a_file)}],
+            tracks=[{"trackFileId": 1, "title": "T"}],
+            albums_by_id={20: {"id": 20, "title": "Album"}},
+            artists_by_id={10: {"id": 10, "artistName": "Artist"}},
+            scanner=scan,
+        )
+    assert (stats.synced, opened) == (1, [])
+
+
 def test_an_album_that_is_new_to_an_unread_file_is_noted(db_path, make_track, tmp_path):
     """If not, an upgrade of the other album takes the row that this one uses."""
     path = str(tmp_path / "gone.flac")

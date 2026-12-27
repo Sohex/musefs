@@ -344,9 +344,8 @@ def sync_records(
 def _uses_of_unread(row, now: dict[str, Use]) -> dict[str, Use]:
     """What to note of the albums that use a file that could not be read. The tracks that the
     row has for one stay with its tags, which are not written either. One that is new is
-    added, for the row not to go with the others."""
-    if not row.noted:
-        return {}
+    added, for the row not to go with the others. A row from before 2.0.0 has the album that
+    its tags are of, and is left as it is while that is the only one."""
     noted = {
         album: replace(use, left=use.left and not any(map(use.is_same_album, now.values())))
         for album, use in row.uses.items()
@@ -356,7 +355,7 @@ def _uses_of_unread(row, now: dict[str, Use]) -> dict[str, Use]:
         for album, use in now.items()
         if not any(map(use.is_same_album, row.uses.values()))
     }
-    return noted | new
+    return noted | new if row.noted or new else {}
 
 
 def _as_scanned(config: SyncConfig, records, scanner) -> dict:

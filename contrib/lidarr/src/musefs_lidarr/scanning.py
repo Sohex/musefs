@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 
 from musefs_common import SCAN_TIMEOUT_SECONDS, ScanError
@@ -12,19 +13,17 @@ def _nothing(path: str, why: str) -> None:
 
 
 def why_unread(path: str) -> str | None:
-    """Why ``musefs`` cannot read the file at ``path``, or None if it can."""
+    """Why ``musefs`` cannot read the file at ``path``, or None if nothing is known to be in
+    the way. This does not open the file: on a disk that hangs, a read has no end, and only a
+    run of ``musefs`` has a time limit."""
     try:
-        # Without waiting, should it be a pipe. That it is there says nothing: it may have
-        # to be left alone, or its disk fail.
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            os.read(fd, 1)
-        finally:
-            os.close(fd)
+        os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
         return "not there"
     except OSError as exc:
         return f"cannot be read ({exc.strerror})"
+    if not os.access(path, os.R_OK):
+        return f"cannot be read ({os.strerror(errno.EACCES)})"
     return None
 
 
