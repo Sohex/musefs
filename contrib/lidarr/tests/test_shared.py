@@ -281,6 +281,23 @@ def test_a_file_that_cannot_be_read_keeps_its_albums(before, gone, tmp_path):
     assert files <= set(world.stored())
 
 
+def test_a_folder_in_the_place_of_a_file_is_not_scanned(tmp_path):
+    world = World(tmp_path, "keep")
+    world.sync("--all")
+    before = world.stored()
+    path = min(world.files(1))
+    song = os.path.join(path, "not asked for.flac")
+    with open(path, "rb") as file:
+        data = file.read()
+    os.unlink(path)
+    os.mkdir(path)
+    with open(song, "wb") as file:
+        file.write(data)
+    world.sync("--all")
+    world.import_(1)
+    assert world.stored() == before
+
+
 def test_what_goes_with_an_artist_is_not_what_another_uses(tmp_path):
     world = World(tmp_path, "keep")
     world.sync("--all")

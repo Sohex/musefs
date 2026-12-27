@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 
 from musefs_common import SCAN_TIMEOUT_SECONDS, ScanError
 
@@ -17,11 +18,13 @@ def why_unread(path: str) -> str | None:
     the way. This does not open the file: on a disk that hangs, a read has no end, and only a
     run of ``musefs`` has a time limit."""
     try:
-        os.stat(path)
+        mode = os.stat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return "not there"
     except OSError as exc:
         return f"cannot be read ({exc.strerror})"
+    if not stat.S_ISREG(mode):
+        return "not a file"  # of a folder, musefs would take all that is in it
     if not os.access(path, os.R_OK):
         return f"cannot be read ({os.strerror(errno.EACCES)})"
     return None
