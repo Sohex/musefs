@@ -2943,3 +2943,33 @@ fn a_file_that_only_an_excluded_track_can_have_had_is_a_new_one() {
         assert_eq!(stored(&world), want, "{targets:?}");
     }
 }
+
+/// A file with two names is one file where links are followed. A pass over another target may have
+/// said already that it is unclear whose it is, by the name that it had a track under.
+#[test]
+fn a_file_with_two_names_that_is_unclear_is_counted_once() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        // Two tracks have lost the song that is copied.
+        let world = library(&[("0/c/x.wav", 9), ("0/k.wav", 9), ("0/l.wav", 3)]);
+        std::fs::create_dir(world.at("1")).unwrap();
+        rename_each(&world, &[("0/l.wav", "1/l.wav")]);
+        std::fs::copy(world.at("0/k.wav"), world.at("0/l.wav")).unwrap();
+        std::fs::hard_link(world.at("0/l.wav"), world.at("0/z.wav")).unwrap();
+        std::fs::remove_file(world.at("0/k.wav")).unwrap();
+        std::fs::remove_file(world.at("0/c/x.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
+            o.follow_symlinks = true;
+        });
+        let mut failed = 0;
+        for target in &targets {
+            failed += scan_directory_with(&world.db, target, &opts)
+                .unwrap()
+                .failed;
+        }
+        assert_eq!(failed, 1, "{targets:?}");
+        assert_eq!(stored(&world)["1/l.wav"], (Some(3), Some(title_of(3))));
+    }
+}

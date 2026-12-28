@@ -766,19 +766,28 @@ fn collect_audio_with(
 /// A file with several names is ingested once when links are followed (#302). But where
 /// more than one of them has a track, each is a row of its own to keep up to date. And
 /// where one has, the file is in the store: another name for it is not to get a second
-/// track, whichever of them the folder happens to list first.
-fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>) -> Result<()> {
+/// track, whichever of them the folder happens to list first. A name in `seen_to` is as good: the
+/// command has said what becomes of that file, and it is not to come up again by another.
+fn prefer_tracked<M>(
+    db: &Db<M>,
+    files: &mut Vec<PathBuf>,
+    doubles: Vec<Double>,
+    seen_to: &HashSet<PathBuf>,
+) -> Result<()> {
     if doubles.is_empty() {
         return Ok(());
     }
     let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut stored_otherwise = HashSet::new();
+    let is_known = |path: &Path| -> Result<bool> {
+        Ok(seen_to.contains(path) || db.get_track_by_path(path)?.is_some())
+    };
     for Double { path, of } in doubles {
-        if !is_supported_audio(&path) || db.get_track_by_path(&path)?.is_none() {
+        if !is_supported_audio(&path) || !is_known(&path)? {
             continue;
         }
         if let Some(of) = of
-            && db.get_track_by_path(&files[of])?.is_none()
+            && !is_known(&files[of])?
         {
             stored_otherwise.insert(files[of].clone());
         }
@@ -3211,7 +3220,7 @@ fn scan_directory_in(
         tally = skips;
         walked.clone_from(&files);
         with_all_names(&mut walked, &doubles);
-        prefer_tracked(db, &mut files, doubles)?;
+        prefer_tracked(db, &mut files, doubles, &opts.targets.seen_to())?;
     }
     if opts.targets.are_several() {
         let seen_to = opts.targets.seen_to();
