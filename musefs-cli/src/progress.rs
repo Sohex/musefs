@@ -193,11 +193,6 @@ impl ScanReporter {
         Some(ProgressSink::new(move |ev| inner.handle(ev)))
     }
 
-    /// Show that the run goes on, where there is nothing to count.
-    pub(crate) fn looked(&self) {
-        self.inner.handle(ScanProgress::Looked);
-    }
-
     pub(crate) fn start_target(&self) {
         self.inner.prev_done.store(0, Ordering::Relaxed);
         if let Mode::Tty(bar) = &self.inner.mode {

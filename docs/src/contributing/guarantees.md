@@ -238,8 +238,9 @@ files move or drives come back.
   hash can have had it. The old track keeps the edited tags,
   and is deleted like any other whose file is gone. If its old path has another song by now, a
   `revalidate` takes that for a new version.
-- A track without a fingerprint, or whose file was both moved and retagged, is not recognised
-  at its new path.
+- A track whose file was both moved and retagged is not recognised at its new path. Neither is one
+  without a fingerprint, unless the file has the inode number, size and time that it had. Until
+  `--confirm`, a prune keeps such a track, and a scan adds no new file, if the size is the same.
 - A file at the path of its track, with the inode number that it had, is still that file, whatever
   is in it. If the file went to another drive and a new one got its name and its freed number, the
   new one keeps the track.
@@ -247,6 +248,8 @@ files move or drives come back.
   not kept, has changed with a copy, or is that of more tracks without a file than there are hard
   links, musefs cannot say whose is whose once several tracks have lost theirs. It moves none, and
   `--confirm` deletes them. `scan` gives such a file no track, unless with `--force`.
+- If one of several hard links or copies was deleted, or a track has no fingerprint, a second run can find a file for a track that the first
+  has left as it was, since the other tracks that could have had it are settled by then.
 - A copy with the same bytes in the place of a file, with an inode number that no track has, keeps
   the track of that path. If it was another track's file, moved there from another drive, that
   other track counts as deleted.
@@ -277,7 +280,13 @@ files move or drives come back.
   name above the targets makes no difference to a scan, and a forced scan leaves no file that it can
   read without a track. No scan of a part, in any order or with `--exclude`, is why a later scan and
   prune of all delete a title that they would have kept. With `--follow-symlinks`, no new track is
-  for a file that has one by another name. A file that gets none is said.
+  for a file that has one by another name. A file that gets none is said. Commands are broken off
+  after a random number of steps, which leaves the store as true as a whole one does. A scan or prune
+  finds nothing to do the second time. If tracks had the same bytes, or one had
+  no fingerprint, that takes up to four more runs, none of which costs a title.
+- `musefs-core/tests/moved_files.rs::a_file_that_cannot_be_looked_at_keeps_the_tracks_that_have_none`
+- `musefs-core/tests/moved_files.rs::a_renamed_file_without_a_fingerprint_keeps_its_track`
+- `musefs-core/tests/moved_files.rs::a_scan_costs_no_track_of_which_nothing_is_known`
 - `musefs-core/tests/moved_files.rs::a_scan_of_one_folder_makes_no_new_track_for_a_file_renamed_in_another`
 - `musefs-core/tests/moved_files.rs::a_prune_keeps_a_track_whose_file_took_a_name_outside_the_target`
 - `musefs-core/tests/moved_files.rs::a_new_file_gets_no_title_of_a_track_whose_file_took_a_name_outside_the_target`

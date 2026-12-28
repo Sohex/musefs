@@ -13,8 +13,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use musefs_core::{
-    ChecksumTier, Exclusions, MatchStrictness, MovedTrack, Previewed, RevalidateStats, ScanOptions,
-    Targets, preview_prune, revalidate_with, scan_directory_with,
+    ChecksumTier, Exclusions, MatchStrictness, MovedTrack, OfTarget, ProgressSink, PrunedTrack,
+    RevalidateStats, ScanOptions, ScanStats, preview_prune, preview_prune_all, revalidate_all,
+    revalidate_with, scan_all, scan_directory_with,
 };
 use musefs_db::{Db, Tag};
 
@@ -99,8 +100,11 @@ struct World {
     one_of: BTreeMap<u64, Vec<String>>,
     /// The files that have had several names.
     linked: BTreeSet<u64>,
-    /// The inode numbers that several tracks had before the last command.
-    shared: BTreeSet<u64>,
+    /// The inode numbers that several tracks had before the last command, with the ids of these.
+    shared: BTreeMap<u64, Vec<i64>>,
+    /// Whether before the last command two tracks had the same bytes, or one had no fingerprint. Such
+    /// a one is kept while any file that can be its own is unsettled.
+    are_some_alike: bool,
     /// The files that had a name outside the target of the last prune, and no track there. A prune
     /// does not find these.
     out_of_sight: BTreeSet<u64>,
@@ -138,7 +142,8 @@ impl World {
             unknown: BTreeSet::new(),
             one_of: BTreeMap::new(),
             linked: BTreeSet::new(),
-            shared: BTreeSet::new(),
+            shared: BTreeMap::new(),
+            are_some_alike: false,
             out_of_sight: BTreeSet::new(),
             outside: BTreeSet::new(),
             locked: None,
@@ -189,12 +194,9 @@ impl World {
     /// A scan of these targets, as one command.
     fn scan_each(&self, targets: &[PathBuf]) {
         let opts = Self::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = self.follow;
         });
-        for target in targets {
-            scan_directory_with(&self.db, target, &opts).unwrap();
-        }
+        scan_each(&self.db, targets, &opts);
     }
 
     fn options(change: impl FnOnce(&mut ScanOptions)) -> ScanOptions {
@@ -258,6 +260,72 @@ impl World {
         assert_eq!(self.foreseen(&files, true), one, "the files, turned around");
     }
 
+    /// Break off a command over all of the library after some steps, as when it is killed. What is
+    /// in the store then has to be as true as after a whole one.
+    fn broken_off(&mut self, command: usize, steps: usize) {
+        let left = AtomicU64::new(steps.try_into().unwrap());
+        let opts = Self::options(|o| {
+            o.follow_symlinks = self.follow;
+            o.prune = command != 0;
+            o.prune_recursive = o.prune;
+            o.prune_confirmed = command == 7;
+            o.jobs = 1;
+            o.batch_bytes = 1; // each by itself
+            o.progress = Some(ProgressSink::new(move |_| {
+                // Without a message, unlike `panic!`.
+                if left.fetch_sub(1, Ordering::Relaxed) == 0 {
+                    std::panic::resume_unwind(Box::new("broken off"));
+                }
+            }));
+        });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if command == 0 {
+                drop(scan_directory_with(&self.db, &self.root(), &opts));
+            } else {
+                drop(revalidate_with(&self.db, &self.root(), &opts));
+            }
+        }));
+        self.check(false, command == 7);
+        self.title_all();
+        self.note_unknown();
+    }
+
+    /// The same command once more finds nothing to do. Only if some tracks had the same bytes, or
+    /// nothing is known of what one had, can the first run settle more for the next. That comes to
+    /// an end, and costs no title. Then each song is served, of these files too.
+    fn is_done(&mut self, command: usize) {
+        let had_links = !self.shared.is_empty() || self.files().iter().any(|path| names(path) > 1);
+        let mut runs = if had_links || self.are_some_alike {
+            4
+        } else {
+            0
+        };
+        loop {
+            let left = if command == 0 {
+                let opts = Self::options(|o| o.follow_symlinks = self.follow);
+                let stats = scan_directory_with(&self.db, &self.root(), &opts).unwrap();
+                (stats.scanned > 0).then(|| format!("{stats:?}"))
+            } else {
+                let more = self.foreseen(&[self.root()], command == 7);
+                more.filter(|more| *more != Foreseen::default())
+                    .map(|more| format!("{more:?}"))
+            };
+            let Some(left) = left else {
+                self.shared.clear();
+                self.check(command != 0 && self.locked.is_none(), command == 7);
+                return;
+            };
+            assert!(runs > 0, "one more run still does this: {left}");
+            runs -= 1;
+            match command {
+                0 => {}
+                7 => self.prune_confirmed(),
+                _ => self.prune(&[self.root()], ChecksumTier::Fingerprint),
+            }
+            self.check(false, command == 7);
+        }
+    }
+
     /// The next command is for this target alone.
     fn only(&mut self, target: &Path) {
         let (within, outside): (Vec<_>, Vec<_>) =
@@ -311,14 +379,12 @@ impl World {
             .copy_for_test(&dir.path().join("copy.db"))
             .unwrap();
         let opts = Self::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = self.follow;
             o.force = force;
             o.exclude = Exclusions::new(exclude.map_or(&[], std::slice::from_ref)).unwrap();
         });
         let mut failed = 0;
-        for target in targets {
-            let stats = scan_directory_with(&db, target, &opts).unwrap();
+        for (stats, target) in scan_each(&db, targets, &opts).iter().zip(targets) {
             assert_eq!(stats.raced, 0, "{force} {exclude:?} {}", target.display());
             failed += stats.failed;
         }
@@ -430,13 +496,11 @@ impl World {
     /// The moves, with the inode that each is to, and the deletions of a prune of these targets. `None` if one is refused.
     fn foreseen(&self, targets: &[PathBuf], confirmed: bool) -> Option<Foreseen> {
         let opts = pruning(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             (o.prune_confirmed, o.follow_symlinks) = (confirmed, self.follow);
         });
-        let mut before = Previewed::default();
         let mut all = Foreseen::default();
-        for target in targets {
-            let (stats, pruned) = preview_prune(&self.db, target, &opts, &mut before).ok()?;
+        for pass in preview_each(&self.db, targets, &opts) {
+            let (stats, pruned) = pass.ok()?;
             for MovedTrack { from, to, .. } in stats.moved {
                 // Which of two links it is, is no matter. Nor is it whether a track goes to its
                 // file, or stays with a copy that has its place.
@@ -529,7 +593,8 @@ impl World {
         let name = |path: &Path| path.strip_prefix(&root).unwrap().display().to_string();
         let files = self.files().into_iter().map(|path| {
             let given = self.titles.get(&inode(&path));
-            format!("  file {}: {given:?}\n", name(&path))
+            let song = std::fs::read(&path).map(|_| song_at(&path)).ok();
+            format!("  file {}: song {song:?}, {given:?}\n", name(&path))
         });
         let tracks = self.db.list_tracks().unwrap().into_iter().map(|t| {
             let (title, served) = (title(&self.db, t.id), serves(&t));
@@ -556,10 +621,16 @@ impl World {
     /// The titles of the tracks that have no fingerprint, or no inode number.
     fn note_unknown(&mut self) {
         self.note_linked();
-        let mut had = BTreeSet::new();
-        let tracks = self.db.list_tracks().unwrap().into_iter();
-        let inodes = tracks.filter_map(|track| track.backing_ino);
-        self.shared = inodes.filter(|ino| !had.insert(*ino)).collect();
+        self.shared.clear();
+        self.are_some_alike = false;
+        let mut bytes = BTreeSet::new();
+        for track in self.db.list_tracks().unwrap() {
+            if let Some(ino) = track.backing_ino {
+                self.shared.entry(ino).or_default().push(track.id);
+            }
+            self.are_some_alike |= track.fingerprint.is_none() || !bytes.insert(track.fingerprint);
+        }
+        self.shared.retain(|_, tracks| tracks.len() > 1);
         for track in self.db.list_tracks().unwrap() {
             if track.fingerprint.is_none() || track.backing_ino.is_none() {
                 let title = title(&self.db, track.id);
@@ -614,8 +685,8 @@ impl World {
                 // And one that is the same to the byte is as good as the one that was named.
                 // Until the file that was named is gone, though, its name is for that one alone.
                 // Of hard links nothing says which was which, so there it can be either.
-                let linked =
-                    had.is_some_and(|file| linked.contains(&file) || self.shared.contains(&file));
+                let linked = had
+                    .is_some_and(|file| linked.contains(&file) || self.shared.contains_key(&file));
                 // Of two titles for a file with one name, one has lost its link.
                 let lost_its_link = had.is_some_and(|file| {
                     let links = self.files().into_iter().filter(|path| inode(path) == file);
@@ -657,7 +728,7 @@ impl World {
             }
         }
         (self.one_of).retain(|file, _| !self.out_of_sight.contains(file));
-        self.out_of_sight.clear();
+        let out_of_sight = std::mem::take(&mut self.out_of_sight);
         self.outside.clear();
         // Nothing moves to where one of two is that are the same, and that can hold up others.
         let mut songs = BTreeMap::new();
@@ -739,13 +810,27 @@ impl World {
                 "of {had:?} fewer than {links} are in the store"
             );
         }
-        let surplus = |file: &u64, had: &[(String, u32)]| {
-            had.len() > files.iter().filter(|path| inode(path) == *file).count()
-        };
+        let links_of = |file: &u64| files.iter().filter(|path| inode(path) == *file).count();
+        // By the tracks that had it too: of those without a fingerprint nothing is said by title.
+        let had_by = |file: &u64| self.shared.get(file).map_or(0, Vec::len);
+        for (file, had) in &self.shared {
+            if confirmed || out_of_sight.contains(file) {
+                continue;
+            }
+            let kept = tracks.iter().filter(|track| had.contains(&track.id));
+            assert!(
+                kept.count() >= links_of(file).min(had.len()),
+                "too few tracks of file {file}"
+            );
+        }
+        let surplus =
+            |file: &u64, had: &[(String, u32)]| had.len().max(had_by(file)) > links_of(file);
         let all = self.titles.iter();
-        for (title, is_one_of) in
-            all.flat_map(|(file, had)| had.iter().map(move |(t, _)| (t, surplus(file, had))))
+        for (file, title, is_one_of) in
+            all.flat_map(|(file, had)| had.iter().map(move |(t, _)| (file, t, surplus(file, had))))
         {
+            // Another track had the same file, and was in doubt with it until this command.
+            let held_up = held_up || self.shared.contains_key(file);
             if self.unknown.contains(title) || is_one_of && !titles.contains(title) {
                 continue;
             }
@@ -1022,6 +1107,16 @@ fn one_world(seed: u64) -> std::thread::Result<()> {
                 eprintln!("before:\n{before}");
                 std::panic::resume_unwind(why);
             }
+            let steps = (rng.below(3) == 0).then(|| rng.below(60));
+            if let Some(steps) = steps.filter(|_| matches!(command, 0 | 2 | 7)) {
+                done.push(format!("broken off after {steps}"));
+                let run = std::panic::AssertUnwindSafe(|| world.broken_off(command, steps));
+                if let Err(why) = std::panic::catch_unwind(run) {
+                    eprintln!("seed {seed}: {}", done.join(", "));
+                    eprintln!("before:\n{before}after:\n{}", world.describe());
+                    std::panic::resume_unwind(why);
+                }
+            }
             let run = std::panic::AssertUnwindSafe(|| match command {
                 0 => world.scan(),
                 1 => drop(world.revalidate(false)),
@@ -1063,6 +1158,9 @@ fn one_world(seed: u64) -> std::thread::Result<()> {
                 run.unwrap_or_else(|why| std::panic::resume_unwind(why));
                 let settled = matches!(command, 2 | 5 | 6 | 7) && world.locked.is_none();
                 world.check(settled, command == 7);
+                if matches!(command, 0 | 2 | 7) {
+                    world.is_done(command);
+                }
             })) {
                 eprintln!("seed {seed}: {}", done.join(", "));
                 eprintln!("before:\n{before}after:\n{}", world.describe());
@@ -1172,8 +1270,7 @@ fn a_name_that_was_taken_over_waits_for_a_prune() {
     assert_eq!((stats.failed, stats.updated, stats.moved.len()), (1, 0, 0));
     assert_eq!(stored(&world), before);
     let mut opts = pruning(|_| {});
-    let mut nothing = Previewed::default();
-    let (_, pruned) = preview_prune(&world.db, &world.root(), &opts, &mut nothing).unwrap();
+    let (_, pruned) = preview_prune(&world.db, &world.root(), &opts).unwrap();
     assert_eq!(pruned.len(), 1);
     let why = format!(
         "the file is gone, and {} has its name now",
@@ -1339,17 +1436,14 @@ fn a_copy_of_a_file_that_was_touched_gets_a_track_of_its_own() {
     assert_eq!(now["a/01.wav"].1, Some(title_of(3)));
 }
 
-/// A store from before 2.0.0 has no fingerprints until each file was read once more. What is
+/// A store from before 2.0.0 has no fingerprints and no inode numbers until each file was read once more. What is
 /// renamed before that cannot be recognised, but there is a new file as large.
 #[test]
 fn a_track_without_a_fingerprint_is_kept_if_a_new_file_is_as_large() {
     let world = library(&[("a/01.wav", 3), ("a/02.wav", 6), ("a/03.wav", 9)]);
-    for track in world.db.list_tracks().unwrap() {
-        let clear = musefs_db::ChecksumWrite::Clear;
-        world
-            .db
-            .set_track_checksums(track.id, clear, clear)
-            .unwrap();
+    for name in ["a/01.wav", "a/02.wav", "a/03.wav"] {
+        without_fingerprint(&world, name);
+        without_inode(&world, name);
     }
     std::fs::rename(world.at("a/01.wav"), world.at("a/new.wav")).unwrap();
     let stats = world.revalidate(true);
@@ -1388,28 +1482,62 @@ fn a_scan_that_leaves_a_file_to_nobody_fails() {
 
 /// A prune of these targets, as one command, after a dry run that has to say the same.
 /// Returns what each of them came to.
-fn prune_each(world: &World, targets: &[PathBuf], change: impl Fn(&mut ScanOptions)) -> Vec<Pass> {
-    let options = || {
-        pruning(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
-            change(o);
-        })
-    };
-    let (opts, mut before) = (options(), Previewed::default());
-    let foreseen: Vec<Pass> = (targets.iter())
-        .map(|target| {
-            let pass = preview_prune(&world.db, target, &opts, &mut before);
-            pass.map(|(stats, _)| stats).map_err(|e| e.to_string())
-        })
+fn prune_each(
+    world: &World,
+    targets: &[PathBuf],
+    change: impl FnOnce(&mut ScanOptions),
+) -> Vec<Pass> {
+    let opts = pruning(change);
+    let foreseen: Vec<Pass> = (preview_each(&world.db, targets, &opts).into_iter())
+        .map(|pass| pass.map(|(stats, _)| stats).map_err(|e| e.to_string()))
         .collect();
-    let opts = options();
-    let done: Vec<Pass> = (targets.iter())
-        .map(|target| revalidate_with(&world.db, target, &opts).map_err(|e| e.to_string()))
+    let done: Vec<Pass> = (revalidate_each(&world.db, targets, &opts).into_iter())
+        .map(|pass| pass.map_err(|e| e.to_string()))
         .collect();
-    for (target, (foreseen, done)) in targets.iter().zip(foreseen.iter().zip(&done)) {
-        assert_eq!(foreseen, done, "{}", target.display());
-    }
+    assert_eq!(foreseen, done, "{targets:?}");
     done
+}
+
+/// What a scan of these says of each, in their order.
+fn scan_each(db: &Db, targets: &[PathBuf], opts: &ScanOptions) -> Vec<ScanStats> {
+    let mut all = Vec::new();
+    scan_all(db, targets, opts, &mut |n, stats| {
+        assert_eq!(n, all.len());
+        all.push(stats.unwrap());
+    })
+    .unwrap();
+    assert_eq!(all.len(), targets.len());
+    all
+}
+
+fn over<T>(all: &mut Vec<musefs_core::Result<T>>, of: OfTarget<T>) {
+    match of {
+        OfTarget::Over(pass) => all.push(pass),
+        OfTarget::CoveredBy(_) => {}
+    }
+}
+
+/// The same of a revalidate, but for those that are in another one.
+fn revalidate_each(
+    db: &Db,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+) -> Vec<musefs_core::Result<RevalidateStats>> {
+    let mut all = Vec::new();
+    revalidate_all(db, targets, opts, &mut |_, of| over(&mut all, of)).unwrap();
+    all
+}
+
+type Preview = (RevalidateStats, Vec<PrunedTrack>);
+
+fn preview_each(
+    db: &Db,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+) -> Vec<musefs_core::Result<Preview>> {
+    let mut all = Vec::new();
+    preview_prune_all(db, targets, opts, &mut |_, of| over(&mut all, of)).unwrap();
+    all
 }
 
 type Pass = Result<RevalidateStats, String>;
@@ -1472,6 +1600,7 @@ fn a_file_over_one_without_a_fingerprint_keeps_its_track() {
 fn a_track_without_a_fingerprint_is_not_displaced_if_a_new_file_is_as_large() {
     let world = library(&[("a.wav", 3), ("b.wav", 6), ("c.wav", 9)]);
     without_fingerprint(&world, "b.wav");
+    without_inode(&world, "b.wav");
     rename(&world, &[("b.wav", "new.wav"), ("a.wav", "b.wav")]);
     let before = stored(&world);
     let stats = world.revalidate(true);
@@ -1579,18 +1708,10 @@ fn a_file_that_went_to_a_target_behind_a_locked_folder_keeps_its_track() {
     if std::fs::read_dir(&locked).is_ok() {
         return; // root reads everything
     }
-    let deep = vec![locked.join("deep")];
-    let targets = [
-        (world.at("one"), Vec::new()),
-        (world.at("two"), deep.clone()),
-    ];
-    let opts = pruning(|o| o.targets = Targets::new(targets.to_vec()));
-    revalidate_with(&world.db, &targets[0].0, &opts).unwrap();
-    let opts = pruning(|o| {
-        o.targets = opts.targets.clone();
-        o.nested = deep;
-    });
-    revalidate_with(&world.db, &targets[1].0, &opts).unwrap();
+    let targets = [world.at("one"), world.at("two"), locked.join("deep")];
+    for pass in revalidate_each(&world.db, &targets, &pruning(|_| {})) {
+        pass.unwrap();
+    }
     std::fs::set_permissions(&locked, mode(0o755)).unwrap();
     let now = [
         ("one/b.wav", 6),
@@ -1612,14 +1733,7 @@ fn a_prune_that_is_refused_has_done_nothing() {
     rename(&world, &[("one/a.wav", "two/c.wav")]);
     std::fs::remove_file(world.at("one/b.wav")).unwrap();
     let before = stored(&world);
-    let one = [world.at("one")];
-    let refused = prune_each(&world, &one, |o| {
-        o.targets = Targets::new(
-            ["one", "two"]
-                .map(|name| (world.at(name), Vec::new()))
-                .to_vec(),
-        );
-    });
+    let refused = prune_each(&world, &[world.at("one")], |_| {});
     assert!(refused[0].is_err());
     assert_eq!(stored(&world), before);
     let passes = prune_each(&world, &[world.at("one"), world.at("two")], |_| {});
@@ -1993,12 +2107,8 @@ fn a_scan_of_a_copy_knows_of_the_file_itself_in_a_later_target() {
             ["a/copy.wav", "b/new.wav"]
         };
         let targets = targets.map(|name| world.at(name));
-        let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
-        });
-        for target in &targets {
-            scan_directory_with(&world.db, target, &opts).unwrap();
-        }
+        let opts = ScanOptions::default();
+        scan_each(&world.db, &targets, &opts);
         world.revalidate(true);
         let mut want = titled(&[("b/new.wav", 3), ("b/b.wav", 7)]);
         want.insert("a/copy.wav".to_owned(), (Some(3), None));
@@ -2276,11 +2386,9 @@ fn a_scan_finds_all_of_several_hard_links_that_were_renamed() {
             _ => vec![world.root()],
         };
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = case == 2;
         });
-        for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+        for stats in scan_each(&world.db, &targets, &opts) {
             assert_eq!(stats.failed, 0, "{case}");
         }
         let want = [("x.wav", "a.wav"), ("y.wav", "b.wav"), ("c.wav", "Song 6")];
@@ -2744,11 +2852,8 @@ fn a_scan_leaves_files_that_changed_places_whatever_else_is_new() {
                 rename_each(&world, &[("y/c.wav", "y/b.wav")]);
             }
             let targets = targets.map(|name| world.at(name));
-            let opts = World::options(|o| {
-                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
-            });
-            for target in &targets {
-                let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+            let opts = ScanOptions::default();
+            for stats in scan_each(&world.db, &targets, &opts) {
                 assert_eq!((stats.scanned, stats.failed), (1, 0), "{targets:?}");
             }
             let now = stored(&world);
@@ -2819,13 +2924,9 @@ fn a_file_at_a_path_that_a_track_leaves_is_counted_once() {
         rename_each(&world, &[("x/a.wav", "y/a.wav"), ("x/b.wav", "x/a.wav")]);
         std::fs::write(world.at("x/b.wav"), b"RF64\0\0\0\0WAVE").unwrap();
         let targets = targets.map(|name| world.at(name));
-        let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
-        });
-        let all = targets.iter().map(|target| {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
-            (stats.scanned, stats.failed)
-        });
+        let opts = ScanOptions::default();
+        let all = scan_each(&world.db, &targets, &opts);
+        let all = all.iter().map(|stats| (stats.scanned, stats.failed));
         let all = all.fold((0, 0), |sum, each| (sum.0 + each.0, sum.1 + each.1));
         assert_eq!(all, (2, 1), "{targets:?}");
         let want = [("x/a.wav", 6), ("y/a.wav", 3), ("y/c.wav", 9)];
@@ -2917,11 +3018,9 @@ fn an_excluded_name_above_a_target_hides_no_move_from_it() {
         let targets = targets.map(|name| world.at(name));
         let exclude = Exclusions::new(&[PathBuf::from("out")]).unwrap();
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = exclude.clone();
         });
-        for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+        for stats in scan_each(&world.db, &targets, &opts) {
             assert_eq!((stats.scanned, stats.failed, stats.raced), (1, 0, 0));
         }
         prune_each(&world, &targets, |o| o.exclude = exclude.clone());
@@ -2956,11 +3055,9 @@ fn a_forced_scan_of_several_targets_moves_no_track_that_it_reads_anew() {
         write_song(&world.at("y/b.wav"), 7);
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.force = true;
         });
-        for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+        for stats in scan_each(&world.db, &targets, &opts) {
             assert_eq!((stats.failed, stats.raced), (0, 0), "{targets:?}");
         }
         let now = stored(&world);
@@ -2999,11 +3096,9 @@ fn a_copy_of_an_excluded_song_that_is_there_is_a_new_file() {
         let targets = targets.map(|name| world.at(name));
         let exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = exclude.clone();
         });
-        for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+        for stats in scan_each(&world.db, &targets, &opts) {
             assert_eq!((stats.scanned, stats.failed), (1, 0), "{targets:?}");
         }
         let mut want = titled(&[("0/n.wav", 3), ("0/b.wav", 6), ("1/c/x.wav", 9)]);
@@ -3022,11 +3117,9 @@ fn a_copy_of_an_excluded_song_is_new_whatever_becomes_of_another_copy() {
         std::fs::copy(world.at("1/c/x.wav"), world.at("1/copy.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
         });
-        for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
+        for stats in scan_each(&world.db, &targets, &opts) {
             assert_eq!(stats.failed, 0, "{targets:?}");
         }
         let now = stored(&world);
@@ -3060,15 +3153,12 @@ fn a_file_that_an_excluded_track_can_have_had_costs_that_nothing() {
         let _ = std::fs::remove_file(world.at("1/c/y.wav"));
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
         });
-        let mut failed = 0;
-        for target in &targets {
-            failed += scan_directory_with(&world.db, target, &opts)
-                .unwrap()
-                .failed;
-        }
+        let failed: u64 = scan_each(&world.db, &targets, &opts)
+            .iter()
+            .map(|s| s.failed)
+            .sum();
         assert_eq!(failed, 1, "{targets:?}");
         world.scan();
         world.revalidate(true);
@@ -3181,16 +3271,13 @@ fn a_file_with_two_names_that_is_unclear_is_counted_once() {
         std::fs::remove_file(world.at("0/c/x.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
             o.follow_symlinks = true;
         });
-        let mut failed = 0;
-        for target in &targets {
-            failed += scan_directory_with(&world.db, target, &opts)
-                .unwrap()
-                .failed;
-        }
+        let failed: u64 = scan_each(&world.db, &targets, &opts)
+            .iter()
+            .map(|s| s.failed)
+            .sum();
         assert_eq!(failed, 1, "{targets:?}");
         assert_eq!(stored(&world)["1/l.wav"], (Some(3), Some(title_of(3))));
     }
@@ -3225,15 +3312,12 @@ fn a_command_does_a_file_once_whatever_its_targets_have_in_common() {
         }
         let targets = targets.map(|name| world.at(name).canonicalize().unwrap());
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             (o.follow_symlinks, o.force) = (true, true);
         });
-        let mut scanned = 0;
-        for target in &targets {
-            scanned += scan_directory_with(&world.db, target, &opts)
-                .unwrap()
-                .scanned;
-        }
+        let scanned: u64 = scan_each(&world.db, &targets, &opts)
+            .iter()
+            .map(|s| s.scanned)
+            .sum();
         assert_eq!(scanned, 2, "{targets:?}");
         assert_eq!(stored(&world)["0/n.wav"], (Some(3), Some(title_of(3))));
     }
@@ -3271,12 +3355,9 @@ fn a_freed_path_gets_no_second_track_for_a_file_of_another_target() {
         std::fs::hard_link(world.at("0/b.wav"), world.at("0/a.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = true;
         });
-        for target in &targets {
-            scan_directory_with(&world.db, target, &opts).unwrap();
-        }
+        scan_each(&world.db, &targets, &opts);
         let now = stored(&world);
         assert_eq!(
             now.keys().collect::<Vec<_>>(),
@@ -3297,15 +3378,12 @@ fn a_new_file_with_names_in_two_targets_that_a_link_joins_gets_one_track() {
         std::os::unix::fs::symlink(world.at("1/new.wav"), world.at("0/link.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = true;
         });
-        let mut scanned = 0;
-        for target in &targets {
-            scanned += scan_directory_with(&world.db, target, &opts)
-                .unwrap()
-                .scanned;
-        }
+        let scanned: u64 = scan_each(&world.db, &targets, &opts)
+            .iter()
+            .map(|s| s.scanned)
+            .sum();
         assert_eq!(scanned, 1, "{targets:?}");
         let now = stored(&world);
         assert_eq!(
@@ -3329,12 +3407,9 @@ fn a_forced_scan_does_the_same_whichever_target_is_first() {
         std::fs::hard_link(world.at("1/l.wav"), world.at("1/k.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             (o.follow_symlinks, o.force) = (true, true);
         });
-        for target in &targets {
-            scan_directory_with(&world.db, target, &opts).unwrap();
-        }
+        scan_each(&world.db, &targets, &opts);
         stored(&world)
     });
     assert_eq!(done[0], done[1]);
@@ -3349,12 +3424,9 @@ fn a_file_that_is_a_target_next_to_its_folder_gets_one_track() {
         std::fs::hard_link(world.at("0/b.wav"), world.at("0/a.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = true;
         });
-        for target in &targets {
-            scan_directory_with(&world.db, target, &opts).unwrap();
-        }
+        scan_each(&world.db, &targets, &opts);
         let now = stored(&world);
         assert_eq!(
             now.keys().collect::<Vec<_>>(),
@@ -3378,12 +3450,9 @@ fn a_file_with_a_name_in_each_target_gets_one_track() {
             std::fs::hard_link(world.at("0/z.wav"), world.at("1/a.wav")).unwrap();
             let targets = targets.map(|name| world.at(name));
             let opts = World::options(|o| {
-                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
                 o.follow_symlinks = true;
             });
-            for target in &targets {
-                scan_directory_with(&world.db, target, &opts).unwrap();
-            }
+            scan_each(&world.db, &targets, &opts);
             let now = stored(&world);
             assert_eq!(now.len(), 3, "{targets:?}");
             assert!(now.contains_key("0/z.wav"));
@@ -3417,15 +3486,12 @@ fn a_file_that_takes_a_freed_name_and_has_another_gets_a_track() {
             std::fs::hard_link(world.at(other), world.at("0/z.wav")).unwrap();
             let targets = targets.map(|name| world.at(name));
             let opts = World::options(|o| {
-                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
                 o.follow_symlinks = true;
             });
-            let mut scanned = 0;
-            for target in &targets {
-                scanned += scan_directory_with(&world.db, target, &opts)
-                    .unwrap()
-                    .scanned;
-            }
+            let scanned: u64 = scan_each(&world.db, &targets, &opts)
+                .iter()
+                .map(|s| s.scanned)
+                .sum();
             assert_eq!(scanned, 2, "{other} {targets:?}");
             let now = stored(&world);
             assert_eq!(now.len(), 4);
@@ -3506,15 +3572,11 @@ fn a_file_with_two_names_that_is_not_served_is_said_once() {
             std::fs::hard_link(world.at(other), world.at("0/m.wav")).unwrap();
             let targets = targets.map(|name| world.at(name));
             let opts = World::options(|o| {
-                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
                 o.follow_symlinks = true;
             });
-            let failed: u64 = (targets.iter())
-                .map(|target| {
-                    scan_directory_with(&world.db, target, &opts)
-                        .unwrap()
-                        .failed
-                })
+            let failed: u64 = scan_each(&world.db, &targets, &opts)
+                .iter()
+                .map(|s| s.failed)
                 .sum();
             // It is not known either whose the moved one is.
             let wanted = if stays { 2 } else { 1 };
@@ -3544,16 +3606,74 @@ fn a_file_with_a_track_without_a_fingerprint_gets_no_second_one() {
         );
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
-            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.follow_symlinks = true;
         });
-        for target in &targets {
-            scan_directory_with(&world.db, target, &opts).unwrap();
-        }
+        scan_each(&world.db, &targets, &opts);
         let now = stored(&world);
         assert_eq!(
             now.keys().collect::<Vec<_>>(),
             ["0/k.wav", "0/new.wav", "1/c.wav"]
         );
     }
+}
+
+/// A file whose name is all that there is to know of it can be that of any track.
+#[test]
+fn a_file_that_cannot_be_looked_at_keeps_the_tracks_that_have_none() {
+    let world = library(&[("0/a.wav", 3), ("0/b.wav", 6)]);
+    rename(&world, &[("0/a.wav", "1/new.wav")]);
+    // Its folder can be listed, and not entered.
+    set_mode(&world.at("1"), 0o400);
+    if std::fs::metadata(world.at("1/new.wav")).is_ok() {
+        set_mode(&world.at("1"), 0o700);
+        return; // root can
+    }
+    let done = prune_each(&world, &[world.root()], |_| {});
+    let stats = done[0].as_ref().unwrap();
+    assert_eq!((stats.pruned, stats.kept, stats.failed), (0, 1, 1));
+    set_mode(&world.at("1"), 0o700);
+    prune_each(&world, &[world.root()], |_| {});
+    assert_eq!(
+        titles(&world),
+        pairs(&[("0/b.wav", "Song 6"), ("1/new.wav", "Song 3")])
+    );
+}
+
+/// With `--checksum none` there is still the inode number, with the size and time, to know a file by.
+#[test]
+fn a_renamed_file_without_a_fingerprint_keeps_its_track() {
+    for scan_first in [false, true] {
+        let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+        without_fingerprint(&world, "a.wav");
+        rename(&world, &[("a.wav", "new.wav")]);
+        if scan_first {
+            world.scan();
+        }
+        prune_each(&world, &[world.root()], |_| {});
+        assert_eq!(
+            titles(&world),
+            pairs(&[("b.wav", "Song 6"), ("new.wav", "Song 3")]),
+            "{scan_first}"
+        );
+    }
+}
+
+/// If the size is all there is to go by, a scan does not settle what a prune would be in doubt of:
+/// with a track for the file, the old one would look as if its file were gone.
+#[test]
+fn a_scan_costs_no_track_of_which_nothing_is_known() {
+    let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+    without_fingerprint(&world, "a.wav");
+    without_inode(&world, "a.wav");
+    rename(&world, &[("a.wav", "new.wav")]);
+    for _ in 0..2 {
+        let stats = scan_directory_with(&world.db, &world.root(), &ScanOptions::default()).unwrap();
+        assert_eq!((stats.scanned, stats.failed), (0, 1));
+        let done = prune_each(&world, &[world.root()], |_| {});
+        assert_eq!(done[0].as_ref().unwrap().pruned, 0);
+    }
+    prune_each(&world, &[world.root()], |o| o.prune_confirmed = true);
+    world.scan();
+    let paths: Vec<String> = stored(&world).into_keys().collect();
+    assert_eq!(paths, ["b.wav", "new.wav"]);
 }

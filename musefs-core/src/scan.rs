@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
@@ -208,7 +208,7 @@ impl fmt::Debug for ProgressSink {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScanStats {
     pub scanned: u64,
@@ -764,175 +764,6 @@ fn collect_audio_with(
 
 /// What a file is by, whatever its name: the device and inode number.
 type FileId = (u64, u64);
-
-/// The files of a command that follows links, by all names that it comes to. One with several is
-/// one file, and is ingested once (#302), whichever targets these are in.
-#[derive(Debug, Default)]
-struct OneFile {
-    /// The first name that was found of each.
-    first: HashMap<FileId, PathBuf>,
-    /// All of them, of those that have several.
-    names: HashMap<FileId, BTreeSet<PathBuf>>,
-    by_name: HashMap<PathBuf, FileId>,
-    /// Those that get no track, which the command has said. It does not by another name again.
-    refused: HashSet<FileId>,
-}
-
-/// Whether a name of a file has a track, which is then the one of the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HasTrack {
-    Yes,
-    /// None, or one that is about to go.
-    No,
-    /// One that stays, but is of another file.
-    OfAnother,
-    /// One that may be of another file. Only a plan can tell.
-    Unclear,
-}
-
-impl OneFile {
-    fn add(&mut self, id: FileId, path: &Path) {
-        let first = (self.first.entry(id)).or_insert_with(|| path.to_path_buf());
-        if first == path {
-            return;
-        }
-        let names = self.names.entry(id).or_default();
-        for name in [first.as_path(), path] {
-            self.by_name.insert(name.to_path_buf(), id);
-            names.insert(name.to_path_buf());
-        }
-    }
-
-    /// Those of `files` that have other names.
-    fn among<'a>(&self, files: impl IntoIterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
-        let files = files.into_iter();
-        files
-            .filter(|path| self.by_name.contains_key(*path))
-            .cloned()
-            .collect()
-    }
-
-    /// None of `files` was set aside. Those that have no track by now were refused.
-    fn note_refused<M>(
-        &mut self,
-        db: &Db<M>,
-        files: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<()> {
-        for path in files {
-            if let Some(id) = self.by_name.get(&path)
-                && db.get_track_by_path(&path)?.is_none()
-            {
-                self.refused.insert(*id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Leave one name of each file in `files`: the first of all that can get a track, whichever of
-    /// them a folder happens to list first. If that is not in `files`, it is for another pass. If
-    /// the file has a track by one, another is not to get a second, and none is left. Returns
-    /// whether it takes a plan to tell that of one that is left.
-    fn leave_one(
-        &self,
-        files: &mut BTreeSet<PathBuf>,
-        has_track: impl Fn(&Path) -> Result<HasTrack>,
-    ) -> Result<bool> {
-        let all: BTreeSet<FileId> = (files.iter())
-            .filter_map(|path| self.by_name.get(path).copied())
-            .collect();
-        let mut is_unclear = false;
-        for id in &all {
-            let names = &self.names[id];
-            let states: Vec<HasTrack> =
-                names.iter().map(|n| has_track(n)).collect::<Result<_>>()?;
-            let free = states.iter().position(|state| *state == HasTrack::No);
-            let one =
-                free.filter(|_| !states.contains(&HasTrack::Yes) && !self.refused.contains(id));
-            for (n, name) in names.iter().enumerate() {
-                if one != Some(n) {
-                    files.remove(name);
-                } else if states.contains(&HasTrack::Unclear) && files.contains(name) {
-                    is_unclear = true;
-                }
-            }
-        }
-        Ok(is_unclear)
-    }
-
-    /// The same for what a walk found. Each name that has a track is a row of its own to keep up to
-    /// date, though, and stays.
-    fn leave_one_or_tracked<M>(
-        &self,
-        db: &Db<M>,
-        files: &mut Vec<PathBuf>,
-        walked: &[PathBuf],
-        has_track: impl Fn(&Path) -> Result<HasTrack>,
-    ) -> Result<bool> {
-        files.retain(|path| !self.by_name.contains_key(path));
-        let mut new: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in walked
-            .iter()
-            .filter(|path| self.by_name.contains_key(*path))
-        {
-            if db.get_track_by_path(path)?.is_some() {
-                files.push(path.clone());
-            } else {
-                new.insert(path.clone());
-            }
-        }
-        let is_unclear = self.leave_one(&mut new, has_track)?;
-        files.extend(new);
-        Ok(is_unclear)
-    }
-}
-
-/// See [`HasTrack`]. Once there is a plan, that alone says whose a file is.
-fn has_track<M>(
-    db: &Db<M>,
-    path: &Path,
-    whole: Option<&whole::Whole>,
-    opts: &ScanOptions,
-) -> Result<HasTrack> {
-    if whole.is_some_and(|whole| whole.goes_to.contains_key(path)) {
-        return Ok(HasTrack::Yes);
-    }
-    let Some(track) = db.get_track_by_path(path)? else {
-        return Ok(HasTrack::No);
-    };
-    // A forced scan gives the track the tags of the file that is there, whosever it was.
-    if opts.force {
-        return Ok(HasTrack::Yes);
-    }
-    Ok(match whole {
-        Some(whole) => match whole.goes.get(&track.id) {
-            Some(to) if whole.is_for_a_scan(to, opts) => HasTrack::No,
-            _ if whole.astray.contains(&track.id) => HasTrack::OfAnother,
-            _ => HasTrack::Yes,
-        },
-        None => match survey::look_for(&track, &mut HashMap::new()) {
-            survey::Look::Its => HasTrack::Yes,
-            // It was changed where it is.
-            survey::Look::Other(has) if has.ino.is_some() && has.ino == track.backing_ino => {
-                HasTrack::Yes
-            }
-            _ => HasTrack::Unclear,
-        },
-    })
-}
-
-/// Add all of `doubles` to `files`. Each name of a file can be the new one of a track, so a
-/// revalidate has to know of those too, though it gives none a track.
-fn with_all_names(files: &mut Vec<PathBuf>, doubles: &[Double]) {
-    if doubles.is_empty() {
-        return;
-    }
-    let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
-    for Double { path, .. } in doubles {
-        if is_supported_audio(path) && have.insert(path.clone()) {
-            files.push(path.clone());
-        }
-    }
-}
 
 fn collect_audio_inner(
     root: &Path,
@@ -2095,9 +1926,6 @@ enum WritePolicy {
     /// scan. It leaves out the files it knows before it reads any, but a track can be
     /// added while it reads (#841).
     Add,
-    /// The same for a file that is known not to be that of any track, or not whose: it gets
-    /// a track of its own.
-    AddNew,
     /// Layer-A-only refresh: track row, checksums, and structural blocks. Of a track
     /// that is there: one that was deleted meanwhile is not brought back.
     StructuralOnly,
@@ -2153,19 +1981,8 @@ pub struct ScanOptions {
     /// track has its file, which otherwise fails as
     /// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing).
     pub prune_confirmed: bool,
-    /// Revalidate only: canonical paths below the root that were asked for by name. The
-    /// walk of the root can miss one, behind a folder that cannot be listed. They are part
-    /// of the same pass, so each track below the root is updated and pruned once.
-    pub nested: Vec<PathBuf>,
-    /// Revalidate only: all targets of the same command, since a file can have been moved
-    /// from one to another.
-    pub targets: Targets,
     /// What below the root to leave alone: it is not read, and what is stored of it stays.
     pub exclude: Exclusions,
-    /// Revalidate only: the root was resolved before, and `nested` along with it. If it
-    /// leads elsewhere by now, the pass fails before it does anything, as it does for one of
-    /// `nested` in any case.
-    pub root_resolved: bool,
 }
 
 impl Default for ScanOptions {
@@ -2182,10 +1999,7 @@ impl Default for ScanOptions {
             prune: false,
             prune_recursive: false,
             prune_confirmed: false,
-            nested: Vec::new(),
-            targets: Targets::default(),
             exclude: Exclusions::default(),
-            root_resolved: false,
         }
     }
 }
@@ -2196,254 +2010,6 @@ impl ScanOptions {
         if let Some(p) = &self.progress {
             p.emit(ScanProgress::Looked);
         }
-    }
-}
-
-/// The targets of one command, for [`ScanOptions::targets`]: the canonical path of each that is
-/// in no other, and of those that are in it, as in [`ScanOptions::nested`]. What is in them is
-/// looked up once at most, and shared by the clones.
-#[derive(Debug, Clone, Default)]
-pub struct Targets(Arc<TargetsInner>);
-
-#[derive(Debug, Default)]
-struct TargetsInner {
-    paths: Vec<(PathBuf, Vec<PathBuf>)>,
-    found: std::sync::OnceLock<InTargets>,
-    /// What is done of the files that were renamed, and which moves of it a pass has taken.
-    whole: std::sync::OnceLock<Arc<whole::Whole>>,
-    done: std::sync::Mutex<Taken>,
-    /// The files that a scan has seen to: those that the passes came to, and those in other targets
-    /// whose tracks had gone from there. Each is done once.
-    seen_to: std::sync::Mutex<HashSet<PathBuf>>,
-    /// The files in the targets that a scan has come to.
-    walked: std::sync::Mutex<HashSet<PathBuf>>,
-    /// The names of the files in the targets, so far as they are known.
-    one_file: std::sync::Mutex<OneFile>,
-    /// `paths` again, to look one up.
-    all: HashSet<PathBuf>,
-    /// The folder that has all of them.
-    above: PathBuf,
-}
-
-/// What the passes have done of the plan, which a preview has not written.
-#[derive(Debug, Default)]
-struct Taken {
-    chains: HashSet<usize>,
-    tracks: HashSet<i64>,
-    files: HashSet<PathBuf>,
-}
-
-/// The files in all targets, and what is excluded there.
-#[derive(Debug, Default)]
-struct InTargets {
-    files: Vec<(PathBuf, BackingStamp)>,
-    left_out: Vec<PathBuf>,
-}
-
-impl Targets {
-    pub fn new(paths: Vec<(PathBuf, Vec<PathBuf>)>) -> Self {
-        let mut above = paths
-            .first()
-            .map_or(PathBuf::new(), |(path, _)| path.clone());
-        for (path, _) in &paths {
-            while !path.starts_with(&above) && above.pop() {}
-        }
-        Targets(Arc::new(TargetsInner {
-            all: paths.iter().map(|(path, _)| path.clone()).collect(),
-            above,
-            paths,
-            ..TargetsInner::default()
-        }))
-    }
-
-    fn are_several(&self) -> bool {
-        self.0.paths.len() > 1
-    }
-
-    /// What the command does of the files that were renamed. `walked` are those of the pass that
-    /// asks first, over `root`. If there are several, all have the same plan. `rows` are the
-    /// tracks as that pass began, or none if it has not read all.
-    #[allow(clippy::too_many_arguments)]
-    fn plan<M>(
-        &self,
-        db: &Db<M>,
-        root: &Path,
-        rows: Vec<musefs_db::Track>,
-        walked: Vec<(PathBuf, BackingStamp)>,
-        hidden: &mut moves::Hidden,
-        opts: &ScanOptions,
-        inodes: &InodeKeeping,
-    ) -> Result<Arc<whole::Whole>> {
-        let files = if self.are_several() {
-            let found = self.found(opts);
-            hidden.left_out.extend(found.left_out.iter().cloned());
-            if let Some(whole) = self.0.whole.get() {
-                return Ok(Arc::clone(whole));
-            }
-            found.files.clone()
-        } else {
-            walked
-        };
-        let within: HashSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
-        let is_excluded = |path: &Path| self.exclude(path, root, opts);
-        let is_in_targets = |path: &Path| path.starts_with(root) || self.contain(path);
-        let rows = if rows.is_empty() {
-            db.list_tracks()?
-        } else {
-            rows
-        };
-        let survey = survey::Survey::take(rows, files, &is_excluded, &is_in_targets, opts, inodes);
-        let rules = whose::Rules {
-            prune: opts.prune,
-            confirmed: opts.prune_confirmed,
-        };
-        let whole = whole::Whole::plan(
-            survey,
-            rules,
-            opts.strictness == MatchStrictness::Strict,
-            // One outside the targets is not for this command to write to.
-            &|track, found| {
-                if within.contains(&found.path) {
-                    moves::confirm(track, found, opts)
-                } else {
-                    Err(moves::Refusal::Unknown)
-                }
-            },
-            &mut |track| {
-                let path = &track.backing_path;
-                !is_excluded(path)
-                    && is_in_targets(path)
-                    && (opts.prune_confirmed
-                        || hidden.place_for(track.backing_size, opts).is_none())
-            },
-        );
-        let whole = Arc::new(whole);
-        if self.are_several() {
-            let _ = self.0.whole.set(Arc::clone(&whole));
-        }
-        Ok(whole)
-    }
-
-    fn done(&self) -> std::sync::MutexGuard<'_, Taken> {
-        (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The chains that this pass is to make: those to one of its files, `here`, that no other
-    /// has taken.
-    fn take<'a>(&self, whole: &whole::Whole, here: impl Iterator<Item = &'a Path>) -> Vec<usize> {
-        let chains: BTreeSet<usize> = here
-            .filter_map(|path| whole.goes_to.get(path).copied())
-            .collect();
-        if !self.are_several() {
-            return chains.into_iter().collect();
-        }
-        let mut done = self.done();
-        let mine: Vec<usize> = (chains.into_iter())
-            .filter(|n| done.chains.insert(*n))
-            .collect();
-        for chain in mine.iter().map(|n| &whole.chains[*n]) {
-            done.tracks
-                .extend(chain.displaced.iter().map(|track| track.id));
-            for m in &chain.moves {
-                done.tracks.insert(m.track.id);
-                done.files.insert(m.to.path.clone());
-            }
-        }
-        mine
-    }
-
-    /// None of these is made after all.
-    fn give_back(&self, whole: &whole::Whole, chains: &[usize]) {
-        let mut done = self.done();
-        for n in chains {
-            done.chains.remove(n);
-            let chain = &whole.chains[*n];
-            if let Some(track) = &chain.displaced {
-                done.tracks.remove(&track.id);
-            }
-            for m in &chain.moves {
-                done.tracks.remove(&m.track.id);
-                done.files.remove(&m.to.path);
-            }
-        }
-    }
-
-    fn has_taken_track(&self, track: i64) -> bool {
-        self.done().tracks.contains(&track)
-    }
-
-    fn has_taken_file(&self, path: &Path) -> bool {
-        self.done().files.contains(path)
-    }
-
-    fn seen_to(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
-        (self.0.seen_to.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn one_file(&self) -> std::sync::MutexGuard<'_, OneFile> {
-        (self.0.one_file.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn walked(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
-        (self.0.walked.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether the track of `path` is to stay as it is, for the pass over `root` and all others.
-    /// That goes by the target whose pass comes to it. If none does, no more of the folders above
-    /// it are left out of account than those that are above all targets.
-    fn exclude(&self, path: &Path, root: &Path, opts: &ScanOptions) -> bool {
-        let target = match self.target_of(path) {
-            Some(target) => target,
-            None if self.0.paths.is_empty() => root,
-            None => &self.0.above,
-        };
-        opts.exclude.protects(path, target)
-    }
-
-    fn contain(&self, path: &Path) -> bool {
-        self.target_of(path).is_some()
-    }
-
-    /// The innermost target that `path` is in.
-    fn target_of(&self, path: &Path) -> Option<&Path> {
-        path.ancestors()
-            .find_map(|above| self.0.all.get(above))
-            .map(PathBuf::as_path)
-    }
-
-    /// What cannot be read there is for the pass over that one to say.
-    fn found(&self, opts: &ScanOptions) -> &InTargets {
-        self.0.found.get_or_init(|| {
-            let mut all = InTargets::default();
-            let mut names = HashSet::new();
-            for (target, nested) in &self.0.paths {
-                let mut files = Vec::new();
-                if target.is_file() {
-                    files.push(target.clone());
-                } else if let Ok(walked) = collect_audio_with(
-                    target,
-                    nested,
-                    &opts.exclude,
-                    &mut files,
-                    opts.follow_symlinks,
-                    None,
-                    &FailureTally::default(),
-                ) {
-                    all.left_out.extend(walked.left_out);
-                    with_all_names(&mut files, &walked.doubles);
-                }
-                files.retain(|path| is_supported_audio(path) && names.insert(path.clone()));
-                let metas = moves::ask_all(&files, opts, |path| std::fs::metadata(path).ok());
-                for (path, meta) in files.into_iter().zip(metas) {
-                    let Some(meta) = meta else { continue };
-                    if opts.follow_symlinks {
-                        self.one_file().add(dir_key(&meta), &path);
-                    }
-                    all.files.push((path, BackingStamp::from_metadata(&meta)));
-                }
-            }
-            all
-        })
     }
 }
 
@@ -3197,7 +2763,7 @@ fn ingest_unit(mut w: impl TrackSink, unit: Unit, policy: WritePolicy) -> Result
     #[cfg(test)]
     fire_hook(&DURING_INGEST_HOOK);
     match (policy, &existing) {
-        (WritePolicy::Add | WritePolicy::AddNew, Some(_)) => {
+        (WritePolicy::Add, Some(_)) => {
             log::info!(
                 "kept {}: something else added its track meanwhile",
                 unit.abs_path.display()
@@ -3307,6 +2873,18 @@ pub fn scan_directory_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<S
     scan_directory_in(db, root, opts, &Arc::default())
 }
 
+/// [`scan_directory_with`] for several targets as one command, so that what is done does not turn
+/// on their order. `each` gets what came of each, by its place in `targets`: the first that fails
+/// ends the command, once those before it are done.
+pub fn scan_all(
+    db: &Db,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+    each: &mut dyn FnMut(usize, Result<ScanStats>),
+) -> Result<()> {
+    add::scan_all_in(db, targets, opts, &Arc::default(), each)
+}
+
 /// [`scan_directory_with`], asking whether each filesystem keeps inode numbers
 /// through `inodes`, which a test can hold to see what the pass asked.
 fn scan_directory_in(
@@ -3315,322 +2893,10 @@ fn scan_directory_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<ScanStats> {
-    // Canonicalize the root once. Every path the walk yields is then already
-    // absolute and symlink-free — i.e. canonical — so the workers need not
-    // canonicalize each probed file (#440). With symlinks followed that holds
-    // too: the walk resolves each link it follows and yields the resolved path
-    // (#766), so a link's target decides its eligibility here exactly as it
-    // does for a link passed as the root.
-    opts.exclude.check_name(root)?;
-    let canon = std::fs::canonicalize(root)?;
-    let root = canon.as_path();
-    opts.exclude.check_target(root, root)?;
-    if !opts.targets.are_several() {
-        // The same options can be for another scan, which knows nothing of the one before.
-        opts.targets.seen_to().clear();
-        *opts.targets.one_file() = OneFile::default();
-    } else if opts.follow_symlinks {
-        // A target can have a name of a file that is in another, and lead there.
-        opts.targets.found(opts);
-    }
-    let mut files = Vec::new();
-    let mut tally = SkipTally::default();
-    let failures = Arc::new(FailureTally::default());
-    // Where a track can have its file, which is more than what gets one.
-    let mut walked = Vec::new();
-    if root.is_file() {
-        if is_supported_audio(root) {
-            files.push(root.to_path_buf());
-        } else {
-            tally.record(root);
-        }
-    } else {
-        let Walked {
-            skips,
-            doubles,
-            ids,
-            ..
-        } = collect_audio_with(
-            root,
-            &[],
-            &opts.exclude,
-            &mut files,
-            opts.follow_symlinks,
-            opts.progress.as_ref(),
-            &failures,
-        )?;
-        tally = skips;
-        walked.clone_from(&files);
-        with_all_names(&mut walked, &doubles);
-        let mut one_file = opts.targets.one_file();
-        for (id, n) in ids {
-            one_file.add(id, &files[n]);
-        }
-        for Double { path, of } in doubles {
-            if let Some(id) = of {
-                one_file.add(id, &path);
-            }
-        }
-    }
-    // One plan for the whole command, from before it writes any of what the plan is about.
-    let plan = |files: Vec<PathBuf>| {
-        let files = moves::with_stamps(files, opts);
-        let hidden = &mut moves::Hidden::default();
-        (opts.targets).plan(db, root, Vec::new(), files, hidden, opts, inodes)
-    };
-    let mut whole = opts.targets.0.whole.get().cloned();
-    let is_planned = whole.is_some();
-    // Of a file with several names, one is enough. One that is a target can have others too.
-    let all = if root.is_file() { &files } else { &walked }.clone();
-    loop {
-        let mut left = files.clone();
-        let is_unclear =
-            (opts.targets.one_file()).leave_one_or_tracked(db, &mut left, &all, |path| {
-                has_track(db, path, whole.as_deref(), opts)
-            })?;
-        if !is_unclear || whole.is_some() {
-            files = left;
-            break;
-        }
-        whole = Some(plan(all.clone())?);
-    }
-    if opts.targets.are_several() {
-        // A target can be inside another, or have a link to what is in another.
-        let mut seen_to = opts.targets.seen_to();
-        files.retain(|path| seen_to.insert(path.clone()));
-    }
-    let mut already_present = 0u64;
-    if !opts.force {
-        // A file target asks about one row, so it reads one: a plugin passes every
-        // file it synced as its own target, and a pass over the store for each
-        // would cost files times tracks. For a directory, projected to the one
-        // column this set needs: a full `list_tracks` would materialize every row's
-        // checksum strings just to drop them (#621).
-        let existing: HashSet<PathBuf> = if root.is_file() {
-            db.get_track_by_path(root)?
-                .map(|t| t.backing_path)
-                .into_iter()
-                .collect()
-        } else {
-            db.list_backing_paths()?.into_iter().collect()
-        };
-        let before = files.len();
-        // Walked paths are canonical, followed or not, so each is its own key.
-        files.retain(|path| !existing.contains(path));
-        already_present = (before - files.len()) as u64;
-    }
-    #[cfg(test)]
-    fire_hook(&AFTER_KNOWN_HOOK);
-    if let Some(p) = &opts.progress {
-        p.emit(ScanProgress::Walked {
-            total: files.len() as u64,
-        });
-    }
-    db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
-    let policy = if opts.force {
-        WritePolicy::Full
-    } else {
-        WritePolicy::Add
-    };
-    // The answers for files that are the same as others. What this scan adds does not change them.
-    let of_several = std::cell::RefCell::new(HashMap::new());
-    // Whether the plan is to say whose the file is. This does not judge that itself: if each track
-    // that it can be of has its file, the plan would say the same, and is not worth making.
-    let is_for_the_plan = |unit: &Unit| -> Result<bool> {
-        let Some(fingerprint) = &unit.fingerprint else {
-            return Ok(false);
-        };
-        // A forced scan gives a path that it knows the tags of its file, whosever that was.
-        if policy == WritePolicy::Full && db.get_track_by_path(&unit.abs_path)?.is_some() {
-            return Ok(false);
-        }
-        // The passes before have moved some of the tracks by now, so the store does not tell.
-        if let Some(whole) = &whole {
-            let path = &unit.abs_path;
-            return Ok(whole.undecided.contains_key(path) || whole.goes_to.contains_key(path));
-        }
-        if let Some(known) = of_several.borrow().get(fingerprint) {
-            return Ok(*known);
-        }
-        let tracks = db.tracks_by_fingerprint(fingerprint)?;
-        let mut links = HashMap::new();
-        let is_open = tracks.iter().any(|track| {
-            let path = &track.backing_path;
-            match survey::look_for(track, &mut links) {
-                survey::Look::Its => false,
-                // A forced scan reads that anew, if it has not already. So does the plan see it.
-                survey::Look::Other(_) => {
-                    !opts.force
-                        || !(path.starts_with(root) || opts.targets.contain(path))
-                        || opts.targets.exclude(path, root, opts)
-                }
-                survey::Look::Nothing | survey::Look::Unsure => true,
-            }
-        });
-        if tracks.len() > 1 {
-            of_several.borrow_mut().insert(fingerprint.clone(), is_open);
-        }
-        Ok(is_open)
-    };
-    let mut aside = moves::Aside::new(&is_for_the_plan);
-    let asked = opts.targets.one_file().among(&files);
-    let unsupported = Arc::default();
-    let total = files.len() as u64;
-    let mut stats = run_pipeline(
-        Some(db),
-        files,
-        opts,
-        policy,
-        &failures,
-        &unsupported,
-        inodes,
-        Some(&mut aside),
-    )?;
-    let set_aside: HashSet<&PathBuf> = aside.found.iter().map(|found| &found.path).collect();
-    let asked = asked.into_iter().filter(|path| !set_aside.contains(path));
-    opts.targets.one_file().note_refused(db, asked)?;
-    if opts.targets.are_several() && !is_planned {
-        let own = root.is_file().then(|| root.to_path_buf());
-        opts.targets
-            .walked()
-            .extend(walked.iter().cloned().chain(own));
-    }
-    // With a plan, each pass does its part. One that is over had none yet, so that part is done now.
-    if !aside.found.is_empty() || whole.is_some() {
-        let mut new: BTreeSet<PathBuf> = aside.found.iter().map(|f| f.path.clone()).collect();
-        // With links followed, a file is walked once, but can have moved to its other name.
-        let own = root.is_file().then(|| root.to_path_buf());
-        let here: HashSet<PathBuf> = (walked.iter().chain(&new).chain(&own)).cloned().collect();
-        let whole = match &whole {
-            Some(whole) => Arc::clone(whole),
-            // A file target is one of the new ones too.
-            None if root.is_file() => plan(new.iter().cloned().collect())?,
-            None => plan(walked.clone())?,
-        };
-        // Those that only change places are left to a revalidate, as they are if there is no
-        // new file. So nothing turns on what else is new.
-        let to_new = {
-            let before = opts.targets.walked();
-            let before = before.iter().filter(|_| !is_planned);
-            let to_new = (here.iter().chain(before)).filter(|path| whole.is_for_a_scan(path, opts));
-            let to_new = to_new.map(PathBuf::as_path);
-            opts.targets.take(&whole, to_new)
-        };
-        let to_new: Vec<&moves::Chain> = to_new.iter().map(|n| &whole.chains[*n]).collect();
-        let made = moves::make(db, &to_new, opts, inodes)?;
-        for (chain, made) in to_new.into_iter().zip(made) {
-            for m in &chain.moves {
-                new.remove(&m.to.path);
-                opts.targets.seen_to().insert(m.to.path.clone());
-                if made {
-                    stats.scanned += 1;
-                } else {
-                    changed_since(&failures, &m.to.path);
-                    stats.raced += 1;
-                }
-            }
-            // What has the old path of a track that went elsewhere has none itself now.
-            // Where there was none before that, there was none as it went either.
-            let left = (chain.moves.iter())
-                .filter(|m| !matches!(m.left_behind, moves::LeftBehind::Nothing));
-            for path in left.map(|m| &m.track.backing_path) {
-                if !made
-                    || !is_there(path, &mut HashMap::new())
-                    || db.get_track_by_path(path)?.is_some()
-                {
-                    continue;
-                }
-                // The pass over its target, if that is another, found it with a track, or is not
-                // to see to it again.
-                let is_in_targets = here.contains(path) || opts.targets.contain(path);
-                if is_in_targets {
-                    opts.targets.seen_to().insert(path.clone());
-                    new.insert(path.clone());
-                } else if whole.undecided.contains_key(path) {
-                    // Not one of the files that this scan was asked for.
-                    log::warn!(
-                        "{} has no track now. It may be the file of another one that was \
-                         renamed: `musefs revalidate` of a folder that has both can tell",
-                        path.display()
-                    );
-                } else if whole.freed.contains(path) {
-                    log::warn!(
-                        "{} is another file now, which has no track; `musefs scan` of its folder \
-                         adds it",
-                        path.display()
-                    );
-                }
-            }
-        }
-        // Of the files that have a track, those that stand in the way of a new one.
-        for (path, left) in whole.left.iter().filter(|_| !is_planned) {
-            let is_refused = (left.perhaps.as_ref()).is_some_and(|at| whole.refused.contains(at));
-            if !opts.force
-                && left.is_near_new
-                && !is_refused
-                && (path.starts_with(root) || opts.targets.contain(path))
-            {
-                unsettled(&failures, path, &left.why);
-                stats.failed += 1;
-            }
-        }
-        // Of several names one is enough, and none if a track has gone to another.
-        (opts.targets.one_file())
-            .leave_one(&mut new, |path| has_track(db, path, Some(&whole), opts))?;
-        // With a track of its own it would look as if it were none of the files that are
-        // missing, and a prune would delete the tracks that it can be of.
-        // One that `--match` has refused is known to be none of these, and `--force` is to add it.
-        let read: HashMap<PathBuf, BackingStamp> = (aside.found.iter())
-            .map(|found| (found.path.clone(), found.stamp))
-            .collect();
-        for path in new.clone() {
-            let is_known = opts.force || whole.refused.contains(&path);
-            let Some(why) = whole.undecided.get(&path).filter(|_| !is_known) else {
-                continue;
-            };
-            new.remove(&path);
-            if (read.get(&path)).is_some_and(|stamp| !still_as_probed(&path, *stamp)) {
-                changed_since(&failures, &path);
-                stats.raced += 1;
-                continue;
-            }
-            unsettled(&failures, &path, why);
-            stats.failed += 1;
-            opts.targets.one_file().note_refused(db, [path])?;
-        }
-        let asked = opts.targets.one_file().among(&new);
-        let rest = run_pipeline(
-            Some(db),
-            new.into_iter().collect(),
-            &at_the_end(opts, total),
-            WritePolicy::AddNew,
-            &failures,
-            &unsupported,
-            inodes,
-            None,
-        )?;
-        stats.scanned += rest.scanned;
-        stats.already_present += rest.already_present;
-        stats.failed += rest.failed;
-        stats.raced += rest.raced;
-        opts.targets.one_file().note_refused(db, asked)?;
-    }
-    // skipped is tallied during the walk, not the pipeline
-    stats.skipped = tally.total;
-    stats.already_present += already_present;
-    // Per-extension breakdown of the skip count, so a large `skipped` is
-    // diagnosable (#341). Log-only: never folded into `stats`/the CLI summary.
-    //
-    // `info`, not `warn`: every ordinary library has cover art, `.cue` and
-    // `.log` sidecars, so a `warn` here fires on every healthy scan and teaches
-    // operators to tune warnings out. The count itself is never hidden — the CLI
-    // prints `skipped N` regardless of log level — so `-v` gates only the
-    // breakdown, which is a diagnostic you go looking for (#651).
-    if let Some(summary) = tally.summary() {
-        log::info!("{summary}");
-    }
-    log_failure_summaries(&failures);
-    Ok(stats)
+    let mut stats = None;
+    let targets = [root.to_path_buf()];
+    add::scan_all_in(db, &targets, opts, inodes, &mut |_, of| stats = Some(of))?;
+    stats.expect("a command says what came of each of its targets")
 }
 
 fn changed_since(failures: &FailureTally, path: &Path) {
@@ -3649,24 +2915,6 @@ fn unsettled(failures: &FailureTally, path: &Path, why: &str) {
             path.display()
         ),
     );
-}
-
-/// `opts` for the files that were set aside. The progress has counted them already.
-fn at_the_end(opts: &ScanOptions, total: u64) -> ScanOptions {
-    let forward = opts.progress.clone();
-    ScanOptions {
-        progress: forward.map(|forward| {
-            ProgressSink::new(move |event| match event {
-                ScanProgress::Ingested { path, .. } => forward.emit(ScanProgress::Ingested {
-                    done: total,
-                    total,
-                    path,
-                }),
-                _ => forward.emit(ScanProgress::Looked),
-            })
-        }),
-        ..opts.clone()
-    }
 }
 
 /// Emit the end-of-scan breakdowns of everything that went wrong, at `warn`:
@@ -3723,7 +2971,6 @@ fn run_pipeline(
     failures: &Arc<FailureTally>,
     unsupported: &Arc<std::sync::Mutex<Vec<Refused>>>,
     inodes: &Arc<InodeKeeping>,
-    mut aside: Option<&mut moves::Aside<'_>>,
 ) -> Result<ScanStats> {
     use std::sync::atomic::AtomicUsize;
 
@@ -3952,23 +3199,6 @@ fn run_pipeline(
                      scanned: &mut u64,
                      finished: &mut u64|
      -> Result<()> {
-        if let Some(aside) = aside.as_deref_mut() {
-            let mut rest = Vec::with_capacity(batch.len());
-            for unit in batch.drain(..) {
-                if aside.wants(&unit)? {
-                    budget.release(unit.weight);
-                    aside.take(unit);
-                    *finished += 1;
-                    if let Some(p) = progress {
-                        let done = *finished;
-                        p.emit(ScanProgress::Left { done, total });
-                    }
-                } else {
-                    rest.push(unit);
-                }
-            }
-            *batch = rest;
-        }
         if !batch.is_empty() {
             store(batch, scanned, finished)?;
         }
@@ -4175,10 +3405,29 @@ pub fn revalidate_with(db: &Db, root: &Path, opts: &ScanOptions) -> Result<Reval
     revalidate_in(db, root, opts, &Arc::default())
 }
 
-/// Whether `path` is confirmed absent, and not just out of reach. A link that leads nowhere
-/// is not: it can lead to a drive that is not there.
+/// What a look at a path finds there, and not where a link leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Here {
+    File(BackingStamp),
+    /// It is confirmed absent, and not just out of reach.
+    Nothing,
+    /// It is out of reach, or something else is in its place. A link that leads nowhere can lead to
+    /// a drive that is not there.
+    Unsure,
+}
+
+impl Here {
+    fn at(path: &Path) -> Here {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Here::File(BackingStamp::from_metadata(&meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Here::Nothing,
+            _ => Here::Unsure,
+        }
+    }
+}
+
 fn is_gone(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    Here::at(path) == Here::Nothing
 }
 
 /// Whether there is a file at `path` itself, and not somewhere that a link leads to from
@@ -4186,8 +3435,7 @@ fn is_gone(path: &Path) -> bool {
 /// another place, which says nothing of the storage that the file was on. `links` remembers
 /// which folders are links.
 fn is_there(path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-        && linked_folder(path, links).is_none()
+    matches!(Here::at(path), Here::File(_)) && linked_folder(path, links).is_none()
 }
 
 /// The highest folder above `path` that has become a link. That can be the root of the pass,
@@ -4224,9 +3472,7 @@ fn refuse_if_all_gone<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>)
 struct PruneNeeds {
     /// `prune_recursive`: the track's folder is gone as well.
     recursive: bool,
-    /// `prune_confirmed`: nothing shows that the storage is there.
-    confirmed: bool,
-    /// Why not, or that the folder is gone, for the report.
+    /// What there is of the folder, or why nothing shows that the storage is there.
     folder: FolderState,
 }
 
@@ -4301,12 +3547,17 @@ fn is_dotted(name: &std::ffi::OsStr) -> bool {
 }
 
 impl PruneNeeds {
+    /// `prune_confirmed`: nothing shows that the storage is there.
+    fn confirmed(self) -> bool {
+        self.folder != FolderState::Gone
+    }
+
     fn met_by(self, opts: &ScanOptions) -> bool {
-        (!self.recursive || opts.prune_recursive) && (!self.confirmed || opts.prune_confirmed)
+        (!self.recursive || opts.prune_recursive) && (!self.confirmed() || opts.prune_confirmed)
     }
 
     fn flags(self) -> &'static str {
-        match (self.recursive, self.confirmed) {
+        match (self.recursive, self.confirmed()) {
             (true, false) => "--recursive",
             (false, true) => "--confirm",
             _ => "--recursive --confirm",
@@ -4339,7 +3590,6 @@ fn vanished_folder(
         .last()?;
     let needs = PruneNeeds {
         recursive: path.parent().is_some_and(is_gone),
-        confirmed: folder != FolderState::Gone,
         folder,
     };
     Some((path_of.to_path_buf(), needs))
@@ -4393,51 +3643,17 @@ impl Kept {
 /// prune would, and counts in `updated` and `pruned` what would have been. Only what
 /// the store itself would refuse to write is not foreseen.
 ///
-/// `before` is what the passes over other roots would have done by then. This one is added
-/// to it.
 pub fn preview_prune<M>(
     db: &Db<M>,
     root: &Path,
     opts: &ScanOptions,
-    before: &mut Previewed,
 ) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
-    let updated: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
-    let (seen, forward) = (Arc::clone(&updated), opts.progress.clone());
     let opts = ScanOptions {
         prune: true,
-        progress: Some(ProgressSink::new(move |event| {
-            if let ScanProgress::Ingested { path, .. } = event {
-                seen.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(path.to_path_buf());
-            }
-            if let Some(forward) = &forward {
-                forward.emit(event);
-            }
-        })),
         ..opts.clone()
     };
-    let result = revalidate_pass(db, None, root, &opts, &Arc::default(), before);
-    // A pass that then refuses to prune has stored its updates by that time.
-    before.updated.extend(std::mem::take(
-        &mut *updated
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    ));
-    let (stats, pruned) = result?;
-    before
-        .pruned
-        .extend(pruned.iter().map(|track| track.path.clone()));
-    Ok((stats, pruned))
-}
-
-/// What previews of several roots, one after the other, would have changed in the store.
-/// With links followed two roots can lead to one track, and a file that the pass over the
-/// first updates is unchanged to the second.
-#[derive(Debug, Default)]
-pub struct Previewed {
-    updated: BTreeSet<PathBuf>,
-    pruned: HashSet<PathBuf>,
+    let targets = library::Targets::one(root, &opts.exclude)?;
+    revalidate_one(db, None, &targets, &opts, &Arc::default())
 }
 
 /// [`revalidate_with`], asking whether each filesystem keeps inode numbers
@@ -4448,566 +3664,106 @@ fn revalidate_in(
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
-    revalidate_pass(db, Some(db), root, opts, inodes, &Previewed::default())
-        .map(|(stats, ..)| stats)
+    let targets = library::Targets::one(root, &opts.exclude)?;
+    revalidate_one(db, Some(db), &targets, opts, inodes).map(|(stats, _)| stats)
 }
 
-/// One revalidate of `root`, writing through `writer`, or a preview of it without one.
-/// Also returns the tracks pruned. `before` is for a preview: see [`preview_prune`].
-fn revalidate_pass<M>(
+fn revalidate_one<M>(
     db: &Db<M>,
     writer: Option<&Db>,
-    root: &Path,
+    targets: &library::Targets,
     opts: &ScanOptions,
     inodes: &Arc<InodeKeeping>,
-    before: &Previewed,
-) -> Result<(RevalidateStats, Vec<PrunedTrack>)> {
-    // Canonicalize once; see scan_directory_with (#440). The prune pass below reuses
-    // this canonical root for its `starts_with` scope check.
-    opts.exclude.check_name(root)?;
-    let canon = std::fs::canonicalize(root)?;
-    let elsewhere = |path: &Path, canon: &Path| {
-        std::io::Error::other(format!(
-            "{} has come to lead to {} meanwhile; nothing was done there",
-            path.display(),
-            canon.display()
-        ))
-    };
-    if opts.root_resolved && canon != root {
-        return Err(elsewhere(root, &canon).into());
-    }
-    // One that is gone is seen to by the prune.
-    for target in &opts.nested {
-        if let Ok(leads_to) = std::fs::canonicalize(target)
-            && leads_to != *target
-        {
-            return Err(elsewhere(target, &leads_to).into());
-        }
-    }
-    let root = canon.as_path();
-    for target in std::iter::once(&canon).chain(&opts.nested) {
-        opts.exclude.check_target(target, root)?;
-    }
-    // Before the walk, which can take long: the prune keeps what has changed since this. A
-    // file target reads its one row, as in `scan_directory_in`.
-    let single = root.is_file();
-    let rows = if single {
-        db.get_track_by_path(root)?.into_iter().collect()
-    } else {
-        db.list_tracks()?
-    };
-    let mut files = Vec::new();
-    let mut hidden = moves::Hidden::default();
-    let failures = Arc::new(FailureTally::default());
-    if single {
-        if is_supported_audio(root) {
-            files.push(root.to_path_buf());
-        }
-    } else {
-        let walked = collect_audio_with(
-            root,
-            &opts.nested,
-            &opts.exclude,
-            &mut files,
-            opts.follow_symlinks,
-            opts.progress.as_ref(),
-            &failures,
-        )?;
-        with_all_names(&mut files, &walked.doubles);
-        hidden.left_out = walked.left_out;
-    }
-    if let Some(writer) = writer {
-        writer.apply_bulk_pragmas_self()?;
-    }
+) -> refresh::Outcome {
+    let mut outcome = None;
+    refresh::revalidate_all_in(db, writer, targets, opts, inodes, &mut |_, of| {
+        outcome = Some(of);
+    })?;
+    outcome.expect("a command says what came of each of its targets")
+}
 
-    /// What the skip pass needs to know about one stored row.
-    #[derive(Clone, Copy)]
-    struct Stored {
-        stamp: BackingStamp,
-        id: i64,
-        content_version: i64,
-        format: Format,
-        has_fingerprint: bool,
-        has_content_hash: bool,
-        /// Where the stored audio region ends: `audio_offset + audio_length`.
-        audio_end: u64,
-    }
+/// What a command says of one of the targets that it was given.
+#[derive(Debug)]
+pub enum OfTarget<T> {
+    /// It is in the target with this number, or is that one again, and is part of the pass over
+    /// it. This is said of all of them before anything is done.
+    CoveredBy(usize),
+    Over(Result<T>),
+}
 
-    // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
-    // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    // What the passes over other targets have done of the plan, a preview has not written.
-    let is_preview = writer.is_none();
-    let existing: HashMap<PathBuf, Stored> = (rows.iter())
-        .filter(|t| !(is_preview && opts.targets.has_taken_track(t.id)))
-        .filter(|t| !before.pruned.contains(&t.backing_path))
-        .map(|t| {
-            let stored = Stored {
-                stamp: BackingStamp::from_track(t),
-                id: t.id,
-                content_version: t.content_version,
-                format: t.format,
-                has_fingerprint: t.fingerprint.is_some(),
-                has_content_hash: t.content_hash.is_some(),
-                audio_end: t
-                    .bounds
-                    .audio_offset()
-                    .saturating_add(t.bounds.audio_length()),
-            };
-            (t.backing_path.clone(), stored)
-        })
-        .collect();
-    // Legacy backfill (spec §1): FLAC tracks scanned under V1 have no structural
-    // blocks. Re-scan them even when the backing file is unchanged so the V2
-    // structural store + binary tags get populated by the ingest path.
-    let have_structural = if single {
-        let mut have = HashSet::new();
-        for row in existing.values() {
-            if db.has_structural_blocks(row.id)? {
-                have.insert(row.id);
-            }
-        }
-        have
-    } else {
-        db.track_ids_with_structural_blocks()?
-    };
-    #[cfg(test)]
-    fire_hook(&AFTER_KNOWN_HOOK);
-
-    let mut unchanged = 0u64;
-    let mut skip_failed = 0u64;
-    let mut changed: Vec<PathBuf> = Vec::new();
-    // Those that have no track.
-    let mut loose: Vec<PathBuf> = Vec::new();
-    let mut walked: Vec<(PathBuf, BackingStamp)> = Vec::new();
-    let looked = || opts.looked();
-    for path in files {
-        looked();
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) => {
-                failures.record(
-                    SkipReason::Io,
-                    format_args!("skipping {}: {e}", path.display()),
-                );
-                skip_failed += 1;
-                continue;
-            }
-        };
-        walked.push((path.clone(), BackingStamp::from_metadata(&meta)));
-        // The walk yields canonical paths, followed or not (#766), so the walked
-        // path is the stored `backing_path` it is looked up under.
-        if let Some(row) = existing.get(&path).copied() {
-            let stamp = row.stamp;
-            let needs_backfill = row.format == Format::Flac && !have_structural.contains(&row.id);
-            let needs_checksum = match opts.checksum {
-                ChecksumTier::None => false,
-                ChecksumTier::Fingerprint => !row.has_fingerprint,
-                ChecksumTier::Full => !row.has_fingerprint || !row.has_content_hash,
-            };
-            // A row with no recorded inode is one this build cannot fully
-            // validate (#674): `matches_live` has to ignore the field, so the
-            // stamp passes on three columns where it should pass on four. That
-            // is exactly what revalidate is for, so it re-probes rather than
-            // skipping — which makes this the complete repopulation path for a
-            // store migrated into V4, alongside the structural and checksum
-            // backfills it already covered.
-            //
-            // Not where the filesystem's inode numbers are not recorded (#757):
-            // there a re-probe records none either, so re-probing would never
-            // converge, and would rewrite the row — moving its served mtime —
-            // on every pass. The filesystem is asked live rather than the
-            // answer stored, so the model needs no third state for "cannot be
-            // known": the answer belongs to the filesystem and cannot go stale.
-            // A stat that supplies no inode at all still re-probes each pass;
-            // that is slower, never wrong, and only reachable on a filesystem
-            // whose stat is malformed.
-            let needs_ino = stamp.ino.is_none() && inodes.at_path(&path, &meta);
-            let needs_bounds = cut_short_at_the_ceiling(row.format, stamp.size, row.audio_end);
-            if before.updated.contains(&path)
-                || stamp.matches_live(&crate::freshness::BackingStamp::from_metadata(&meta))
-                    && !needs_backfill
-                    && !needs_checksum
-                    && !needs_ino
-                    && !needs_bounds
-            {
-                unchanged += 1;
-                continue;
-            }
-            changed.push(path);
-        } else if is_preview && opts.targets.has_taken_file(&path) {
-            unchanged += 1;
-        } else {
-            loose.push(path);
-        }
-    }
-
-    let in_reach = |path: &Path| path.starts_with(root) && opts.exclude.find(path, root).is_none();
-    // It is made before anything is written, and then stays as it is for the whole command.
-    let rows = if single { Vec::new() } else { rows };
-    let is_open = !changed.is_empty() || !loose.is_empty() || {
-        // Those that the walk has come to are there.
-        let found: HashSet<&Path> = walked.iter().map(|(path, _)| path.as_path()).collect();
-        let mut rest = existing
-            .keys()
-            .filter(|path| !found.contains(path.as_path()));
-        rest.any(|path| in_reach(path) && is_gone(path))
-    };
-    let whole = if is_open {
-        opts.targets
-            .plan(db, root, rows, walked, &mut hidden, opts, inodes)?
-    } else {
-        // Another pass may have moved one from here, which a preview finds gone.
-        opts.targets.0.whole.get().cloned().unwrap_or_default()
-    };
-    let here = changed.iter().chain(&loose).map(PathBuf::as_path);
-    let mine = opts.targets.take(&whole, here);
-    changed.retain(|path| {
-        if whole.goes_to.contains_key(path) {
-            return false;
-        }
-        if let Some(left) = whole.left.get(path) {
-            unsettled(&failures, path, &left.why);
-            skip_failed += 1;
-            return false;
-        }
-        if whole.freed.contains(path) {
-            log::warn!(
-                "{} is another file now, which has no track; `musefs scan` adds it",
-                path.display()
-            );
-            return false;
-        }
-        if whole.undecided.contains_key(path) {
-            log::warn!(
-                "{} can be that of several tracks, and gets none",
-                path.display()
-            );
-            return false;
-        }
-        true
-    });
-
-    if let Some(p) = &opts.progress {
-        p.emit(ScanProgress::Walked {
-            total: changed.len() as u64,
-        });
-    }
-
-    let mut pruned = Vec::new();
-    let mut kept = Kept::default();
-    let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
-    let mut scan = run_pipeline(
-        writer,
-        changed,
-        opts,
-        WritePolicy::StructuralOnly,
-        &failures,
-        &unsupported,
-        inodes,
-        None,
-    )?;
-    hidden.unreadable.clone_from(&whole.unreadable);
-
-    // Whether a track is the one that this pass began with. Someone may have tagged it
-    // since, and it is their tags that a prune would take with it, or another scan may
-    // have found its file. A new ctime alone does not count as a new `content_version`.
-    let as_begun = |track: &musefs_db::Track| {
-        if existing.get(&track.backing_path).is_some_and(|read| {
-            (read.id, read.content_version, read.stamp)
-                == (
-                    track.id,
-                    track.content_version,
-                    BackingStamp::from_track(track),
-                )
-        }) {
-            return true;
-        }
-        log::info!(
-            "kept {}: its track has changed meanwhile",
-            track.backing_path.display()
+/// [`revalidate_with`] for several targets as one command, so that what is done does not turn on
+/// their order, and a file that has moved from one to another is found. `each` gets what is to be
+/// said of each, by its place in `targets`. The command ends at the first error other than
+/// [`CoreError::LibraryMissing`](crate::error::CoreError::LibraryMissing), which is one of that
+/// target alone.
+pub fn revalidate_all(
+    db: &Db,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+    each: &mut dyn FnMut(usize, OfTarget<RevalidateStats>),
+) -> Result<()> {
+    command_over(db, Some(db), targets, opts, &mut |n, of| {
+        each(
+            n,
+            match of {
+                OfTarget::CoveredBy(m) => OfTarget::CoveredBy(m),
+                OfTarget::Over(over) => OfTarget::Over(over.map(|(stats, _)| stats)),
+            },
         );
-        false
+    })
+}
+
+/// What [`revalidate_all`] would do with `prune` set, as [`preview_prune`] says it of one target.
+pub fn preview_prune_all<M>(
+    db: &Db<M>,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+    each: &mut dyn FnMut(usize, OfTarget<(RevalidateStats, Vec<PrunedTrack>)>),
+) -> Result<()> {
+    let opts = ScanOptions {
+        prune: true,
+        ..opts.clone()
     };
+    command_over(db, None, targets, &opts, each)
+}
 
-    let mut held = whole.held.clone();
-    let mut moved_tracks = Vec::new();
-    let (goes, displaced) = (&whole.goes, &whole.displaced);
-    // An unmounted drive: see below. Whoever is told that nothing was deleted is to find it so.
-    if opts.prune && !opts.prune_confirmed && !mine.is_empty() {
-        let stay = existing
-            .iter()
-            .filter(|(_, read)| !displaced.contains(&read.id));
-        let paths = stay.map(|(path, read)| goes.get(&read.id).unwrap_or(path));
-        if let Err(refused) = refuse_if_all_gone(root, paths.filter(|path| in_reach(path))) {
-            opts.targets.give_back(&whole, &mine);
-            return Err(refused);
-        }
+fn command_over<M>(
+    db: &Db<M>,
+    writer: Option<&Db>,
+    given: &[PathBuf],
+    opts: &ScanOptions,
+    each: &mut dyn FnMut(usize, OfTarget<(RevalidateStats, Vec<PrunedTrack>)>),
+) -> Result<()> {
+    let library::Resolved {
+        targets,
+        given,
+        covered,
+        unresolved,
+    } = library::Targets::resolve(given, opts);
+    for (n, by) in covered {
+        each(n, OfTarget::CoveredBy(by));
     }
-    let mine: Vec<&moves::Chain> = mine.iter().map(|n| &whole.chains[*n]).collect();
-    let made = match writer {
-        Some(writer) => moves::make(writer, &mine, opts, inodes)?,
-        None => vec![true; mine.len()],
-    };
-    for (chain, made) in mine.into_iter().zip(made) {
-        if !made {
-            for m in &chain.moves {
-                changed_since(&failures, &m.to.path);
-                scan.raced += 1;
-                // Whatever has become of it, that was its file a moment ago.
-                held.insert(m.track.id, m.to.path.clone());
-            }
-            continue;
+    if let Some((n, e)) = unresolved {
+        // It could be a drive inside another target, whose pass would not know to spare it. Where
+        // it would be is not to be guessed either, with links in the way.
+        if opts.prune {
+            let e = crate::error::CoreError::TargetOutOfReach(Box::new(e));
+            each(n, OfTarget::Over(Err(e)));
+            return Ok(());
         }
-        if let (Some(track), Some(by)) = (&chain.displaced, chain.moves.last()) {
-            let reason = PruneReason::Displaced(by.track.backing_path.clone());
-            if writer.is_some() {
-                log::info!("pruned {}: {reason}", track.backing_path.display());
-            }
-            pruned.push(PrunedTrack {
-                path: track.backing_path.clone(),
-                reason,
-            });
+        let mut is_over = false;
+        refresh::revalidate_all_in(db, writer, &targets, opts, &Arc::default(), &mut |m, of| {
+            is_over |= of.is_err();
+            each(given[m], OfTarget::Over(of));
+        })?;
+        if !is_over {
+            each(n, OfTarget::Over(Err(e)));
         }
-        moved_tracks.extend(chain.moves.iter().map(|m| MovedTrack {
-            from: m.track.backing_path.clone(),
-            to: m.to.path.clone(),
-        }));
+        return Ok(());
     }
-    let mut refused = std::mem::take(
-        &mut *unsupported
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    // With links followed the walk leads out of `root`, and a prune does not (#840).
-    refused.retain(|refused| refused.path.starts_with(root));
-
-    let perhaps = |track: i64| whole.perhaps.get(&track).or_else(|| held.get(&track));
-
-    #[cfg(test)]
-    fire_hook(&AFTER_MOVES_HOOK);
-    if opts.prune {
-        // One row for a file target here too.
-        let rows = if single {
-            db.get_track_by_path(root)?.into_iter().collect()
-        } else {
-            db.list_tracks()?
-        };
-        let mut stored = 0u64;
-        let mut there = 0u64;
-        let mut gone = Vec::new();
-        // Each target inside this one, with how many of the tracks below it have a file.
-        // One that is a file has none below it. The disk is not asked which it is: a drive
-        // can have gone since and taken the folder with it.
-        let mut nested: BTreeMap<&Path, u64> = (opts.nested.iter())
-            .map(|target| (target.as_path(), 0))
-            .collect();
-        let mut dotted = HashSet::new();
-        let mut links = HashMap::new();
-        for mut track in rows {
-            // One that is displaced has gone with its move, or does so in the pass that makes it.
-            if displaced.contains(&track.id) || before.pruned.contains(&track.backing_path) {
-                continue;
-            }
-            if let Some(to) = goes
-                .get(&track.id)
-                .filter(|_| !held.contains_key(&track.id))
-            {
-                track.backing_path.clone_from(to);
-            }
-            let path = &track.backing_path;
-            if !in_reach(path) {
-                continue;
-            }
-            stored += 1;
-            looked();
-            // What is out of reach, or has something else in its place, is neither. That is
-            // no sign that it was deleted, and none that the storage is there.
-            if is_there(path, &mut links) {
-                there += 1;
-                for dir in path.ancestors() {
-                    if let Some(there) = nested.get_mut(dir) {
-                        *there += 1;
-                    }
-                    if dir.file_name().is_some_and(is_dotted) {
-                        dotted.insert(dir.to_path_buf());
-                    }
-                }
-            } else if is_gone(path) {
-                gone.push(track);
-            }
-        }
-        // An unmounted drive leaves its empty mount point behind, and every file
-        // under it reads as deleted. Before anything is.
-        if !gone.is_empty() && there == 0 && !opts.prune_confirmed && !pruned.is_empty() {
-            // It was there a moment ago. What has gone with a move is gone, but no more is.
-            nested.insert(root, 0);
-        } else if !gone.is_empty() && there == 0 && !opts.prune_confirmed {
-            return Err(crate::error::CoreError::LibraryMissing {
-                root: root.to_path_buf(),
-                tracks: stored,
-            });
-        }
-
-        // One of several drives leaves an empty folder too, or none, so only a file
-        // whose folder still has something in it is known to have been deleted. The
-        // files were all looked at first, and are again after their folder: a drive
-        // that comes or goes meanwhile then shows in one or the other.
-        let mut seen = HashMap::new();
-        gone.retain(|track| {
-            looked();
-            let path = &track.backing_path;
-            // The refusal above, for a target that shares this pass with one around it.
-            let all_gone = path
-                .ancestors()
-                .skip(1)
-                .filter(|dir| nested.get(dir) == Some(&0));
-            let unproven = (all_gone.last().map(|dir| (dir, FolderState::AllGone)))
-                .or_else(|| Some((linked_folder(path, &mut links)?, FolderState::Link)));
-            if let Some((dir, folder)) = unproven
-                && !opts.prune_confirmed
-            {
-                let needs = PruneNeeds {
-                    recursive: path.parent().is_some_and(is_gone),
-                    confirmed: true,
-                    folder,
-                };
-                kept.add(dir.to_path_buf(), needs);
-                return false;
-            }
-            if let Some((folder, needs)) = vanished_folder(path, root, &dotted, &mut seen)
-                && !needs.met_by(opts)
-            {
-                kept.add(folder, needs);
-                return false;
-            }
-            if !opts.prune_confirmed {
-                let maybe = perhaps(track.id).map(|path| (path.clone(), FolderState::Perhaps));
-                if let Some((place, folder)) =
-                    maybe.or_else(|| hidden.place_for(track.backing_size, opts))
-                {
-                    let needs = PruneNeeds {
-                        recursive: path.parent().is_some_and(is_gone),
-                        confirmed: true,
-                        folder,
-                    };
-                    kept.add(place, needs);
-                    return false;
-                }
-            }
-            is_gone(path) && as_begun(track)
-        });
-
-        // A stored file this build refuses to serve — a chained Ogg an older
-        // binary accepted (#722) — can be neither re-probed nor rescanned into a
-        // row, so it failed every revalidate for as long as it existed (#747).
-        // Only that refusal counts, never a file that failed to parse or could
-        // not be read, and only while the file still carries the stamp the
-        // refusing probe saw: one rewritten since deserves the next pass.
-        #[cfg(test)]
-        fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        // `still` is why the track goes. It is asked again once nothing else can write.
-        let mut prune = |track: musefs_db::Track,
-                         reason: PruneReason,
-                         still: &dyn Fn(&Path) -> bool|
-         -> Result<()> {
-            let path = &track.backing_path;
-            // Whatever the reason, and whatever was confirmed: its file is there.
-            if let Some(there) = held.get(&track.id) {
-                log::warn!(
-                    "kept the track of {}: its file is {} now",
-                    path.display(),
-                    there.display()
-                );
-                return Ok(());
-            }
-            if let Some(writer) = writer {
-                if !writer.delete_track_if(&track, || still(path))? {
-                    log::info!(
-                        "kept {}: its file or its track has changed meanwhile",
-                        path.display()
-                    );
-                    return Ok(());
-                }
-                log::info!("pruned {}: {reason}", path.display());
-            } else if !still(path) {
-                return Ok(());
-            }
-            pruned.push(PrunedTrack {
-                path: track.backing_path,
-                reason,
-            });
-            Ok(())
-        };
-        for Refused { path, stamp, why } in refused {
-            let Some(track) = db.get_track_by_path(&path)? else {
-                continue;
-            };
-            if !as_begun(&track) || goes.contains_key(&track.id) || displaced.contains(&track.id) {
-                continue;
-            }
-            // Its own file, that this version does not serve, or one that has come in the place
-            // of that, which may be elsewhere.
-            let had = BackingStamp::from_track(&track);
-            let is_own = (had.size, had.mtime_ns) == (stamp.size, stamp.mtime_ns)
-                && (had.ino.is_none() || had.ino == stamp.ino);
-            if !is_own && !opts.prune_confirmed {
-                let place = perhaps(track.id)
-                    .map(|path| (path.clone(), FolderState::Perhaps))
-                    .or_else(|| hidden.place_for(track.backing_size, opts));
-                if let Some((place, folder)) = place {
-                    let needs = PruneNeeds {
-                        recursive: false,
-                        confirmed: true,
-                        folder,
-                    };
-                    kept.add(place, needs);
-                    continue;
-                }
-            }
-            prune(track, PruneReason::Unsupported(why), &|path| {
-                still_as_probed(path, stamp) && is_there(path, &mut HashMap::new())
-            })?;
-        }
-        #[cfg(test)]
-        fire_hook(&BEFORE_DELETE_HOOK);
-        for track in gone {
-            looked();
-            // The folders too: one can have been replaced by a link since.
-            prune(track, PruneReason::Gone, &|path| {
-                is_gone(path)
-                    && (opts.prune_confirmed || linked_folder(path, &mut HashMap::new()).is_none())
-            })?;
-        }
-        // That goes through all pictures and links. A plugin gives each file of a query as a
-        // target of its own, so for one it is done only if there can be something new.
-        if let Some(writer) = writer
-            && (!single || !pruned.is_empty())
-        {
-            writer.gc_orphan_art()?;
-        }
-    } else if !refused.is_empty() {
-        log::warn!(
-            "{} stored track(s) are in a form this version refuses to serve and fail every \
-             revalidate; `musefs revalidate --prune` removes them",
-            refused.len()
-        );
-    }
-
-    for line in kept.report() {
-        log::warn!("{line}");
-    }
-    log_failure_summaries(&failures);
-    let stats = RevalidateStats {
-        updated: scan.scanned,
-        unchanged,
-        pruned: pruned.len() as u64,
-        kept: kept.tracks(),
-        failed: scan.failed + skip_failed,
-        raced: scan.raced,
-        unread: failures.unread(),
-        moved: moved_tracks,
-    };
-    Ok((stats, pruned))
+    refresh::revalidate_all_in(db, writer, &targets, opts, &Arc::default(), &mut |m, of| {
+        each(given[m], OfTarget::Over(of));
+    })
 }
 
 /// The most a correct FLAC or Ogg probe leaves between the end of the audio and the
@@ -5257,9 +4013,12 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
     hook.with(|h| *h.borrow_mut() = None);
 }
 
+mod add;
+mod library;
 mod moves;
+mod plan;
+mod refresh;
 mod survey;
-mod whole;
 mod whose;
 
 #[cfg(test)]

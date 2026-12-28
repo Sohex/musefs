@@ -14,55 +14,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use musefs_db::{BulkWriter, ChecksumWrite, Db, Track};
 
+use super::whose::{Bytes, Song};
 use super::{
     BATCH_FILES, ChecksumTier, Failure, FolderState, InodeKeeping, MatchStrictness, ProbeOutcome,
-    Probed, ScanOptions, Unit, effective_jobs, hash_confirm, is_gone, is_supported_audio, is_there,
-    linked_folder, probe_file_caught, refresh_structural_into, still_as_probed,
+    Probed, PruneNeeds, ScanOptions, effective_jobs, hash_confirm, is_gone, is_supported_audio,
+    is_there, linked_folder, probe_file_caught, refresh_structural_into, still_as_probed,
 };
 use crate::error::Result;
 use crate::freshness::BackingStamp;
 
-/// What a file is, as far as it takes to tell whose.
+/// A file that is known by what is in it.
 #[derive(Debug, Clone)]
-pub(super) struct Found {
+pub(super) struct SongFile {
     pub(super) path: PathBuf,
     pub(super) stamp: BackingStamp,
-    pub(super) fingerprint: Option<String>,
-    content_hash: Option<String>,
-}
-
-impl Found {
-    fn of(unit: Unit) -> Found {
-        Found {
-            path: unit.abs_path,
-            stamp: unit.stamp,
-            fingerprint: unit.fingerprint,
-            content_hash: unit.content_hash,
-        }
-    }
-}
-
-/// The files that a pipeline does not write, for the plan to say first whose they are.
-pub(super) struct Aside<'a> {
-    when: &'a dyn Fn(&Unit) -> Result<bool>,
-    pub(super) found: Vec<Found>,
-}
-
-impl<'a> Aside<'a> {
-    pub(super) fn new(when: &'a dyn Fn(&Unit) -> Result<bool>) -> Self {
-        Aside {
-            when,
-            found: Vec::new(),
-        }
-    }
-
-    pub(super) fn wants(&self, unit: &Unit) -> Result<bool> {
-        (self.when)(unit)
-    }
-
-    pub(super) fn take(&mut self, unit: Unit) {
-        self.found.push(Found::of(unit));
-    }
+    pub(super) song: Song,
 }
 
 /// The files, each with what a look at it says, that are not known to be those of their tracks.
@@ -100,71 +66,87 @@ impl LeftBehind {
 pub(super) struct Move {
     pub(super) track: Track,
     pub(super) left_behind: LeftBehind,
-    pub(super) to: Found,
-    /// The full hash of the file, if it took that to tell.
-    content_hash: Option<String>,
+    pub(super) to: SongFile,
 }
 
-impl Move {
-    pub(super) fn new(
-        track: Track,
-        left_behind: LeftBehind,
-        to: Found,
-        content_hash: Option<String>,
-    ) -> Move {
-        Move {
-            track,
-            left_behind,
-            to,
-            content_hash,
-        }
-    }
-}
-
-/// Moves that can only be made together, since each but the last is to the path of the next.
+/// Moves that can only be made together, since each but the last is to the path of the next. There
+/// is one at least.
 #[derive(Debug)]
 pub(super) struct Chain {
-    pub(super) moves: Vec<Move>,
-    /// The track that has the path of the last one, if none of these does. Its file is gone,
-    /// and a prune deletes it.
-    pub(super) displaced: Option<Track>,
+    first: Move,
+    rest: Vec<Move>,
+    pub(super) end: End,
+}
+
+/// What the last move of a chain goes to.
+#[derive(Debug)]
+pub(super) enum End {
+    /// A name that no track has.
+    New,
+    /// The path of the first: they only change places.
+    First,
+    /// The path of this track. Its file is gone, and a prune deletes it.
+    Displaces(Box<Track>),
 }
 
 impl Chain {
-    /// Whether none of the old paths has a file.
-    pub(super) fn leaves_nothing(&self) -> bool {
-        !(self.moves.iter()).any(|m| matches!(m.left_behind, LeftBehind::File(_)))
+    pub(super) fn new(first: Move, rest: Vec<Move>, displaced: Option<Track>) -> Chain {
+        let last = rest.last().unwrap_or(&first);
+        let end = match displaced {
+            _ if last.to.path == first.track.backing_path => End::First,
+            Some(track) => End::Displaces(Box::new(track)),
+            None => End::New,
+        };
+        Chain { first, rest, end }
     }
 
-    /// Whether they only change places, and none goes to a name that is new.
-    pub(super) fn is_ring(&self) -> bool {
-        match (self.moves.first(), self.moves.last()) {
-            (Some(first), Some(last)) => first.track.backing_path == last.to.path,
-            _ => false,
+    pub(super) fn moves(&self) -> impl Iterator<Item = &Move> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub(super) fn last(&self) -> &Move {
+        self.rest.last().unwrap_or(&self.first)
+    }
+
+    pub(super) fn displaced(&self) -> Option<&Track> {
+        match &self.end {
+            End::Displaces(track) => Some(track),
+            End::New | End::First => None,
         }
+    }
+
+    /// Whether none of the old paths has a file.
+    pub(super) fn leaves_nothing(&self) -> bool {
+        !(self.moves()).any(|m| matches!(m.left_behind, LeftBehind::File(_)))
     }
 }
 
-fn look_at(path: &Path, window: usize, inodes: &InodeKeeping) -> Option<Found> {
+/// What is in a file, with its stamp as it was read. `None` if that is not to be told.
+pub(super) fn look_at(
+    path: &Path,
+    opts: &ScanOptions,
+    inodes: &InodeKeeping,
+) -> Option<(BackingStamp, Bytes)> {
     // The full hash is only read of one that it takes to tell.
-    match probe_file_caught(path, window, ChecksumTier::Fingerprint, inodes) {
-        Ok(ProbeOutcome::Probed(_, stamp, checksums)) => Some(Found {
-            path: path.to_path_buf(),
-            stamp,
-            fingerprint: checksums.fingerprint,
-            content_hash: checksums.content_hash,
-        }),
+    match probe_file_caught(path, opts.window, ChecksumTier::Fingerprint, inodes) {
+        Ok(ProbeOutcome::Probed(_, stamp, checksums)) => {
+            let content_hash = checksums.content_hash;
+            let song = (checksums.fingerprint).map(|fingerprint| Song {
+                fingerprint,
+                content_hash,
+            });
+            Some((stamp, song.map_or(Bytes::NoSong, Bytes::Known)))
+        }
         // That was read, and is no file that a track can have had.
         Ok(ProbeOutcome::Failed(Failure {
             refusal: Some(_),
             stamp: Some(stamp),
             ..
-        })) => Some(Found {
-            path: path.to_path_buf(),
-            stamp,
-            fingerprint: None,
-            content_hash: None,
-        }),
+        })) => Some((stamp, Bytes::NoSong)),
         _ => None,
     }
 }
@@ -201,16 +183,6 @@ pub(super) fn ask_all<T: Sync, A: Send>(
     answers.into_iter().map(|(_, answer)| answer).collect()
 }
 
-/// What each of these files is. `None` if that is not to be told.
-pub(super) fn look_at_all(
-    paths: &[PathBuf],
-    opts: &ScanOptions,
-    inodes: &InodeKeeping,
-) -> HashMap<PathBuf, Option<Found>> {
-    let found = ask_all(paths, opts, |path| look_at(path, opts.window, inodes));
-    paths.iter().cloned().zip(found).collect()
-}
-
 /// Why a file is not taken for the one of a track, whose fingerprint it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refusal {
@@ -224,20 +196,22 @@ pub(super) enum Refusal {
 /// one of `track`.
 pub(super) fn confirm(
     track: &Track,
-    found: &Found,
+    path: &Path,
+    stamp: BackingStamp,
+    song: &Song,
     opts: &ScanOptions,
 ) -> std::result::Result<Option<String>, Refusal> {
     let stored = match (opts.strictness, &track.content_hash) {
         (MatchStrictness::Fast, _) | (MatchStrictness::Auto, None) => {
-            return Ok(found.content_hash.clone());
+            return Ok(song.content_hash.clone());
         }
         (MatchStrictness::Strict, None) => return Err(Refusal::Another),
         (_, Some(stored)) => stored,
     };
     opts.looked();
-    let hash = match &found.content_hash {
+    let hash = match &song.content_hash {
         Some(hash) => Some(hash.clone()),
-        None => hash_confirm(&found.path, found.stamp).unwrap_or(None),
+        None => hash_confirm(path, stamp).unwrap_or(None),
     };
     match &hash {
         Some(has) if has == stored => Ok(hash),
@@ -270,8 +244,8 @@ pub(super) fn make(
 pub(super) fn batch_of(chains: &[&Chain], max_bytes: u64) -> usize {
     let (mut files, mut bytes) = (0, 0u64);
     let fit = chains.iter().take_while(|chain| {
-        files += chain.moves.len();
-        for Move { track, .. } in &chain.moves {
+        files += chain.len();
+        for Move { track, .. } in chain.moves() {
             // All but the audio, so no less than what is kept of it.
             let audio = track.bounds.audio_length();
             bytes = bytes.saturating_add(track.backing_size.saturating_sub(audio));
@@ -292,14 +266,17 @@ fn read_again(m: &Move, opts: &ScanOptions, inodes: &InodeKeeping) -> Option<Rea
     };
     match probe_file_caught(&m.to.path, opts.window, tier, inodes) {
         Ok(ProbeOutcome::Probed(mut file, stamp, checksums))
-            if stamp == m.to.stamp && checksums.fingerprint == m.to.fingerprint =>
+            if stamp == m.to.stamp
+                && checksums.fingerprint.as_ref() == Some(&m.to.song.fingerprint) =>
         {
             // Its pictures and tags are those that it had, by its fingerprint, and all of a long
             // chain would not fit in memory.
             file.pictures = Vec::new();
             file.binary_tags = Vec::new();
             file.tags = Vec::new();
-            let hash = checksums.content_hash.or_else(|| m.content_hash.clone());
+            let hash = checksums
+                .content_hash
+                .or_else(|| m.to.song.content_hash.clone());
             Some((file, hash))
         }
         _ => None,
@@ -314,7 +291,7 @@ fn make_batch(
 ) -> Result<Vec<bool>> {
     #[cfg(test)]
     super::fire_hook(&super::BEFORE_MOVE_HOOK);
-    let moves: Vec<&Move> = chains.iter().flat_map(|chain| &chain.moves).collect();
+    let moves: Vec<&Move> = chains.iter().flat_map(|chain| chain.moves()).collect();
     // Read before the store is locked.
     let read = ask_all(&moves, opts, |m| read_again(m, opts, inodes));
     let mut links = HashMap::new();
@@ -337,7 +314,7 @@ fn make_batch(
     let mut made = Vec::with_capacity(chains.len());
     for chain in chains {
         // All of them, for the next chain to begin with its own.
-        let files: Vec<Option<Read>> = (looked_at.by_ref().take(chain.moves.len()))
+        let files: Vec<Option<Read>> = (looked_at.by_ref().take(chain.len()))
             .map(|(read, as_found)| read.filter(|_| as_found))
             .collect();
         made.push(match files.into_iter().collect::<Option<Vec<Read>>>() {
@@ -347,7 +324,7 @@ fn make_batch(
     }
     store.commit()?;
     let done = chains.iter().zip(&made).filter(|(_, made)| **made);
-    for m in done.flat_map(|(chain, _)| &chain.moves) {
+    for m in done.flat_map(|(chain, _)| chain.moves()) {
         log::info!(
             "{} is {} now",
             m.track.backing_path.display(),
@@ -359,13 +336,10 @@ fn make_batch(
 
 /// Returns whether that was done. If not, nothing was written: others are in the same transaction.
 fn write(store: &mut BulkWriter<'_>, chain: &Chain, files: Vec<Read>) -> Result<bool> {
-    let Chain {
-        moves: chain,
-        displaced,
-    } = chain;
-    let mut ids: HashSet<i64> = chain.iter().map(|m| m.track.id).collect();
-    ids.extend(displaced.iter().map(|track| track.id));
-    for m in chain {
+    let displaced = chain.displaced();
+    let mut ids: HashSet<i64> = chain.moves().map(|m| m.track.id).collect();
+    ids.extend(displaced.map(|track| track.id));
+    for m in chain.moves() {
         // Its tags may be others by now, and go with it.
         let same = (store.get_track_by_path(&m.track.backing_path)?).is_some_and(|now| {
             now.id == m.track.id
@@ -400,18 +374,18 @@ fn write(store: &mut BulkWriter<'_>, chain: &Chain, files: Vec<Read>) -> Result<
     // No two tracks can have one path, not even for a moment. So until the others are out of
     // its way, each has one that is not canonical, as that of a file always is.
     if chain.len() > 1 {
-        for m in chain {
+        for m in chain.moves() {
             point(store, m, Path::new(&format!("//{}", m.track.id)))?;
         }
     }
-    for (m, (file, hash)) in chain.iter().zip(files) {
+    for (m, (file, hash)) in chain.moves().zip(files) {
         point(store, m, &m.to.path)?;
         refresh_structural_into(
             &mut *store,
             &m.to.path,
             m.to.stamp,
             file,
-            ChecksumWrite::from_computed(m.to.fingerprint.as_deref(), false),
+            ChecksumWrite::from_computed(Some(m.to.song.fingerprint.as_str()), false),
             ChecksumWrite::from_computed(hash.as_deref(), false),
         )?;
     }
@@ -423,22 +397,42 @@ fn write(store: &mut BulkWriter<'_>, chain: &Chain, files: Vec<Read>) -> Result<
 #[derive(Default)]
 pub(super) struct Hidden {
     pub(super) left_out: Vec<PathBuf>,
-    /// Files that could not be read.
-    pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
+    /// Files that could not be read, with their sizes. One that could not even be looked at has
+    /// none, and can be that of any track.
+    pub(super) unreadable: Vec<(PathBuf, Option<u64>)>,
     /// What `left_out` has: each of them, with the sizes in it.
     listed: Option<Vec<(PathBuf, HashSet<u64>)>>,
 }
 
 impl Hidden {
+    /// Why it is not certain that the file of `track` is gone, with the place where it can be and
+    /// what a prune then needs. `None` if nothing speaks against it, or the user has said so. This is
+    /// asked of each track before it is deleted, for whatever reason. `perhaps` is a file that by the
+    /// plan can be its own.
+    pub(super) fn doubt(
+        &mut self,
+        track: &Track,
+        perhaps: Option<&PathBuf>,
+        opts: &ScanOptions,
+    ) -> Option<(PathBuf, PruneNeeds)> {
+        if opts.prune_confirmed {
+            return None;
+        }
+        let perhaps = perhaps.map(|path| (path.clone(), FolderState::Perhaps));
+        let (place, folder) = perhaps.or_else(|| self.place_for(track.backing_size, opts))?;
+        let needs = PruneNeeds {
+            recursive: track.backing_path.parent().is_some_and(is_gone),
+            folder,
+        };
+        Some((place, needs))
+    }
+
     /// Where a file of `size` can be. Of what was left out, no file is opened, and it is
     /// listed only when this is asked. One that cannot be listed says nothing: it was left
     /// out for that, perhaps.
-    pub(super) fn place_for(
-        &mut self,
-        size: u64,
-        opts: &ScanOptions,
-    ) -> Option<(PathBuf, FolderState)> {
-        if let Some((path, _)) = self.unreadable.iter().find(|(_, stamp)| stamp.size == size) {
+    fn place_for(&mut self, size: u64, opts: &ScanOptions) -> Option<(PathBuf, FolderState)> {
+        let mut unreadable = self.unreadable.iter();
+        if let Some((path, _)) = unreadable.find(|(_, has)| has.is_none_or(|has| has == size)) {
             return Some((path.clone(), FolderState::Unread));
         }
         let left_out = &self.left_out;

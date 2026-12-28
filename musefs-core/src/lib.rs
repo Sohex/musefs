@@ -33,9 +33,9 @@ pub use musefs_db::convert;
 pub use readahead::{BackingReader, ReadAhead, ReadAheadPool};
 pub use reader::{HeaderCache, HeldBytes, ResolvedFile, read_at, read_at_with_file};
 pub use scan::{
-    ChecksumTier, MatchStrictness, MovedTrack, Previewed, ProgressSink, PruneReason, PrunedTrack,
-    RevalidateStats, ScanOptions, ScanProgress, ScanStats, Targets, preview_prune, revalidate_with,
-    scan_directory_with,
+    ChecksumTier, MatchStrictness, MovedTrack, OfTarget, ProgressSink, PruneReason, PrunedTrack,
+    RevalidateStats, ScanOptions, ScanProgress, ScanStats, preview_prune, preview_prune_all,
+    revalidate_all, revalidate_with, scan_all, scan_directory_with,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scan::{revalidate, scan_directory, scan_directory_full_oracle};

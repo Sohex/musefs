@@ -2156,7 +2156,7 @@ mod rejection_tests {
             .list_backing_paths()
             .unwrap()
             .iter()
-            .map(|p| p.as_os_str().len())
+            .map(|(p, _)| p.as_os_str().len())
             .collect();
         lens.sort_unstable();
         assert_eq!(

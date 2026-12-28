@@ -106,7 +106,7 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
     conn.execute_batch(
         "UPDATE tags SET value = 'edited' WHERE key = 'title';
          UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB),
-             fingerprint = NULL WHERE id > 30;
+             fingerprint = NULL, backing_ino = 0 WHERE id > 30;
          CREATE TABLE t (x); INSERT INTO t VALUES (zeroblob(400000)); DROP TABLE t;
          PRAGMA wal_checkpoint(TRUNCATE);",
     )

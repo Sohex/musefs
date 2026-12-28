@@ -23,7 +23,7 @@ const MAX_GROWTH: u64 = 3 * 1024 * 1024;
 const READERS: [&str; 5] = [
     "get_track",
     "list_tracks",
-    "tracks_by_fingerprint",
+    "tracks_of_sizes",
     "track_identity",
     "list_backing_paths",
 ];
@@ -57,7 +57,7 @@ fn a_hostile_backing_path_is_refused_without_being_loaded() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("s.db");
-        let writer = Db::open(&store).unwrap();
+        drop(Db::open(&store).unwrap());
         {
             let raw = rusqlite::Connection::open(&store).unwrap();
             raw.pragma_update(None, "ignore_check_constraints", true)
@@ -72,8 +72,7 @@ fn a_hostile_backing_path_is_refused_without_being_loaded() {
             )
             .unwrap();
         }
-        // The read-only connection the mount's workers read through, except for
-        // `tracks_by_fingerprint`, which only a writable store has.
+        // The read-only connection the mount's workers read through.
         let reader = Db::open_readonly(&store).unwrap();
 
         for name in READERS {
@@ -82,7 +81,7 @@ fn a_hostile_backing_path_is_refused_without_being_loaded() {
             let refused = match name {
                 "get_track" => reader.get_track(1).is_err(),
                 "list_tracks" => reader.list_tracks().is_err(),
-                "tracks_by_fingerprint" => writer.tracks_by_fingerprint(&fingerprint).is_err(),
+                "tracks_of_sizes" => reader.tracks_of_sizes(&[0].into()).is_err(),
                 "track_identity" => reader.track_identity(1).is_err(),
                 "list_backing_paths" => reader.list_backing_paths().is_err(),
                 other => unreachable!("no reader named {other}"),

@@ -190,14 +190,6 @@ pub(crate) fn get_track_by_path_in(
     )
 }
 
-pub(crate) fn tracks_by_fingerprint_in(
-    conn: &rusqlite::Connection,
-    fp: &str,
-) -> Result<Vec<Track>> {
-    let mut stmt = conn.prepare_cached(track_select!("WHERE fingerprint = ?1 ORDER BY id"))?;
-    collect_tracks(stmt.query(params![fp])?)
-}
-
 /// Both checksum writers below take each column as a `(overwrite?, value)`
 /// pair, which is what makes all three [`ChecksumWrite`] intents expressible:
 /// `Keep` leaves the column alone, `Set` and `Clear` write the value, and that
@@ -313,31 +305,41 @@ impl<M> Db<M> {
         get_track_by_path_in(&self.conn, path)
     }
 
-    /// All tracks whose stored fingerprint equals `fp` (rows with NULL
-    /// fingerprint never match). Used by the scan refind to find move candidates.
-    pub fn tracks_by_fingerprint(&self, fp: &str) -> Result<Vec<Track>> {
-        tracks_by_fingerprint_in(&self.conn, fp)
-    }
-
     pub fn list_tracks(&self) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare_cached(track_select!("ORDER BY id"))?;
         collect_tracks(stmt.query([])?)
     }
 
-    /// Just the `backing_path` column for every track: the projection a scan's
+    /// The tracks whose files had one of these sizes.
+    pub fn tracks_of_sizes(&self, sizes: &std::collections::HashSet<u64>) -> Result<Vec<Track>> {
+        let sizes: Vec<String> = sizes.iter().map(u64::to_string).collect();
+        let mut stmt = self.conn.prepare_cached(track_select!(
+            "WHERE backing_size IN (SELECT value FROM json_each(?1)) ORDER BY id"
+        ))?;
+        collect_tracks(stmt.query([format!("[{}]", sizes.join(","))])?)
+    }
+
+    /// Just the `id` and `backing_path` of every track: the projection a scan's
     /// "already present" set needs, without materializing a `Track` (and its
     /// `fingerprint`/`content_hash` strings) per row — ~40 MB of transient
     /// allocation on a 200k-track store, on a path already holding a connection.
     /// Unordered by design; the caller collects into a set.
-    pub fn list_backing_paths(&self) -> Result<Vec<std::path::PathBuf>> {
-        let mut stmt =
-            self.conn
-                .prepare_cached(concat!("SELECT ", backing_path_cols!(), " FROM tracks"))?;
+    pub fn list_backing_paths(&self) -> Result<Vec<(std::path::PathBuf, i64)>> {
+        // From the index on the path it would read the id behind the path, and so all of a path
+        // that it is to refuse for its length.
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, ",
+            backing_path_cols!(),
+            " FROM tracks NOT INDEXED"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             check_backing_path_len(r.get("backing_path_len")?)?;
-            out.push(crate::models::path_from_col(r.get("backing_path")?));
+            out.push((
+                crate::models::path_from_col(r.get("backing_path")?),
+                r.get("id")?,
+            ));
         }
         Ok(out)
     }
@@ -835,13 +837,35 @@ mod render_key_tests {
     #[test]
     fn list_backing_paths_returns_every_stored_path() {
         let db = open_mem();
-        db.upsert_track(&new_track("/a.flac", Format::Flac))
-            .unwrap();
-        db.upsert_track(&new_track("/b.mp3", Format::Mp3)).unwrap();
-
+        let mut added = ["/b.mp3", "/a.flac"].map(|path| {
+            let id = db.upsert_track(&new_track(path, Format::Flac)).unwrap();
+            (std::path::PathBuf::from(path), id)
+        });
         let mut paths = db.list_backing_paths().unwrap();
         paths.sort();
-        assert_eq!(paths, vec!["/a.flac".to_string(), "/b.mp3".to_string()]);
+        added.sort();
+        assert_eq!(paths, added);
+    }
+
+    #[test]
+    fn tracks_of_sizes_returns_those_and_no_others() {
+        let db = open_mem();
+        for (path, size) in [("/a", 1), ("/b", 20), ("/c", 300), ("/d", 20)] {
+            let mut track = new_track(path, Format::Flac);
+            track.backing_size = size;
+            db.upsert_track(&track).unwrap();
+        }
+        let of = |sizes: &[u64]| -> Vec<String> {
+            let tracks = db
+                .tracks_of_sizes(&sizes.iter().copied().collect())
+                .unwrap();
+            let paths = tracks.iter().map(|t| t.backing_path.display().to_string());
+            paths.collect()
+        };
+        assert_eq!(of(&[]), [""; 0]);
+        assert_eq!(of(&[2, 0]), [""; 0]);
+        assert_eq!(of(&[20]), ["/b", "/d"]);
+        assert_eq!(of(&[300, 1, 7]), ["/a", "/c"]);
     }
 
     #[test]
@@ -990,31 +1014,6 @@ mod checksum_tests {
         db.set_track_checksums(id, ChecksumWrite::Clear, ChecksumWrite::Keep)
             .unwrap();
         assert_eq!(db.get_track(id).unwrap().unwrap().fingerprint, None);
-    }
-
-    #[test]
-    fn tracks_by_fingerprint_returns_matches() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db.upsert_track(&new_track("/a.flac")).unwrap();
-        let b = db.upsert_track(&new_track("/b.flac")).unwrap();
-        db.set_track_checksums(a, ChecksumWrite::Set(&"b".repeat(64)), ChecksumWrite::Keep)
-            .unwrap();
-        db.set_track_checksums(b, ChecksumWrite::Set(&"b".repeat(64)), ChecksumWrite::Keep)
-            .unwrap();
-        db.upsert_track(&new_track("/c.flac")).unwrap(); // fingerprint NULL
-        let mut ids: Vec<i64> = db
-            .tracks_by_fingerprint(&"b".repeat(64))
-            .unwrap()
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![a, b]);
-        assert!(
-            db.tracks_by_fingerprint(&"c".repeat(64))
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]
@@ -1186,21 +1185,11 @@ mod checksum_tests {
         assert_eq!(t.content_hash, None);
     }
 
-    // Direct coverage of the BulkWriter read accessors used by ingest_unit's
-    // retarget path: a mutated empty/None return makes these asserts fail. Kills
-    // bulk.rs `tracks_by_fingerprint -> Ok(vec![])` and `get_track_by_path -> Ok(None)`.
     #[test]
-    fn bulk_writer_reads_back_fingerprint_and_path() {
+    fn bulk_writer_reads_back_a_path_before_the_commit() {
         let db = Db::open_in_memory().unwrap();
-        let fp = "f".repeat(64);
         let mut bw = db.bulk_writer().unwrap();
         let id = bw.upsert_track(&new_track("/x.flac")).unwrap();
-        bw.set_track_checksums(id, ChecksumWrite::Set(&fp), ChecksumWrite::Keep)
-            .unwrap();
-
-        let by_fp = bw.tracks_by_fingerprint(&fp).unwrap();
-        assert_eq!(by_fp.len(), 1, "fingerprint match must be returned");
-        assert_eq!(by_fp[0].id, id);
 
         let by_path = bw.get_track_by_path(Path::new("/x.flac")).unwrap();
         assert_eq!(by_path.map(|t| t.id), Some(id), "path lookup must hit");

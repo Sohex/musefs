@@ -1042,7 +1042,7 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
         &mut HashMap::new(),
     )
     .unwrap();
-    assert!(needs.confirmed, "{needs:?}");
+    assert!(needs.confirmed(), "{needs:?}");
     assert_eq!(needs.folder, super::FolderState::Empty);
     std::fs::write(empty.join(".DS_Store"), b"x").unwrap();
     let (_, needs) = super::vanished_folder(
@@ -1052,7 +1052,7 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
         &mut HashMap::new(),
     )
     .unwrap();
-    assert!(needs.confirmed, "{needs:?}");
+    assert!(needs.confirmed(), "{needs:?}");
     assert_eq!(
         needs.folder.to_string(),
         "empty but for hidden files, as when a drive is not mounted"
@@ -1092,7 +1092,6 @@ fn a_prune_keeps_the_tracks_of_a_folder_it_cannot_list() {
 fn a_prune_reports_what_it_kept_by_folder() {
     let needs = |recursive, confirmed| super::PruneNeeds {
         recursive,
-        confirmed,
         folder: if confirmed {
             super::FolderState::Empty
         } else {

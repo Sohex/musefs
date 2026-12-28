@@ -143,7 +143,8 @@ Before it deletes anything it looks for [files that have moved](#files-that-were
 in all the targets you gave it. If it may not look somewhere, it keeps the track, unless you add
 `--confirm`: when a file as large as the missing one is in a folder that
 [`--exclude`](scanning.md#leaving-folders-out) leaves out, or cannot be read,
-or could be the file of more than one track. The same goes for a track without a fingerprint,
+or could be the file of more than one track. If it cannot even look at a file, only see its name,
+that keeps every missing track. The same goes for a track without a fingerprint,
 as all of them are after an [upgrade](#upgrading-the-store-musefs-migrate) until the first
 `revalidate`, if there is a new file of its size. It only looks at the sizes in a folder that is left
 out, so a deleted song of which a snapshot or the trash has a copy keeps its track too. What it

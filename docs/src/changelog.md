@@ -1021,7 +1021,13 @@ see the [Release notes](release-notes.md).
 
 - **A prune keeps the track of a file that may be in an excluded folder**
   ([#893](https://github.com/Sohex/musefs/issues/893)): if one of its size is there, or one
-  without a track that cannot be read. `--confirm` deletes it.
+  without a track that cannot be read. If a file cannot even be looked at, that keeps every missing
+  track. `--confirm` deletes them.
+
+- **A scan no longer adds a file that a track without a fingerprint may have had**, as after
+  `--checksum none` or an upgrade. With a track for it, the next prune deleted the old one with your
+  tags. If the inode number, size and time are those that the track had, it goes with the file. If only
+  the size is, the scan says so and exits `2`.
 
 - **A song that was moved out of an excluded folder waits for a scan without `--exclude`**. That
   takes its track along, with the tags you gave it. The scan with `--exclude` says so and exits `2`.
@@ -1195,16 +1201,15 @@ see the [Release notes](release-notes.md).
   ([#854](https://github.com/Sohex/musefs/issues/854)), and says so. Taken in
   turn, the inner one could be refused with "Nothing was deleted" and its tracks
   deleted with the outer one. The dry run counted its updates twice. The outer target's
-  pass gets the inner ones as `ScanOptions::nested`, and walks those it does not get to
-  by itself, behind a folder that cannot be listed. If an inner folder has none of its
+  pass has the inner ones as part of it, and walks those it does not get to by itself, behind a folder that cannot be listed. If an inner folder has none of its
   stored files left, its tracks are kept and reported unless `--confirm` is given.
-  `preview_prune` takes a `Previewed` in place of a set of paths to leave out, so that
-  a dry run over roots that links connect counts each update once.
+  `musefs_core::revalidate_all`, `preview_prune_all` and `scan_all` take all targets of a
+  command, which is one pass, so a dry run over roots that links connect counts each update once.
 
 - **`revalidate --prune` does nothing while one of its targets is missing.** It did those
   named before it. If the missing one was a drive inside one of them, its tracks were
-  deleted with `--recursive`. A target that is a link is resolved once
-  (`ScanOptions::root_resolved`), and no longer again when its turn comes.
+  deleted with `--recursive`. A target that is a link is resolved once, and no longer again
+  when its turn comes.
 
 - **A FIFO in place of a backing file hangs neither a scan nor a mount.** One that took the
   file's place between the look at it and the open was waited for, in a scan with the

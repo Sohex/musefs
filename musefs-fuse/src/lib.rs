@@ -313,6 +313,7 @@ fn placed_errno(err: &CoreError) -> Option<fuser::Errno> {
         | CoreError::LibraryMissing { .. }
         | CoreError::InvalidExclusion { .. }
         | CoreError::ExcludedTarget { .. }
+        | CoreError::TargetOutOfReach(_)
         | CoreError::InvalidTemplate(_) => fuser::Errno::EIO,
         // A variant added after this list: `errno` collapses it to `EIO` until
         // it is given a place above.
@@ -4378,6 +4379,7 @@ mod errno_tests {
                 | CoreError::LibraryMissing { .. }
                 | CoreError::InvalidExclusion { .. }
                 | CoreError::ExcludedTarget { .. }
+                | CoreError::TargetOutOfReach(_)
                 | CoreError::InvalidTemplate(_) => libc::EIO,
                 other => panic!(
                     "{other:?} is a CoreError variant this table does not know: decide \

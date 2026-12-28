@@ -1,7 +1,7 @@
 //! Between the look at the files and the write, anything can happen to either.
 
 use super::moves::{self, Chain, make};
-use super::whole::Whole;
+use super::plan::{Makes, Plan};
 use super::*;
 
 /// Two songs that have swapped names, a third whose name went to a fourth, and what a
@@ -9,7 +9,19 @@ use super::*;
 struct Swapped {
     dir: tempfile::TempDir,
     db: Db,
-    plan: std::sync::Arc<Whole>,
+    plan: Plan,
+}
+
+/// What a prune of all of `root` makes of these files.
+fn plan_of(db: &Db, root: &Path, files: Vec<PathBuf>, opts: &ScanOptions) -> Plan {
+    let files = moves::with_stamps(files, opts);
+    let targets = library::Targets::one(root, &opts.exclude).unwrap();
+    let mut walks = [library::Walk::of(targets.iter().next().unwrap().1, opts).unwrap()];
+    let in_all = library::files_of(&targets, &mut walks);
+    let scope = library::Scope::new(&targets, &in_all, opts);
+    let (rows, inodes) = (db.list_tracks().unwrap(), InodeKeeping::default());
+    let hidden = &mut moves::Hidden::default();
+    Plan::make(rows, files, &scope, Makes::All, hidden, opts, &inodes)
 }
 
 fn wav(song: u8) -> Vec<u8> {
@@ -36,18 +48,13 @@ impl Swapped {
         rename("2.wav", "1.wav");
         rename("parked", "2.wav");
         rename("4.wav", "3.wav");
-        let inodes = InodeKeeping::default();
         let files = ["1.wav", "2.wav", "3.wav"].map(|name| root.join(name));
         // The one whose name was taken is in the way until a prune deletes its track.
         let opts = ScanOptions {
             prune: true,
             ..opts
         };
-        let hidden = &mut moves::Hidden::default();
-        let files = moves::with_stamps(files.to_vec(), &opts);
-        let targets = &opts.targets;
-        let plan = targets.plan(&db, &root, Vec::new(), files, hidden, &opts, &inodes);
-        let plan = plan.unwrap();
+        let plan = plan_of(&db, &root, files.to_vec(), &opts);
         assert_eq!(plan.chains.len(), 2);
         Swapped { dir, db, plan }
     }
@@ -69,7 +76,7 @@ impl Swapped {
         let all = make(&self.db, &chains, &opts, &inodes).unwrap();
         let mut made = [false; 2];
         for (chain, was_made) in chains.into_iter().zip(all) {
-            made[usize::from(chain.displaced.is_some())] = was_made;
+            made[usize::from(chain.displaced().is_some())] = was_made;
         }
         made
     }
@@ -88,8 +95,10 @@ fn a_ring_and_a_chain_are_made() {
     assert_eq!(["2.wav", "1.wav", "3.wav"].map(|name| world.id(name)), ids);
     assert_eq!(world.stored().len(), 3);
     for track in world.db.list_tracks().unwrap() {
-        let look = super::survey::look_for(&track, &mut HashMap::new());
-        assert_eq!(look, super::survey::Look::Its);
+        let Here::File(has) = Here::at(&track.backing_path) else {
+            panic!("{} has no file", track.backing_path.display());
+        };
+        assert!(BackingStamp::from_track(&track).matches_live(&has));
     }
 }
 
@@ -285,11 +294,7 @@ fn of_many_chains_only_those_with_a_change_are_not_made() {
     let inodes = InodeKeeping::default();
     let files = (5..last).map(|n| at("new", n));
     let files = files.chain((0..5).map(|n| at("old", n))).collect();
-    let files = moves::with_stamps(files, &opts);
-    let hidden = &mut moves::Hidden::default();
-    let plan = (opts.targets)
-        .plan(&db, &root, Vec::new(), files, hidden, &opts, &inodes)
-        .unwrap();
+    let plan = plan_of(&db, &root, files, &opts);
     let chains: Vec<&Chain> = plan.chains.iter().collect();
     assert_eq!(chains.len(), SONGS - 5);
     let changed = [at("new", 7), at("new", BATCH_FILES), at("old", 3)];
@@ -299,7 +304,7 @@ fn of_many_chains_only_those_with_a_change_are_not_made() {
     let made = make(&db, &chains, &opts, &inodes).unwrap();
     let mut gone = 0;
     for (chain, made) in chains.iter().zip(made) {
-        let m = &chain.moves[0];
+        let m = chain.last();
         assert_eq!(made, !changed.contains(&m.to.path), "{:?}", m.to.path);
         let is_at = if made {
             &m.to.path
@@ -308,7 +313,7 @@ fn of_many_chains_only_those_with_a_change_are_not_made() {
         };
         let now = db.get_track(m.track.id).unwrap().unwrap();
         assert_eq!(now.backing_path, *is_at);
-        if let Some(displaced) = &chain.displaced {
+        if let Some(displaced) = chain.displaced() {
             assert_eq!(db.get_track(displaced.id).unwrap().is_none(), made);
             gone += usize::from(made);
         }
@@ -321,15 +326,16 @@ fn of_many_chains_only_those_with_a_change_are_not_made() {
 #[test]
 fn a_batch_of_chains_has_its_limits() {
     let world = Swapped::new();
-    let (ring, chain) = (world.plan.chains.iter()).partition::<Vec<&Chain>, _>(|c| c.is_ring());
+    let (ring, chain) = (world.plan.chains.iter())
+        .partition::<Vec<&Chain>, _>(|c| matches!(c.end, moves::End::First));
     let kept_of = |chain: &Chain| -> u64 {
-        let tracks = chain.moves.iter().map(|m| &m.track);
+        let tracks = chain.moves().map(|m| &m.track);
         tracks
             .map(|t| t.backing_size - t.bounds.audio_length())
             .sum()
     };
     let (ring, chain) = (ring[0], chain[0]);
-    assert_eq!((ring.moves.len(), chain.moves.len()), (2, 1));
+    assert_eq!((ring.len(), chain.len()), (2, 1));
     assert_eq!((kept_of(ring), kept_of(chain)), (88, 44));
 
     assert_eq!(

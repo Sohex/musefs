@@ -405,10 +405,7 @@ fn every_backing_path_reader_refuses_an_over_cap_path() {
         db.get_track_by_path(Path::new(std::ffi::OsStr::from_bytes(&long))),
     );
     refused("list_tracks", db.list_tracks());
-    refused(
-        "tracks_by_fingerprint",
-        db.tracks_by_fingerprint(&fingerprint),
-    );
+    refused("tracks_of_sizes", db.tracks_of_sizes(&[0].into()));
     refused("track_identity", db.track_identity(id));
     refused("list_backing_paths", db.list_backing_paths());
 }
@@ -453,10 +450,7 @@ fn every_backing_path_reader_refuses_a_path_that_is_not_a_blob() {
 
     refused("get_track", db.get_track(id));
     refused("list_tracks", db.list_tracks());
-    refused(
-        "tracks_by_fingerprint",
-        db.tracks_by_fingerprint(&fingerprint),
-    );
+    refused("tracks_of_sizes", db.tracks_of_sizes(&[0].into()));
     refused("track_identity", db.track_identity(id));
     refused("list_backing_paths", db.list_backing_paths());
 }

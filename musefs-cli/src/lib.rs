@@ -3,7 +3,6 @@
 //! files), `mount` (serve a read-only FUSE view of that store), and the store
 //! maintenance commands `vacuum` and `migrate`.
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -479,14 +478,20 @@ pub fn run_scan(
     opts.checksum = checksum.into();
     opts.strictness = match_mode.into();
     opts.force = force;
-    let paths = targets.iter().filter_map(|t| std::fs::canonicalize(t).ok());
-    opts.targets = musefs_core::Targets::new(paths.map(|path| (path, Vec::new())).collect());
     let mut undone = 0u64;
-    for target in targets {
-        reporter.start_target();
-        let start = Instant::now();
-        let stats = musefs_core::scan_directory_with(&db, target, &opts)
-            .with_context(|| format!("scanning {}", target.display()))?;
+    let mut failed = None;
+    let mut start = Instant::now();
+    reporter.start_target();
+    musefs_core::scan_all(&db, targets, &opts, &mut |n, stats| {
+        let target = &targets[n];
+        let stats = match stats {
+            Ok(stats) => stats,
+            Err(e) => {
+                failed =
+                    Some(anyhow::Error::new(e).context(format!("scanning {}", target.display())));
+                return;
+            }
+        };
         undone += stats.failed + stats.raced + stats.unread;
         if !quiet {
             // Suspended like a log record: the bar is still ticking between
@@ -504,6 +509,11 @@ pub fn run_scan(
                 );
             });
         }
+        reporter.start_target();
+        start = Instant::now();
+    })?;
+    if let Some(e) = failed {
+        return Err(e);
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
@@ -536,90 +546,68 @@ fn warn_if_revalidate_owed<M>(db: &Db<M>, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A target to make a pass over.
-struct Outermost<'a> {
-    /// As it was given.
-    named: &'a PathBuf,
-    /// Where that was found to be, if anywhere.
-    path: Option<PathBuf>,
-    /// The canonical paths of the targets inside it.
-    nested: Vec<PathBuf>,
+/// What the passes of a revalidate, or of a preview of one, came to so far.
+struct Tally<'a> {
+    targets: &'a [PathBuf],
+    /// Those that lie in no other one.
+    count: usize,
+    refused: usize,
+    failed: Option<anyhow::Error>,
+    start: Instant,
 }
 
-impl Outermost<'_> {
-    /// Set `opts` up for this one, and return the path to give along. That is the one that
-    /// was compared with the other targets, whatever a link may lead to by now.
-    fn prepare(&mut self, opts: &mut musefs_core::ScanOptions) -> &Path {
-        opts.nested = std::mem::take(&mut self.nested);
-        opts.root_resolved = self.path.is_some();
-        self.path.as_ref().unwrap_or(self.named)
-    }
-}
-
-fn all_of(targets: &[Outermost<'_>]) -> musefs_core::Targets {
-    let with_nested = |t: &Outermost<'_>| Some((t.path.clone()?, t.nested.clone()));
-    musefs_core::Targets::new(targets.iter().filter_map(with_nested).collect())
-}
-
-/// The targets that lie in no other one, each with the canonical paths of those inside it.
-///
-/// Those are part of its pass. In one of their own they were counted twice, and a prune
-/// could refuse one, say that nothing was deleted, and delete it with the next (#854).
-/// A target that cannot be resolved stays, for the pass over it to say why. Not for a
-/// `prune`: it could be a drive inside another target, whose pass would not know to spare
-/// it. Where it would be is not to be guessed either, with links in the way. `looked` is
-/// called for each: a plugin gives thousands, which on a slow disk takes a while.
-fn outermost(targets: &[PathBuf], prune: bool, looked: impl Fn()) -> Result<Vec<Outermost<'_>>> {
-    let resolved = targets
-        .iter()
-        .map(|target| {
-            looked();
-            match std::fs::canonicalize(target) {
-                Ok(path) => Ok(Some(path)),
-                Err(e) if prune => Err(e).with_context(|| {
-                    format!(
-                        "refusing to prune, and nothing was deleted, because a target cannot be \
-                         reached: {}",
-                        target.display()
-                    )
-                }),
-                Err(_) => Ok(None),
-            }
-        })
-        .collect::<Result<Vec<Option<PathBuf>>>>()?;
-    let mut first: HashMap<&Path, usize> = HashMap::new();
-    for (n, path) in resolved.iter().enumerate() {
-        if let Some(path) = path {
-            first.entry(path).or_insert(n);
+impl<'a> Tally<'a> {
+    fn of(targets: &'a [PathBuf]) -> Self {
+        Tally {
+            targets,
+            count: targets.len(),
+            refused: 0,
+            failed: None,
+            start: Instant::now(),
         }
     }
-    let mut nested = vec![Vec::new(); targets.len()];
-    let mut outer = Vec::new();
-    for (n, path) in resolved.iter().enumerate() {
-        // The shortest of the paths above it that is a target lies in no other one.
-        let above = path.iter().flat_map(|path| path.ancestors());
-        match above.filter_map(|dir| first.get(dir)).last() {
-            Some(&m) if m != n => {
-                eprintln!(
-                    "musefs: {} is covered by {}",
-                    targets[n].display(),
-                    targets[m].display()
-                );
-                if *path != resolved[m] {
-                    nested[m].extend(path.clone());
-                }
+
+    /// What came of the pass over the target with this number, with that and how long it took, if
+    /// there was one and it went through.
+    fn over<T>(
+        &mut self,
+        n: usize,
+        of: musefs_core::OfTarget<T>,
+    ) -> Option<(&'a PathBuf, T, HumanDuration)> {
+        let target = &self.targets[n];
+        let e = match of {
+            musefs_core::OfTarget::CoveredBy(m) => {
+                self.count -= 1;
+                progress::suspend(|| {
+                    eprintln!(
+                        "musefs: {} is covered by {}",
+                        target.display(),
+                        self.targets[m].display()
+                    );
+                });
+                return None;
             }
-            _ => outer.push(n),
+            musefs_core::OfTarget::Over(Ok(done)) => {
+                let took = HumanDuration(self.start.elapsed());
+                self.start = Instant::now();
+                return Some((target, done, took));
+            }
+            musefs_core::OfTarget::Over(Err(e)) => e,
+        };
+        self.start = Instant::now();
+        match e {
+            // One unmounted drive says nothing about the targets after it.
+            musefs_core::CoreError::LibraryMissing { .. } if self.count > 1 => {
+                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
+                self.refused += 1;
+            }
+            e => {
+                let context = format!("revalidating {}", target.display());
+                self.failed = Some(anyhow::Error::new(e).context(context));
+            }
         }
+        None
     }
-    Ok(outer
-        .into_iter()
-        .map(|n| Outermost {
-            named: &targets[n],
-            path: resolved[n].clone(),
-            nested: std::mem::take(&mut nested[n]),
-        })
-        .collect())
 }
 
 /// Refuse to revalidate a store that is not there. To open it would make an empty one at what
@@ -666,44 +654,36 @@ pub fn run_revalidate(
     opts.prune = prune;
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets, prune, || reporter.looked())?;
-    opts.targets = all_of(&targets);
-    let count = targets.len();
     let mut undone = 0u64;
-    let mut refused = 0usize;
-    for mut outermost in targets {
-        let path = outermost.prepare(&mut opts).to_path_buf();
-        let target = outermost.named;
-        reporter.start_target();
-        let start = Instant::now();
-        let stats = match musefs_core::revalidate_with(&db, &path, &opts) {
-            // One unmounted drive says nothing about the targets after it.
-            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
-                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
-                refused += 1;
-                continue;
+    let mut tally = Tally::of(targets);
+    reporter.start_target();
+    musefs_core::revalidate_all(&db, targets, &opts, &mut |n, of| {
+        if let Some((target, stats, took)) = tally.over(n, of) {
+            undone += stats.failed + stats.raced + stats.unread + stats.kept;
+            if !quiet {
+                progress::suspend(|| {
+                    println!(
+                        "revalidated {}: {} updated, {} unchanged,{} {} pruned, {} failed{} in {}",
+                        target.display(),
+                        stats.updated,
+                        stats.unchanged,
+                        Moved(stats.moved.len(), "moved"),
+                        stats.pruned,
+                        stats.failed,
+                        Unread(stats.unread, stats.raced),
+                        took,
+                    );
+                });
             }
-            stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
-        };
-        undone += stats.failed + stats.raced + stats.unread + stats.kept;
-        if !quiet {
-            progress::suspend(|| {
-                println!(
-                    "revalidated {}: {} updated, {} unchanged,{} {} pruned, {} failed{} in {}",
-                    target.display(),
-                    stats.updated,
-                    stats.unchanged,
-                    Moved(stats.moved.len(), "moved"),
-                    stats.pruned,
-                    stats.failed,
-                    Unread(stats.unread, stats.raced),
-                    HumanDuration(start.elapsed()),
-                );
-            });
         }
+        reporter.start_target();
+    })?;
+    if let Some(e) = tally.failed {
+        return Err(e);
     }
     reporter.finish();
     warn_if_revalidate_owed(&db, db_path)?;
+    let Tally { refused, count, .. } = tally;
     anyhow::ensure!(
         refused == 0,
         "refused to prune {refused} of {count} targets, as reported above"
@@ -739,54 +719,46 @@ pub fn run_prune_preview(
     opts.checksum = checksum.into();
     opts.prune_recursive = recursive;
     opts.prune_confirmed = confirm;
-    let targets = outermost(targets, true, || reporter.looked())?;
-    opts.targets = all_of(&targets);
-    let count = targets.len();
     let mut undone = 0u64;
-    let mut refused = 0usize;
-    let mut before = musefs_core::Previewed::default();
-    for mut outermost in targets {
-        let path = outermost.prepare(&mut opts).to_path_buf();
-        let target = outermost.named;
+    let mut tally = Tally::of(targets);
+    reporter.start_target();
+    musefs_core::preview_prune_all(&db, targets, &opts, &mut |n, of| {
+        if let Some((target, (stats, tracks), took)) = tally.over(n, of) {
+            undone += stats.failed + stats.raced + stats.unread + stats.kept;
+            progress::suspend(|| {
+                for track in &stats.moved {
+                    println!(
+                        "would move {} to {}",
+                        track.from.display(),
+                        track.to.display()
+                    );
+                }
+                for track in &tracks {
+                    println!("would prune {}: {}", track.path.display(), track.reason);
+                }
+                if !quiet {
+                    println!(
+                        "dry run of {}: {} would be updated, {} unchanged,{} {} would be pruned, \
+                         {} failed{} in {}; nothing was written",
+                        target.display(),
+                        stats.updated,
+                        stats.unchanged,
+                        Moved(stats.moved.len(), "would be moved"),
+                        stats.pruned,
+                        stats.failed,
+                        Unread(stats.unread, stats.raced),
+                        took,
+                    );
+                }
+            });
+        }
         reporter.start_target();
-        let start = Instant::now();
-        let (stats, tracks) = match musefs_core::preview_prune(&db, &path, &opts, &mut before) {
-            Err(e @ musefs_core::CoreError::LibraryMissing { .. }) if count > 1 => {
-                progress::suspend(|| eprintln!("musefs: revalidating {}: {e}", target.display()));
-                refused += 1;
-                continue;
-            }
-            preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
-        };
-        undone += stats.failed + stats.raced + stats.unread + stats.kept;
-        progress::suspend(|| {
-            for track in &stats.moved {
-                println!(
-                    "would move {} to {}",
-                    track.from.display(),
-                    track.to.display()
-                );
-            }
-            for track in &tracks {
-                println!("would prune {}: {}", track.path.display(), track.reason);
-            }
-            if !quiet {
-                println!(
-                    "dry run of {}: {} would be updated, {} unchanged,{} {} would be pruned, \
-                     {} failed{} in {}; nothing was written",
-                    target.display(),
-                    stats.updated,
-                    stats.unchanged,
-                    Moved(stats.moved.len(), "would be moved"),
-                    stats.pruned,
-                    stats.failed,
-                    Unread(stats.unread, stats.raced),
-                    HumanDuration(start.elapsed()),
-                );
-            }
-        });
+    })?;
+    if let Some(e) = tally.failed {
+        return Err(e);
     }
     reporter.finish();
+    let Tally { refused, count, .. } = tally;
     anyhow::ensure!(
         refused == 0,
         "would refuse to prune {refused} of {count} targets, as reported above"
@@ -1279,6 +1251,11 @@ fn default_snapshot_path(db: &Path, from_version: i64) -> PathBuf {
     PathBuf::from(p)
 }
 
+fn stored_paths<M>(store: &Db<M>) -> Result<Vec<PathBuf>> {
+    let paths = store.list_backing_paths()?;
+    Ok(paths.into_iter().map(|(path, _)| path).collect())
+}
+
 /// The deepest directory containing every stored backing file — the one target
 /// a `revalidate` has to walk to reach the whole library.
 ///
@@ -1424,7 +1401,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         if store.count_tracks_awaiting_revalidate()? == 0 {
             return Ok(0);
         }
-        let root = common_library_root(&store.list_backing_paths()?);
+        let root = common_library_root(&stored_paths(&store)?);
         drop(store);
         return revalidate_upgraded(args, &root.ok_or_else(no_library_root)?);
     }
@@ -1813,7 +1790,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     // exclusive claim taken above is held for as long as it lives.
     let owed = store.count_tracks_awaiting_revalidate()?;
     let root = if owed > 0 {
-        common_library_root(&store.list_backing_paths()?)
+        common_library_root(&stored_paths(&store)?)
     } else {
         None
     };
@@ -2086,16 +2063,6 @@ mod tests {
     use super::test_args::parse_from;
 
     use super::*;
-
-    /// Resolving thousands of targets on a slow disk is not to look like being stuck.
-    #[test]
-    fn a_revalidate_reports_for_each_target_before_the_first_pass() {
-        let looked = std::cell::Cell::new(0);
-        let targets = ["/not-there/a", "/not-there/b", "/not-there/b"].map(PathBuf::from);
-        let outer = outermost(&targets, false, || looked.set(looked.get() + 1)).unwrap();
-        assert_eq!(looked.get(), 3);
-        assert_eq!(outer.len(), 3);
-    }
 
     /// #705: the warning names the count and the command while any track lacks
     /// both values a probe writes, and says nothing once none does.

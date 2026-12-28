@@ -5,8 +5,7 @@ use crate::models::{
 use crate::structural::set_structural_blocks_in;
 use crate::tags::{replace_tags_in, set_binary_tags_in};
 use crate::tracks::{
-    get_track_by_path_in, retarget_track_in, set_track_checksums_in, tracks_by_fingerprint_in,
-    upsert_track_in,
+    get_track_by_path_in, retarget_track_in, set_track_checksums_in, upsert_track_in,
 };
 use crate::{Db, DbError, ReadWrite, Result};
 use rusqlite::{Transaction, TransactionBehavior};
@@ -77,10 +76,6 @@ impl BulkWriter<'_> {
         content_hash: ChecksumWrite<'_>,
     ) -> Result<i64> {
         upsert_track_in(&self.tx, t, fingerprint, content_hash)
-    }
-
-    pub fn tracks_by_fingerprint(&self, fp: &str) -> Result<Vec<Track>> {
-        tracks_by_fingerprint_in(&self.tx, fp)
     }
 
     pub fn set_track_checksums(

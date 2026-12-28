@@ -408,24 +408,44 @@ leaves curated tags and art alone, and a corrected row no longer matches. New
 files are ignored: `revalidate` only touches rows that already exist in the
 store.
 
-A track goes with what is in its file, not with the path. What a command does about that is planned
-once, for all of its targets, before it writes anything:
+A command is one pass over all of its targets, not one for each. It looks at everything, says what
+becomes of each track and each file, and only then writes. So there is nothing that a target could
+tell the next one, and nothing turns on their order. What it finds and concludes is kept in types
+that leave no room for two answers:
 
-1. `Survey` (`scan/survey.rs`) looks at the store and at the files in all targets. Most files are
+1. `Targets` and `files_of` (`scan/library.rs`) resolve the targets once and list what is in them. A
+   `File` has all of its names. Where links are followed that goes by the device and inode number.
+   Otherwise each name is a file of its own.
+2. `Survey` (`scan/survey.rs`) looks at the store and at these files. Most files are
    their tracks' own by a look alone. One is read only if a track that is without its file had one
    as large. Once a track is without its file, the survey looks at the whole store and not just at
-   the targets, since that file can be at the path of any other track. A track behind a link is
-   out of reach (`There::Unsure`), unless the link leads to a file in the targets that has its bytes
-   (`There::LeadsTo`). Then that can be its file, as any other can.
-2. `decide` (`scan/whose.rs`) says what becomes of each track. It is given these facts and reads and
-   writes nothing, so it can be tried on every small library there is.
-3. `Whole` (`scan/whole.rs`) makes chains and rings of moves of that, and the lists of what is left
-   as it is, and why. `Targets` keeps it for the command. Each pass takes the moves to its own files
-   from it, and a dry run says them.
+   the targets, since that file can be at the path of any other track. What is at the path of a track
+   is one `There`: nothing, a file, a link that leads to a file with its bytes, or out of reach and
+   why.
+3. `decide` (`scan/whose.rs`) says what becomes of each track. It is given these facts and reads and
+   writes nothing, so it can be tried on every small library there is. A file is given to a track in
+   one step (`Deal::give`), which refuses one that has a track already.
+4. `Plan` (`scan/plan.rs`) makes chains and rings of moves of that, and has one outcome for each track
+   (`OfTrack`) and one for each file (`OfFile`). A track that can be of a file by what is known of both
+   (`Perhaps`) is not the same as one of which nothing is known (`Guess`).
+5. `scan/add.rs` and `scan/refresh.rs` share that out to the targets, for the report, and carry it
+   out. A dry run is the second of these without a writer.
+
+Each question that several of these steps ask has its answer in one place. Do not compare stamps or
+paths by hand beside them:
+
+| Question | Answer |
+| -------- | ------ |
+| Does a file look like the one that a track had? | `Looks::of` (`scan/whose.rs`) |
+| Is a path excluded, and which target sees to it? | `Scope` (`scan/library.rs`) |
+| What is at a path, links not followed? | `Here::at` (`scan.rs`) |
+| Can the file of a track that is to be deleted still be somewhere? | `Hidden::doubt` (`scan/moves.rs`) |
+| Whose is each file? | `Plan::make` (`scan/plan.rs`), for `scan` and `revalidate` |
 
 `decide` goes from what is certain to what is not. A file with the inode number of the track at its
 path is that track's, whatever its size: it was changed where it is. Then each file goes to the
-track that had its inode number, if there are links enough for all tracks that had it. A copy in
+track that had its inode number, if there are links enough for all tracks that had it, and what is in
+it is what that had. Of a track without a fingerprint the size and time have to do for that. A copy in
 the place of a file keeps the track. Of the rest, a file goes to the one track that had its bytes,
 if no other could have had them. All else is in doubt, and stays as it is.
 
@@ -442,31 +462,26 @@ which something has changed is left out whole, and the others are made. The old 
 `backing_path` is unique. A prune that finds none of a target's files is refused before the first
 move is made.
 
-`scan` uses the same plan, but only once it comes to a new file with the fingerprint of a track that
-is not seen to have its own (`survey::look_for`, which the survey goes by as well). It sets that
-aside (`moves::Aside`), and judges nothing itself: where all tracks have theirs, the plan would add
-the file too. Once there is a plan, that alone counts, since the first moves change the store. Nothing else in a scan says that a file
-has moved. It makes the moves that end at a new path, and leaves those that only change places, so
-what it does with known files does not turn on what else is new. It deletes no track, so what would
-take that is left. The new paths that are of no track, and those in the targets that were freed, get
-tracks of their own at the end (`WritePolicy::AddNew`). So does a file that `--match` refuses, since
-that is known to be none of the tracks. `--force` sets aside only a new file, of a track whose path
-is gone, and adds one that is unclear. It reads every path that the store knows anew, so it makes no
-move from one that has another file. Whether a track is excluded is one answer for the whole
-command (`Targets::exclude`): it goes by the target that the track is in.
+`scan` makes the same plan, before it reads any new file, and nothing else in it says whose a file
+is. Most scans need no more of the store than `Survey::is_settled` asks for: the tracks that had a
+file as large as a new one. If all of these have their files, no new file can be one that has moved.
+A scan makes the moves that end at a new path (`Makes::ToNew`), and leaves those that only change
+places, so what it does with known files does not turn on what else is new. It deletes no track, so
+what would take that is left. The moves come first. Then the new files that are of no track, and those
+whose paths were freed, get tracks of their own. So does a file that `--match` refuses, since that is
+known to be none of the tracks. `--force` reads every path that the store knows anew, so it makes no
+move from one that has another file, and adds a new file that is unclear. Whether a track is excluded
+is one answer for the whole command (`Scope::of_track`): it goes by the target that the track is in.
 
-A command does each file once (`Targets::seen_to`), also if one target is inside another or has a
-link to what is in it. Where links are followed, all names of a file in the targets count as that
-file, by its device and inode number (`OneFile`). It gets one track, by the first of its names that
-is free, and none if one of them has a track that is the file's (`HasTrack`). If a track may be of
-another file, the plan is made first, before the scan reads any file. For that the targets are listed before the first pass, if there
-are several.
+A file gets one track, by the first of its names that is free, and none if a track that has its path
+at one of them is its own (`OfTrack::has_its_path`). If it gets none, that is said once.
 
 A file that is left out for a track that cannot be looked at is said with what keeps that
-(`survey::OutOfReach`), since `--confirm` deletes no track that is excluded or whose path has a link.
+(`OutOfReach`), since `--confirm` deletes no track that is excluded or whose path has a link.
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
-whose file may be there is kept without `--confirm`.
+whose file may be there is kept without `--confirm`. One that could not even be looked at has no
+size, and may be the file of any track.
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned
 root whose backing file is gone, or is present but refused as unsupported (a
@@ -485,14 +500,13 @@ a target inside the root is held to that too, and its tracks are kept. The files
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
 the file and the folders above it one last time, and requires the row to be as it was when
-the pass began, since another scan may have pointed it at a moved file or a plugin tagged
-it. A root, or a target inside it, that has become a link by the start of its pass fails
-the pass. `ingest_unit` looks
+the command began, since another scan may have pointed it at a moved file or a plugin tagged
+it. If a target, or one inside it, has become a link since the targets were resolved, the command
+fails before it does anything. `ingest_unit` looks
 at the file again as well, and stores nothing of one that has been replaced since it was
 read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
 is the same pass without a writer, so the tracks it lists are the ones the prune
-would delete or move. For several roots, `Previewed` takes along what the ones before would have
-done. Pruning is scoped to the scanned root, so revalidating one library
+would delete or move. Pruning is scoped to the scanned root, so revalidating one library
 root never removes tracks belonging to another. Because a track is keyed by its
 *canonical* backing path, a file scanned via `--follow-symlinks` whose real
 target lives outside the scanned root falls outside the prune scope: if that

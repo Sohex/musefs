@@ -39,6 +39,9 @@ pub enum CoreError {
         root: std::path::PathBuf,
         tracks: u64,
     },
+    /// A prune was given a target that cannot be resolved.
+    #[error("refusing to prune, and nothing was deleted, because a target cannot be reached: {0}")]
+    TargetOutOfReach(#[source] Box<CoreError>),
     /// An exclusion that names nothing.
     #[error("--exclude {exclude:?} is neither the name of a folder or file nor a path to one")]
     InvalidExclusion { exclude: std::path::PathBuf },
@@ -183,6 +186,9 @@ impl CoreError {
                 root: "/music".into(),
                 tracks: 1,
             },
+            CoreError::TargetOutOfReach(Box::new(CoreError::Io(
+                std::io::Error::from_raw_os_error(2),
+            ))),
             CoreError::InvalidExclusion {
                 exclude: "/".into(),
             },
@@ -245,7 +251,7 @@ mod variant_sample_tests {
     use super::CoreError;
 
     /// How many variants `CoreError` has.
-    const VARIANTS: usize = 24;
+    const VARIANTS: usize = 25;
 
     /// A variant's place in declaration order. Exhaustive, with no wildcard,
     /// so a new variant does not compile until it is given a place here; giving
@@ -255,6 +261,7 @@ mod variant_sample_tests {
         match err {
             CoreError::Db(_) => 0,
             CoreError::DbOpen { .. } => 1,
+            CoreError::TargetOutOfReach(_) => 24,
             CoreError::Format(_) => 2,
             CoreError::InvalidTemplate(_) => 3,
             CoreError::Mp4MetadataTooLarge { .. } => 4,

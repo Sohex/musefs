@@ -1538,8 +1538,7 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
         prune: true,
         ..ScanOptions::default()
     };
-    let (preview, tracks) =
-        crate::preview_prune(&db, dir.path(), &opts, &mut crate::Previewed::default()).unwrap();
+    let (preview, tracks) = crate::preview_prune(&db, dir.path(), &opts).unwrap();
     assert!(tracks.is_empty());
     assert_eq!((preview.updated, preview.failed), (0, 1), "{preview:?}");
     let pruned = crate::revalidate_with(&db, dir.path(), &opts).unwrap();

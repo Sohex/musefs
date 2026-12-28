@@ -237,8 +237,7 @@ clears every stored fingerprint, because the value now includes sampled audio
 and the old ones were computed without it. The next `revalidate` recomputes
 them with no flag needed, since it re-probes a row missing the checksum its tier
 asks for; a plain `scan` does not, because it leaves already-tracked rows alone.
-Until then those rows cannot be move-recovered, exactly as an unfingerprinted
-row never could, so run one pass before moving files around, and `mount`,
+Until then those rows cannot be move-recovered, so run one pass before moving files around, and `mount`,
 `scan` and `revalidate` each print a warning with the number still waiting.
 The upgrade clears every stored `content_hash` too. Before #689 was fixed, a
 fingerprint-tier rescan of a rewritten file could keep the old bytes' hash, so
@@ -258,10 +257,13 @@ without a track. Files that only swapped names among each other have no new path
 track until a `revalidate` or `scan` of a folder that has them all. If a deleted song's track is in
 the way, or it is not clear whose a file is, [the tracks stay as they
 are](maintenance.md#files-that-were-renamed-or-moved) and the file counts as failed. `scan --force`
-gives each file the tags that are in it and does none of this for the paths it knows. Move recovery
-only applies to rows that were fingerprinted before the move. Rows scanned under `--checksum=none`
-have no fingerprint, and once their files move nothing can give them one. Run a fingerprint-tier
-`musefs revalidate` over them *before* moving the files, while each row still points at its file.
+gives each file the tags that are in it and does none of this for the paths it knows. A row without a
+fingerprint, from a scan with `--checksum=none`, only follows its file if that has the inode number,
+the size and the modification time that it had, as after a rename on the same drive. If musefs has no
+inode number either, or the file went to another drive, nothing tells which file it is. Then a
+new file of exactly that size gets no track, since it may be the one, and a prune keeps the row. Run a
+fingerprint-tier `musefs revalidate` over such rows *before* moving the files, while each row still
+points at its file.
 
 A `content_hash` only ever describes the file a row currently points at. A pass
 that computes no full hash — a `fingerprint`-tier revalidate of a rewritten file,

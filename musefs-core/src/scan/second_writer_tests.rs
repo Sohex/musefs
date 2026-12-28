@@ -421,15 +421,17 @@ fn a_nested_target_without_any_of_its_files_is_kept() {
         for name in ["usb/leftover", "usb/x/leftover"] {
             std::fs::write(lib.root.join(name), b"").unwrap();
         }
+        let targets = around(
+            &lib,
+            nested.iter().map(|name| lib.root.join(name)).collect(),
+        );
         let opts = ScanOptions {
             prune: true,
             prune_confirmed: confirmed,
-            nested: nested.iter().map(|name| lib.root.join(name)).collect(),
             ..ScanOptions::default()
         };
-        let (preview, _) =
-            preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default()).unwrap();
-        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        let preview = preview_over(&lib, &targets, &opts).unwrap();
+        let stats = pass_over(&lib, &targets, &opts).unwrap();
         assert_eq!((stats.kept, stats.pruned), (kept, 2 - kept), "{nested:?}");
         assert_eq!((preview.kept, preview.pruned), (kept, 2 - kept));
         assert_eq!(lib.names().len(), 1 + usize_from(kept));
@@ -447,43 +449,44 @@ fn a_nested_target_that_goes_during_the_prune_is_kept() {
         set_hook(&AFTER_KNOWN_HOOK, move || {
             std::fs::rename(&usb, &away).unwrap();
         });
+        let targets = around(&lib, nested);
         let opts = ScanOptions {
             prune: true,
             prune_recursive: true,
             prune_confirmed: confirmed,
-            nested,
             ..ScanOptions::default()
         };
-        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        let stats = pass_over(&lib, &targets, &opts).unwrap();
         clear_hook(&AFTER_KNOWN_HOOK);
         assert_eq!((stats.kept, stats.pruned), (kept, 1 - kept));
     }
 }
 
-/// A root that was resolved before the pass is the one that the pass is over, or none is.
+/// The target that was resolved is the one that the pass is over, or none is.
 #[test]
-fn a_root_that_leads_elsewhere_by_now_is_left_alone() {
+fn a_target_that_leads_elsewhere_by_now_is_left_alone() {
     let lib = Library::with(&["a", "b"]);
     std::fs::remove_file(lib.path("a")).unwrap();
-    let link = lib.dir.path().join("link");
-    std::os::unix::fs::symlink(&lib.root, &link).unwrap();
-    let mut opts = ScanOptions {
+    let opts = ScanOptions {
         prune: true,
-        root_resolved: true,
         ..ScanOptions::default()
     };
-    let refused = revalidate_with(&lib.db, &link, &opts).unwrap_err();
+    // Given as a link in the first place it is followed, as ever.
+    let link = lib.dir.path().join("link");
+    std::os::unix::fs::symlink(&lib.root, &link).unwrap();
+    let (preview, _) = preview_prune(&lib.db, &link, &opts).unwrap();
+    assert_eq!(preview.pruned, 1);
+
+    let targets = around(&lib, Vec::new());
+    let away = lib.dir.path().join("away");
+    std::fs::rename(&lib.root, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &lib.root).unwrap();
+    let refused = pass_over(&lib, &targets, &opts).unwrap_err();
     assert!(refused.to_string().contains("nothing was done there"));
     assert_eq!(lib.names(), ["a", "b"]);
-    // Given as a link in the first place it is followed, as ever.
-    opts.root_resolved = false;
-    let (preview, _) = preview_prune(&lib.db, &link, &opts, &mut Previewed::default()).unwrap();
-    assert_eq!(preview.pruned, 1);
-    opts.root_resolved = true;
-    assert_eq!(
-        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
-        1
-    );
+    std::fs::remove_file(&lib.root).unwrap();
+    std::fs::rename(&away, &lib.root).unwrap();
+    assert_eq!(pass_over(&lib, &targets, &opts).unwrap().pruned, 1);
 }
 
 /// The same goes for the targets inside it. What a link in place of one leads to is not what
@@ -505,13 +508,13 @@ fn a_nested_target_that_leads_elsewhere_by_now_is_left_alone() {
             other.join("a.flac")
         };
         std::os::unix::fs::symlink(instead, &target).unwrap();
+        let targets = around(&lib, vec![target]);
         let opts = ScanOptions {
             prune: true,
-            nested: vec![target],
             ..ScanOptions::default()
         };
-        let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
-        let refused = revalidate_with(&lib.db, &lib.root, &opts).unwrap_err();
+        let preview = preview_over(&lib, &targets, &opts);
+        let refused = pass_over(&lib, &targets, &opts).unwrap_err();
         assert!(refused.to_string().contains("nothing was done there"));
         assert_eq!(preview.unwrap_err().to_string(), refused.to_string());
         assert_eq!(lib.names(), ["gone", "here", "usb/a"]);
@@ -528,14 +531,14 @@ fn an_excluded_file_does_not_show_that_a_drive_is_there() {
     ] {
         let lib = Library::with(names);
         std::fs::remove_file(lib.path("usb/gone")).unwrap();
+        let targets = around(&lib, nested.iter().map(|name| lib.place(name)).collect());
         let mut opts = ScanOptions {
             prune: true,
             prune_recursive: true,
-            nested: nested.iter().map(|name| lib.place(name)).collect(),
             exclude: Exclusions::new(&["keep.flac".into()]).unwrap(),
             ..ScanOptions::default()
         };
-        match revalidate_with(&lib.db, &lib.root, &opts) {
+        match pass_over(&lib, &targets, &opts) {
             Ok(stats) => assert_eq!((stats.pruned, stats.kept, nested), (0, 1, Some("usb"))),
             Err(e) => assert!(nested.is_none() && e.to_string().contains("none of"), "{e}"),
         }
@@ -543,7 +546,7 @@ fn an_excluded_file_does_not_show_that_a_drive_is_there() {
 
         std::fs::remove_file(lib.path("usb/keep")).unwrap();
         opts.prune_confirmed = true;
-        let pruned = revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned;
+        let pruned = pass_over(&lib, &targets, &opts).unwrap().pruned;
         assert_eq!(pruned, 1);
         assert!(lib.names().contains(&"usb/keep".to_owned()));
     }
@@ -625,15 +628,15 @@ fn a_nested_target_with_only_a_file_out_of_reach_is_kept() {
     let Some(locked) = Locked::new(vec![lib.root.join("usb/x")]) else {
         return;
     };
+    let targets = around(&lib, vec![lib.root.join("usb")]);
     let opts = ScanOptions {
         prune: true,
-        nested: vec![lib.root.join("usb")],
         ..ScanOptions::default()
     };
-    let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
-    let stats = revalidate_with(&lib.db, &lib.root, &opts);
+    let preview = preview_over(&lib, &targets, &opts);
+    let stats = pass_over(&lib, &targets, &opts);
     drop(locked);
-    let (preview, stats) = (preview.unwrap().0, stats.unwrap());
+    let (preview, stats) = (preview.unwrap(), stats.unwrap());
     assert_eq!((stats.kept, stats.pruned), (1, 0));
     assert_eq!((preview.kept, preview.pruned), (1, 0));
     assert_eq!(lib.names().len(), 3);
@@ -670,15 +673,12 @@ impl Drop for Locked {
 fn a_nested_target_with_one_of_its_files_is_pruned() {
     let lib = Library::with(&["here", "usb/a", "usb/b"]);
     std::fs::remove_file(lib.path("usb/a")).unwrap();
+    let targets = around(&lib, vec![lib.root.join("usb")]);
     let opts = ScanOptions {
         prune: true,
-        nested: vec![lib.root.join("usb")],
         ..ScanOptions::default()
     };
-    assert_eq!(
-        revalidate_with(&lib.db, &lib.root, &opts).unwrap().pruned,
-        1
-    );
+    assert_eq!(pass_over(&lib, &targets, &opts).unwrap().pruned, 1);
     assert_eq!(lib.names(), ["here", "usb/b"]);
 }
 
@@ -794,7 +794,7 @@ fn a_prune_does_not_follow_a_link_out_of_its_target() {
         follow_symlinks: true,
         ..ScanOptions::default()
     };
-    let (_, listed) = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default()).unwrap();
+    let (_, listed) = preview_prune(&lib.db, &lib.root, &opts).unwrap();
     assert_eq!(listed, []);
     let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
     assert_eq!(stats.pruned, 0);
@@ -842,16 +842,16 @@ fn a_preview_goes_on_from_the_ones_before_it() {
             })),
             ..ScanOptions::default()
         };
-        let mut before = Previewed::default();
-        let previews = order.map(|n| {
-            preview_prune(&lib.db, &roots[n], &opts, &mut before)
-                .unwrap()
-                .0
-        });
+        let targets = order.map(|n| roots[n].clone());
+        let previews = previews(&lib, &targets, &opts);
         assert_eq!(reported.load(Ordering::Relaxed), 1, "what it does is shown");
-        let real = order.map(|n| revalidate_with(&lib.db, &roots[n], &opts).unwrap());
+        let real = passes(&lib, &targets, &opts);
+        let [previews, real] =
+            [previews, real].map(|all| all.into_iter().map(Result::unwrap).collect::<Vec<_>>());
         assert_eq!(previews, real, "{order:?}");
-        assert_eq!((real[0].updated, real[1].updated), (1, 0));
+        // To the target that has them, wherever the first link to it was.
+        let of = |n: usize| &real[order.iter().position(|m| *m == n).unwrap()];
+        assert_eq!((of(0).updated, of(1).updated), (0, 1));
         assert_eq!(real[0].pruned + real[1].pruned, 2);
         assert!(lib.names().contains(&"b/same".to_owned()));
     }
@@ -871,18 +871,72 @@ fn a_preview_goes_on_from_one_that_was_refused() {
         follow_symlinks: true,
         ..ScanOptions::default()
     };
-    let refused = |result: Result<RevalidateStats>| match result {
-        Err(crate::error::CoreError::LibraryMissing { tracks, .. }) => assert_eq!(tracks, 1),
+    let refused = |result: &Result<RevalidateStats>| match result {
+        Err(crate::error::CoreError::LibraryMissing { tracks, .. }) => assert_eq!(*tracks, 1),
         other => panic!("not refused: {other:?}"),
     };
-    let mut before = Previewed::default();
-    let mut preview = |root| preview_prune(&lib.db, root, &opts, &mut before).map(|(s, _)| s);
-    refused(preview(&roots[0]));
-    let previewed = preview(&roots[1]).unwrap();
-    refused(revalidate_with(&lib.db, &roots[0], &opts));
-    let real = revalidate_with(&lib.db, &roots[1], &opts).unwrap();
-    assert_eq!((real.updated, real.unchanged), (0, 1));
-    assert_eq!(previewed, real);
+    let previewed = previews(&lib, &roots, &opts);
+    let real = passes(&lib, &roots, &opts);
+    for passes in [&previewed, &real] {
+        refused(&passes[0]);
+        let second = passes[1].as_ref().unwrap();
+        assert_eq!((second.updated, second.unchanged), (1, 0));
+    }
+    assert_eq!(previewed[1].as_ref().unwrap(), real[1].as_ref().unwrap());
+    let track = lib
+        .db
+        .get_track_by_path(&lib.path("b/changed"))
+        .unwrap()
+        .unwrap();
+    let meta = std::fs::metadata(lib.path("b/changed")).unwrap();
+    assert!(BackingStamp::from_track(&track).matches_live(&BackingStamp::from_metadata(&meta)));
+}
+
+/// The library with these targets inside it.
+fn around(lib: &Library, nested: Vec<PathBuf>) -> library::Targets {
+    let path = lib.root.clone();
+    library::Targets::new(vec![library::Target { path, nested }])
+}
+
+fn pass_over(
+    lib: &Library,
+    targets: &library::Targets,
+    opts: &ScanOptions,
+) -> Result<RevalidateStats> {
+    revalidate_one(&lib.db, Some(&lib.db), targets, opts, &Arc::default()).map(|(stats, _)| stats)
+}
+
+fn preview_over(
+    lib: &Library,
+    targets: &library::Targets,
+    opts: &ScanOptions,
+) -> Result<RevalidateStats> {
+    revalidate_one(&lib.db, None, targets, opts, &Arc::default()).map(|(stats, _)| stats)
+}
+
+/// What one command says of each of these, and a dry run of it.
+fn passes(lib: &Library, targets: &[PathBuf], opts: &ScanOptions) -> Vec<Result<RevalidateStats>> {
+    let mut all = Vec::new();
+    revalidate_all(&lib.db, targets, opts, &mut |_, of| match of {
+        OfTarget::Over(pass) => all.push(pass),
+        OfTarget::CoveredBy(_) => {}
+    })
+    .unwrap();
+    all
+}
+
+fn previews(
+    lib: &Library,
+    targets: &[PathBuf],
+    opts: &ScanOptions,
+) -> Vec<Result<RevalidateStats>> {
+    let mut all = Vec::new();
+    preview_prune_all(&lib.db, targets, opts, &mut |_, of| match of {
+        OfTarget::Over(pass) => all.push(pass.map(|(stats, _)| stats)),
+        OfTarget::CoveredBy(_) => {}
+    })
+    .unwrap();
+    all
 }
 
 /// An album whose name begins with a dot shows that its drive is there only if its song can
@@ -968,7 +1022,7 @@ fn a_prune_deletes_what_the_shared_table_says() {
         let Some(locked) = Locked::new(locked.iter().map(|f| lib.root.join(f)).collect()) else {
             continue;
         };
-        let preview = preview_prune(&lib.db, &lib.root, &opts, &mut Previewed::default());
+        let preview = preview_prune(&lib.db, &lib.root, &opts);
 
         let between = case["between"].as_object();
         if let Some((change, arg)) = between.and_then(|b| b.iter().next()) {
@@ -1181,4 +1235,69 @@ fn a_file_that_may_have_moved_is_hashed_with_the_store_free() {
     clear_hook(&DURING_FULL_HASH_HOOK);
     assert!(wrote.load(Ordering::Relaxed));
     assert_eq!(lib.names(), ["new"]);
+}
+
+/// A plugin gives thousands of targets, which on a slow disk is not to look like being stuck. Those
+/// in another one are part of that, wherever they are given.
+#[test]
+fn targets_are_resolved_once_with_a_sign_of_life_for_each() {
+    let lib = Library::with(&["a/1", "a/in/2", "b/3"]);
+    let looked = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&looked);
+    let opts = ScanOptions {
+        progress: Some(ProgressSink::new(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..ScanOptions::default()
+    };
+    let given = ["a/in", "b", "a", "b"].map(|name| lib.root.join(name));
+    let resolved = library::Targets::resolve(&given, &opts);
+    assert_eq!(looked.load(Ordering::Relaxed), 4);
+    assert_eq!(resolved.given, [1, 2]);
+    assert_eq!(resolved.covered, [(0, 2), (3, 1)]);
+    let targets: Vec<_> = resolved.targets.iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(targets[0].path, given[1]);
+    assert!(targets[0].nested.is_empty());
+    assert_eq!(
+        (&targets[1].path, &targets[1].nested),
+        (&given[2], &vec![given[0].clone()])
+    );
+}
+
+/// A target that cannot be reached ends a command there, once those before it are done. A prune
+/// does nothing at all then: it can be a drive inside another target.
+#[test]
+fn a_command_with_a_target_out_of_reach_ends_there() {
+    let lib = Library::with(&["a/1", "a/2", "b/3"]);
+    lib.write("a/1", 7);
+    std::fs::remove_file(lib.path("a/2")).unwrap();
+    let targets = ["a", "gone", "b"].map(|name| lib.root.join(name));
+    let mut opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let all = passes(&lib, &targets, &opts);
+    assert_eq!(all.len(), 1);
+    let refused = all[0].as_ref().unwrap_err().to_string();
+    assert!(
+        refused.contains("refusing to prune, and nothing was deleted"),
+        "{refused}"
+    );
+    assert_eq!(lib.names(), ["a/1", "a/2", "b/3"]);
+
+    opts.prune = false;
+    let all = passes(&lib, &targets, &opts);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].as_ref().unwrap().updated, 1);
+    assert!(all[1].is_err());
+
+    lib.write("a/4", 8);
+    lib.write("b/5", 9);
+    let mut all = Vec::new();
+    scan_all(&lib.db, &targets, &opts, &mut |n, of| all.push((n, of))).unwrap();
+    assert!(
+        matches!(&all[..], [(0, Ok(first)), (1, Err(_))] if first.scanned == 1),
+        "{all:?}"
+    );
+    assert_eq!(lib.names(), ["a/1", "a/2", "a/4", "b/3"]);
 }
