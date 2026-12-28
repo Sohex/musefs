@@ -255,8 +255,8 @@ files move or drives come back.
   look offline, unless the folder is a target by itself.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
   to `--prune --recursive` ([what a prune keeps](../guide/maintenance.md#what-a-prune-keeps)).
-- The last look at a file comes just before its track is deleted or moved. A file that
-  comes back in the instant between the two is missed. A scan of it in that instant finds
+- The last look at a file comes just before its track is deleted or moved, for up to 256 moves at a
+  time. A file that comes back in the instant between the two is missed. A scan of it in that instant finds
   the track still there; the next one adds it again.
 - Programs that write to the store without `musefs_common` have only the
   [store contract](../architecture/store.md#the-external-writer-contract) to hold them to
@@ -287,6 +287,7 @@ files move or drives come back.
 - `musefs-core/tests/moved_files.rs::a_renamed_file_with_a_new_hard_link_gets_no_second_track`
 - `musefs-core/tests/moved_files.rs::a_forced_scan_takes_up_a_file_that_is_left_with_the_track_of_another`
 - `musefs-core/tests/moved_files.rs::a_scan_adds_nothing_outside_its_target`
+- `musefs-core/src/scan/moves_tests.rs::of_many_chains_only_those_with_a_change_are_not_made`
 - `musefs-core/src/scan/whose_tests.rs::no_library_of_three_paths_loses_a_track_that_may_have_a_file`:
   every library of three paths, each with any track and any file. No track is deleted while a file
   could be its own, none goes to other bytes or to a file that is as much another's, and the order

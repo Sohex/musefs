@@ -1,6 +1,6 @@
 //! Between the look at the files and the write, anything can happen to either.
 
-use super::moves;
+use super::moves::{self, Chain, make};
 use super::whole::Whole;
 use super::*;
 
@@ -44,7 +44,7 @@ impl Swapped {
             ..opts
         };
         let hidden = &mut moves::Hidden::default();
-        let files = moves::with_stamps(files.to_vec()).collect();
+        let files = moves::with_stamps(files.to_vec(), &opts);
         let targets = &opts.targets;
         let plan = targets.plan(&db, &root, Vec::new(), files, hidden, &opts, &inodes);
         let plan = plan.unwrap();
@@ -64,16 +64,12 @@ impl Swapped {
 
     /// Make all chains, and say which were.
     fn make(&self) -> [bool; 2] {
+        let chains: Vec<&Chain> = self.plan.chains.iter().collect();
+        let (opts, inodes) = (ScanOptions::default(), InodeKeeping::default());
+        let all = make(&self.db, &chains, &opts, &inodes).unwrap();
         let mut made = [false; 2];
-        for chain in &self.plan.chains {
-            let ring = chain.displaced.is_none();
-            made[usize::from(!ring)] = moves::make(
-                &self.db,
-                chain,
-                &ScanOptions::default(),
-                &InodeKeeping::default(),
-            )
-            .unwrap();
+        for (chain, was_made) in chains.into_iter().zip(all) {
+            made[usize::from(chain.displaced.is_some())] = was_made;
         }
         made
     }
@@ -247,4 +243,136 @@ fn a_track_that_is_held_up_outlasts_a_confirmed_prune() {
     // Then nobody is in between, and it goes through.
     let stats = revalidate_with(&db, &root, &opts).unwrap();
     assert_eq!((stats.pruned, stats.moved.len(), stats.failed), (1, 1, 0));
+}
+
+/// More than are written at a time, some of which have changed. Those stay as they are, with the
+/// tracks in their way, and all others move.
+#[test]
+fn of_many_chains_only_those_with_a_change_are_not_made() {
+    const SONGS: usize = 2 * BATCH_FILES + 10;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |folder: &str, n: usize| root.join(folder).join(format!("{n:04}.wav"));
+    for folder in ["old", "new"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    for n in 0..SONGS {
+        let mut song = wav(1);
+        let end = song.len() - 2;
+        song[end..].copy_from_slice(&u16::try_from(n).unwrap().to_le_bytes());
+        std::fs::write(at("old", n), song).unwrap();
+    }
+    let db = Db::open_in_memory().unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    scan_directory_with(&db, &root, &opts).unwrap();
+    let before = db.list_tracks().unwrap();
+    // Each of the last ones goes to the name of one that is gone.
+    let last = SONGS - 5;
+    for n in 0..SONGS {
+        let to = if n < last {
+            at("new", n)
+        } else {
+            at("old", n - last)
+        };
+        std::fs::rename(at("old", n), to).unwrap();
+    }
+    for n in 0..5 {
+        std::fs::remove_file(at("new", n)).unwrap();
+    }
+    let inodes = InodeKeeping::default();
+    let files = (5..last).map(|n| at("new", n));
+    let files = files.chain((0..5).map(|n| at("old", n))).collect();
+    let files = moves::with_stamps(files, &opts);
+    let hidden = &mut moves::Hidden::default();
+    let plan = (opts.targets)
+        .plan(&db, &root, Vec::new(), files, hidden, &opts, &inodes)
+        .unwrap();
+    let chains: Vec<&Chain> = plan.chains.iter().collect();
+    assert_eq!(chains.len(), SONGS - 5);
+    let changed = [at("new", 7), at("new", BATCH_FILES), at("old", 3)];
+    for path in &changed {
+        std::fs::write(path, wav(9)).unwrap();
+    }
+    let made = make(&db, &chains, &opts, &inodes).unwrap();
+    let mut gone = 0;
+    for (chain, made) in chains.iter().zip(made) {
+        let m = &chain.moves[0];
+        assert_eq!(made, !changed.contains(&m.to.path), "{:?}", m.to.path);
+        let is_at = if made {
+            &m.to.path
+        } else {
+            &m.track.backing_path
+        };
+        let now = db.get_track(m.track.id).unwrap().unwrap();
+        assert_eq!(now.backing_path, *is_at);
+        if let Some(displaced) = &chain.displaced {
+            assert_eq!(db.get_track(displaced.id).unwrap().is_none(), made);
+            gone += usize::from(made);
+        }
+    }
+    assert_eq!(gone, 4);
+    assert_eq!(db.list_tracks().unwrap().len(), before.len() - gone);
+}
+
+/// By their number, by how much is kept of them, and never none.
+#[test]
+fn a_batch_of_chains_has_its_limits() {
+    let world = Swapped::new();
+    let (ring, chain) = (world.plan.chains.iter()).partition::<Vec<&Chain>, _>(|c| c.is_ring());
+    let kept_of = |chain: &Chain| -> u64 {
+        let tracks = chain.moves.iter().map(|m| &m.track);
+        tracks
+            .map(|t| t.backing_size - t.bounds.audio_length())
+            .sum()
+    };
+    let (ring, chain) = (ring[0], chain[0]);
+    assert_eq!((ring.moves.len(), chain.moves.len()), (2, 1));
+    assert_eq!((kept_of(ring), kept_of(chain)), (88, 44));
+
+    assert_eq!(
+        moves::batch_of(&vec![chain; BATCH_FILES + 1], u64::MAX),
+        BATCH_FILES
+    );
+    assert_eq!(
+        moves::batch_of(&vec![ring; BATCH_FILES], u64::MAX),
+        BATCH_FILES / 2
+    );
+    assert_eq!(moves::batch_of(&[chain; 3], u64::MAX), 3);
+    assert_eq!(moves::batch_of(&[chain; 3], 88), 2);
+    assert_eq!(moves::batch_of(&[chain; 3], 89), 3);
+    assert_eq!(moves::batch_of(&[ring; 3], 88), 1);
+    assert_eq!(moves::batch_of(&[ring; 3], 0), 1);
+}
+
+/// Each answer is that of the item at its place, however many are asked at a time.
+#[test]
+fn what_is_asked_of_many_comes_back_in_their_order() {
+    let items: Vec<u64> = (0..50).collect();
+    for jobs in [1, 2, 8] {
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&looks);
+        let opts = ScanOptions {
+            jobs,
+            progress: Some(ProgressSink::new(move |_| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..ScanOptions::default()
+        };
+        let at_once = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let answers = moves::ask_all(&items, &opts, |n| {
+            let now = at_once.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis((50 - n) / 10));
+            at_once.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            n * 2
+        });
+        assert_eq!(answers, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!(looks.load(std::sync::atomic::Ordering::Relaxed), 50);
+        let most = most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(most <= jobs && (jobs == 1) == (most == 1), "{jobs}: {most}");
+    }
 }

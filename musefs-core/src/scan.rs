@@ -2218,7 +2218,7 @@ impl Targets {
         } else {
             rows
         };
-        let survey = survey::Survey::take(&rows, files, &is_excluded, &is_in_targets, opts, inodes);
+        let survey = survey::Survey::take(rows, files, &is_excluded, &is_in_targets, opts, inodes);
         let rules = whose::Rules {
             prune: opts.prune,
             confirmed: opts.prune_confirmed,
@@ -3394,16 +3394,13 @@ fn scan_directory_in(
     // With a plan, each pass does its part. One that is over had none yet, so that part is done now.
     if !aside.found.is_empty() || is_planned {
         let mut new: BTreeSet<PathBuf> = aside.found.iter().map(|f| f.path.clone()).collect();
-        let files = walked.iter().filter_map(|path| {
-            let meta = std::fs::metadata(path).ok()?;
-            Some((path.clone(), BackingStamp::from_metadata(&meta)))
-        });
         // A file target is one of these too.
         let files = if root.is_file() {
-            moves::with_stamps(new.iter().cloned().collect()).collect()
+            new.iter().cloned().collect()
         } else {
-            files.collect()
+            walked.clone()
         };
+        let files = moves::with_stamps(files, opts);
         // With links followed, a file is walked once, but can have moved to its other name.
         let own = root.is_file().then(|| root.to_path_buf());
         let here: HashSet<PathBuf> = (walked.iter().chain(&new).chain(&own)).cloned().collect();
@@ -3424,9 +3421,9 @@ fn scan_directory_in(
             let to_new = to_new.map(PathBuf::as_path);
             opts.targets.take(&whole, to_new)
         };
-        for n in to_new {
-            let chain = &whole.chains[n];
-            let made = moves::make(db, chain, opts, inodes)?;
+        let to_new: Vec<&moves::Chain> = to_new.iter().map(|n| &whole.chains[*n]).collect();
+        let made = moves::make(db, &to_new, opts, inodes)?;
+        for (chain, made) in to_new.into_iter().zip(made) {
             for m in &chain.moves {
                 new.remove(&m.to.path);
                 opts.targets.seen_to().insert(m.to.path.clone());
@@ -3438,7 +3435,10 @@ fn scan_directory_in(
                 }
             }
             // What has the old path of a track that went elsewhere has none itself now.
-            for path in chain.moves.iter().map(|m| &m.track.backing_path) {
+            // Where there was none before that, there was none as it went either.
+            let left = (chain.moves.iter())
+                .filter(|m| !matches!(m.left_behind, moves::LeftBehind::Nothing));
+            for path in left.map(|m| &m.track.backing_path) {
                 if !made
                     || !is_there(path, &mut HashMap::new())
                     || db.get_track_by_path(path)?.is_some()
@@ -4559,9 +4559,14 @@ fn revalidate_pass<M>(
     let in_reach = |path: &Path| path.starts_with(root) && opts.exclude.find(path, root).is_none();
     // It is made before anything is written, and then stays as it is for the whole command.
     let rows = if single { Vec::new() } else { rows };
-    let is_open = !changed.is_empty()
-        || !loose.is_empty()
-        || existing.keys().any(|path| in_reach(path) && is_gone(path));
+    let is_open = !changed.is_empty() || !loose.is_empty() || {
+        // Those that the walk has come to are there.
+        let found: HashSet<&Path> = walked.iter().map(|(path, _)| path.as_path()).collect();
+        let mut rest = existing
+            .keys()
+            .filter(|path| !found.contains(path.as_path()));
+        rest.any(|path| in_reach(path) && is_gone(path))
+    };
     let whole = if is_open {
         opts.targets
             .plan(db, root, rows, walked, &mut hidden, opts, inodes)?
@@ -4653,12 +4658,12 @@ fn revalidate_pass<M>(
             return Err(refused);
         }
     }
-    for n in mine {
-        let chain = &whole.chains[n];
-        let made = match writer {
-            Some(writer) => moves::make(writer, chain, opts, inodes)?,
-            None => true,
-        };
+    let mine: Vec<&moves::Chain> = mine.iter().map(|n| &whole.chains[*n]).collect();
+    let made = match writer {
+        Some(writer) => moves::make(writer, &mine, opts, inodes)?,
+        None => vec![true; mine.len()],
+    };
+    for (chain, made) in mine.into_iter().zip(made) {
         if !made {
             for m in &chain.moves {
                 changed_since(&failures, &m.to.path);

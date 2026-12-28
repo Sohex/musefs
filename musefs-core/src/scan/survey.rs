@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use musefs_db::Track;
 
-use super::moves::{Found, look_at_all};
+use super::moves::{Found, ask_all, look_at_all};
 use super::whose::{Bytes, FileFact, There, TrackFact};
 use super::{InodeKeeping, ScanOptions, linked_folder};
 use crate::freshness::BackingStamp;
@@ -43,10 +43,15 @@ pub(super) enum Look {
 
 /// `links` remembers which folders are links.
 pub(super) fn look_for(track: &Track, links: &mut HashMap<PathBuf, bool>) -> Look {
-    let path = &track.backing_path;
-    if linked_folder(path, links).is_some() {
+    if linked_folder(&track.backing_path, links).is_some() {
         return Look::Unsure;
     }
+    look_at_path(track)
+}
+
+/// The same for one that is not behind a link.
+fn look_at_path(track: &Track) -> Look {
+    let path = &track.backing_path;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {
             let stamp = BackingStamp::from_metadata(&meta);
@@ -65,7 +70,7 @@ impl Survey {
     /// `tracks` are those of the store, and `files` those in all targets, by canonical path.
     /// `is_excluded` and `is_in_targets` are for the path of a track.
     pub(super) fn take(
-        tracks: &[Track],
+        tracks: Vec<Track>,
         files: Vec<(PathBuf, BackingStamp)>,
         is_excluded: &dyn Fn(&Path) -> bool,
         is_in_targets: &dyn Fn(&Path) -> bool,
@@ -114,11 +119,25 @@ impl Survey {
             }
         }
         for part in [first, rest] {
-            for n in part {
-                let track = &tracks[n];
-                let path = &track.backing_path;
-                opts.looked();
-                let there = match look_for(track, &mut links) {
+            // This can be the whole store, so several at a time. The folders above are few.
+            let part: Vec<(usize, bool)> = (part.into_iter())
+                .map(|n| {
+                    (
+                        n,
+                        linked_folder(&tracks[n].backing_path, &mut links).is_some(),
+                    )
+                })
+                .collect();
+            let looks = ask_all(&part, opts, |&(n, is_behind_link)| {
+                if is_behind_link {
+                    Look::Unsure
+                } else {
+                    look_at_path(&tracks[n])
+                }
+            });
+            for ((n, _), look) in part.into_iter().zip(looks) {
+                let path = &tracks[n].backing_path;
+                let there = match look {
                     Look::Its => continue,
                     _ if is_excluded(path) => There::Unsure,
                     Look::Other(stamp) => {
@@ -178,7 +197,7 @@ impl Survey {
             });
             survey.files.push((stamp, found));
         }
-        for (n, track) in tracks.iter().enumerate() {
+        for (n, track) in tracks.into_iter().enumerate() {
             let there = match (file_at.get(&track.backing_path), without.get(&n)) {
                 (Some(&f), _) => There::File(f),
                 (None, Some(there)) => *there,
@@ -197,7 +216,7 @@ impl Survey {
             } else {
                 there
             };
-            let had = BackingStamp::from_track(track);
+            let had = BackingStamp::from_track(&track);
             let has = match there {
                 There::File(f) => Some(survey.files[f].0),
                 _ => None,
@@ -210,9 +229,9 @@ impl Survey {
                 there,
                 looks_same: has
                     .is_some_and(|has| (has.size, has.mtime_ns) == (had.size, had.mtime_ns)),
-                untouched: has.is_some_and(|has| is_untouched(track, &has)),
+                untouched: has.is_some_and(|has| is_untouched(&track, &has)),
             });
-            survey.tracks.push(track.clone());
+            survey.tracks.push(track);
         }
         survey
     }

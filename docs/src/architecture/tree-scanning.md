@@ -435,8 +435,10 @@ number, by its bytes, or by its size if the bytes are not known. It does not rel
 so a mistake there leaves a track where it is and does not delete it. A track is also not deleted for
 a file that has only the right bytes, and not the inode number, without `--confirm`.
 
-`make` (`scan/moves.rs`) carries out each chain in one transaction, after it has read the files again
-and with the rows as they were read. The old rows are parked at a path that no file can have, since
+`make` (`scan/moves.rs`) carries out the chains, many in one transaction, as new files are stored. It
+reads the files of a batch again first, several at a time and with the store free. With the store
+locked it looks at all of them once more, and compares the rows with those that were read. A chain of
+which something has changed is left out whole, and the others are made. The old rows are parked at a path that no file can have, since
 `backing_path` is unique. A prune that finds none of a target's files is refused before the first
 move is made.
 
