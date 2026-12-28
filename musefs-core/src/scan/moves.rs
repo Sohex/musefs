@@ -16,7 +16,7 @@ use musefs_db::{ChecksumWrite, Db, Track};
 
 use super::{
     ChecksumTier, Failure, FolderState, InodeKeeping, MatchStrictness, ProbeOutcome, ScanOptions,
-    Unit, effective_jobs, hash_confirm, is_gone, is_supported_audio, linked_folder,
+    Unit, effective_jobs, hash_confirm, is_gone, is_supported_audio, is_there, linked_folder,
     probe_file_caught, refresh_structural_into, still_as_probed,
 };
 use crate::error::Result;
@@ -65,20 +65,6 @@ impl<'a> Aside<'a> {
     }
 }
 
-/// Whether the file at the path of `track` is there and not the one that was read, by what
-/// a look at it says. One that a link leads to from a folder above is not at that path: it
-/// says nothing of the one that was.
-pub(super) fn is_replaced(track: &Track) -> bool {
-    std::fs::symlink_metadata(&track.backing_path).is_ok_and(|meta| {
-        meta.is_file()
-            && !BackingStamp::from_track(track).matches_live(&BackingStamp::from_metadata(&meta))
-    }) && !is_behind_link(&track.backing_path)
-}
-
-fn is_behind_link(path: &Path) -> bool {
-    linked_folder(path, &mut HashMap::new()).is_some()
-}
-
 /// The files, each with what a look at it says, that are not known to be those of their tracks.
 pub(super) fn with_stamps(paths: Vec<PathBuf>) -> impl Iterator<Item = (PathBuf, BackingStamp)> {
     paths.into_iter().filter_map(|path| {
@@ -87,12 +73,30 @@ pub(super) fn with_stamps(paths: Vec<PathBuf>) -> impl Iterator<Item = (PathBuf,
     })
 }
 
+/// What the plan found at the old path of a track that goes to another.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LeftBehind {
+    Nothing,
+    File(BackingStamp),
+    /// A link that leads to this file.
+    LinkTo(BackingStamp),
+}
+
+impl LeftBehind {
+    fn is_still_at(self, path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
+        match self {
+            LeftBehind::Nothing => is_gone(path),
+            LeftBehind::File(stamp) => still_as_probed(path, stamp),
+            LeftBehind::LinkTo(stamp) => !is_there(path, links) && still_as_probed(path, stamp),
+        }
+    }
+}
+
 /// A track that goes to another path.
 #[derive(Debug)]
 pub(super) struct Move {
     pub(super) track: Track,
-    /// The file that is at its old path now, if there is one.
-    left_behind: Option<BackingStamp>,
+    left_behind: LeftBehind,
     pub(super) to: Found,
     /// The full hash of the file, if it took that to tell.
     content_hash: Option<String>,
@@ -101,7 +105,7 @@ pub(super) struct Move {
 impl Move {
     pub(super) fn new(
         track: Track,
-        left_behind: Option<BackingStamp>,
+        left_behind: LeftBehind,
         to: Found,
         content_hash: Option<String>,
     ) -> Move {
@@ -126,7 +130,7 @@ pub(super) struct Chain {
 impl Chain {
     /// Whether none of the old paths has a file.
     pub(super) fn leaves_nothing(&self) -> bool {
-        self.moves.iter().all(|m| m.left_behind.is_none())
+        !(self.moves.iter()).any(|m| matches!(m.left_behind, LeftBehind::File(_)))
     }
 
     /// Whether they only change places, and none goes to a name that is new.
@@ -238,7 +242,6 @@ pub(super) fn make(
     #[cfg(test)]
     super::fire_hook(&super::BEFORE_MOVE_HOOK);
     let mut links = HashMap::new();
-    let mut is_real = |path: &Path| linked_folder(path, &mut links).is_none();
     // Read before the store is locked. Its pictures and tags are those that it had, by its
     // fingerprint, and all of a long chain would not fit in memory.
     let mut probed = Vec::new();
@@ -248,7 +251,7 @@ pub(super) fn make(
             Ok(ProbeOutcome::Probed(mut file, stamp, checksums))
                 if stamp == m.to.stamp
                     && checksums.fingerprint == m.to.fingerprint
-                    && is_real(&m.to.path) =>
+                    && linked_folder(&m.to.path, &mut links).is_none() =>
             {
                 file.pictures = Vec::new();
                 file.binary_tags = Vec::new();
@@ -276,10 +279,7 @@ pub(super) fn make(
                 && BackingStamp::from_track(&now) == BackingStamp::from_track(&m.track)
         });
         let free = (store.get_track_by_path(&m.to.path)?).is_none_or(|t| ids.contains(&t.id));
-        let away = match m.left_behind {
-            Some(other) => still_as_probed(path, other),
-            None => is_gone(path),
-        };
+        let away = m.left_behind.is_still_at(path, &mut links);
         if !(same && free && away && still_as_probed(&m.to.path, m.to.stamp)) {
             return Ok(false);
         }

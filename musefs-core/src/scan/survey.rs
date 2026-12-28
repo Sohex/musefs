@@ -10,7 +10,7 @@ use musefs_db::Track;
 
 use super::moves::{Found, look_at_all};
 use super::whose::{Bytes, FileFact, There, TrackFact};
-use super::{InodeKeeping, ScanOptions, is_gone, linked_folder};
+use super::{InodeKeeping, ScanOptions, linked_folder};
 use crate::freshness::BackingStamp;
 
 /// The tracks and files that are not known to belong together by a look at them.
@@ -28,6 +28,37 @@ pub(super) struct Survey {
 /// Whether nothing that a look tells has changed.
 fn is_untouched(track: &Track, has: &BackingStamp) -> bool {
     BackingStamp::from_track(track).matches_live(has)
+}
+
+/// What is at the path of a track, so far as a look tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    /// The file that it had.
+    Its,
+    Other(BackingStamp),
+    Nothing,
+    /// Out of reach, or a link, which leads to somewhere else. That says nothing of its file.
+    Unsure,
+}
+
+/// `links` remembers which folders are links.
+pub(super) fn look_for(track: &Track, links: &mut HashMap<PathBuf, bool>) -> Look {
+    let path = &track.backing_path;
+    if linked_folder(path, links).is_some() {
+        return Look::Unsure;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let stamp = BackingStamp::from_metadata(&meta);
+            if is_untouched(track, &stamp) {
+                Look::Its
+            } else {
+                Look::Other(stamp)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Look::Nothing,
+        _ => Look::Unsure,
+    }
 }
 
 impl Survey {
@@ -87,26 +118,15 @@ impl Survey {
                 let track = &tracks[n];
                 let path = &track.backing_path;
                 opts.looked();
-                let is_linked = linked_folder(path, &mut links).is_some();
-                let there = match std::fs::symlink_metadata(path) {
-                    _ if is_linked => There::Unsure,
-                    // One that is excluded and has its file is as good as any other.
-                    Ok(meta) if is_excluded(path) => {
-                        if is_untouched(track, &BackingStamp::from_metadata(&meta)) {
-                            continue;
-                        }
-                        There::Unsure
-                    }
+                let there = match look_for(track, &mut links) {
+                    Look::Its => continue,
                     _ if is_excluded(path) => There::Unsure,
-                    Ok(meta) if meta.is_file() => {
-                        let stamp = BackingStamp::from_metadata(&meta);
-                        if !is_untouched(track, &stamp) {
-                            stamps.insert(path.clone(), stamp);
-                        }
+                    Look::Other(stamp) => {
+                        stamps.insert(path.clone(), stamp);
                         continue;
                     }
-                    Err(_) if is_gone(path) => There::Nothing,
-                    _ => There::Unsure,
+                    Look::Nothing => There::Nothing,
+                    Look::Unsure => There::Unsure,
                 };
                 without.insert(n, there);
             }
@@ -167,6 +187,13 @@ impl Survey {
             let there = if is_excluded(&track.backing_path) {
                 survey.excluded.insert(survey.tracks.len());
                 There::Unsure
+            } else if there == There::Unsure
+                && let Ok(real) = std::fs::canonicalize(&track.backing_path)
+                && let Some(&f) = file_at.get(&real)
+                && let Bytes::Known(bytes) = &survey.file_facts[f].bytes
+                && Some(bytes) == track.fingerprint.as_ref()
+            {
+                There::LeadsTo(f)
             } else {
                 there
             };

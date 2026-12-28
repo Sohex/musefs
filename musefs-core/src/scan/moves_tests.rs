@@ -92,7 +92,8 @@ fn a_ring_and_a_chain_are_made() {
     assert_eq!(["2.wav", "1.wav", "3.wav"].map(|name| world.id(name)), ids);
     assert_eq!(world.stored().len(), 3);
     for track in world.db.list_tracks().unwrap() {
-        assert!(!moves::is_replaced(&track));
+        let look = super::survey::look_for(&track, &mut HashMap::new());
+        assert_eq!(look, super::survey::Look::Its);
     }
 }
 

@@ -37,6 +37,8 @@ pub(super) enum There {
     Nothing,
     /// Out of reach, excluded or behind a link.
     Unsure,
+    /// A link, or behind one, that leads to the file with this index, which has its bytes.
+    LeadsTo(usize),
     /// The file with this index.
     File(usize),
 }
@@ -296,7 +298,11 @@ pub(super) fn decide(
         let Some(copies) = copies.get(bytes) else {
             continue;
         };
-        let free = copies.iter().copied().find(|&f| !in_doubt[f]);
+        // The file that a link in its place leads to goes before any other copy.
+        let free = match tracks[tracks_with[0]].there {
+            There::LeadsTo(f) => Some(f).filter(|f| copies.contains(f) && !in_doubt[*f]),
+            _ => copies.iter().copied().find(|&f| !in_doubt[f]),
+        };
         let one = match (&tracks_with[..], free) {
             (&[n], Some(f))
                 if fate[n].is_none()

@@ -2416,16 +2416,14 @@ fn an_exclusion_that_cannot_be_meant_changes_nothing() {
 /// A file that is found elsewhere takes its track along, but not one that is left out.
 #[test]
 fn a_track_that_is_excluded_does_not_move_to_another_file() {
-    let moves = ["new/a.flac", "usb/a.flac"];
-    let stays = ["new/a.flac"];
-    for (target, exclude, wanted) in [
-        (".", "usb", &moves[..]),
-        (".", "./usb", &moves),
+    for (target, exclude, is_excluded) in [
+        (".", "usb", true),
+        (".", "./usb", true),
         // Beside the target, so that only a scan of more would read it.
-        ("new", "usb", &moves),
-        ("new", "./usb", &moves),
-        (".", "other", &stays),
-        ("new", "music", &stays),
+        ("new", "usb", true),
+        ("new", "./usb", true),
+        (".", "other", false),
+        ("new", "music", false),
     ] {
         let library = Excluding::new(&["usb/a.flac"]);
         assert_eq!(library.run(&["scan", "."]).0, Some(0));
@@ -2436,13 +2434,21 @@ fn a_track_that_is_excluded_does_not_move_to_another_file() {
         )
         .unwrap();
         let (code, said) = library.run(&["scan", target, "--exclude", exclude]);
-        assert_eq!(code, Some(0), "{said}");
-        assert_eq!(library.tracks(), wanted, "{target} {exclude}: {said}");
+        let (wanted, at) = if is_excluded {
+            (2, "usb/a.flac")
+        } else {
+            (0, "new/a.flac")
+        };
+        assert_eq!(code, Some(wanted), "{said}");
+        assert_eq!(library.tracks(), [at], "{target} {exclude}: {said}");
         assert_eq!(
-            said.contains("the track of that is excluded"),
-            wanted.len() == 2,
+            said.contains("usb/a.flac, which `--exclude` leaves out"),
+            is_excluded,
             "{said}"
         );
+        // As that says.
+        assert_eq!(library.run(&["scan", target]).0, Some(0));
+        assert_eq!(library.tracks(), ["new/a.flac"], "{target} {exclude}");
     }
 }
 

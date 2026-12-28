@@ -24,7 +24,7 @@ symlinks are logged and skipped).
 A followed link is judged by the file it points at, not by its own name: a link
 named `track` or `notes.txt` that points at a FLAC is scanned as that FLAC, and
 one named `song.flac` that points at a text file counts as skipped. It is stored
-under the path it resolves to.
+under the path it resolves to. A file with several names (hard links) gets one track then.
 
 `--exclude` leaves something out: see [below](#leaving-folders-out).
 
@@ -149,18 +149,17 @@ drive there are often folders that only root, or another user, may read, and
 The warnings name the first ten folders that could not be read. `-vv` shows them all. If your music is in one folder of the
 drive, scan that one, and you need no `--exclude`.
 
-It is about what this run reads. Tracks that are in the store already stay there, and in the
-mount. [`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and
-neither updates nor prunes such tracks. Give both the same. It keeps the track of a missing file
-if one of that size is in what is left out ([what a prune
-keeps](maintenance.md#what-a-prune-keeps)). Nor does a track that is left out
-move along with its file: if you moved a song out of such a folder, `scan` says so, and adds it
-as a new one with the tags in the file. To keep the tags you gave it, run that scan without
-`--exclude`. With `-v`, a line says how much
-each one left out. A target that is itself left out is an error, and so is a link to one, one
-whose own name is left out, or one inside another target that leaves it out. What a link of that name leads to is only
-known by the link: give the path of the link, not its name, if another target names the folder
-behind it.
+It is about what this run reads. Tracks that are in the store already stay there, and in the mount.
+[`revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) takes it too, and neither
+updates nor prunes such tracks. Give both the same. It keeps the track of a missing file if one of
+that size is in what is left out ([what a prune keeps](maintenance.md#what-a-prune-keeps)). Nor
+does a track that is left out move along with its file: if you moved a song out of such a folder,
+`scan` leaves it out, says so and exits with `2`. A scan without `--exclude` takes the track along,
+with the tags you gave it. Or `scan --force` with the path of the file adds it as a new one, with
+the tags in the file. With `-v`, a line says how much each one left out. A target that is itself
+left out is an error, and so is a link to one, one whose own name is left out, or one inside
+another target that leaves it out. What a link of that name leads to is only known by the link:
+give the path of the link, not its name, if another target names the folder behind it.
 
 ### Files musefs does not serve
 

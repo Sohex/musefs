@@ -536,6 +536,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#893](https://github.com/Sohex/musefs/issues/893)): if one of its size is there, or one
   without a track that cannot be read. `--confirm` deletes it.
 
+- **A song that was moved out of an excluded folder waits for a scan without `--exclude`**. That
+  takes its track along, with the tags you gave it. The scan with `--exclude` says so and exits `2`.
+
+- **A folder that was moved and has a link in its place keeps its tracks**: a scan that gets to
+  where it is now moves them there. It added second ones, with the tags in the files.
+
+- **`scan --follow-symlinks` gives a file with several names one track**, also if it was renamed or
+  several folders are scanned at once.
+
 - **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
   names alone. If one was a hard link to a song, any command wrote over the song, `mount`

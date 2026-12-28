@@ -68,7 +68,7 @@ and exits with `2`, also with `--prune`. `--confirm` settles it. That is so if
 
 - the file has the right bytes but another inode number. It is a copy then, or was moved to another
   drive, or is on a filesystem that [does not keep inode numbers](installation.md);
-- the missing file may be in a folder that is left out, or be one that cannot be read;
+- the missing file may be in a folder that is left out, behind a link, or be one that cannot be read;
 - there is another file with the bytes of the missing one, and nothing says whose it is.
 
 Two files that are the same, byte for byte, are told apart by their inode numbers, which a rename
@@ -110,10 +110,11 @@ listed needs it because nothing shows what is in it. Hidden files, whose names b
 a dot, do not count as something: macOS leaves a `.DS_Store` in such a folder. An album
 or song with such a name does, like `...And Justice for All`, if the store has it.
 
-If a folder has since been replaced by a link, a file missing from where it leads needs
-`--confirm` as well, since the link says nothing of the drive that the folder was on. And
-a link in place of the file itself keeps the track, also if it leads nowhere: its drive
-may be away. Remove the link if the file is gone for good.
+If you moved a folder and left a link in its place, a `scan` or `revalidate` that gets to where it
+leads, with `--follow-symlinks` or as a target, moves the tracks there. Otherwise, a file missing
+from where it leads needs `--confirm` as well, since the link says nothing of the drive that the
+folder was on. And a link in place of the file itself keeps the track, also if it leads nowhere:
+its drive may be away. Remove the link if the file is gone for good.
 
 A target under which no stored track has its file needs `--confirm` too, whatever is
 left there. Without it that is an error, which exits `1` and prunes nothing under that

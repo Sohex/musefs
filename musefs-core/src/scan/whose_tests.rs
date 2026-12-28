@@ -29,6 +29,8 @@ fn size_of(song: Option<u8>) -> u64 {
 
 /// In the place of a file: the path cannot be looked at.
 const OUT_OF_REACH: u64 = 99;
+/// The same: a link that leads to the first file with the bytes that the track had.
+const LINK: u64 = 98;
 
 struct World {
     tracks: Vec<TrackFact>,
@@ -41,7 +43,7 @@ fn world(paths: &[Path], bytes: &[Option<u8>], kind: Kind) -> World {
     for (n, (track, file)) in paths.iter().enumerate() {
         let path = PathBuf::from(format!("/{n}"));
         let mut there = There::Nothing;
-        if *file == Some(OUT_OF_REACH) {
+        if matches!(file, Some(OUT_OF_REACH | LINK)) {
             there = There::Unsure;
         } else if let Some(ino) = file {
             there = There::File(files.len());
@@ -67,6 +69,15 @@ fn world(paths: &[Path], bytes: &[Option<u8>], kind: Kind) -> World {
             });
         }
     }
+    for track in &mut tracks {
+        let n: usize = track.path.to_str().unwrap()[1..].parse().unwrap();
+        let has_its_bytes = |file: &FileFact| matches!(&file.bytes, Bytes::Known(b) if Some(b) == track.fingerprint.as_ref());
+        if paths[n].1 == Some(LINK)
+            && let Some(f) = files.iter().position(has_its_bytes)
+        {
+            track.there = There::LeadsTo(f);
+        }
+    }
     World {
         tracks,
         files,
@@ -90,7 +101,7 @@ fn reversed(world: &World) -> World {
     let last = world.files.len();
     let mut tracks: Vec<TrackFact> = world.tracks.iter().rev().cloned().collect();
     for track in &mut tracks {
-        if let There::File(f) = &mut track.there {
+        if let There::File(f) | There::LeadsTo(f) = &mut track.there {
             *f = last - 1 - *f;
         }
     }
@@ -159,6 +170,9 @@ fn wrong(world: &World, plan: &Plan, rules: Rules) -> Option<String> {
                 return Some(format!("{n} may be where it was"));
             }
             let by_inode = |track: &TrackFact| track.ino.is_some() && track.ino == files[*f].ino;
+            if matches!(track.there, There::LeadsTo(to) if to != *f) && !by_inode(track) {
+                return Some(format!("{n} goes elsewhere than the link in its place"));
+            }
             let rival = tracks.iter().zip(plan).position(|(other, fate)| {
                 let is_without = matches!(
                     fate,
@@ -310,7 +324,7 @@ fn paths_of(inodes: &[Option<u64>], songs: &[Option<u8>], files: u64) -> Vec<Pat
     for ino in inodes {
         tracks.extend(songs.iter().map(|song| Some((*ino, *song))));
     }
-    let files: Vec<Option<u64>> = [None, Some(OUT_OF_REACH)]
+    let files: Vec<Option<u64>> = [None, Some(OUT_OF_REACH), Some(LINK)]
         .into_iter()
         .chain((0..files).map(Some))
         .collect();

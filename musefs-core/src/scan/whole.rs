@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use musefs_db::Track;
 
-use super::moves::{Chain, Found, Move, Refusal};
+use super::moves::{Chain, Found, LeftBehind, Move, Refusal};
 use super::survey::Survey;
 use super::whose::{Bytes, Fate, Rules, There, decide};
 use crate::freshness::BackingStamp;
@@ -45,10 +45,9 @@ pub(super) struct Whole {
     pub(super) left: BTreeMap<PathBuf, Left>,
     /// The files at the path of a track that goes elsewhere, that no track goes to.
     pub(super) freed: HashSet<PathBuf>,
-    /// The files without a track that can be of several, and why.
+    /// The files without a track that can be of one that is not certain, and what to do about it.
     pub(super) undecided: BTreeMap<PathBuf, String>,
-    /// Those of them that a scan adds all the same: `--match` says that they are none of the tracks
-    /// that they can be of, or all of these are excluded, and no matter for it.
+    /// Those of them that `--match` says are none of the tracks that they can be of.
     pub(super) refused: HashSet<PathBuf>,
     /// The files that could not be read.
     pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
@@ -159,17 +158,22 @@ impl Whole {
                 }
                 None if !can_be_of => {}
                 None | Some((_, Fate::Moves(_) | Fate::Displaced)) => {
-                    let why = "it can be that of more than one track, or of one that cannot be \
-                               looked at";
-                    whole.undecided.insert(fact.path.clone(), why.to_owned());
-                    if !held_at.contains_key(&f)
-                        && same.is_some_and(|all| all.iter().all(|n| excluded.contains(n)))
-                    {
-                        whole.refused.insert(fact.path.clone());
-                    }
+                    let left_out = (same.into_iter().flatten()).find(|n| excluded.contains(n));
+                    let why = match left_out {
+                        Some(&n) => format!(
+                            "it can be that of {}, which `--exclude` leaves out. A scan without \
+                             that can tell",
+                            tracks[n].backing_path.display()
+                        ),
+                        None => "it can be that of more than one track, or of one that cannot be \
+                                 looked at. `musefs revalidate --prune --confirm` deletes those \
+                                 tracks, and the next scan adds this file"
+                            .to_owned(),
+                    };
+                    whole.undecided.insert(fact.path.clone(), why);
                     if let (Some(&[n]), Some(found)) = (same.map(Vec::as_slice), &files[f].1)
                         && !held_at.contains_key(&f)
-                        && refused_to.contains(&n)
+                        && (refused_to.contains(&n) || excluded.contains(&n))
                         && confirm(&tracks[n], found).is_err_and(|why| why == Refusal::Another)
                     {
                         whole.refused.insert(fact.path.clone());
@@ -235,8 +239,9 @@ impl Whole {
                     break;
                 };
                 let left_behind = match track_facts[n].there {
-                    There::File(there) => Some(files[there].0),
-                    _ => None,
+                    There::File(there) => LeftBehind::File(files[there].0),
+                    There::LeadsTo(there) => LeftBehind::LinkTo(files[there].0),
+                    There::Nothing | There::Unsure => LeftBehind::Nothing,
                 };
                 let hash = hashes.remove(&f).flatten();
                 moves.push(Move::new(tracks[n].clone(), left_behind, found, hash));

@@ -355,8 +355,9 @@ What `--exclude` names is left out before anything else is asked of it (`exclude
 folder that cannot be read raises no error. A followed link is left out by its own name and by
 what it leads to. A prune asks the same of each stored path, since there may be nothing left to
 walk. An excluded track whose file is gone is not retargeted, and still counts as a candidate for
-a file that has moved: leaving it out must not make an ambiguous match a sure one. If no other track
-can have had the file, it is a new one. One that is excluded and has its own file has no part in it.
+a file that has moved: leaving it out must not make an ambiguous match a sure one. One that has its
+own file has no part in it. If none but an excluded one can have had the file, that is left as it is
+too: with a track of its own, the next scan without `--exclude` could not move the old one to it.
 
 Symlinks are **not followed by default**: a symlinked file or directory is
 logged (`RUST_LOG=debug`) and skipped, which keeps the walk immune to
@@ -413,7 +414,9 @@ once, for all of its targets, before it writes anything:
 1. `Survey` (`scan/survey.rs`) looks at the store and at the files in all targets. Most files are
    their tracks' own by a look alone. One is read only if a track that is without its file had one
    as large. Once a track is without its file, the survey looks at the whole store and not just at
-   the targets, since that file can be at the path of any other track.
+   the targets, since that file can be at the path of any other track. A track behind a link is
+   out of reach (`There::Unsure`), unless the link leads to a file in the targets that has its bytes
+   (`There::LeadsTo`). Then that can be its file, as any other can.
 2. `decide` (`scan/whose.rs`) says what becomes of each track. It is given these facts and reads and
    writes nothing, so it can be tried on every small library there is.
 3. `Whole` (`scan/whole.rs`) makes chains and rings of moves of that, and the lists of what is left
@@ -438,7 +441,9 @@ and with the rows as they were read. The old rows are parked at a path that no f
 move is made.
 
 `scan` uses the same plan, but only once it comes to a new file with the fingerprint of a track that
-may have lost its own, which it sets aside (`moves::Aside`). Nothing else in a scan says that a file
+is not seen to have its own (`survey::look_for`, which the survey goes by as well). It sets that
+aside (`moves::Aside`), and judges nothing itself: where all tracks have theirs, the plan would add
+the file too. Once there is a plan, that alone counts, since the first moves change the store. Nothing else in a scan says that a file
 has moved. It makes the moves that end at a new path, and leaves those that only change places, so
 what it does with known files does not turn on what else is new. It deletes no track, so what would
 take that is left. The new paths that are of no track, and those in the targets that were freed, get
@@ -447,6 +452,11 @@ that is known to be none of the tracks. `--force` sets aside only a new file, of
 is gone, and adds one that is unclear. It reads every path that the store knows anew, so it makes no
 move from one that has another file. Whether a track is excluded is one answer for the whole
 command (`Targets::exclude`): it goes by the target that the track is in.
+
+A command does each file once (`Targets::seen_to`), also if one target is inside another or has a
+link to what is in it. Where links are followed, all names of a file count as that file
+(`OneFile`): it gets one track, by the first of its names, and none if a track has one of them or
+goes there. For that the targets are listed before the first pass, if there are several.
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
 whose file may be there is kept without `--confirm`.

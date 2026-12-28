@@ -341,11 +341,74 @@ impl World {
                 );
             }
         }
+        // A track that is new is that of a file that had none, by any of its names.
+        let had: BTreeSet<i64> = (self.db.list_tracks().unwrap().iter())
+            .map(|track| track.id)
+            .collect();
+        // Another target can have a link to it, and does not know the names that it has here.
+        let linked_to: BTreeSet<PathBuf> = (self.links().iter())
+            .filter_map(|link| link.canonicalize().ok())
+            .collect();
+        for folder in targets.iter().filter(|_| self.follow) {
+            let of_file = |track: &&musefs_db::Track| {
+                let path = &track.backing_path;
+                let is_left_out = exclude == Some(&PathBuf::from("c*"))
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.as_encoded_bytes()[0] == b'c');
+                path.starts_with(folder) && !is_left_out && !path.is_symlink() && path.is_file()
+            };
+            for new in tracks.iter().filter(of_file) {
+                let file = inode(&new.backing_path);
+                let mut others = tracks.iter().filter(of_file).filter(|t| t.id != new.id);
+                assert!(
+                    had.contains(&new.id)
+                        || linked_to.contains(&new.backing_path)
+                        || others.all(|t| inode(&t.backing_path) != file),
+                    "{} is a file with a track",
+                    new.backing_path.display()
+                );
+            }
+        }
         let tracks = tracks.into_iter().map(|track| {
             let (title, is_served) = (title(&db, track.id), serves(&track));
             (track.backing_path, (title, is_served))
         });
-        (failed, tracks.collect())
+        let scanned = (failed, tracks.collect());
+        if !force {
+            self.costs_nothing(&db, &format!("{targets:?} without {exclude:?}"));
+        }
+        scanned
+    }
+
+    /// A scan of a part of the library, or in some order, is never why a later scan and prune of all
+    /// of it delete the title of a file that is there.
+    fn costs_nothing(&self, after: &Db, what: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = (self.db)
+            .copy_for_test(&dir.path().join("copy.db"))
+            .unwrap();
+        let [kept, wanted] = [after, &plain].map(|db| {
+            let opts = Self::options(|o| o.follow_symlinks = self.follow);
+            scan_directory_with(db, &self.root(), &opts).unwrap();
+            // One that would delete all is refused, and deletes nothing.
+            let _ = revalidate_with(
+                db,
+                &self.root(),
+                &pruning(|o| o.follow_symlinks = self.follow),
+            );
+            let tracks = db.list_tracks().unwrap();
+            tracks
+                .iter()
+                .filter_map(|t| title(db, t.id))
+                .collect::<BTreeSet<_>>()
+        });
+        let of_files = self.titles.values().flatten().map(|(title, _)| title);
+        for title in
+            of_files.filter(|title| wanted.contains(*title) && !self.unknown.contains(*title))
+        {
+            assert!(kept.contains(title), "{title} is lost by a scan of {what}");
+        }
     }
 
     /// The moves, with the inode that each is to, and the deletions of a prune of these targets. `None` if one is refused.
@@ -402,10 +465,22 @@ impl World {
     }
 
     fn files(&self) -> Vec<PathBuf> {
+        self.listed(false)
+    }
+
+    /// The symlinks, each in the place of a file that it led to at first.
+    fn links(&self) -> Vec<PathBuf> {
+        self.listed(true)
+    }
+
+    fn listed(&self, links: bool) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for folder in std::fs::read_dir(self.root()).unwrap() {
             for file in std::fs::read_dir(folder.unwrap().path()).unwrap() {
-                found.push(file.unwrap().path());
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_symlink() == links {
+                    found.push(file.path());
+                }
             }
         }
         found.sort();
@@ -636,7 +711,9 @@ impl World {
                         && tracks.iter().any(is_of_another)
                 })
         });
-        let held_up = has_moved_copy || !self.unknown.is_disjoint(&titles);
+        // Or a link has the path of one, which may be all that there is to see of its file.
+        let is_linked = tracks.iter().any(|track| track.backing_path.is_symlink());
+        let held_up = has_moved_copy || is_linked || !self.unknown.is_disjoint(&titles);
         // As many as it has names, if several had it: the link of each other one is gone.
         for (file, had) in &self.titles {
             let links = files.iter().filter(|path| inode(path) == *file).count();
@@ -700,7 +777,7 @@ fn change(world: &mut World, rng: &mut Rng) -> String {
     world.note_linked();
     let files = world.files();
     let one = files[rng.below(files.len())].clone();
-    let what = rng.below(18);
+    let what = rng.below(20);
     match what {
         0 => {
             let to = world.at(&format!("{}/n{}.wav", rng.below(2), rng.below(1 << 30)));
@@ -835,6 +912,17 @@ fn change(world: &mut World, rng: &mut Rng) -> String {
             let mut to = same.clone();
             to.rotate_left(1);
             rename_all(&same.into_iter().zip(to).collect::<Vec<_>>());
+        }
+        18 => {
+            // One goes elsewhere, and a link in its place leads there.
+            let to = world.at(&format!("{}/s{}.wav", rng.below(2), rng.below(1 << 30)));
+            std::fs::rename(&one, &to).unwrap();
+            std::os::unix::fs::symlink(to, one).unwrap();
+        }
+        19 => {
+            for link in world.links() {
+                std::fs::remove_file(link).unwrap();
+            }
         }
         7 if world.locked.is_none() => {
             set_mode(&one, 0);
@@ -1460,7 +1548,7 @@ fn a_folder_that_became_a_link_is_not_looked_through() {
         let old = old.expect("the track stays");
         assert_eq!(title(&world.db, old.id), Some(title_of(3)));
         assert!(!serves(old));
-        assert_eq!(tracks.len(), if revalidate { 2 } else { 3 });
+        assert_eq!(tracks.len(), 2, "it can be that of the new file");
     }
 }
 
@@ -2729,15 +2817,30 @@ fn a_file_at_a_path_that_a_track_leaves_is_counted_once() {
     }
 }
 
-/// A folder that is left out has had a track, and a file goes from there to the library. The
-/// track stays, and the file gets one of its own.
+/// It would lose the tags that it has there, by the next prune.
 #[test]
-fn a_file_from_an_excluded_folder_is_a_new_one() {
+fn a_file_from_an_excluded_folder_waits_for_a_scan_that_can_tell() {
     let world = library(&[("in/a.wav", 3), ("x/b.wav", 6)]);
     rename_each(&world, &[("in/a.wav", "x/a.wav")]);
     let exclude = Exclusions::new(&[PathBuf::from("in")]).unwrap();
-    let opts = World::options(|o| o.exclude = exclude);
+    let opts = World::options(|o| o.exclude = exclude.clone());
     let stats = scan_directory_with(&world.db, &world.root(), &opts).unwrap();
+    assert_eq!((stats.scanned, stats.failed), (0, 1));
+    assert!(!stored(&world).contains_key("x/a.wav"));
+    world.scan();
+    assert_eq!(stored(&world), titled(&[("x/a.wav", 3), ("x/b.wav", 6)]));
+}
+
+/// It is asked for by its path, so it gets the tags that are in it.
+#[test]
+fn a_forced_scan_adds_a_file_from_an_excluded_folder() {
+    let world = library(&[("in/a.wav", 3), ("x/b.wav", 6)]);
+    rename_each(&world, &[("in/a.wav", "x/a.wav")]);
+    let opts = World::options(|o| {
+        o.exclude = Exclusions::new(&[PathBuf::from("in")]).unwrap();
+        o.force = true;
+    });
+    let stats = scan_directory_with(&world.db, &world.at("x/a.wav"), &opts).unwrap();
     assert_eq!((stats.scanned, stats.failed), (1, 0));
     let now = stored(&world);
     assert_eq!(now["x/a.wav"], (Some(3), None));
@@ -2918,29 +3021,132 @@ fn a_copy_of_an_excluded_song_is_new_whatever_becomes_of_another_copy() {
     }
 }
 
-/// Whatever else the command has to look into, and in either order.
+/// In whatever order, and whatever else the command has to look into. So with one track that can
+/// have had the file, and with two.
 #[test]
-fn a_file_that_only_an_excluded_track_can_have_had_is_a_new_one() {
-    for targets in [["0", "1"], ["1", "0"]] {
-        let world = library(&[("0/c/x.wav", 9), ("0/a.wav", 3), ("0/b.wav", 6)]);
-        std::fs::create_dir(world.at("1")).unwrap();
-        rename_each(&world, &[("0/c/x.wav", "1/x.wav"), ("0/a.wav", "0/n.wav")]);
-        std::fs::copy(world.at("1/x.wav"), world.at("0/copy.wav")).unwrap();
+fn a_file_that_an_excluded_track_can_have_had_costs_that_nothing() {
+    for (targets, twice) in [
+        (["0", "1"], false),
+        (["1", "0"], false),
+        (["0", "1"], true),
+        (["1", "0"], true),
+    ] {
+        let mut world = library(&[("1/c/x.wav", 9), ("0/a.wav", 3), ("0/b.wav", 6)]);
+        if twice {
+            std::fs::hard_link(world.at("1/c/x.wav"), world.at("1/c/y.wav")).unwrap();
+            world.scan();
+            world.title_all();
+            world.revalidate(false);
+        }
+        write_song(&world.at("1/c/stays.wav"), 12);
+        let before = stored(&world);
+        rename_each(&world, &[("1/c/x.wav", "1/x.wav"), ("0/a.wav", "0/n.wav")]);
+        let _ = std::fs::remove_file(world.at("1/c/y.wav"));
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
             o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
             o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
         });
+        let mut failed = 0;
         for target in &targets {
-            let stats = scan_directory_with(&world.db, target, &opts).unwrap();
-            assert_eq!(stats.failed, 0, "{targets:?}");
+            failed += scan_directory_with(&world.db, target, &opts)
+                .unwrap()
+                .failed;
         }
-        let mut want = titled(&[("0/n.wav", 3), ("0/b.wav", 6)]);
-        want.insert("0/c/x.wav".to_owned(), (None, Some(title_of(9))));
-        for name in ["1/x.wav", "0/copy.wav"] {
-            want.insert(name.to_owned(), (Some(9), None));
+        assert_eq!(failed, 1, "{targets:?}");
+        world.scan();
+        world.revalidate(true);
+        let titles = |stored: &BTreeMap<String, (Option<u32>, Option<String>)>| {
+            stored
+                .values()
+                .filter_map(|(_, title)| title.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            titles(&stored(&world)),
+            titles(&before),
+            "{targets:?} {twice}"
+        );
+    }
+}
+
+/// A link in the place of a file says nothing of it, unless it leads to it. That is as unclear
+/// before there is a plan as after.
+#[test]
+fn a_file_that_can_be_of_a_track_behind_a_link_is_left_in_any_order() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        let world = library(&[("0/a.wav", 3), ("1/b.wav", 6), ("1/stay.wav", 9)]);
+        rename_each(&world, &[("0/a.wav", "0/n.wav"), ("1/b.wav", "1/new.wav")]);
+        std::os::unix::fs::symlink("stay.wav", world.at("1/b.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        world.scan_each(&targets);
+        assert!(!stored(&world).contains_key("1/new.wav"), "{targets:?}");
+        std::fs::remove_file(world.at("1/b.wav")).unwrap();
+        prune_each(&world, &[world.root()], |_| {});
+        let now = [("0/n.wav", 3), ("1/new.wav", 6), ("1/stay.wav", 9)];
+        assert_eq!(stored(&world), titled(&now), "{targets:?}");
+    }
+}
+
+/// People move a folder to another drive, where its files are copies, and leave a link.
+#[test]
+fn a_track_goes_where_the_link_in_its_place_leads() {
+    for (follow, is_file, revalidate) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let world = library(&[
+            ("music/al/a.wav", 3),
+            ("music/al/b.wav", 6),
+            ("music/k.wav", 9),
+        ]);
+        std::fs::create_dir_all(world.at("big/al")).unwrap();
+        for name in ["a.wav", "b.wav"] {
+            let [from, to] = ["music/al", "big/al"].map(|dir| world.at(dir).join(name));
+            std::fs::copy(&from, &to).unwrap();
+            std::fs::remove_file(&from).unwrap();
+            if is_file {
+                std::os::unix::fs::symlink(to, from).unwrap();
+            }
         }
-        assert_eq!(stored(&world), want, "{targets:?}");
+        if !is_file {
+            std::fs::remove_dir(world.at("music/al")).unwrap();
+            std::os::unix::fs::symlink(world.at("big/al"), world.at("music/al")).unwrap();
+        }
+        let target = if follow {
+            world.at("music")
+        } else {
+            world.at("big")
+        };
+        let opts = World::options(|o| (o.follow_symlinks, o.prune) = (follow, revalidate));
+        if revalidate {
+            let stats = revalidate_with(&world.db, &target, &opts).unwrap();
+            assert_eq!((stats.moved.len(), stats.failed), (2, 0));
+        } else {
+            let stats = scan_directory_with(&world.db, &target, &opts).unwrap();
+            assert_eq!((stats.scanned, stats.failed), (2, 0));
+        }
+        let now = [("big/al/a.wav", 3), ("big/al/b.wav", 6), ("music/k.wav", 9)];
+        assert_eq!(stored(&world), titled(&now), "{follow} {is_file}");
+    }
+}
+
+/// Whichever name the folder lists first, and whichever a track goes to.
+#[test]
+fn a_renamed_file_with_a_new_hard_link_gets_no_second_track() {
+    for names in [["b", "z"], ["z", "b"], ["m", "l"], ["l", "m"]] {
+        let world = library(&[("a.wav", 3), ("k.wav", 6)]);
+        let [one, other] = names.map(|name| format!("{name}.wav"));
+        rename_each(&world, &[("a.wav", &one)]);
+        std::fs::hard_link(world.at(&one), world.at(&other)).unwrap();
+        let opts = World::options(|o| o.follow_symlinks = true);
+        let stats = scan_directory_with(&world.db, &world.root(), &opts).unwrap();
+        assert_eq!((stats.scanned, stats.failed), (1, 0));
+        let first = names.iter().min().unwrap();
+        let now = titled(&[(&format!("{first}.wav"), 3), ("k.wav", 6)]);
+        assert_eq!(stored(&world), now, "{names:?}");
     }
 }
 
@@ -2971,5 +3177,173 @@ fn a_file_with_two_names_that_is_unclear_is_counted_once() {
         }
         assert_eq!(failed, 1, "{targets:?}");
         assert_eq!(stored(&world)["1/l.wav"], (Some(3), Some(title_of(3))));
+    }
+}
+
+/// A link leads to a copy of the file, which is there itself by a new name. A dry run says what is
+/// done.
+#[test]
+fn a_track_goes_to_its_own_file_before_the_copy_that_a_link_leads_to() {
+    let world = library(&[("a.wav", 3), ("k.wav", 6)]);
+    rename_each(&world, &[("a.wav", "z.wav")]);
+    write_song(&world.at("b.wav"), 3);
+    std::os::unix::fs::symlink("b.wav", world.at("a.wav")).unwrap();
+    prune_each(&world, &[world.root()], |_| {});
+    assert_eq!(stored(&world), titled(&[("k.wav", 6), ("z.wav", 3)]));
+}
+
+/// A file that a forced scan has followed keeps its tags, though another target has it too: by a
+/// link, or because it is inside that one.
+#[test]
+fn a_command_does_a_file_once_whatever_its_targets_have_in_common() {
+    for (targets, linked) in [
+        (["0", "1"], true),
+        (["1", "0"], true),
+        (["", "0"], false),
+        (["0", ""], false),
+    ] {
+        let world = library(&[("0/a.wav", 3), ("1/k.wav", 6)]);
+        rename_each(&world, &[("0/a.wav", "0/n.wav")]);
+        if linked {
+            std::os::unix::fs::symlink(world.at("0/n.wav"), world.at("1/link.wav")).unwrap();
+        }
+        let targets = targets.map(|name| world.at(name).canonicalize().unwrap());
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            (o.follow_symlinks, o.force) = (true, true);
+        });
+        let mut scanned = 0;
+        for target in &targets {
+            scanned += scan_directory_with(&world.db, target, &opts)
+                .unwrap()
+                .scanned;
+        }
+        assert_eq!(scanned, 2, "{targets:?}");
+        assert_eq!(stored(&world)["0/n.wav"], (Some(3), Some(title_of(3))));
+    }
+}
+
+/// The options of a scan can be for the next as well.
+#[test]
+fn a_scan_knows_nothing_of_the_one_before_with_the_same_options() {
+    let world = library(&[("a.wav", 3), ("k.wav", 6)]);
+    let opts = World::options(|o| o.follow_symlinks = true);
+    let scan = || {
+        scan_directory_with(&world.db, &world.root(), &opts)
+            .unwrap()
+            .scanned
+    };
+    rename_each(&world, &[("a.wav", "b.wav")]);
+    assert_eq!(scan(), 1);
+    // The same path has another file with two names by now.
+    std::fs::remove_file(world.at("b.wav")).unwrap();
+    let track = world.db.get_track_by_path(&world.at("b.wav")).unwrap();
+    world.db.delete_track(track.unwrap().id).unwrap();
+    write_song(&world.at("b.wav"), 9);
+    std::fs::hard_link(world.at("b.wav"), world.at("c.wav")).unwrap();
+    assert_eq!(scan(), 1);
+    assert_eq!(stored(&world)["b.wav"], (Some(9), None));
+}
+
+/// The old path of a track is in another target than the new one, and the file there has a track
+/// by another name.
+#[test]
+fn a_freed_path_gets_no_second_track_for_a_file_of_another_target() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        let world = library(&[("0/a.wav", 3), ("0/b.wav", 6), ("1/k.wav", 9)]);
+        rename_each(&world, &[("0/a.wav", "1/n.wav")]);
+        std::fs::hard_link(world.at("0/b.wav"), world.at("0/a.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = true;
+        });
+        for target in &targets {
+            scan_directory_with(&world.db, target, &opts).unwrap();
+        }
+        let now = stored(&world);
+        assert_eq!(
+            now.keys().collect::<Vec<_>>(),
+            ["0/b.wav", "1/k.wav", "1/n.wav"]
+        );
+        assert_eq!(now["1/n.wav"], (Some(3), Some(title_of(3))));
+    }
+}
+
+/// A link in one target leads to a file that has another name in the other target. It is one file,
+/// and gets one track, by the first of its names, whichever target is first.
+#[test]
+fn a_new_file_with_names_in_two_targets_that_a_link_joins_gets_one_track() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        let world = library(&[("0/k.wav", 6), ("1/l.wav", 9)]);
+        write_song(&world.at("1/new.wav"), 3);
+        std::fs::hard_link(world.at("1/new.wav"), world.at("0/new.wav")).unwrap();
+        std::os::unix::fs::symlink(world.at("1/new.wav"), world.at("0/link.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = true;
+        });
+        let mut scanned = 0;
+        for target in &targets {
+            scanned += scan_directory_with(&world.db, target, &opts)
+                .unwrap()
+                .scanned;
+        }
+        assert_eq!(scanned, 1, "{targets:?}");
+        let now = stored(&world);
+        assert_eq!(
+            now.keys().collect::<Vec<_>>(),
+            ["0/k.wav", "0/new.wav", "1/l.wav"]
+        );
+    }
+}
+
+/// What one pass of a forced scan has read anew is no reason for the next to see it otherwise.
+#[test]
+fn a_forced_scan_does_the_same_whichever_target_is_first() {
+    let done = [["0", "1"], ["1", "0"]].map(|targets| {
+        let world = library(&[("0/a.wav", 3), ("0/b.wav", 6), ("1/k.wav", 9)]);
+        // The song of a file that has a new version by now is found elsewhere too.
+        std::fs::copy(world.at("0/a.wav"), world.at("1/new.wav")).unwrap();
+        write_song(&world.at("0/a.wav"), 12);
+        // That alone is no reason to look for this one, which is a second name of a file here.
+        rename_each(&world, &[("0/b.wav", "1/l.wav")]);
+        std::fs::remove_file(world.at("1/k.wav")).unwrap();
+        std::fs::hard_link(world.at("1/l.wav"), world.at("1/k.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            (o.follow_symlinks, o.force) = (true, true);
+        });
+        for target in &targets {
+            scan_directory_with(&world.db, target, &opts).unwrap();
+        }
+        stored(&world)
+    });
+    assert_eq!(done[0], done[1]);
+}
+
+/// A file is a target, and so is the folder that has it by another name as well.
+#[test]
+fn a_file_that_is_a_target_next_to_its_folder_gets_one_track() {
+    for targets in [["0", "0/b.wav"], ["0/b.wav", "0"]] {
+        let world = library(&[("0/k.wav", 6)]);
+        write_song(&world.at("0/b.wav"), 3);
+        std::fs::hard_link(world.at("0/b.wav"), world.at("0/a.wav")).unwrap();
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = true;
+        });
+        for target in &targets {
+            scan_directory_with(&world.db, target, &opts).unwrap();
+        }
+        let now = stored(&world);
+        assert_eq!(
+            now.keys().collect::<Vec<_>>(),
+            ["0/a.wav", "0/k.wav"],
+            "{targets:?}"
+        );
     }
 }
