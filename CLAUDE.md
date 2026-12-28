@@ -68,7 +68,8 @@ Consult these before exploring by hand; they are kept current.
 ## Repo-operational facts
 
 - The pre-commit hook runs fmt, clippy (`-D warnings`), the **full workspace
-  test suite** but for the random libraries (`a_track_goes_with_its_file`, which CI runs), `shellcheck`/`yamllint` over tracked shell/YAML files, and ruff
+  test suite** but for the random libraries (`a_track_goes_with_its_file`, which CI runs)
+  and, unless code of the scan is staged, `whose_tests::no_library*`, `shellcheck`/`yamllint` over tracked shell/YAML files, and ruff
   over the Python paths — a commit with red tests is always rejected, so TDD
   plans need each commit green. The cargo gate is skipped for docs-only commits
   (every staged path under `docs/` or a `*.md` file), but for the test of the commands they show; the shell/YAML legs skip

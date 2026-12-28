@@ -141,10 +141,10 @@ the filesystem of the temporary folder: ext4 gives the inode number of a deleted
 one, which tmpfs and btrfs do not. `TMPDIR` says where that folder is.
 
 `musefs-core/src/scan/whose_tests.rs` tries the decision alone on every library of three paths,
-also without inode numbers and with songs of two sizes, in about 20 seconds with `--release`:
+also without inode numbers and with songs of two sizes. The pre-commit hook runs that only if the code of the scan is staged:
 
 ```bash
-cargo test --release -p musefs-core --lib whose_tests
+cargo test -p musefs-core --lib whose_tests
 ```
 
 ### Commands at size
@@ -316,6 +316,11 @@ Sharp edges:
 
 - **Check the exit status directly.** Don't pipe the run through
   `tail`/`grep` — that masks the exit code.
+- **Slow tests cost once for each mutant.** `cargo test` runs a test program to its end, also when a
+  test in it has failed, and only then stops. So a mutant takes at least as long as the unit tests of
+  its crate, and a mutant that never ends several times that. A unit test that takes more than a few
+  seconds needs a reason, and is best made faster before anything is left out. That is why tests are
+  built with `opt-level = 1`.
 - **Scratch space and memory.** cargo-mutants copies the source tree into a
   scratch dir under `TMPDIR`/`MUTANTS_TMP` (which must be *outside* the
   repo). For a small in-diff mutant set, the default tmpfs `/tmp` is fine —

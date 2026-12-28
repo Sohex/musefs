@@ -46,8 +46,14 @@ else
     fi
 
     # The random libraries take minutes on a busy machine. CI runs them on every PR.
-    echo "pre-commit: cargo test --workspace, but for the random libraries"
-    if ! cargo test --workspace --quiet -- --skip a_track_goes_with_its_file; then
+    skipped=(--skip a_track_goes_with_its_file)
+    # These try every small library there is, with the same outcome each time, so they are for
+    # changes to the code that they try.
+    if ! grep -qE '^musefs-core/src/scan(/|\.rs$)' <<<"$STAGED"; then
+        skipped+=(--skip whose_tests::no_library)
+    fi
+    echo "pre-commit: cargo test --workspace -- ${skipped[*]}"
+    if ! cargo test --workspace --quiet -- "${skipped[@]}"; then
         echo "✗ tests: fix the failures above and re-stage." >&2
         exit 1
     fi

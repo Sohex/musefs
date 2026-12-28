@@ -66,3 +66,10 @@ strip = "debuginfo"
 # once fuser allows for it.
 [profile.dev.package.fuser]
 debug-assertions = false
+
+# The unit tests of musefs-core try each small library there can be (`scan/whose_tests.rs`), which
+# takes minutes without this, and every mutant in that crate waits for them. It is for all crates,
+# since one that is optimised still uses what the others have of the collections. Debug
+# assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1
