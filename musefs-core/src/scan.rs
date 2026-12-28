@@ -3440,8 +3440,8 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
 /// something in it is deleted. One whose folder went too takes `prune_recursive`, and
 /// one below a folder left empty, or with only hidden files, as an unmounted drive's is,
 /// `prune_confirmed`; without them it is kept, and counted in `kept`. So are those of a
-/// folder in [`ScanOptions::nested`] that has none of its stored files left: it is a root
-/// as well, only of a pass it shares.
+/// target that lies in another one and has none of its stored files left: it is a root as
+/// well, only of a pass it shares.
 ///
 /// With `prune`, a track whose file is present but refused as unsupported
 /// (chained Ogg an older binary stored) is deleted as well, provided the file
