@@ -1986,9 +1986,6 @@ enum Ingested {
     /// The [`WritePolicy`] had nothing to write: the track was added, or deleted, by
     /// something else since the pass began.
     Left,
-    /// Nothing yet: it may have moved, and it takes its full hash to tell. That is for the
-    /// caller to work out while it does not keep the store from others, and to try again.
-    Unhashed(Box<Unit>),
     /// The file is no longer the one that was probed.
     Raced,
 }
@@ -2084,14 +2081,23 @@ struct TargetsInner {
     found: std::sync::OnceLock<InTargets>,
     /// What is done of the files that were renamed, and which moves of it a pass has taken.
     whole: std::sync::OnceLock<Arc<whole::Whole>>,
-    done: std::sync::Mutex<HashSet<usize>>,
+    done: std::sync::Mutex<Taken>,
+    /// The files in other targets that a scan has seen to, once their tracks had gone from there.
+    seen_to: std::sync::Mutex<HashSet<PathBuf>>,
+    /// The files in the targets that a scan has come to.
+    walked: std::sync::Mutex<HashSet<PathBuf>>,
+    /// `paths` again, to look one up.
+    all: HashSet<PathBuf>,
+    /// The folder that has all of them.
+    above: PathBuf,
     /// The files of the store and the targets as the first scan of the command found them.
     stored: std::sync::OnceLock<Arc<Identities>>,
 }
 
-/// What a preview takes for done, of the plan.
+/// What the passes have done of the plan, which a preview has not written.
 #[derive(Debug, Default)]
 struct Taken {
+    chains: HashSet<usize>,
     tracks: HashSet<i64>,
     files: HashSet<PathBuf>,
 }
@@ -2124,7 +2130,15 @@ fn identities(paths: impl Iterator<Item = PathBuf>, opts: &ScanOptions) -> Ident
 
 impl Targets {
     pub fn new(paths: Vec<(PathBuf, Vec<PathBuf>)>) -> Self {
+        let mut above = paths
+            .first()
+            .map_or(PathBuf::new(), |(path, _)| path.clone());
+        for (path, _) in &paths {
+            while !path.starts_with(&above) && above.pop() {}
+        }
         Targets(Arc::new(TargetsInner {
+            all: paths.iter().map(|(path, _)| path.clone()).collect(),
+            above,
             paths,
             ..TargetsInner::default()
         }))
@@ -2177,24 +2191,24 @@ impl Targets {
             walked
         };
         let within: HashSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
-        // By the target that it is in, and by any if it is in none. The first pass is not to
-        // say it for all.
+        // By the target whose pass comes to it. If none does, no more of the folders above it
+        // are left out of account than those that are above all targets. The first pass is not
+        // to say it for all.
         let is_excluded = |path: &Path| {
-            let targets = || {
-                let paths = self.0.paths.iter().map(|(target, _)| target.as_path());
-                std::iter::once(root).chain(paths)
+            let target = match self.target_of(path) {
+                Some(target) => target,
+                None if self.0.paths.is_empty() || path.starts_with(root) => root,
+                None => &self.0.above,
             };
-            match targets().find(|target| path.starts_with(target)) {
-                Some(target) => opts.exclude.protects(path, target),
-                None => targets().any(|target| opts.exclude.protects(path, target)),
-            }
+            opts.exclude.protects(path, target)
         };
+        let is_in_targets = |path: &Path| path.starts_with(root) || self.contain(path);
         let rows = if rows.is_empty() {
             db.list_tracks()?
         } else {
             rows
         };
-        let survey = survey::Survey::take(&rows, files, &is_excluded, opts, inodes);
+        let survey = survey::Survey::take(&rows, files, &is_excluded, &is_in_targets, opts, inodes);
         let rules = whose::Rules {
             prune: opts.prune,
             confirmed: opts.prune_confirmed,
@@ -2207,13 +2221,13 @@ impl Targets {
                 if within.contains(&found.path) {
                     moves::confirm(track, found, opts)
                 } else {
-                    Err(())
+                    Err(moves::Refusal::Unknown)
                 }
             },
             &mut |track| {
                 let path = &track.backing_path;
                 !is_excluded(path)
-                    && (path.starts_with(root) || self.contain(path))
+                    && is_in_targets(path)
                     && (opts.prune_confirmed
                         || hidden.place_for(track.backing_size, opts).is_none())
             },
@@ -2225,47 +2239,75 @@ impl Targets {
         Ok(whole)
     }
 
-    /// The moves that this pass is to make: those to one of its files that no other has taken.
-    fn take(&self, whole: &whole::Whole, is_here: impl Fn(&Path) -> bool) -> Vec<usize> {
-        let mut done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        let several = self.are_several();
-        (whole.chains.iter().enumerate())
-            .filter(|(n, chain)| {
-                chain.moves.iter().any(|m| is_here(&m.to.path)) && (!several || done.insert(*n))
-            })
-            .map(|(n, _)| n)
-            .collect()
+    fn done(&self) -> std::sync::MutexGuard<'_, Taken> {
+        (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The chains that this pass is to make: those to one of its files, `here`, that no other
+    /// has taken.
+    fn take<'a>(&self, whole: &whole::Whole, here: impl Iterator<Item = &'a Path>) -> Vec<usize> {
+        let chains: BTreeSet<usize> = here
+            .filter_map(|path| whole.goes_to.get(path).copied())
+            .collect();
+        if !self.are_several() {
+            return chains.into_iter().collect();
+        }
+        let mut done = self.done();
+        let mine: Vec<usize> = (chains.into_iter())
+            .filter(|n| done.chains.insert(*n))
+            .collect();
+        for chain in mine.iter().map(|n| &whole.chains[*n]) {
+            done.tracks
+                .extend(chain.displaced.iter().map(|track| track.id));
+            for m in &chain.moves {
+                done.tracks.insert(m.track.id);
+                done.files.insert(m.to.path.clone());
+            }
+        }
+        mine
     }
 
     /// None of these is made after all.
-    fn give_back(&self, chains: &[usize]) {
-        let mut done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        done.retain(|n| !chains.contains(n));
-    }
-
-    fn taken(&self) -> Taken {
-        let mut taken = Taken::default();
-        let done = (self.0.done.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(whole) = self.0.whole.get() else {
-            return taken;
-        };
-        for chain in done.iter().map(|n| &whole.chains[*n]) {
-            taken
-                .tracks
-                .extend(chain.displaced.iter().map(|track| track.id));
+    fn give_back(&self, whole: &whole::Whole, chains: &[usize]) {
+        let mut done = self.done();
+        for n in chains {
+            done.chains.remove(n);
+            let chain = &whole.chains[*n];
+            if let Some(track) = &chain.displaced {
+                done.tracks.remove(&track.id);
+            }
             for m in &chain.moves {
-                taken.tracks.insert(m.track.id);
-                taken.files.insert(m.to.path.clone());
+                done.tracks.remove(&m.track.id);
+                done.files.remove(&m.to.path);
             }
         }
-        taken
+    }
+
+    fn has_taken_track(&self, track: i64) -> bool {
+        self.done().tracks.contains(&track)
+    }
+
+    fn has_taken_file(&self, path: &Path) -> bool {
+        self.done().files.contains(path)
+    }
+
+    fn seen_to(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        (self.0.seen_to.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn walked(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        (self.0.walked.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn contain(&self, path: &Path) -> bool {
-        self.0
-            .paths
-            .iter()
-            .any(|(target, _)| path.starts_with(target))
+        self.target_of(path).is_some()
+    }
+
+    /// The innermost target that `path` is in.
+    fn target_of(&self, path: &Path) -> Option<&Path> {
+        path.ancestors()
+            .find_map(|above| self.0.all.get(above))
+            .map(PathBuf::as_path)
     }
 
     /// What cannot be read there is for the pass over that one to say.
@@ -2319,17 +2361,8 @@ struct Unit {
     weight: u64,
     fingerprint: Option<String>,
     content_hash: Option<String>,
-    arrival: Arrival,
     /// The line to log of it once stored: see [`partial_metadata`].
     partial: Option<String>,
-}
-
-/// What [`hash_arrival`] found of a file at a path that has no track.
-enum Arrival {
-    /// Nothing has asked for its hash yet.
-    NotLookedAt,
-    /// Its full hash, or that there is none to be had.
-    Hashed(Option<String>),
 }
 
 /// In-memory byte weight of a `Probed`, used for batch backpressure
@@ -2754,18 +2787,6 @@ trait TrackSink {
     /// than a bool because the ingest paths decide their [`ChecksumWrite`]
     /// intents by comparing the stored stamp and geometry against the probe's.
     fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>>;
-    fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>>;
-    #[allow(clippy::too_many_arguments)]
-    fn retarget_track(
-        &mut self,
-        id: i64,
-        new_backing_path: &Path,
-        stamp: BackingStamp,
-        audio_offset: u64,
-        audio_length: u64,
-        fingerprint: ChecksumWrite<'_>,
-        content_hash: ChecksumWrite<'_>,
-    ) -> musefs_db::Result<()>;
 }
 
 impl TrackSink for &Db {
@@ -2810,33 +2831,6 @@ impl TrackSink for &Db {
     fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>> {
         Db::get_track_by_path(self, path)
     }
-    fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>> {
-        Db::tracks_by_fingerprint(self, fp)
-    }
-    fn retarget_track(
-        &mut self,
-        id: i64,
-        new_backing_path: &Path,
-        stamp: BackingStamp,
-        audio_offset: u64,
-        audio_length: u64,
-        fingerprint: ChecksumWrite<'_>,
-        content_hash: ChecksumWrite<'_>,
-    ) -> musefs_db::Result<()> {
-        Db::retarget_track(
-            self,
-            id,
-            new_backing_path,
-            stamp.size,
-            stamp.mtime_ns,
-            stamp.ctime_ns,
-            stamp.ino,
-            audio_offset,
-            audio_length,
-            fingerprint,
-            content_hash,
-        )
-    }
 }
 
 impl TrackSink for &mut musefs_db::BulkWriter<'_> {
@@ -2880,33 +2874,6 @@ impl TrackSink for &mut musefs_db::BulkWriter<'_> {
     }
     fn existing_track(&mut self, path: &Path) -> musefs_db::Result<Option<musefs_db::Track>> {
         musefs_db::BulkWriter::get_track_by_path(self, path)
-    }
-    fn tracks_by_fingerprint(&mut self, fp: &str) -> musefs_db::Result<Vec<musefs_db::Track>> {
-        musefs_db::BulkWriter::tracks_by_fingerprint(self, fp)
-    }
-    fn retarget_track(
-        &mut self,
-        id: i64,
-        new_backing_path: &Path,
-        stamp: BackingStamp,
-        audio_offset: u64,
-        audio_length: u64,
-        fingerprint: ChecksumWrite<'_>,
-        content_hash: ChecksumWrite<'_>,
-    ) -> musefs_db::Result<()> {
-        musefs_db::BulkWriter::retarget_track(
-            self,
-            id,
-            new_backing_path,
-            stamp.size,
-            stamp.mtime_ns,
-            stamp.ctime_ns,
-            stamp.ino,
-            audio_offset,
-            audio_length,
-            fingerprint,
-            content_hash,
-        )
     }
 }
 
@@ -3122,92 +3089,9 @@ fn contradicts(stored: Option<&str>, computed: Option<&str>) -> bool {
     matches!((stored, computed), (Some(stored), Some(computed)) if stored != computed)
 }
 
-/// Whose files are gone, for one that has moved to be found among.
-fn missing(tracks: Vec<musefs_db::Track>) -> Vec<musefs_db::Track> {
-    tracks
-        .into_iter()
-        .filter(|t| match std::fs::symlink_metadata(&t.backing_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(_) => false,
-            Err(e) => {
-                log::warn!(
-                    "skipping retarget candidate {}: cannot stat backing path ({e})",
-                    t.backing_path.display()
-                );
-                false
-            }
-        })
-        .collect()
-}
-
-/// Whether it takes the full hash of a file to tell that it is the one `gone` had.
-fn needs_hash(strictness: MatchStrictness, gone: &musefs_db::Track) -> bool {
-    match strictness {
-        MatchStrictness::Fast => false,
-        MatchStrictness::Auto | MatchStrictness::Strict => gone.content_hash.is_some(),
-    }
-}
-
-/// The full hash of the file of `unit`: from the probe if it has it, or else read now.
-fn arrival_hash(unit: &Unit) -> Option<String> {
-    if let Some(hash) = &unit.content_hash {
-        return Some(hash.clone());
-    }
-    match hash_confirm(&unit.abs_path, unit.stamp) {
-        Ok(Some(hash)) => Some(hash),
-        // Hashed a file that is no longer the one the probe
-        // stamped, so a comparison would decide an identity
-        // question on torn bytes (#690). Refuse to answer.
-        Ok(None) => {
-            log::warn!(
-                "hash confirm for {} saw the file change under it",
-                unit.abs_path.display()
-            );
-            None
-        }
-        Err(e) => {
-            log::warn!("hash confirm failed for {}: {e}", unit.abs_path.display());
-            None
-        }
-    }
-}
-
-/// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
-/// is one that has moved. It takes as long as reading the file, so it is done before the
-/// batch keeps every other writer from the store (#876).
-fn hash_arrival(
-    db: &Db,
-    unit: &mut Unit,
-    strictness: MatchStrictness,
-    is_excluded: &dyn Fn(&Path) -> bool,
-) -> Result<()> {
-    let Some(fingerprint) = unit.fingerprint.as_deref() else {
-        return Ok(());
-    };
-    let mut store = db;
-    if store.existing_track(&unit.abs_path)?.is_some() {
-        return Ok(());
-    }
-    if let [gone] = &missing(store.tracks_by_fingerprint(fingerprint)?)[..]
-        && needs_hash(strictness, gone)
-        && !is_excluded(&gone.backing_path)
-    {
-        unit.arrival = Arrival::Hashed(arrival_hash(unit));
-    }
-    Ok(())
-}
-
-/// Decide how to ingest one probed unit: retarget a relocated row when a unique
-/// fingerprint match exists whose backing file is gone, otherwise ingest fresh.
-/// The strict/auto confirm hash, if computed here, is persisted on the retarget
-/// (so a fingerprint-tier strict move doesn't re-read the file next scan).
-fn ingest_unit(
-    mut w: impl TrackSink,
-    unit: Unit,
-    strictness: MatchStrictness,
-    policy: WritePolicy,
-    is_excluded: &dyn Fn(&Path) -> bool,
-) -> Result<Ingested> {
+/// Write one probed unit, as the policy says. Whether it is a file that has moved was asked before:
+/// see [`moves::Aside`].
+fn ingest_unit(mut w: impl TrackSink, unit: Unit, policy: WritePolicy) -> Result<Ingested> {
     let existing = w.existing_track(&unit.abs_path)?;
     #[cfg(test)]
     fire_hook(&DURING_INGEST_HOOK);
@@ -3254,96 +3138,6 @@ fn ingest_unit(
             hash_write,
         )?;
         return Ok(Ingested::Written);
-    }
-    // A known path is an ordinary upsert, the re-scan of a file in place. For any other,
-    // see whether it is a file that has moved.
-    if existing.is_none()
-        && policy != WritePolicy::AddNew
-        && let Some(fp) = unit.fingerprint.as_deref()
-    {
-        let candidates = missing(w.tracks_by_fingerprint(fp)?);
-        #[cfg(test)]
-        fire_hook(&AFTER_MISSING_HOOK);
-        // One that is excluded counts among them: leaving it out makes none of the others the
-        // one that has moved.
-        if let [gone] = &candidates[..]
-            && is_excluded(&gone.backing_path)
-        {
-            log::warn!(
-                "{} may be {}, moved, but the track of that is excluded; inserting fresh",
-                unit.abs_path.display(),
-                gone.backing_path.display(),
-            );
-        } else if candidates.len() == 1 {
-            let cand = &candidates[0];
-            // Worked out before the batch took the store ([`hash_arrival`]), unless
-            // something in it, or just before it, has made this a candidate since. A file
-            // that cannot be hashed fails the confirm.
-            let new_hash = match &unit.arrival {
-                Arrival::Hashed(hash) => hash.clone(),
-                Arrival::NotLookedAt => {
-                    if unit.content_hash.is_none() && needs_hash(strictness, cand) {
-                        return Ok(Ingested::Unhashed(Box::new(unit)));
-                    }
-                    unit.content_hash.clone()
-                }
-            };
-            let confirmed = match strictness {
-                MatchStrictness::Fast => true,
-                MatchStrictness::Auto | MatchStrictness::Strict => match &cand.content_hash {
-                    // Strict with no stored hash => refuse; Auto with none => fingerprint is enough.
-                    None => matches!(strictness, MatchStrictness::Auto),
-                    Some(stored) => new_hash.as_deref() == Some(stored.as_str()),
-                },
-            };
-            // All of that can have taken a while, the look at the other candidates too, and a
-            // drive can have come back. A file that is there again keeps its track,
-            // and this one is a copy (#842).
-            let back = confirmed && !is_gone(&cand.backing_path);
-            // `existing` is None here, and the batch holds the write lock, so
-            // the retarget cannot collide with a row already at this path.
-            if confirmed && !back {
-                // One that is no longer what the probe saw is not to get this track's tags,
-                // whatever it is that confirmed it.
-                if replaced() {
-                    return Ok(Ingested::Raced);
-                }
-                w.retarget_track(
-                    cand.id,
-                    &unit.abs_path,
-                    unit.stamp,
-                    unit.probed.audio_offset,
-                    unit.probed.audio_length,
-                    ChecksumWrite::Set(fp),
-                    // The candidate's stored hash described the file that left
-                    // this row, so unless this retarget produced one for the
-                    // file arriving, the column has to go — never `Keep`.
-                    // `--match=fast` confirms nothing by design and so inherits
-                    // nothing either (#689).
-                    ChecksumWrite::from_computed(new_hash.as_deref(), false),
-                )?;
-                return Ok(Ingested::Written);
-            }
-            if back {
-                log::warn!(
-                    "{} is back, so {} is a copy of it; inserting fresh",
-                    cand.backing_path.display(),
-                    unit.abs_path.display(),
-                );
-            } else {
-                log::warn!(
-                    "fingerprint match for {} not confirmed (strictness {:?}); inserting fresh",
-                    unit.abs_path.display(),
-                    strictness,
-                );
-            }
-        } else if candidates.len() > 1 {
-            log::warn!(
-                "ambiguous fingerprint match for {} ({} missing candidates); inserting fresh",
-                unit.abs_path.display(),
-                candidates.len(),
-            );
-        }
     }
     if replaced() {
         return Ok(Ingested::Raced);
@@ -3456,6 +3250,10 @@ fn scan_directory_in(
         with_all_names(&mut walked, &doubles);
         prefer_tracked(db, &mut files, doubles)?;
     }
+    if opts.targets.are_several() {
+        let seen_to = opts.targets.seen_to();
+        files.retain(|path| !seen_to.contains(path));
+    }
     let mut already_present = 0u64;
     if !opts.force {
         // A file target asks about one row, so it reads one: a plugin passes every
@@ -3506,32 +3304,43 @@ fn scan_directory_in(
         let found: BTreeMap<PathBuf, BackingStamp> = found.cloned().collect();
         Ok(found.into_iter().collect())
     };
-    // A new file may be that of a track whose own path has another file by now. A forced scan
-    // gives every path the tags of its file, whosever that was.
+    // A new file may be that of a track whose own path has none, or another file by now. A forced
+    // scan has given that path the tags of the other one, whosever they were.
     let maybe_moved = |unit: &Unit| -> Result<bool> {
         let Some(fingerprint) = &unit.fingerprint else {
             return Ok(false);
         };
-        if policy != WritePolicy::Add {
-            return Ok(false);
-        }
         if let Some(known) = of_several.borrow().get(fingerprint) {
             return Ok(*known);
         }
         let tracks = db.tracks_by_fingerprint(fingerprint)?;
-        // One that is gone is seen to where it is written, and only several of them take more.
-        // So does one that has a new inode: it may be a copy, and the file itself another one.
-        let mut gone = 0;
+        // Whether it is the file of one of them is for the plan to say, which knows all that can
+        // have a claim to it. A copy of one that is there is a new file, though.
         let mut moved = false;
+        let mut gone = 0;
+        let mut excluded = None;
         for track in &tracks {
-            let is_gone = is_gone(&track.backing_path);
-            let is_replaced = moves::is_replaced(track);
-            gone += usize::from(is_gone);
-            moved |= is_replaced;
-            moved |=
-                is_gone && !moves::is_same_file(track, unit.stamp) && !strays(track)?.is_empty();
+            if is_gone(&track.backing_path) {
+                gone += 1;
+                // One that is excluded stays, unless its file is still somewhere else.
+                if opts.exclude.protects(&track.backing_path, root) {
+                    excluded = Some(&track.backing_path);
+                    moved |= !moves::is_same_file(track, unit.stamp) && !strays(track)?.is_empty();
+                } else {
+                    moved = true;
+                }
+            } else {
+                moved |= policy == WritePolicy::Add && moves::is_replaced(track);
+            }
         }
         moved |= gone > 1;
+        if let Some(excluded) = excluded.filter(|_| !moved) {
+            log::warn!(
+                "{} may be {}, moved, but the track of that is excluded; inserting fresh",
+                unit.abs_path.display(),
+                excluded.display()
+            );
+        }
         if tracks.len() > 1 {
             of_several.borrow_mut().insert(fingerprint.clone(), moved);
         }
@@ -3542,7 +3351,6 @@ fn scan_directory_in(
     let total = files.len() as u64;
     let mut stats = run_pipeline(
         Some(db),
-        root,
         files,
         opts,
         policy,
@@ -3551,7 +3359,15 @@ fn scan_directory_in(
         inodes,
         Some(&mut aside),
     )?;
-    if !aside.found.is_empty() {
+    let is_planned = opts.targets.0.whole.get().is_some();
+    if opts.targets.are_several() && !is_planned {
+        let own = root.is_file().then(|| root.to_path_buf());
+        opts.targets
+            .walked()
+            .extend(walked.iter().cloned().chain(own));
+    }
+    // With a plan, each pass does its part. One that is over had none yet, so that part is done now.
+    if !aside.found.is_empty() || is_planned {
         let mut new: BTreeSet<PathBuf> = aside.found.iter().map(|f| f.path.clone()).collect();
         let files = walked.iter().filter_map(|path| {
             let meta = std::fs::metadata(path).ok()?;
@@ -3564,12 +3380,25 @@ fn scan_directory_in(
             files.collect()
         };
         // With links followed, a file is walked once, but can have moved to its other name.
-        let here: HashSet<PathBuf> = walked.iter().chain(&new).cloned().collect();
+        let own = root.is_file().then(|| root.to_path_buf());
+        let here: HashSet<PathBuf> = (walked.iter().chain(&new).chain(&own)).cloned().collect();
         let hidden = &mut moves::Hidden::default();
         let whole = opts
             .targets
             .plan(db, root, Vec::new(), files, hidden, opts, inodes)?;
-        for n in opts.targets.take(&whole, |path| here.contains(path)) {
+        // Those that only change places are left to a revalidate, as they are if there is no
+        // new file. So nothing turns on what else is new.
+        let to_new = {
+            let before = opts.targets.walked();
+            let before = before.iter().filter(|_| !is_planned);
+            let to_new = (here.iter().chain(before)).filter(|path| {
+                let chain = whole.goes_to.get(*path).map(|n| &whole.chains[*n]);
+                chain.is_some_and(|chain| !chain.is_ring())
+            });
+            let to_new = to_new.map(PathBuf::as_path);
+            opts.targets.take(&whole, to_new)
+        };
+        for n in to_new {
             let chain = &whole.chains[n];
             let made = moves::make(db, chain, opts, inodes)?;
             for m in &chain.moves {
@@ -3583,31 +3412,65 @@ fn scan_directory_in(
             }
             // What has the old path of a track that went elsewhere has none itself now.
             for path in chain.moves.iter().map(|m| &m.track.backing_path) {
-                if made && whole.freed.contains(path) && db.get_track_by_path(path)?.is_none() {
+                if !made || is_gone(path) || db.get_track_by_path(path)?.is_some() {
+                    continue;
+                }
+                // The pass over its target, if that is another, found it with a track, or is not
+                // to see to it again.
+                let is_in_targets = here.contains(path) || opts.targets.contain(path);
+                if is_in_targets {
+                    opts.targets.seen_to().insert(path.clone());
+                }
+                if is_in_targets || whole.freed.contains(path) {
                     new.insert(path.clone());
+                } else if whole.undecided.contains_key(path) {
+                    // Not one of the files that this scan was asked for.
+                    log::warn!(
+                        "{} has no track now. It may be the file of another one that was \
+                         renamed: `musefs revalidate` of a folder that has both can tell",
+                        path.display()
+                    );
                 }
             }
         }
-        for (path, why) in whole.left.iter().filter(|(path, _)| path.starts_with(root)) {
-            unsettled(&failures, path, why);
-            stats.failed += 1;
+        // Of the files that have a track, those that stand in the way of a new one.
+        for (path, left) in whole.left.iter().filter(|_| !is_planned) {
+            let is_refused = (left.perhaps.as_ref()).is_some_and(|at| whole.refused.contains(at));
+            if !opts.force
+                && left.is_near_new
+                && !is_refused
+                && (path.starts_with(root) || opts.targets.contain(path))
+            {
+                unsettled(&failures, path, &left.why);
+                stats.failed += 1;
+            }
         }
         // With a track of its own it would look as if it were none of the files that are
         // missing, and a prune would delete the tracks that it can be of.
-        for (path, why) in &whole.undecided {
-            if !new.remove(path) {
+        // One that `--match` has refused is known to be none of these, and `--force` is to add it.
+        let read: HashMap<PathBuf, BackingStamp> = (aside.found.iter())
+            .map(|found| (found.path.clone(), found.stamp))
+            .collect();
+        for path in new.clone() {
+            let is_known = opts.force || whole.refused.contains(&path);
+            let Some(why) = whole.undecided.get(&path).filter(|_| !is_known) else {
+                continue;
+            };
+            new.remove(&path);
+            if (read.get(&path)).is_some_and(|stamp| !still_as_probed(&path, *stamp)) {
+                changed_since(&failures, &path);
+                stats.raced += 1;
                 continue;
             }
             let why = format!(
                 "{why}. `musefs revalidate --prune --confirm` deletes those tracks, and the next \
                  scan adds this file"
             );
-            unsettled(&failures, path, &why);
+            unsettled(&failures, &path, &why);
             stats.failed += 1;
         }
         let rest = run_pipeline(
             Some(db),
-            root,
             new.into_iter().collect(),
             &at_the_end(opts, total),
             WritePolicy::AddNew,
@@ -3723,7 +3586,6 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     writer: Option<&Db>,
-    root: &Path,
     files: Vec<PathBuf>,
     opts: &ScanOptions,
     policy: WritePolicy,
@@ -3739,8 +3601,6 @@ fn run_pipeline(
     let progress = opts.progress.as_ref();
     let window = opts.window;
     let tier = opts.checksum;
-    let strictness = opts.strictness;
-    let is_excluded = |path: &Path| opts.exclude.protects(path, root);
     let cap = opts.batch_bytes;
     let budget = Arc::new(ByteBudget::new(cap));
     let failed = Arc::new(AtomicU64::new(0));
@@ -3813,7 +3673,6 @@ fn run_pipeline(
                             weight,
                             fingerprint: checksums.fingerprint,
                             content_hash: checksums.content_hash,
-                            arrival: Arrival::NotLookedAt,
                             partial,
                         };
                         if tx.send(unit).is_err() {
@@ -3874,11 +3733,8 @@ fn run_pipeline(
     let mut failures_seen = 0u64;
     let mut batch: Vec<Unit> = Vec::new();
     let mut batch_bytes = 0u64;
-    // Write a batch in one transaction. Returns the files that have to be hashed first.
-    let mut store = |batch: &mut Vec<Unit>,
-                     scanned: &mut u64,
-                     finished: &mut u64|
-     -> Result<Vec<Unit>> {
+    // Write a batch in one transaction.
+    let mut store = |batch: &mut Vec<Unit>, scanned: &mut u64, finished: &mut u64| -> Result<()> {
         let mut bw = writer.map(Db::bulk_writer).transpose()?;
         // Budget weights are released only after commit, and ingest_unit consumes
         // the Probed — capture each unit's weight before the move (#68).
@@ -3887,7 +3743,6 @@ fn run_pipeline(
         // after `bw.commit()` succeeds — a failed commit aborts the scan without
         // having advanced the progress bar past unpersisted files.
         let mut committed: Vec<(PathBuf, Option<String>, Ingested)> = Vec::new();
-        let mut unhashed = Vec::new();
         for mut unit in batch.drain(..) {
             let weight = unit.weight;
             let partial = unit.partial.take();
@@ -3897,16 +3752,10 @@ fn run_pipeline(
             // the transaction, so the offending file's writes have to be undone
             // without taking the batch down with them (#662).
             let written = match &mut bw {
-                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, strictness, policy, &is_excluded)),
+                Some(bw) => bw.item(|bw| ingest_unit(bw, unit, policy)),
                 None => Ok(Ingested::Written),
             };
             match written {
-                // It keeps its place in the budget, and the line to log of it.
-                Ok(Ingested::Unhashed(mut unit)) => {
-                    unit.partial = partial;
-                    unhashed.push(*unit);
-                    continue;
-                }
                 Ok(Ingested::Raced) => {
                     changed_since(failures, &abs_path);
                     raced.fetch_add(1, Ordering::Relaxed);
@@ -3965,7 +3814,7 @@ fn run_pipeline(
         // Coalesce into one wakeup: the commit frees the whole batch, so a single
         // release avoids waking every blocked producer once per committed file.
         budget.release(released);
-        Ok(unhashed)
+        Ok(())
     };
     let mut flush = |batch: &mut Vec<Unit>,
                      batch_bytes: &mut u64,
@@ -3989,18 +3838,8 @@ fn run_pipeline(
             }
             *batch = rest;
         }
-        if let Some(db) = writer {
-            for unit in batch.iter_mut().filter(|_| policy != WritePolicy::AddNew) {
-                hash_arrival(db, unit, strictness, &is_excluded)?;
-            }
-        }
-        // Once more at most: what comes back unhashed is hashed then.
-        while let [_, ..] = &batch[..] {
-            let mut unhashed = store(batch, scanned, finished)?;
-            for unit in &mut unhashed {
-                unit.arrival = Arrival::Hashed(arrival_hash(unit));
-            }
-            *batch = unhashed;
+        if !batch.is_empty() {
+            store(batch, scanned, finished)?;
         }
         *batch_bytes = 0;
         Ok(())
@@ -4565,14 +4404,11 @@ fn revalidate_pass<M>(
 
     // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    // What the passes over other targets have done of the plan, which a preview has not written.
-    let taken = if writer.is_none() {
-        opts.targets.taken()
-    } else {
-        Taken::default()
-    };
+    // What the passes over other targets have done of the plan, a preview has not written.
+    let is_preview = writer.is_none();
     let existing: HashMap<PathBuf, Stored> = (rows.iter())
-        .filter(|t| !taken.tracks.contains(&t.id) && !before.pruned.contains(&t.backing_path))
+        .filter(|t| !(is_preview && opts.targets.has_taken_track(t.id)))
+        .filter(|t| !before.pruned.contains(&t.backing_path))
         .map(|t| {
             let stored = Stored {
                 stamp: BackingStamp::from_track(t),
@@ -4667,7 +4503,7 @@ fn revalidate_pass<M>(
                 continue;
             }
             changed.push(path);
-        } else if taken.files.contains(&path) {
+        } else if is_preview && opts.targets.has_taken_file(&path) {
             unchanged += 1;
         } else {
             loose.push(path);
@@ -4687,20 +4523,14 @@ fn revalidate_pass<M>(
         // Another pass may have moved one from here, which a preview finds gone.
         opts.targets.0.whole.get().cloned().unwrap_or_default()
     };
-    let here: HashSet<&Path> = if whole.chains.is_empty() {
-        HashSet::new()
-    } else {
-        (changed.iter().chain(&loose))
-            .map(PathBuf::as_path)
-            .collect()
-    };
-    let mine = opts.targets.take(&whole, |path| here.contains(path));
+    let here = changed.iter().chain(&loose).map(PathBuf::as_path);
+    let mine = opts.targets.take(&whole, here);
     changed.retain(|path| {
-        if whole.goes_to.contains(path) {
+        if whole.goes_to.contains_key(path) {
             return false;
         }
-        if let Some(why) = whole.left.get(path) {
-            unsettled(&failures, path, why);
+        if let Some(left) = whole.left.get(path) {
+            unsettled(&failures, path, &left.why);
             skip_failed += 1;
             return false;
         }
@@ -4732,7 +4562,6 @@ fn revalidate_pass<M>(
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let mut scan = run_pipeline(
         writer,
-        root,
         changed,
         opts,
         WritePolicy::StructuralOnly,
@@ -4774,7 +4603,7 @@ fn revalidate_pass<M>(
             .filter(|(_, read)| !displaced.contains(&read.id));
         let paths = stay.map(|(path, read)| goes.get(&read.id).unwrap_or(path));
         if let Err(refused) = refuse_if_all_gone(root, paths.filter(|path| in_reach(path))) {
-            opts.targets.give_back(&mine);
+            opts.targets.give_back(&whole, &mine);
             return Err(refused);
         }
     }
@@ -5268,7 +5097,7 @@ thread_local! {
     /// The writer has looked at the row for a file, and is about to write it.
     static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked for tracks whose files are gone, and is about to choose one.
-    static AFTER_MISSING_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    static BEFORE_MOVE_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The files that have moved are seen to, and the prune is next.
     static AFTER_MOVES_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// A prune has looked at every file, and deleted nothing yet.

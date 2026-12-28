@@ -411,7 +411,8 @@ once, for all of its targets, before it writes anything:
 
 1. `Survey` (`scan/survey.rs`) looks at the store and at the files in all targets. Most files are
    their tracks' own by a look alone. One is read only if a track that is without its file had one
-   as large.
+   as large. Once a track is without its file, the survey looks at the whole store and not just at
+   the targets, since that file can be at the path of any other track.
 2. `decide` (`scan/whose.rs`) says what becomes of each track. It is given these facts and reads and
    writes nothing, so it can be tried on every small library there is.
 3. `Whole` (`scan/whole.rs`) makes chains and rings of moves of that, and the lists of what is left
@@ -436,9 +437,13 @@ and with the rows as they were read. The old rows are parked at a path that no f
 move is made.
 
 `scan` uses the same plan, but only once it comes to a new file with the fingerprint of a track that
-may have lost its own, which it sets aside (`moves::Aside`). It deletes no track, so what would take
-that is left. The new paths that are of no track, and those that were freed, get tracks of their own
-at the end (`WritePolicy::AddNew`). `--force` sets nothing aside.
+may have lost its own, which it sets aside (`moves::Aside`). Nothing else in a scan says that a file
+has moved. It makes the moves that end at a new path, and leaves those that only change places, so
+what it does with known files does not turn on what else is new. It deletes no track, so what would
+take that is left. The new paths that are of no track, and those in the targets that were freed, get
+tracks of their own at the end (`WritePolicy::AddNew`). So does a file that `--match` refuses, since
+that is known to be none of the tracks. `--force` sets aside only a file of a track whose path is
+gone, and adds one that is unclear.
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
 whose file may be there is kept without `--confirm`.

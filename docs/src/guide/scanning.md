@@ -223,7 +223,8 @@ before a moved file is retargeted:
 - **`fast`** — a fingerprint match is always sufficient; never reads the full
   file, even when a stored `content_hash` exists.
 - **`strict`** — require a full-hash match; if the matched candidate has no
-  stored `content_hash`, refuse the retarget and insert a fresh row instead.
+  stored `content_hash`, refuse the retarget and insert a fresh row instead. The edited tags
+  stay with the old row, which the next prune deletes.
 
 With any of them, a file whose size, times or inode have changed since the scan read it gets a
 track of its own.
@@ -244,22 +245,22 @@ none is carried across. Run `musefs revalidate --checksum=full` to recompute
 them; until then `--match=auto` confirms a move by fingerprint alone, and
 `--match=strict` refuses to retarget.
 
-**Move re-identification workflow.** After moving or reorganizing your backing
-library, run a normal `musefs scan` on the new locations. For each file not
-already in the store, the scanner looks up rows whose fingerprint matches and
-whose own file is gone from the old path, and retargets the unique match in place — its `id`,
-tags, and art are preserved. The old path may have another file by now, as after renumbering an
-album: a file at a path the store knows is not taken for a new version of the one that was
-there if it is the file of another track that has lost its own. `scan` begins at the new paths
-and follows from there, and then adds what is at the paths that this leaves without a track.
-Files that only swapped names among each other have no new path, and take a `revalidate`. If a deleted song's track is in the way, or it is not
-clear whose a file is, [the tracks stay as they are](maintenance.md#files-that-were-renamed-or-moved)
-and the file counts as failed. `scan --force` gives each file the tags that are in it and does
-none of this for the paths it knows. Move recovery only applies to rows that were
-fingerprinted before the move. Rows scanned under `--checksum=none` have no
-fingerprint, and once their files move nothing can give them one. Run a fingerprint-tier
-`musefs revalidate` over them *before* moving the files, while each row still
-points at its file.
+**Move re-identification workflow.** After moving or reorganizing your backing library, run a
+normal `musefs scan` on the new locations. For each file not already in the store, the scanner
+looks up rows whose fingerprint matches and whose own file is gone from the old path, and retargets
+the unique match in place — its `id`, tags, and art are preserved. The old path may have another
+file by now, as after renumbering an album: a file at a path the store knows is not taken for a new
+version of the one that was there if it is the file of another track that has lost its own. `scan`
+begins at the new paths and follows from there, and then adds what is at the paths that this leaves
+without a track. Files that only swapped names among each other have no new path, and take a
+`revalidate`. If one of the files that this leads to is outside the folders you scan, it gets no
+track until a `revalidate` or `scan` of a folder that has them all. If a deleted song's track is in
+the way, or it is not clear whose a file is, [the tracks stay as they
+are](maintenance.md#files-that-were-renamed-or-moved) and the file counts as failed. `scan --force`
+gives each file the tags that are in it and does none of this for the paths it knows. Move recovery
+only applies to rows that were fingerprinted before the move. Rows scanned under `--checksum=none`
+have no fingerprint, and once their files move nothing can give them one. Run a fingerprint-tier
+`musefs revalidate` over them *before* moving the files, while each row still points at its file.
 
 A `content_hash` only ever describes the file a row currently points at. A pass
 that computes no full hash — a `fingerprint`-tier revalidate of a rewritten file,

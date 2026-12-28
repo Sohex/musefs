@@ -30,11 +30,12 @@ fn is_untouched(track: &Track, has: &BackingStamp) -> bool {
 
 impl Survey {
     /// `tracks` are those of the store, and `files` those in all targets, by canonical path.
-    /// `is_excluded` is for the path of a track.
+    /// `is_excluded` and `is_in_targets` are for the path of a track.
     pub(super) fn take(
         tracks: &[Track],
         files: Vec<(PathBuf, BackingStamp)>,
         is_excluded: &dyn Fn(&Path) -> bool,
+        is_in_targets: &dyn Fn(&Path) -> bool,
         opts: &ScanOptions,
         inodes: &InodeKeeping,
     ) -> Survey {
@@ -56,41 +57,59 @@ impl Survey {
             }
         }
         let open_sizes: HashSet<u64> = stamps.values().map(|stamp| stamp.size).collect();
-        // Another path of the store is only asked for a track that one of these can be of.
-        let mut without: HashMap<usize, There> = HashMap::new();
-        for (n, track) in tracks.iter().enumerate() {
-            let path = &track.backing_path;
-            if in_place.contains(&n) || stamps.contains_key(path) {
-                continue;
-            }
-            if !open_sizes.contains(&track.backing_size) {
-                continue;
-            }
-            opts.looked();
-            let excluded = is_excluded(path) || linked_folder(path, &mut links).is_some();
-            let there = match std::fs::symlink_metadata(path) {
-                _ if excluded => There::Unsure,
-                Ok(meta) if meta.is_file() => {
-                    let stamp = BackingStamp::from_metadata(&meta);
-                    if is_untouched(track, &stamp) {
-                        continue;
-                    }
-                    stamps.insert(path.clone(), stamp);
-                    continue;
-                }
-                Err(_) if is_gone(path) => There::Nothing,
-                _ => There::Unsure,
-            };
-            without.insert(n, there);
-        }
-
-        // The sizes that the file of a track can have which is not where it was.
         let is_its_own = |path: &Path, stamp: &BackingStamp| {
             at.get(path).is_some_and(|&n| {
                 let had = BackingStamp::from_track(&tracks[n]);
                 had.ino.is_some() && had.ino == stamp.ino
             })
         };
+        // Another path of the store is first only asked for a track that one of these can be of.
+        let mut without: HashMap<usize, There> = HashMap::new();
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        let mut is_one_lost = false;
+        for (n, track) in tracks.iter().enumerate() {
+            let path = &track.backing_path;
+            if in_place.contains(&n) || stamps.contains_key(path) {
+                continue;
+            }
+            is_one_lost |= opts.prune && is_in_targets(path) && !is_excluded(path);
+            if open_sizes.contains(&track.backing_size) {
+                first.push(n);
+            } else {
+                rest.push(n);
+            }
+        }
+        for part in [first, rest] {
+            for n in part {
+                let track = &tracks[n];
+                let path = &track.backing_path;
+                opts.looked();
+                let excluded = is_excluded(path) || linked_folder(path, &mut links).is_some();
+                let there = match std::fs::symlink_metadata(path) {
+                    _ if excluded => There::Unsure,
+                    Ok(meta) if meta.is_file() => {
+                        let stamp = BackingStamp::from_metadata(&meta);
+                        if !is_untouched(track, &stamp) {
+                            stamps.insert(path.clone(), stamp);
+                        }
+                        continue;
+                    }
+                    Err(_) if is_gone(path) => There::Nothing,
+                    _ => There::Unsure,
+                };
+                without.insert(n, there);
+            }
+            // Once a track is without its file, all the others count: that file can be at the path
+            // of any, and the name that it leaves can have that of any.
+            let mut replaced = (stamps.iter()).filter(|(path, stamp)| {
+                at.contains_key(path.as_path()) && !is_its_own(path, stamp)
+            });
+            if !is_one_lost && without.is_empty() && replaced.next().is_none() {
+                break;
+            }
+        }
+
+        // The sizes that the file of a track can have which is not where it was.
         let mut sought: HashSet<u64> = without.keys().map(|&n| tracks[n].backing_size).collect();
         for (path, stamp) in &stamps {
             if let Some(&n) = at.get(path.as_path())

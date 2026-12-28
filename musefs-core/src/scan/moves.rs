@@ -132,6 +132,16 @@ pub(super) struct Chain {
     pub(super) displaced: Option<Track>,
 }
 
+impl Chain {
+    /// Whether they only change places, and none goes to a name that is new.
+    pub(super) fn is_ring(&self) -> bool {
+        match (self.moves.first(), self.moves.last()) {
+            (Some(first), Some(last)) => first.track.backing_path == last.to.path,
+            _ => false,
+        }
+    }
+}
+
 fn look_at(path: &Path, window: usize, inodes: &InodeKeeping) -> Option<Found> {
     // The full hash is only read of one that it takes to tell.
     match probe_file_caught(path, window, ChecksumTier::Fingerprint, inodes) {
@@ -185,18 +195,27 @@ pub(super) fn identity(stamp: BackingStamp) -> Option<Identity> {
     Some((stamp.ino?, stamp.size))
 }
 
+/// Why a file is not taken for the one of a track, whose fingerprint it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// By `--match`, it is another file.
+    Another,
+    /// It could not be read, or is not for this command to write to.
+    Unknown,
+}
+
 /// The full hash of the file if that took reading, or why it is not known to be the
 /// one of `track`.
 pub(super) fn confirm(
     track: &Track,
     found: &Found,
     opts: &ScanOptions,
-) -> std::result::Result<Option<String>, ()> {
+) -> std::result::Result<Option<String>, Refusal> {
     let stored = match (opts.strictness, &track.content_hash) {
         (MatchStrictness::Fast, _) | (MatchStrictness::Auto, None) => {
             return Ok(found.content_hash.clone());
         }
-        (MatchStrictness::Strict, None) => return Err(()),
+        (MatchStrictness::Strict, None) => return Err(Refusal::Another),
         (_, Some(stored)) => stored,
     };
     opts.looked();
@@ -204,10 +223,10 @@ pub(super) fn confirm(
         Some(hash) => Some(hash.clone()),
         None => hash_confirm(&found.path, found.stamp).unwrap_or(None),
     };
-    if hash.as_ref() == Some(stored) {
-        Ok(hash)
-    } else {
-        Err(())
+    match &hash {
+        Some(has) if has == stored => Ok(hash),
+        Some(_) => Err(Refusal::Another),
+        None => Err(Refusal::Unknown),
     }
 }
 
@@ -227,6 +246,8 @@ pub(super) fn make(
         moves: chain,
         displaced,
     } = chain;
+    #[cfg(test)]
+    super::fire_hook(&super::BEFORE_MOVE_HOOK);
     let mut links = HashMap::new();
     let mut is_real = |path: &Path| linked_folder(path, &mut links).is_none();
     // Read before the store is locked. Its pictures and tags are those that it had, by its
@@ -250,6 +271,8 @@ pub(super) fn make(
         }
     }
     let mut store = db.bulk_writer()?;
+    #[cfg(test)]
+    super::fire_hook(&super::DURING_INGEST_HOOK);
     if let Some(displaced) = displaced
         && !store.delete_track_as_read(displaced)?
     {

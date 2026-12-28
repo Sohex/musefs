@@ -250,8 +250,7 @@ fn a_file_replaced_since_it_was_read_gets_no_track() {
     for (hook, moved, full) in [
         (&DURING_INGEST_HOOK, false, false),
         (&DURING_INGEST_HOOK, true, false),
-        (&AFTER_MISSING_HOOK, false, false),
-        (&AFTER_MISSING_HOOK, true, false),
+        (&BEFORE_MOVE_HOOK, true, false),
         (&DURING_FULL_HASH_HOOK, true, true),
     ] {
         let lib = Library::new();
@@ -300,7 +299,7 @@ fn a_fifo_in_place_of_a_moved_file_does_not_hold_the_store() {
     let fifo = lib.path("b");
     let (opened, hung) = (Arc::new(AtomicBool::new(false)), fifo.clone());
     let done = Arc::clone(&opened);
-    set_hook(&AFTER_MISSING_HOOK, move || {
+    set_hook(&BEFORE_MOVE_HOOK, move || {
         std::fs::remove_file(&fifo).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         assert!(made.unwrap().success());
@@ -316,7 +315,7 @@ fn a_fifo_in_place_of_a_moved_file_does_not_hold_the_store() {
     let started = std::time::Instant::now();
     let stats = scan_directory_with(&lib.db, &lib.root, &ScanOptions::default()).unwrap();
     done.store(true, Ordering::Relaxed);
-    clear_hook(&AFTER_MISSING_HOOK);
+    clear_hook(&BEFORE_MOVE_HOOK);
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
     assert_eq!((stats.scanned, stats.raced), (0, 1));
     assert_eq!(lib.db.list_tracks().unwrap(), before);
@@ -725,8 +724,8 @@ fn a_scan_holds_the_write_lock_from_its_first_look() {
     assert_eq!(lib.names(), ["a", "b"]);
 }
 
-/// A file that has come back while its copy was being hashed keeps its track, and the
-/// copy gets one of its own (#842).
+/// The path of a track has a file again while the one that has moved is being hashed. Then
+/// nothing is moved, and the next scan tells the two apart (#842).
 #[test]
 fn a_move_is_not_recognised_once_the_old_file_is_back() {
     let lib = Library::with(&["a"]);
@@ -742,10 +741,15 @@ fn a_move_is_not_recognised_once_the_old_file_is_back() {
         std::fs::copy(&new, &old).unwrap();
     });
     // The confirm hashes on the thread that writes, which is the one with the hook.
+    // By then the scan had taken it for the file of the track, so it is left to the next one.
+    assert_eq!(scan_directory(&lib.db, &lib.root).unwrap().raced, 1);
+    assert_eq!(lib.names(), ["a"]);
+    assert_eq!(lib.title("a").as_deref(), Some("curated"));
+    // What is back is a copy, by its inode number, and the other one the file itself.
     scan_directory(&lib.db, &lib.root).unwrap();
     assert_eq!(lib.names(), ["a", "moved"]);
-    assert_eq!(lib.title("a").as_deref(), Some("curated"));
-    assert_eq!(lib.title("moved").as_deref(), Some("embedded"));
+    assert_eq!(lib.title("moved").as_deref(), Some("curated"));
+    assert_eq!(lib.title("a").as_deref(), Some("embedded"));
 }
 
 /// A store that cannot be written to is no fault of the file at hand: the scan stops, and
@@ -762,53 +766,6 @@ fn a_store_that_breaks_stops_the_scan() {
     let error = scan_directory(&lib.db, &lib.root).unwrap_err();
     assert!(error.to_string().contains("structural_blocks"), "{error}");
     assert_eq!(lib.names(), ["a"]);
-}
-
-/// A file can turn out to have moved only once the scan has the store: the old one went in
-/// that moment. It takes a hash to tell, and others can write while that is worked out
-/// (#876).
-#[test]
-fn a_move_seen_late_is_confirmed_without_the_write_lock() {
-    let lib = Library::with(&["a"]);
-    let full = ScanOptions {
-        checksum: ChecksumTier::Full,
-        ..ScanOptions::default()
-    };
-    revalidate_with(&lib.db, &lib.root, &full).unwrap();
-    retitle(&lib.db, &lib.path("a"), "curated");
-    std::fs::copy(lib.path("a"), lib.path("moved")).unwrap();
-    let old = lib.path("a");
-    set_hook(&DURING_INGEST_HOOK, move || {
-        let _ = std::fs::remove_file(&old);
-    });
-    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
-    other.busy_timeout(std::time::Duration::ZERO).unwrap();
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&writes);
-    set_hook(&DURING_FULL_HASH_HOOK, move || {
-        let wrote = other.execute("UPDATE tracks SET updated_at = updated_at + 1", []);
-        seen.lock().unwrap().push(wrote.is_ok());
-    });
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let reported = Arc::clone(&events);
-    let opts = ScanOptions {
-        progress: Some(ProgressSink::new(move |event| {
-            if let ScanProgress::Ingested { done, total, .. } = event {
-                reported.lock().unwrap().push((done, total));
-            }
-        })),
-        // Of the smallest budget: what waits for its hash keeps its place in it.
-        batch_bytes: 1,
-        ..ScanOptions::default()
-    };
-    let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
-    clear_hook(&DURING_INGEST_HOOK);
-    clear_hook(&DURING_FULL_HASH_HOOK);
-    assert_eq!(*writes.lock().unwrap(), [true]);
-    assert_eq!((stats.scanned, stats.failed), (1, 0));
-    assert_eq!(*events.lock().unwrap(), [(1, 1)]);
-    assert_eq!(lib.names(), ["moved"]);
-    assert_eq!(lib.title("moved").as_deref(), Some("curated"));
 }
 
 /// A prune deletes nothing outside its target, whatever a link in it leads to (#840).
@@ -1160,4 +1117,68 @@ fn a_title_survives_whatever_scans_and_prunes_run_beside_it() {
             assert_eq!(title_of(&db, path), *title, "{}", path.display());
         }
     }
+}
+
+/// Looking at all files can take a while. What is true of the two files after that is what
+/// counts, however sure the match was (#842).
+#[test]
+fn a_track_moves_only_between_the_files_that_were_looked_at() {
+    for (strictness, tier) in [
+        (MatchStrictness::Fast, ChecksumTier::Fingerprint),
+        (MatchStrictness::Auto, ChecksumTier::Fingerprint),
+        (MatchStrictness::Auto, ChecksumTier::Full),
+        (MatchStrictness::Strict, ChecksumTier::Full),
+    ] {
+        for hook in [&BEFORE_MOVE_HOOK, &DURING_INGEST_HOOK] {
+            for changes in [None, Some("a"), Some("new")] {
+                let lib = Library::new();
+                lib.write("a", 1);
+                let opts = ScanOptions {
+                    checksum: tier,
+                    strictness,
+                    ..ScanOptions::default()
+                };
+                scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+                retitle(&lib.db, &lib.path("a"), "curated");
+                std::fs::rename(lib.path("a"), lib.path("new")).unwrap();
+                if let Some(name) = changes {
+                    let path = lib.path(name);
+                    set_hook(hook, move || {
+                        std::fs::write(&path, [&flac(8)[..], &[0; 100]].concat()).unwrap();
+                    });
+                }
+                let stats = scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+                clear_hook(hook);
+                let moved = u64::from(changes.is_none());
+                assert_eq!((stats.scanned, stats.raced), (moved, 1 - moved));
+                let has = if changes.is_none() { "new" } else { "a" };
+                assert_eq!(lib.names(), [has], "{strictness:?} {changes:?}");
+                assert_eq!(lib.title(has).as_deref(), Some("curated"));
+            }
+        }
+    }
+}
+
+/// #876: the file is read whole, to tell that it is the one, while others can write.
+#[test]
+fn a_file_that_may_have_moved_is_hashed_with_the_store_free() {
+    let lib = Library::with(&["a"]);
+    let opts = ScanOptions {
+        checksum: ChecksumTier::Full,
+        ..ScanOptions::default()
+    };
+    revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    std::fs::rename(lib.path("a"), lib.path("new")).unwrap();
+    let other = rusqlite::Connection::open(lib.dir.path().join("m.db")).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let wrote = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&wrote);
+    set_hook(&DURING_FULL_HASH_HOOK, move || {
+        let done = other.execute("UPDATE tracks SET updated_at = updated_at + 1", []);
+        saw.store(done.is_ok(), Ordering::Relaxed);
+    });
+    scan_directory(&lib.db, &lib.root).unwrap();
+    clear_hook(&DURING_FULL_HASH_HOOK);
+    assert!(wrote.load(Ordering::Relaxed));
+    assert_eq!(lib.names(), ["new"]);
 }

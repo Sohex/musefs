@@ -127,8 +127,8 @@ cargo test -p musefs-fuse --test slow_disks -- --ignored --nocapture --test-thre
 `musefs-core/tests/moved_files.rs` renames, swaps, renumbers, touches, replaces, deletes and adds
 files at random, some of them the same to the byte or hard links, some locked and some of a kind
 that musefs does not serve, runs the commands between, and checks that each file still has the
-title it was given, which it knows by the inode. A dry run has to say what the run then does. It
-takes other seeds, and more of them:
+title it was given, which it knows by the inode. A dry run has to say what the run then does, and
+the order of the targets must not matter. It takes other seeds, and more of them:
 
 ```bash
 MUSEFS_MOVES_SEED=1000 MUSEFS_MOVES_SEEDS=500 cargo test -p musefs-core --test moved_files

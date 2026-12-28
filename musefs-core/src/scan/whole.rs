@@ -7,13 +7,23 @@ use std::path::PathBuf;
 
 use musefs_db::Track;
 
-use super::moves::{Chain, Found, Move};
+use super::moves::{Chain, Found, Move, Refusal};
 use super::survey::Survey;
 use super::whose::{Bytes, Fate, Rules, There, decide};
 use crate::freshness::BackingStamp;
 
 /// The full hash of a file, if that took reading, or `Err` if it is not that of the track.
-type Confirm<'a> = dyn Fn(&Track, &Found) -> Result<Option<String>, ()> + 'a;
+type Confirm<'a> = dyn Fn(&Track, &Found) -> Result<Option<String>, Refusal> + 'a;
+
+/// Why a file is left with a track that is not known to be its own.
+#[derive(Debug)]
+pub(super) struct Left {
+    pub(super) why: String,
+    /// Whether there is a new file with the bytes that the file of that track had.
+    pub(super) is_near_new: bool,
+    /// The file that can be that of the track, if that is all.
+    pub(super) perhaps: Option<PathBuf>,
+}
 
 /// The plan for all targets of a command.
 #[derive(Debug, Default)]
@@ -21,7 +31,8 @@ pub(super) struct Whole {
     pub(super) chains: Vec<Chain>,
     /// Where each track of these is, or will be once the pass over its target has moved it.
     pub(super) goes: HashMap<i64, PathBuf>,
-    pub(super) goes_to: HashSet<PathBuf>,
+    /// The chain that each of their new paths is in.
+    pub(super) goes_to: HashMap<PathBuf, usize>,
     /// The tracks that are deleted along with these.
     pub(super) displaced: HashSet<i64>,
     /// The tracks that a file somewhere can be of, and where. They are kept without
@@ -31,11 +42,13 @@ pub(super) struct Whole {
     /// them.
     pub(super) held: HashMap<i64, PathBuf>,
     /// The files with a track that stays as it is, and why. They are not served.
-    pub(super) left: BTreeMap<PathBuf, String>,
+    pub(super) left: BTreeMap<PathBuf, Left>,
     /// The files at the path of a track that goes elsewhere, that no track goes to.
-    pub(super) freed: Vec<PathBuf>,
+    pub(super) freed: HashSet<PathBuf>,
     /// The files without a track that can be of several, and why.
     pub(super) undecided: BTreeMap<PathBuf, String>,
+    /// Those of them that `--match` says are none of the tracks that they can be of.
+    pub(super) refused: HashSet<PathBuf>,
     /// The files that could not be read.
     pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
 }
@@ -55,6 +68,8 @@ impl Whole {
             file_facts,
         } = survey;
         let mut hashes: HashMap<usize, Option<String>> = HashMap::new();
+        // The tracks for which a file was refused.
+        let mut refused_to: HashSet<usize> = HashSet::new();
         let fates = decide(
             &track_facts,
             &file_facts,
@@ -63,11 +78,18 @@ impl Whole {
                 let Some(found) = &files[f].1 else {
                     return false;
                 };
-                let hash = confirm(&tracks[n], found);
-                hash.is_ok_and(|hash| {
-                    hashes.insert(f, hash);
-                    true
-                })
+                match confirm(&tracks[n], found) {
+                    Ok(hash) => {
+                        hashes.insert(f, hash);
+                        true
+                    }
+                    Err(why) => {
+                        if why == Refusal::Another {
+                            refused_to.insert(n);
+                        }
+                        false
+                    }
+                }
             },
             &mut |n| may_go(&tracks[n]),
         );
@@ -101,9 +123,18 @@ impl Whole {
             })
             .collect();
         // What the tracks had whose file can be one of several.
-        let unclear: HashSet<&str> = (fates.iter().zip(&track_facts))
-            .filter(|(fate, _)| matches!(fate, Fate::Perhaps(_)))
-            .filter_map(|(_, fact)| fact.fingerprint.as_deref())
+        let mut unclear: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (n, fate) in fates.iter().enumerate() {
+            if let (Fate::Perhaps(_), Some(had)) = (fate, &track_facts[n].fingerprint) {
+                unclear.entry(had).or_default().push(n);
+            }
+        }
+        let new: HashSet<&str> = (file_facts.iter().enumerate())
+            .filter(|(f, _)| !own.contains_key(f))
+            .filter_map(|(_, fact)| match &fact.bytes {
+                Bytes::Known(bytes) => Some(bytes.as_str()),
+                _ => None,
+            })
             .collect();
         for (f, fact) in file_facts.iter().enumerate() {
             if fact.bytes == Bytes::Unread {
@@ -114,20 +145,31 @@ impl Whole {
                 continue;
             }
             // Of one that is held up it is known which file it has.
-            let can_be_of = held_at.contains_key(&f)
-                || matches!(&fact.bytes, Bytes::Known(bytes) if unclear.contains(bytes.as_str()));
+            let same = match &fact.bytes {
+                Bytes::Known(bytes) => unclear.get(bytes.as_str()),
+                _ => None,
+            };
+            let can_be_of = held_at.contains_key(&f) || same.is_some();
             match own.get(&f).map(|&n| (n, fates[n])) {
                 Some((_, Fate::Stays | Fate::Adopts)) => {}
                 Some((_, Fate::Moves(_) | Fate::Displaced)) if !can_be_of => {
-                    whole.freed.push(fact.path.clone());
+                    whole.freed.insert(fact.path.clone());
                 }
                 None if !can_be_of => {}
                 None | Some((_, Fate::Moves(_) | Fate::Displaced)) => {
                     let why = "it can be that of more than one track, or of one that cannot be \
                                looked at";
                     whole.undecided.insert(fact.path.clone(), why.to_owned());
+                    if let (Some(&[n]), Some(found)) = (same.map(Vec::as_slice), &files[f].1)
+                        && !held_at.contains_key(&f)
+                        && refused_to.contains(&n)
+                        && confirm(&tracks[n], found).is_err_and(|why| why == Refusal::Another)
+                    {
+                        whole.refused.insert(fact.path.clone());
+                    }
                 }
                 Some((n, _)) => {
+                    let mut can_be_at = None;
                     let why = if let Some(&by) = held_at.get(&f) {
                         let own = if matches!(fates[n], Fate::Held(_)) {
                             "that of its own track is held up too"
@@ -145,12 +187,19 @@ impl Whole {
                         let perhaps = whole.perhaps.get(&tracks[n].id);
                         match perhaps.filter(|path| **path != fact.path) {
                             Some(path) => {
+                                can_be_at = Some(path.clone());
                                 format!("its track may be of {}, renamed", path.display())
                             }
                             None => "it may be the file of another track".to_owned(),
                         }
                     };
-                    whole.left.insert(fact.path.clone(), why);
+                    let left = Left {
+                        why,
+                        is_near_new: (track_facts[n].fingerprint.as_deref())
+                            .is_some_and(|had| new.contains(had)),
+                        perhaps: can_be_at,
+                    };
+                    whole.left.insert(fact.path.clone(), left);
                 }
             }
         }
@@ -193,7 +242,7 @@ impl Whole {
                 .map(|&n| tracks[n].clone());
             for m in &moves {
                 whole.goes.insert(m.track.id, m.to.path.clone());
-                whole.goes_to.insert(m.to.path.clone());
+                whole.goes_to.insert(m.to.path.clone(), whole.chains.len());
             }
             whole
                 .displaced

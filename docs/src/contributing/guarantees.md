@@ -229,8 +229,12 @@ files move or drives come back.
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
 - A copy that is scanned or revalidated while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
-- A prune finds files that have moved within the targets of the command. One that is outside
-  them, or in a folder that cannot be listed, counts as gone.
+- A prune finds files that have moved within the targets of the command, or to the path of another
+  track, wherever that is. One that is elsewhere outside the targets, or in a folder that cannot be
+  listed, counts as gone.
+- A file that `scan --match` refuses gets a track of its own. The old track keeps the edited tags,
+  and is deleted like any other whose file is gone. If its old path has another song by now, a
+  `revalidate` takes that for a new version.
 - A track without a fingerprint, or whose file was both moved and retagged, is not recognised
   at its new path.
 - A file at the path of its track, with the inode number that it had, is still that file, whatever
@@ -265,7 +269,11 @@ files move or drives come back.
   prunes and dry runs between, some with files that are the same or cannot be read. The judge knows
   each file by its inode, and the titles that it was given, of which one with hard links has
   several. A title goes to another file with the same bytes only when its own file is gone. The
-  order of the targets is not to matter.
+  order of the targets is not to matter, for scans as well. Some commands are for a part of the
+  library, which files have come from or gone to.
+- `musefs-core/tests/moved_files.rs::a_scan_of_one_folder_makes_no_new_track_for_a_file_renamed_in_another`
+- `musefs-core/tests/moved_files.rs::a_prune_keeps_a_track_whose_file_took_a_name_outside_the_target`
+- `musefs-core/tests/moved_files.rs::a_new_file_gets_no_title_of_a_track_whose_file_took_a_name_outside_the_target`
 - `musefs-core/src/scan/whose_tests.rs::no_library_of_three_paths_loses_a_track_that_may_have_a_file`:
   every library of three paths, each with any track and any file. No track is deleted while a file
   could be its own, none goes to other bytes or to a file that is as much another's, and the order

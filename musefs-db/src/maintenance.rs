@@ -68,6 +68,14 @@ pub(crate) fn snapshot_into(conn: &Connection, dest: &Path, op: &'static str) ->
 }
 
 impl Db<ReadWrite> {
+    /// TEST ONLY (`test-support`). A copy of the store as it is, one in memory too, for a test
+    /// that has to do two things to the same one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn copy_for_test(&self, dest: &Path) -> Result<Db> {
+        snapshot_into(&self.conn, dest, "copy")?;
+        Db::open(dest)
+    }
+
     /// Compact the store: reclaim free pages left by deletions, then truncate
     /// the WAL. Runs a full `VACUUM` (rewrites the whole database — transiently
     /// needs free disk roughly equal to the store size) followed by
