@@ -777,6 +777,68 @@ fn two_files_sharing_one_blob_keep_their_own_picture_metadata() {
     assert_eq!((b.depth, b.colors), (8, 256));
 }
 
+/// All that the store has for a track goes with it when its file is renamed, whichever command
+/// finds that: what the file supplied, and what was edited.
+#[test]
+fn a_renamed_file_keeps_its_pictures_binary_tags_and_structure() {
+    for revalidates in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = make_flac(
+            &[
+                (0, streaminfo_body()),
+                (2, b"testpayload".to_vec()), // APPLICATION
+                (4, vorbis_comment_body("v", &["TITLE=A"])),
+                (6, common::picture_block_body(&[0xAB; 64])),
+            ],
+            &[0xCC; 30],
+        );
+        std::fs::write(dir.path().join("a.flac"), bytes).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        scan_directory(&db, dir.path()).unwrap();
+        let id = db.list_tracks().unwrap().remove(0).id;
+        db.replace_tags(id, &[Tag::new("title", "Edited", 0)])
+            .unwrap();
+        let mut links = db.get_track_art(id).unwrap();
+        let added = db
+            .upsert_art(&musefs_db::NewArt {
+                data: vec![0xEE; 16],
+            })
+            .unwrap();
+        links.push(musefs_db::TrackArt {
+            art_id: added,
+            picture_type: 4,
+            mime: "image/webp".to_string(),
+            ordinal: 1,
+            ..links[0].clone()
+        });
+        db.set_track_art(id, &links).unwrap();
+        let all = || {
+            (
+                db.get_tags(id).unwrap(),
+                db.get_track_art(id).unwrap(),
+                format!("{:?}", db.get_binary_tags(id).unwrap()),
+                db.get_structural_blocks(id).unwrap(),
+            )
+        };
+        let before = all();
+        assert_eq!(before.1.len(), 2);
+        assert_ne!(before.2, "[]");
+        assert!(!before.3.is_empty());
+
+        std::fs::rename(dir.path().join("a.flac"), dir.path().join("b.flac")).unwrap();
+        if revalidates {
+            revalidate(&db, dir.path()).unwrap();
+        } else {
+            scan_directory(&db, dir.path()).unwrap();
+        }
+        let tracks = db.list_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, id);
+        assert!(tracks[0].backing_path.ends_with("b.flac"));
+        assert_eq!(all(), before, "{revalidates}");
+    }
+}
+
 /// #746: the V4 migration could only copy each blob's shared metadata onto
 /// every link, with FLAC's depth and colours at 0, and promised the real values
 /// back from `migrate`'s offer — a revalidate, whose structural pass never

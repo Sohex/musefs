@@ -312,6 +312,9 @@ impl<M> Db<M> {
 
     /// The tracks whose files had one of these sizes.
     pub fn tracks_of_sizes(&self, sizes: &std::collections::HashSet<u64>) -> Result<Vec<Track>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new()); // SQLite would read all of them
+        }
         let sizes: Vec<String> = sizes.iter().map(u64::to_string).collect();
         let mut stmt = self.conn.prepare_cached(track_select!(
             "WHERE backing_size IN (SELECT value FROM json_each(?1)) ORDER BY id"

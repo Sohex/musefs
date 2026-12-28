@@ -1065,6 +1065,11 @@ see the [Release notes](release-notes.md).
   in one target to a song in an excluded folder of another had it read after all, and with `--force`
   its tags replaced. The same goes for an excluded folder outside of all targets.
 
+- **musefs no longer crashes on FreeBSD when it starts a thread.** It brought an allocator of its own,
+  jemalloc, which got in the way of the system's, also jemalloc. Any command could end with a
+  segmentation fault, and in a test that prunes several folders one run in twenty did. It now uses
+  the system's, so `.musefs-metrics` has no `musefs_alloc_*` values there.
+
 - **`migrate` says so if the store is an empty file**, where it stopped with
   `no such table: main.art`.
 
