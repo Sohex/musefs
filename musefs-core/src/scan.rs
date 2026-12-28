@@ -2090,8 +2090,6 @@ struct TargetsInner {
     all: HashSet<PathBuf>,
     /// The folder that has all of them.
     above: PathBuf,
-    /// The files of the store and the targets as the first scan of the command found them.
-    stored: std::sync::OnceLock<Arc<Identities>>,
 }
 
 /// What the passes have done of the plan, which a preview has not written.
@@ -2107,25 +2105,6 @@ struct Taken {
 struct InTargets {
     files: Vec<(PathBuf, BackingStamp)>,
     left_out: Vec<PathBuf>,
-}
-
-/// The files that a scan can find the one of a track among, by what a rename leaves as it is.
-type Identities = HashMap<moves::Identity, Vec<(PathBuf, BackingStamp)>>;
-
-fn identities(paths: impl Iterator<Item = PathBuf>, opts: &ScanOptions) -> Identities {
-    let mut all = Identities::new();
-    for path in paths {
-        opts.looked();
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.is_file()
-        {
-            let stamp = BackingStamp::from_metadata(&meta);
-            if let Some(identity) = moves::identity(stamp) {
-                all.entry(identity).or_default().push((path, stamp));
-            }
-        }
-    }
-    all
 }
 
 impl Targets {
@@ -2146,24 +2125,6 @@ impl Targets {
 
     fn are_several(&self) -> bool {
         self.0.paths.len() > 1
-    }
-
-    /// The files that the store has, and those of all targets if there are several, which
-    /// share this.
-    fn stored(&self, db: &Db, opts: &ScanOptions) -> Result<Arc<Identities>> {
-        if let Some(stored) = self.0.stored.get() {
-            return Ok(Arc::clone(stored));
-        }
-        let mut paths = db.list_backing_paths()?;
-        if self.are_several() {
-            let files = self.found(opts).files.iter();
-            paths.extend(files.map(|(path, _)| path.clone()));
-        }
-        let stored = Arc::new(identities(paths.into_iter(), opts));
-        if self.are_several() {
-            let _ = self.0.stored.set(Arc::clone(&stored));
-        }
-        Ok(stored)
     }
 
     /// What the command does of the files that were renamed. `walked` are those of the pass that
@@ -2191,17 +2152,7 @@ impl Targets {
             walked
         };
         let within: HashSet<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
-        // By the target whose pass comes to it. If none does, no more of the folders above it
-        // are left out of account than those that are above all targets. The first pass is not
-        // to say it for all.
-        let is_excluded = |path: &Path| {
-            let target = match self.target_of(path) {
-                Some(target) => target,
-                None if self.0.paths.is_empty() || path.starts_with(root) => root,
-                None => &self.0.above,
-            };
-            opts.exclude.protects(path, target)
-        };
+        let is_excluded = |path: &Path| self.exclude(path, root, opts);
         let is_in_targets = |path: &Path| path.starts_with(root) || self.contain(path);
         let rows = if rows.is_empty() {
             db.list_tracks()?
@@ -2297,6 +2248,18 @@ impl Targets {
 
     fn walked(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
         (self.0.walked.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the track of `path` is to stay as it is, for the pass over `root` and all others.
+    /// That goes by the target whose pass comes to it. If none does, no more of the folders above
+    /// it are left out of account than those that are above all targets.
+    fn exclude(&self, path: &Path, root: &Path, opts: &ScanOptions) -> bool {
+        let target = match self.target_of(path) {
+            Some(target) => target,
+            None if self.0.paths.is_empty() => root,
+            None => &self.0.above,
+        };
+        opts.exclude.protects(path, target)
     }
 
     fn contain(&self, path: &Path) -> bool {
@@ -3289,27 +3252,23 @@ fn scan_directory_in(
     };
     // The answers for files that are the same as others. What this scan adds does not change them.
     let of_several = std::cell::RefCell::new(HashMap::new());
-    // The files here and those of the store that have the inode of a track. Mostly nobody asks.
-    let all = std::cell::OnceCell::<[Arc<Identities>; 2]>::new();
-    let strays = |track: &musefs_db::Track| -> Result<Vec<(PathBuf, BackingStamp)>> {
-        let Some(identity) = moves::identity(BackingStamp::from_track(track)) else {
-            return Ok(Vec::new());
-        };
-        if all.get().is_none() {
-            let stored = opts.targets.stored(db, opts)?;
-            let _ = all.set([stored, Arc::new(identities(walked.iter().cloned(), opts))]);
-        }
-        let found = all.get().into_iter().flatten();
-        let found = found.filter_map(|all| all.get(&identity)).flatten();
-        let found: BTreeMap<PathBuf, BackingStamp> = found.cloned().collect();
-        Ok(found.into_iter().collect())
-    };
     // A new file may be that of a track whose own path has none, or another file by now. A forced
     // scan has given that path the tags of the other one, whosever they were.
     let maybe_moved = |unit: &Unit| -> Result<bool> {
         let Some(fingerprint) = &unit.fingerprint else {
             return Ok(false);
         };
+        // A forced scan gives a path that it knows the tags of its file, whosever that was.
+        if policy == WritePolicy::Full && db.get_track_by_path(&unit.abs_path)?.is_some() {
+            return Ok(false);
+        }
+        // The passes before have moved some of the tracks by now, so the store does not tell.
+        if let Some(whole) = opts.targets.0.whole.get()
+            && (whole.undecided.contains_key(&unit.abs_path)
+                || whole.goes_to.contains_key(&unit.abs_path))
+        {
+            return Ok(true);
+        }
         if let Some(known) = of_several.borrow().get(fingerprint) {
             return Ok(*known);
         }
@@ -3317,23 +3276,16 @@ fn scan_directory_in(
         // Whether it is the file of one of them is for the plan to say, which knows all that can
         // have a claim to it. A copy of one that is there is a new file, though.
         let mut moved = false;
-        let mut gone = 0;
         let mut excluded = None;
         for track in &tracks {
-            if is_gone(&track.backing_path) {
-                gone += 1;
-                // One that is excluded stays, unless its file is still somewhere else.
-                if opts.exclude.protects(&track.backing_path, root) {
-                    excluded = Some(&track.backing_path);
-                    moved |= !moves::is_same_file(track, unit.stamp) && !strays(track)?.is_empty();
-                } else {
-                    moved = true;
-                }
+            let is_gone = is_gone(&track.backing_path);
+            if opts.targets.exclude(&track.backing_path, root, opts) {
+                // It stays as it is, and so has no part in this.
+                excluded = excluded.or_else(|| is_gone.then_some(&track.backing_path));
             } else {
-                moved |= policy == WritePolicy::Add && moves::is_replaced(track);
+                moved |= is_gone || policy == WritePolicy::Add && moves::is_replaced(track);
             }
         }
-        moved |= gone > 1;
         if let Some(excluded) = excluded.filter(|_| !moved) {
             log::warn!(
                 "{} may be {}, moved, but the track of that is excluded; inserting fresh",
@@ -3393,7 +3345,9 @@ fn scan_directory_in(
             let before = before.iter().filter(|_| !is_planned);
             let to_new = (here.iter().chain(before)).filter(|path| {
                 let chain = whole.goes_to.get(*path).map(|n| &whole.chains[*n]);
-                chain.is_some_and(|chain| !chain.is_ring())
+                chain.is_some_and(|chain| {
+                    !chain.is_ring() && (!opts.force || chain.leaves_nothing())
+                })
             });
             let to_new = to_new.map(PathBuf::as_path);
             opts.targets.take(&whole, to_new)
@@ -3420,14 +3374,18 @@ fn scan_directory_in(
                 let is_in_targets = here.contains(path) || opts.targets.contain(path);
                 if is_in_targets {
                     opts.targets.seen_to().insert(path.clone());
-                }
-                if is_in_targets || whole.freed.contains(path) {
                     new.insert(path.clone());
                 } else if whole.undecided.contains_key(path) {
                     // Not one of the files that this scan was asked for.
                     log::warn!(
                         "{} has no track now. It may be the file of another one that was \
                          renamed: `musefs revalidate` of a folder that has both can tell",
+                        path.display()
+                    );
+                } else if whole.freed.contains(path) {
+                    log::warn!(
+                        "{} is another file now, which has no track; `musefs scan` of its folder \
+                         adds it",
                         path.display()
                     );
                 }

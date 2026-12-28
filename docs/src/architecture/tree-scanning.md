@@ -355,7 +355,8 @@ What `--exclude` names is left out before anything else is asked of it (`exclude
 folder that cannot be read raises no error. A followed link is left out by its own name and by
 what it leads to. A prune asks the same of each stored path, since there may be nothing left to
 walk. An excluded track whose file is gone is not retargeted, and still counts as a candidate for
-a file that has moved: leaving it out must not make an ambiguous match a sure one.
+a file that has moved: leaving it out must not make an ambiguous match a sure one. If no other track
+can have had the file, it is a new one. One that is excluded and has its own file has no part in it.
 
 Symlinks are **not followed by default**: a symlinked file or directory is
 logged (`RUST_LOG=debug`) and skipped, which keeps the walk immune to
@@ -442,8 +443,10 @@ has moved. It makes the moves that end at a new path, and leaves those that only
 what it does with known files does not turn on what else is new. It deletes no track, so what would
 take that is left. The new paths that are of no track, and those in the targets that were freed, get
 tracks of their own at the end (`WritePolicy::AddNew`). So does a file that `--match` refuses, since
-that is known to be none of the tracks. `--force` sets aside only a file of a track whose path is
-gone, and adds one that is unclear.
+that is known to be none of the tracks. `--force` sets aside only a new file, of a track whose path
+is gone, and adds one that is unclear. It reads every path that the store knows anew, so it makes no
+move from one that has another file. Whether a track is excluded is one answer for the whole
+command (`Targets::exclude`): it goes by the target that the track is in.
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
 whose file may be there is kept without `--confirm`.

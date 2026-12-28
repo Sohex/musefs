@@ -47,7 +47,8 @@ pub(super) struct Whole {
     pub(super) freed: HashSet<PathBuf>,
     /// The files without a track that can be of several, and why.
     pub(super) undecided: BTreeMap<PathBuf, String>,
-    /// Those of them that `--match` says are none of the tracks that they can be of.
+    /// Those of them that a scan adds all the same: `--match` says that they are none of the tracks
+    /// that they can be of, or all of these are excluded, and no matter for it.
     pub(super) refused: HashSet<PathBuf>,
     /// The files that could not be read.
     pub(super) unreadable: Vec<(PathBuf, BackingStamp)>,
@@ -64,6 +65,7 @@ impl Whole {
         let Survey {
             tracks,
             track_facts,
+            excluded,
             files,
             file_facts,
         } = survey;
@@ -160,6 +162,11 @@ impl Whole {
                     let why = "it can be that of more than one track, or of one that cannot be \
                                looked at";
                     whole.undecided.insert(fact.path.clone(), why.to_owned());
+                    if !held_at.contains_key(&f)
+                        && same.is_some_and(|all| all.iter().all(|n| excluded.contains(n)))
+                    {
+                        whole.refused.insert(fact.path.clone());
+                    }
                     if let (Some(&[n]), Some(found)) = (same.map(Vec::as_slice), &files[f].1)
                         && !held_at.contains_key(&f)
                         && refused_to.contains(&n)

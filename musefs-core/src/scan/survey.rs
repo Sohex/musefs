@@ -18,6 +18,8 @@ use crate::freshness::BackingStamp;
 pub(super) struct Survey {
     pub(super) tracks: Vec<Track>,
     pub(super) track_facts: Vec<TrackFact>,
+    /// The tracks that are excluded, by their index.
+    pub(super) excluded: HashSet<usize>,
     /// Each with its stamp and, if it was read, what is in it.
     pub(super) files: Vec<(BackingStamp, Option<Found>)>,
     pub(super) file_facts: Vec<FileFact>,
@@ -48,7 +50,8 @@ impl Survey {
         let mut in_place: HashSet<usize> = HashSet::new();
         for (path, stamp) in files {
             match at.get(path.as_path()) {
-                Some(&n) if is_untouched(&tracks[n], &stamp) => {
+                // A forced scan gives the track the tags of the file that is there, whosever it was.
+                Some(&n) if opts.force || is_untouched(&tracks[n], &stamp) => {
                     in_place.insert(n);
                 }
                 _ => {
@@ -84,9 +87,17 @@ impl Survey {
                 let track = &tracks[n];
                 let path = &track.backing_path;
                 opts.looked();
-                let excluded = is_excluded(path) || linked_folder(path, &mut links).is_some();
+                let is_linked = linked_folder(path, &mut links).is_some();
                 let there = match std::fs::symlink_metadata(path) {
-                    _ if excluded => There::Unsure,
+                    _ if is_linked => There::Unsure,
+                    // One that is excluded and has its file is as good as any other.
+                    Ok(meta) if is_excluded(path) => {
+                        if is_untouched(track, &BackingStamp::from_metadata(&meta)) {
+                            continue;
+                        }
+                        There::Unsure
+                    }
+                    _ if is_excluded(path) => There::Unsure,
                     Ok(meta) if meta.is_file() => {
                         let stamp = BackingStamp::from_metadata(&meta);
                         if !is_untouched(track, &stamp) {
@@ -154,6 +165,7 @@ impl Survey {
                 (None, None) => continue,
             };
             let there = if is_excluded(&track.backing_path) {
+                survey.excluded.insert(survey.tracks.len());
                 There::Unsure
             } else {
                 there

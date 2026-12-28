@@ -270,10 +270,15 @@ files move or drives come back.
   each file by its inode, and the titles that it was given, of which one with hard links has
   several. A title goes to another file with the same bytes only when its own file is gone. The
   order of the targets is not to matter, for scans as well. Some commands are for a part of the
-  library, which files have come from or gone to.
+  library, which files have come from or gone to. An `--exclude`d name above the targets makes no
+  difference to a scan, and a forced scan leaves no file that it can read without a track.
 - `musefs-core/tests/moved_files.rs::a_scan_of_one_folder_makes_no_new_track_for_a_file_renamed_in_another`
 - `musefs-core/tests/moved_files.rs::a_prune_keeps_a_track_whose_file_took_a_name_outside_the_target`
 - `musefs-core/tests/moved_files.rs::a_new_file_gets_no_title_of_a_track_whose_file_took_a_name_outside_the_target`
+- `musefs-core/tests/moved_files.rs::an_excluded_name_above_a_target_hides_no_move_from_it`
+- `musefs-core/tests/moved_files.rs::a_copy_of_an_excluded_song_that_is_there_is_a_new_file`
+- `musefs-core/tests/moved_files.rs::a_forced_scan_takes_up_a_file_that_is_left_with_the_track_of_another`
+- `musefs-core/tests/moved_files.rs::a_scan_adds_nothing_outside_its_target`
 - `musefs-core/src/scan/whose_tests.rs::no_library_of_three_paths_loses_a_track_that_may_have_a_file`:
   every library of three paths, each with any track and any file. No track is deleted while a file
   could be its own, none goes to other bytes or to a file that is as much another's, and the order

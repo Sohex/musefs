@@ -75,15 +75,6 @@ pub(super) fn is_replaced(track: &Track) -> bool {
     }) && !is_behind_link(&track.backing_path)
 }
 
-/// Whether this is the very file that `track` had, which a rename leaves as it is. It tells
-/// two files with the same bytes apart, where the filesystem keeps inode numbers. The time is
-/// not asked for: another file gets the number only once this one is gone, and with the same
-/// bytes it is as good.
-pub(super) fn is_same_file(track: &Track, has: BackingStamp) -> bool {
-    let had = identity(BackingStamp::from_track(track));
-    had.is_some() && had == identity(has)
-}
-
 fn is_behind_link(path: &Path) -> bool {
     linked_folder(path, &mut HashMap::new()).is_some()
 }
@@ -133,6 +124,11 @@ pub(super) struct Chain {
 }
 
 impl Chain {
+    /// Whether none of the old paths has a file.
+    pub(super) fn leaves_nothing(&self) -> bool {
+        self.moves.iter().all(|m| m.left_behind.is_none())
+    }
+
     /// Whether they only change places, and none goes to a name that is new.
     pub(super) fn is_ring(&self) -> bool {
         match (self.moves.first(), self.moves.last()) {
@@ -186,13 +182,6 @@ pub(super) fn look_at_all(
         drop(send);
         receive.iter().inspect(|_| opts.looked()).collect()
     })
-}
-
-/// What [`is_same_file`] goes by.
-pub(super) type Identity = (u64, u64);
-
-pub(super) fn identity(stamp: BackingStamp) -> Option<Identity> {
-    Some((stamp.ino?, stamp.size))
 }
 
 /// Why a file is not taken for the one of a track, whose fingerprint it has.
