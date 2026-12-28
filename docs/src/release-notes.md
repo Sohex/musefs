@@ -412,8 +412,9 @@ with the flag.
 renamed, unless a `scan` came first, and after renumbering an album the tags stayed with the
 names, so that songs played under the titles of others. Now `revalidate`, and `scan` where there is a new path,
 [follow the files](guide/maintenance.md#files-that-were-renamed-or-moved). What an earlier
-renumbering has mixed up already they cannot know: check such albums, and tag them again or
-run `scan --force` over them.
+renumbering has mixed up already they cannot know: check such albums, and tag them again. Or
+run `scan --force` over them, which replaces all edited tags and art of their tracks with what is
+in the files.
 
 If you give `revalidate` a folder and another folder inside it, it now takes only the
 outer one and says so. Of an inner folder without any of its files it keeps the tracks,

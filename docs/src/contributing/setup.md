@@ -49,7 +49,8 @@ git config core.hooksPath .githooks
 
 The hook (`.githooks/pre-commit`) runs, in order: `cargo fmt --all --check`,
 `cargo clippy --all-targets -- -D warnings`, **the full workspace test
-suite** (`cargo test --workspace`), a conditional cargo-mutants anchor-drift
+suite** (`cargo test --workspace`) but for the
+[random libraries](testing.md#files-that-move), a conditional cargo-mutants anchor-drift
 guard (only when `.cargo/mutants.toml`, `scripts/check_mutant_anchors.py`, or
 a `musefs-core`/`musefs-format` source file is staged), `shellcheck` over
 every tracked shell script, `yamllint` (relaxed [`.yamllint`](../../../.yamllint)) over

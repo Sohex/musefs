@@ -236,9 +236,11 @@ fn ambiguous_fingerprint_match_inserts_nothing() {
     scan_directory_with(&db, dir.path(), &full_opts(MatchStrictness::Auto)).unwrap();
 
     // Delete both; create b.flac with the same content => matches TWO missing candidates.
+    // It is made while they are there: ext4 gives the number of a deleted file to the next new
+    // one, which would then be taken for the file itself.
+    write_a_flac(dir.path(), "b.flac", &[0xAA; 64]);
     std::fs::remove_file(&a1).unwrap();
     std::fs::remove_file(&a2).unwrap();
-    write_a_flac(dir.path(), "b.flac", &[0xAA; 64]);
     let stats = scan_directory_with(&db, dir.path(), &full_opts(MatchStrictness::Auto)).unwrap();
 
     // With a track of its own, the next prune would take the two for deleted.

@@ -222,7 +222,10 @@ pub(super) fn confirm(
     opts.looked();
     let hash = match &song.content_hash {
         Some(hash) => Some(hash.clone()),
-        None => hash_confirm(path, stamp).unwrap_or(None),
+        None => hash_confirm(path, stamp).unwrap_or_else(|e| {
+            log::warn!("cannot read {} to tell whose it is: {e}", path.display());
+            None
+        }),
     };
     match &hash {
         Some(has) if has == stored => Ok(hash),

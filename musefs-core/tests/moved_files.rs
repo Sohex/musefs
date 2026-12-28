@@ -118,6 +118,8 @@ struct World {
     locked: Option<PathBuf>,
     /// Whether the commands follow links.
     follow: bool,
+    /// See [`World::delete`].
+    held: std::cell::RefCell<Vec<std::fs::File>>,
 }
 
 fn names(path: &Path) -> usize {
@@ -152,6 +154,7 @@ impl World {
             outside: BTreeSet::new(),
             locked: None,
             follow: false,
+            held: std::cell::RefCell::default(),
         };
         for n in 0..songs {
             world.add(&format!("{}/{:02}.wav", n % 2, n / 2));
@@ -182,6 +185,24 @@ impl World {
 
     fn at(&self, name: &str) -> PathBuf {
         self.root().join(name)
+    }
+
+    /// Delete a file, and hold it open. ext4 gives the inode number of a deleted file to the next new
+    /// one, and tmpfs does not, so a test would do one thing here and another there. The random
+    /// libraries take what they get.
+    fn delete(&self, name: &str) {
+        self.hold(&self.at(name));
+        std::fs::remove_file(self.at(name)).unwrap();
+    }
+
+    /// The same for a file that has the new name already.
+    fn rename(&self, from: &str, to: &str) {
+        self.hold(&self.at(to));
+        std::fs::rename(self.at(from), self.at(to)).unwrap();
+    }
+
+    fn hold(&self, path: &Path) {
+        self.held.borrow_mut().extend(std::fs::File::open(path));
     }
 
     fn add(&mut self, name: &str) -> u32 {
@@ -512,7 +533,16 @@ impl World {
                     && serves(other)
                     && Some(inode(&other.backing_path)) == track.backing_ino
             };
-            track.backing_ino.is_some_and(|ino| there.contains(&ino))
+            // The number of a deleted file can be that of a new one by now.
+            let was_given = |ino| {
+                let given = self.titles.get(&ino).into_iter().flatten();
+                let title = title(&self.db, track.id);
+                there.contains(&ino)
+                    && given
+                        .into_iter()
+                        .any(|(its, _)| Some(its) == title.as_ref())
+            };
+            track.backing_ino.is_some_and(was_given)
                 && had.iter().filter(same).count() == 1
                 && !had.iter().any(has_it)
         };
@@ -529,10 +559,18 @@ impl World {
                 let is_of_another = given.is_some_and(|given| {
                     !given.is_empty() && given.iter().all(|(other, _)| *other != title)
                 });
-                Some(inode(&path)) != track.backing_ino
-                    && std::fs::read(&path).is_ok()
+                std::fs::read(&path).is_ok()
+                    && (Some(inode(&path)) != track.backing_ino || song_at(&path) != *song)
                     && (song_at(&path) != *song || is_of_another)
             })
+        };
+        // A new song has the number of its file, as ext4 gives them out. A prune cannot know that it is
+        // not the file itself, tagged anew. To a scan such a one is new.
+        let is_reused = |track: &musefs_db::Track| {
+            let song = title(&self.db, track.id).and_then(|title| self.of_song.get(&title));
+            (self.files().iter())
+                .filter(|path| Some(inode(path)) == track.backing_ino)
+                .any(|path| std::fs::read(path).is_ok() && Some(&song_at(path)) != song)
         };
         let run = |scan: Option<(&PathBuf, &ScanOptions)>, prune: &ScanOptions, times: usize| {
             let dir = tempfile::tempdir().unwrap();
@@ -584,7 +622,8 @@ impl World {
                 let saw_more = !how.is_empty() && !std::ptr::eq(scan, &raw const excluded);
                 for track in had.iter().filter(|track| direct.contains(&track.id)) {
                     assert!(
-                        after.contains(&track.id) || saw_more && is_nowhere(track),
+                        after.contains(&track.id)
+                            || (saw_more || is_reused(track)) && is_nowhere(track),
                         "prune{how} deletes the track of {} after a scan of {} with --checksum {:?} --exclude {:?}",
                         track.backing_path.display(),
                         target.display(),
@@ -1321,7 +1360,7 @@ fn pruning(change: impl FnOnce(&mut ScanOptions)) -> ScanOptions {
 #[test]
 fn a_prune_finds_a_renamed_file() {
     let world = library(&[("a/01.wav", 3), ("a/02.wav", 6)]);
-    std::fs::rename(world.at("a/01.wav"), world.at("a/new.wav")).unwrap();
+    world.rename("a/01.wav", "a/new.wav");
     let stats = world.revalidate(true);
     assert_eq!((stats.moved.len(), stats.pruned, stats.failed), (1, 0, 0));
     assert_eq!(stored(&world), titled(&[("a/new.wav", 3), ("a/02.wav", 6)]));
@@ -1332,7 +1371,7 @@ fn a_prune_finds_a_renamed_file() {
 #[test]
 fn a_prune_finds_the_files_of_a_renamed_folder() {
     let world = library(&[("a/01.wav", 3), ("a/02.wav", 6), ("b/01.wav", 9)]);
-    std::fs::rename(world.at("a"), world.at("c")).unwrap();
+    world.rename("a", "c");
     let stats = world.revalidate(true);
     assert_eq!((stats.moved.len(), stats.kept), (2, 0));
     let now = [("c/01.wav", 3), ("c/02.wav", 6), ("b/01.wav", 9)];
@@ -1347,7 +1386,7 @@ fn a_scan_follows_files_that_were_renumbered() {
         ("a/02.wav", "a/03.wav"),
         ("a/01.wav", "a/02.wav"),
     ] {
-        std::fs::rename(world.at(from), world.at(to)).unwrap();
+        world.rename(from, to);
     }
     write_song(&world.at("a/01.wav"), 12);
     world.scan();
@@ -1371,7 +1410,7 @@ fn a_revalidate_follows_files_that_were_swapped() {
 #[test]
 fn a_name_that_was_taken_over_waits_for_a_prune() {
     let world = library(&[("a/01.wav", 3), ("a/02.wav", 6), ("a/03.wav", 9)]);
-    std::fs::rename(world.at("a/02.wav"), world.at("a/01.wav")).unwrap();
+    world.rename("a/02.wav", "a/01.wav");
     let before = stored(&world);
     let stats = world.revalidate(false);
     assert_eq!((stats.failed, stats.updated, stats.moved.len()), (1, 0, 0));
@@ -1406,8 +1445,8 @@ fn a_file_that_can_be_either_of_two_is_given_to_none() {
         .unwrap();
     // By way of another disk, so that its inode does not tell.
     std::fs::copy(world.at("a/01.wav"), world.at("a/new.wav")).unwrap();
-    std::fs::remove_file(world.at("a/01.wav")).unwrap();
-    std::fs::remove_file(world.at("a/02.wav")).unwrap();
+    world.delete("a/01.wav");
+    world.delete("a/02.wav");
     let stats = world.revalidate(true);
     assert_eq!((stats.kept, stats.pruned, stats.moved.len()), (2, 0, 0));
     let opts = pruning(|o| o.prune_confirmed = true);
@@ -1470,9 +1509,9 @@ fn a_track_whose_file_may_be_in_an_excluded_folder_is_kept() {
         let world = library(&[("a/01.wav", 3), ("a/02.wav", 6)]);
         write_song(&world.at("incoming/deep/other.wav"), 4);
         if moved {
-            std::fs::rename(world.at("a/01.wav"), world.at("incoming/deep/01.wav")).unwrap();
+            world.rename("a/01.wav", "incoming/deep/01.wav");
         } else {
-            std::fs::remove_file(world.at("a/01.wav")).unwrap();
+            world.delete("a/01.wav");
         }
         let exclude = Exclusions::new(&[PathBuf::from("incoming")]).unwrap();
         let mut opts = pruning(|o| o.exclude = exclude);
@@ -1489,8 +1528,8 @@ fn a_track_whose_file_may_be_in_an_excluded_folder_is_kept() {
 fn a_name_is_not_taken_from_a_track_that_may_be_in_an_excluded_folder() {
     let world = library(&[("a/01.wav", 3), ("a/02.wav", 6), ("a/03.wav", 9)]);
     std::fs::create_dir(world.at("incoming")).unwrap();
-    std::fs::rename(world.at("a/01.wav"), world.at("incoming/01.wav")).unwrap();
-    std::fs::rename(world.at("a/02.wav"), world.at("a/01.wav")).unwrap();
+    world.rename("a/01.wav", "incoming/01.wav");
+    world.rename("a/02.wav", "a/01.wav");
     let before = stored(&world);
     let exclude = Exclusions::new(&[PathBuf::from("incoming")]).unwrap();
     let opts = pruning(|o| o.exclude = exclude);
@@ -1552,10 +1591,10 @@ fn a_track_without_a_fingerprint_is_kept_if_a_new_file_is_as_large() {
         without_fingerprint(&world, name);
         without_inode(&world, name);
     }
-    std::fs::rename(world.at("a/01.wav"), world.at("a/new.wav")).unwrap();
+    world.rename("a/01.wav", "a/new.wav");
     let stats = world.revalidate(true);
     assert_eq!((stats.kept, stats.pruned, stats.moved.len()), (1, 0, 0));
-    std::fs::remove_file(world.at("a/new.wav")).unwrap();
+    world.delete("a/new.wav");
     let stats = world.revalidate(true);
     assert_eq!((stats.kept, stats.pruned), (0, 1));
 }
@@ -1575,7 +1614,7 @@ fn a_scan_that_leaves_a_file_to_nobody_fails() {
     let other = musefs_db::ChecksumWrite::Set(&other);
     world.db.set_track_checksums(three.id, keep, other).unwrap();
     for (from, to) in [("a/03.wav", "a/new.wav"), ("a/02.wav", "a/03.wav")] {
-        std::fs::rename(world.at(from), world.at(to)).unwrap();
+        world.rename(from, to);
     }
     let opts = World::options(|_| {});
     let stats = scan_directory_with(&world.db, &world.root(), &opts).unwrap();
@@ -1652,7 +1691,7 @@ type Pass = Result<RevalidateStats, String>;
 fn rename(world: &World, renames: &[(&str, &str)]) {
     for (from, to) in renames {
         std::fs::create_dir_all(world.at(to).parent().unwrap()).unwrap();
-        std::fs::rename(world.at(from), world.at(to)).unwrap();
+        world.rename(from, to);
     }
 }
 
@@ -1763,8 +1802,8 @@ fn a_scan_gives_a_file_that_can_be_either_of_two_to_none() {
             .unwrap();
     }
     std::fs::copy(world.at("b.wav"), world.at("c.wav")).unwrap();
-    std::fs::remove_file(world.at("a.wav")).unwrap();
-    std::fs::remove_file(world.at("b.wav")).unwrap();
+    world.delete("a.wav");
+    world.delete("b.wav");
     write_song(&world.at("b.wav"), 9);
     world.scan();
     let now = stored(&world);
@@ -1838,7 +1877,7 @@ fn a_prune_that_is_refused_has_done_nothing() {
         ("two/d.wav", 12),
     ]);
     rename(&world, &[("one/a.wav", "two/c.wav")]);
-    std::fs::remove_file(world.at("one/b.wav")).unwrap();
+    world.delete("one/b.wav");
     let before = stored(&world);
     let refused = prune_each(&world, &[world.at("one")], |_| {});
     assert!(refused[0].is_err());
@@ -2026,8 +2065,8 @@ fn a_hard_link_is_given_to_neither_of_two_tracks_that_it_can_be_of() {
         for (name, what) in [("a.wav", a), ("b.wav", b)] {
             match what {
                 0 => {}
-                1 => std::fs::rename(world.at(name), world.at(&format!("z{name}"))).unwrap(),
-                _ => std::fs::remove_file(world.at(name)).unwrap(),
+                1 => world.rename(name, &format!("z{name}")),
+                _ => world.delete(name),
             }
         }
         world.revalidate(true);
@@ -2114,8 +2153,8 @@ fn a_scan_leaves_a_prune_to_say_whose_a_file_can_be() {
         } else {
             std::fs::copy(world.at("a.wav"), world.at("z.wav")).unwrap();
         }
-        std::fs::remove_file(world.at("a.wav")).unwrap();
-        std::fs::remove_file(world.at("b.wav")).unwrap();
+        world.delete("a.wav");
+        world.delete("b.wav");
         let want = [("a.wav", "a.wav"), ("b.wav", "b.wav"), ("c.wav", "Song 6")];
         for _ in 0..2 {
             let opts = ScanOptions::default();
@@ -2207,7 +2246,7 @@ fn a_scan_of_a_copy_knows_of_the_file_itself_in_a_later_target() {
             return;
         }
         std::fs::copy(world.at("a/a.wav"), world.at("a/copy.wav")).unwrap();
-        std::fs::rename(world.at("a/a.wav"), world.at("b/new.wav")).unwrap();
+        world.rename("a/a.wav", "b/new.wav");
         let targets = if folders {
             ["a", "b"]
         } else {
@@ -2231,8 +2270,8 @@ fn a_file_at_a_freed_path_that_can_be_either_of_two_gets_no_track() {
     let Some(world) = world else { return };
     rename(&world, &[("c.wav", "d.wav")]);
     std::fs::copy(world.at("b.wav"), world.at("c.wav")).unwrap();
-    std::fs::remove_file(world.at("a.wav")).unwrap();
-    std::fs::remove_file(world.at("b.wav")).unwrap();
+    world.delete("a.wav");
+    world.delete("b.wav");
     let want = [("a.wav", "a.wav"), ("b.wav", "b.wav"), ("d.wav", "Song 6")];
     for _ in 0..2 {
         world.scan();
@@ -2411,7 +2450,7 @@ fn files_with_the_same_bytes_that_swap_names_keep_their_tracks_whatever_else_cha
             rename_all(&[(a.clone(), b.clone()), (b, a)]);
             if copied {
                 std::fs::copy(world.at("b.wav"), world.at("new")).unwrap();
-                std::fs::rename(world.at("new"), world.at("b.wav")).unwrap();
+                world.rename("new", "b.wav");
             } else {
                 touch(&world.at("b.wav"), 1);
             }
@@ -2426,7 +2465,7 @@ fn files_with_the_same_bytes_that_swap_names_keep_their_tracks_whatever_else_cha
 #[test]
 fn a_file_that_was_renamed_onto_one_that_is_the_same_and_touched_keeps_its_track() {
     let Some(world) = twins() else { return };
-    std::fs::rename(world.at("a.wav"), world.at("b.wav")).unwrap();
+    world.rename("a.wav", "b.wav");
     touch(&world.at("b.wav"), 1);
     world.revalidate(true);
     let want = [("b.wav", "a.wav"), ("c.wav", "Song 6")];
@@ -2458,8 +2497,8 @@ fn a_hard_link_over_a_file_that_is_the_same_costs_neither_track() {
             if !title_by_name(&world, &names) {
                 return;
             }
-            std::fs::rename(world.at("0/a.wav"), world.at("1/c.wav")).unwrap();
-            std::fs::remove_file(world.at("0/b.wav")).unwrap();
+            world.rename("0/a.wav", "1/c.wav");
+            world.delete("0/b.wav");
             if scan_first {
                 world.scan();
             }
@@ -2518,13 +2557,9 @@ fn a_hard_link_whose_tracks_all_have_a_copy_changes_nothing() {
     for name in ["a.new", "b.new", "z.wav"] {
         std::fs::copy(world.at("c.wav"), world.at(name)).unwrap();
     }
-    std::fs::rename(world.at("a.wav"), world.at("c.wav")).unwrap();
+    world.rename("a.wav", "c.wav");
     for name in ["a", "b"] {
-        std::fs::rename(
-            world.at(&format!("{name}.new")),
-            world.at(&format!("{name}.wav")),
-        )
-        .unwrap();
+        world.rename(&format!("{name}.new"), &format!("{name}.wav"));
     }
     let stats = world.revalidate(true);
     assert_eq!(stats.failed, 0);
@@ -2536,8 +2571,8 @@ fn a_hard_link_whose_tracks_all_have_a_copy_changes_nothing() {
 fn a_copy_in_the_place_of_a_file_keeps_its_track() {
     let Some(world) = twins() else { return };
     std::fs::copy(world.at("b.wav"), world.at("new")).unwrap();
-    std::fs::rename(world.at("new"), world.at("b.wav")).unwrap();
-    std::fs::remove_file(world.at("a.wav")).unwrap();
+    world.rename("new", "b.wav");
+    world.delete("a.wav");
     let stats = world.revalidate(true);
     assert_eq!(stats.failed, 0);
     let want = [("b.wav", "b.wav"), ("c.wav", "Song 6")];
@@ -2547,7 +2582,7 @@ fn a_copy_in_the_place_of_a_file_keeps_its_track() {
 /// `to` is a hard link to `of` then, whatever was there.
 fn link_over(world: &World, of: &str, to: &str) {
     std::fs::hard_link(world.at(of), world.at("link")).unwrap();
-    std::fs::rename(world.at("link"), world.at(to)).unwrap();
+    world.rename("link", to);
 }
 
 /// The dry run of [`prune_each`] has to say the same, though the file of the hard link was
@@ -2559,7 +2594,7 @@ fn a_dry_run_and_a_prune_agree_on_a_file_that_has_a_new_hard_link() {
         return;
     }
     std::fs::copy(world.at("b.wav"), world.at("x.wav")).unwrap();
-    std::fs::remove_file(world.at("b.wav")).unwrap();
+    world.delete("b.wav");
     write_song(&world.at("b.wav"), 9);
     link_over(&world, "f.wav", "l.wav");
     let targets = ["f.wav", "b.wav", "x.wav", "l.wav"].map(|name| world.at(name));
@@ -2581,7 +2616,7 @@ fn a_hard_link_costs_neither_track_if_their_names_are_used_again() {
         return;
     }
     for (from, to) in [("a.wav", "e.wav"), ("c.wav", "a.wav"), ("d.wav", "b.wav")] {
-        std::fs::rename(world.at(from), world.at(to)).unwrap();
+        world.rename(from, to);
     }
     prune_each(&world, &[world.root()], |_| {});
     assert_eq!(titles(&world), pairs(&names.map(|name| (name, name))));
@@ -2610,8 +2645,8 @@ fn a_confirmed_prune_does_the_same_in_any_order_of_targets() {
                 return;
             }
             let to = if third { "y/c.wav" } else { "y/new.wav" };
-            std::fs::rename(world.at("x/a.wav"), world.at(to)).unwrap();
-            std::fs::remove_file(world.at("y/b.wav")).unwrap();
+            world.rename("x/a.wav", to);
+            world.delete("y/b.wav");
             let targets: Vec<PathBuf> = targets.iter().map(|name| world.at(name)).collect();
             prune_each(&world, &targets, |o| o.prune_confirmed = true);
             let want = ["x/z.wav", "y/c.wav", "y/d.wav"].map(|name| (name, name));
@@ -2628,7 +2663,7 @@ fn a_track_without_a_fingerprint_whose_file_is_in_its_place_is_not_displaced() {
         return;
     }
     without_fingerprint(&world, "b.wav");
-    std::fs::remove_file(world.at("a.wav")).unwrap();
+    world.delete("a.wav");
     prune_each(&world, &[world.root()], |o| o.prune_confirmed = true);
     let want = [("b.wav", "b.wav"), ("c.wav", "c.wav")];
     assert_eq!(titles(&world), pairs(&want));
@@ -2650,10 +2685,10 @@ fn a_hard_link_goes_to_the_track_that_has_no_copy() {
             return;
         }
         for (from, to) in [("x/a.wav", "x/new.wav"), ("y/b.wav", "y/new.wav")] {
-            std::fs::rename(world.at(from), world.at(to)).unwrap();
+            world.rename(from, to);
         }
         std::fs::copy(world.at("x/new.wav"), world.at("copy")).unwrap();
-        std::fs::rename(world.at("copy"), world.at("y/c.wav")).unwrap();
+        world.rename("copy", "y/c.wav");
         let targets: Vec<PathBuf> = targets.iter().map(|name| world.at(name)).collect();
         prune_each(&world, &targets, |_| {});
         let now = titles(&world);
@@ -2682,10 +2717,10 @@ fn a_file_is_given_to_none_while_the_one_of_another_track_may_be_out_of_reach() 
             let names = ["out/b.wav", "x/a.wav", "x/d.wav", "x/e.wav"];
             title_by_name(&world, &names);
             std::fs::copy(world.at("x/a.wav"), world.at("copy")).unwrap();
-            std::fs::rename(world.at("copy"), world.at(onto)).unwrap();
-            std::fs::remove_file(world.at("out/b.wav")).unwrap();
+            world.rename("copy", onto);
+            world.delete("out/b.wav");
             if other_gone {
-                std::fs::remove_file(world.at("x/a.wav")).unwrap();
+                world.delete("x/a.wav");
             }
             let exclude = Exclusions::new(&[PathBuf::from("out")]).unwrap();
             let failed = prune_each(&world, &[world.root()], |o| o.exclude = exclude.clone());
@@ -2712,13 +2747,13 @@ fn a_file_is_not_given_to_a_track_without_an_inode_while_one_cannot_be_read() {
         without_inode(&world, "a.wav");
         std::fs::copy(world.at("a.wav"), world.at("copy.wav")).unwrap();
         if locked {
-            std::fs::rename(world.at("a.wav"), world.at("new.wav")).unwrap();
+            world.rename("a.wav", "new.wav");
             set_mode(&world.at("new.wav"), 0);
             if std::fs::File::open(world.at("new.wav")).is_ok() {
                 return; // root reads anything
             }
         } else {
-            std::fs::remove_file(world.at("a.wav")).unwrap();
+            world.delete("a.wav");
         }
         world.revalidate(true);
         let there = if locked { "a.wav" } else { "copy.wav" };
@@ -2762,10 +2797,10 @@ fn a_link_that_two_tracks_had_is_of_neither_whichever_target_is_first() {
             if !title_by_name(&world, &names) {
                 return;
             }
-            std::fs::rename(world.at("x/a.wav"), world.at("y/c.wav")).unwrap();
+            world.rename("x/a.wav", "y/c.wav");
             for name in ["x/a.wav", "y/b.wav"] {
                 std::fs::copy(world.at("y/c.wav"), world.at("copy")).unwrap();
-                std::fs::rename(world.at("copy"), world.at(name)).unwrap();
+                world.rename("copy", name);
             }
             let targets: Vec<PathBuf> = targets.iter().map(|name| world.at(name)).collect();
             prune_each(&world, &targets, |o| o.prune_confirmed = confirmed);
@@ -2800,9 +2835,9 @@ fn a_track_of_an_older_store_does_not_hide_whose_a_file_is() {
                 without_fingerprint(&world, "b.wav");
             }
             if linked {
-                std::fs::remove_file(world.at("a.wav")).unwrap();
+                world.delete("a.wav");
             } else {
-                std::fs::rename(world.at("a.wav"), world.at("b.wav")).unwrap();
+                world.rename("a.wav", "b.wav");
             }
             if locked {
                 std::fs::copy(world.at("b.wav"), world.at("copy.wav")).unwrap();
@@ -2834,7 +2869,7 @@ fn a_track_of_an_older_store_keeps_the_file_that_nobody_has_touched() {
     title_by_name(&world, &["a.wav", "b.wav", "c.wav"]);
     without_inode(&world, "b.wav");
     without_fingerprint(&world, "b.wav");
-    std::fs::remove_file(world.at("a.wav")).unwrap();
+    world.delete("a.wav");
     prune_each(&world, &[world.root()], |o| o.prune_confirmed = true);
     let want = [("b.wav", "b.wav"), ("c.wav", "c.wav")];
     assert_eq!(titles(&world), pairs(&want));
@@ -2875,7 +2910,7 @@ fn a_target_below_an_excluded_name_is_not_excluded_for_the_others() {
     for targets in [["out/x", "in/y"], ["in/y", "out/x"]] {
         let songs = [("out/x/a.wav", 3), ("out/x/b.wav", 6), ("in/y/c.wav", 7)];
         let world = library(&songs);
-        std::fs::rename(world.at("out/x/a.wav"), world.at("in/y/a.wav")).unwrap();
+        world.rename("out/x/a.wav", "in/y/a.wav");
         let exclude = Exclusions::new(&[PathBuf::from("out")]).unwrap();
         prune_each(&world, &targets.map(|name| world.at(name)), |o| {
             o.exclude = exclude.clone();
@@ -2891,7 +2926,7 @@ fn a_target_below_an_excluded_name_is_not_excluded_for_the_others() {
 fn a_target_whose_files_all_went_to_another_is_not_refused() {
     for targets in [["x", "y"], ["y", "x"]] {
         let world = library(&[("x/a.wav", 3), ("y/b.wav", 6)]);
-        std::fs::rename(world.at("x/a.wav"), world.at("y/a.wav")).unwrap();
+        world.rename("x/a.wav", "y/a.wav");
         let done = prune_each(&world, &targets.map(|name| world.at(name)), |_| {});
         assert!(done.iter().all(Result::is_ok), "{done:?}");
         let want = [("y/a.wav", 3), ("y/b.wav", 6)];
@@ -2901,7 +2936,7 @@ fn a_target_whose_files_all_went_to_another_is_not_refused() {
 
 fn rename_each(world: &World, names: &[(&str, &str)]) {
     for (from, to) in names {
-        std::fs::rename(world.at(from), world.at(to)).unwrap();
+        world.rename(from, to);
     }
 }
 
@@ -2980,7 +3015,7 @@ fn which_of_two_copies_a_scan_takes_does_not_turn_on_the_order_of_the_targets() 
         for copy in ["x/n.wav", "y/n.wav"] {
             std::fs::copy(world.at("a/a.wav"), world.at(copy)).unwrap();
         }
-        std::fs::remove_file(world.at("a/a.wav")).unwrap();
+        world.delete("a/a.wav");
         world.scan_each(&targets.map(|name| world.at(name)));
         let now = stored(&world);
         assert_eq!(now["x/n.wav"], (Some(3), Some(title_of(3))), "{targets:?}");
@@ -3076,7 +3111,7 @@ fn a_forced_scan_adds_a_file_from_an_excluded_folder() {
 #[test]
 fn a_track_out_of_reach_does_not_move() {
     let world = library(&[("x/a.wav", 3), ("b.wav", 6)]);
-    std::fs::rename(world.at("x/a.wav"), world.at("new.wav")).unwrap();
+    world.rename("x/a.wav", "new.wav");
     std::fs::remove_dir(world.at("x")).unwrap();
     std::fs::write(world.at("x"), b"a file").unwrap();
     let found = scan_directory_with(&world.db, &world.root(), &World::options(|_| {})).unwrap();
@@ -3097,10 +3132,10 @@ fn a_forced_scan_follows_a_file_and_adds_one_that_is_unclear() {
         if unclear {
             std::fs::copy(world.at("a.wav"), world.at("two.wav")).unwrap();
             world.scan();
-            std::fs::remove_file(world.at("two.wav")).unwrap();
+            world.delete("two.wav");
             // A copy, so that nothing says which of the two it is.
             std::fs::copy(world.at("a.wav"), world.at("new.wav")).unwrap();
-            std::fs::remove_file(world.at("a.wav")).unwrap();
+            world.delete("a.wav");
         } else {
             rename_each(&world, &[("a.wav", "new.wav")]);
         }
@@ -3257,6 +3292,7 @@ fn a_file_that_an_excluded_track_can_have_had_costs_that_nothing() {
         write_song(&world.at("1/c/stays.wav"), 12);
         let before = stored(&world);
         rename_each(&world, &[("1/c/x.wav", "1/x.wav"), ("0/a.wav", "0/n.wav")]);
+        world.hold(&world.at("1/c/y.wav"));
         let _ = std::fs::remove_file(world.at("1/c/y.wav"));
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
@@ -3294,7 +3330,7 @@ fn a_file_that_can_be_of_a_track_behind_a_link_is_left_in_any_order() {
         let targets = targets.map(|name| world.at(name));
         world.scan_each(&targets);
         assert!(!stored(&world).contains_key("1/new.wav"), "{targets:?}");
-        std::fs::remove_file(world.at("1/b.wav")).unwrap();
+        world.delete("1/b.wav");
         prune_each(&world, &[world.root()], |_| {});
         let now = [("0/n.wav", 3), ("1/new.wav", 6), ("1/stay.wav", 9)];
         assert_eq!(stored(&world), titled(&now), "{targets:?}");
@@ -3319,6 +3355,7 @@ fn a_track_goes_where_the_link_in_its_place_leads() {
         for name in ["a.wav", "b.wav"] {
             let [from, to] = ["music/al", "big/al"].map(|dir| world.at(dir).join(name));
             std::fs::copy(&from, &to).unwrap();
+            world.hold(&from);
             std::fs::remove_file(&from).unwrap();
             if is_file {
                 std::os::unix::fs::symlink(to, from).unwrap();
@@ -3374,8 +3411,8 @@ fn a_file_with_two_names_that_is_unclear_is_counted_once() {
         rename_each(&world, &[("0/l.wav", "1/l.wav")]);
         std::fs::copy(world.at("0/k.wav"), world.at("0/l.wav")).unwrap();
         std::fs::hard_link(world.at("0/l.wav"), world.at("0/z.wav")).unwrap();
-        std::fs::remove_file(world.at("0/k.wav")).unwrap();
-        std::fs::remove_file(world.at("0/c/x.wav")).unwrap();
+        world.delete("0/k.wav");
+        world.delete("0/c/x.wav");
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
             o.exclude = Exclusions::new(&[PathBuf::from("c")]).unwrap();
@@ -3443,7 +3480,7 @@ fn a_scan_knows_nothing_of_the_one_before_with_the_same_options() {
     rename_each(&world, &[("a.wav", "b.wav")]);
     assert_eq!(scan(), 1);
     // The same path has another file with two names by now.
-    std::fs::remove_file(world.at("b.wav")).unwrap();
+    world.delete("b.wav");
     let track = world.db.get_track_by_path(&world.at("b.wav")).unwrap();
     world.db.delete_track(track.unwrap().id).unwrap();
     write_song(&world.at("b.wav"), 9);
@@ -3510,7 +3547,7 @@ fn a_forced_scan_does_the_same_whichever_target_is_first() {
         write_song(&world.at("0/a.wav"), 12);
         // That alone is no reason to look for this one, which is a second name of a file here.
         rename_each(&world, &[("0/b.wav", "1/l.wav")]);
-        std::fs::remove_file(world.at("1/k.wav")).unwrap();
+        world.delete("1/k.wav");
         std::fs::hard_link(world.at("1/l.wav"), world.at("1/k.wav")).unwrap();
         let targets = targets.map(|name| world.at(name));
         let opts = World::options(|o| {
@@ -3564,7 +3601,7 @@ fn a_file_with_a_name_in_each_target_gets_one_track() {
             assert_eq!(now.len(), 3, "{targets:?}");
             assert!(now.contains_key("0/z.wav"));
             // So the track is there to go to the name that is left.
-            std::fs::remove_file(world.at("0/z.wav")).unwrap();
+            world.delete("0/z.wav");
             revalidate_with(
                 &world.db,
                 &world.root(),
@@ -3623,7 +3660,7 @@ fn a_strict_scan_leaves_a_file_that_an_excluded_track_can_have_had() {
         let world = library(&[("0/k.wav", 6), ("1/a.wav", 3)]);
         let full = World::options(|o| o.checksum = tier);
         revalidate_with(&world.db, &world.root(), &full).unwrap();
-        std::fs::remove_file(world.at("1/a.wav")).unwrap();
+        world.delete("1/a.wav");
         write_song(&world.at("0/a.wav"), song);
         let excluding = World::options(|o| {
             o.strictness = MatchStrictness::Strict;
@@ -3669,8 +3706,8 @@ fn a_file_with_two_names_that_is_not_served_is_said_once() {
             ];
             let world = library(&songs[..if stays { 4 } else { 3 }]);
             if stays {
-                std::fs::remove_file(world.at("1/n.wav")).unwrap();
-                std::fs::remove_file(world.at("0/m.wav")).unwrap();
+                world.delete("1/n.wav");
+                world.delete("0/m.wav");
                 write_song(&world.at("0/moved.wav"), 3);
             } else {
                 rename_each(&world, &[("0/m.wav", "0/moved.wav")]);
@@ -3704,7 +3741,7 @@ fn a_file_with_a_track_without_a_fingerprint_gets_no_second_one() {
         let mut longer = std::fs::read(world.at("1/c.wav")).unwrap();
         longer.extend(b"junk\x04\0\0\0abcd");
         std::fs::write(world.at("1/l.wav"), longer).unwrap();
-        std::fs::remove_file(world.at("1/c.wav")).unwrap();
+        world.delete("1/c.wav");
         std::fs::hard_link(world.at("1/l.wav"), world.at("1/c.wav")).unwrap();
         write_song(&world.at("0/new.wav"), 12);
         assert_eq!(
@@ -3866,7 +3903,7 @@ fn a_file_that_is_not_of_one_track_can_be_of_another() {
                 .is_some()
         );
         rename(&world, &[("old/a.wav", "new.wav")]);
-        std::fs::remove_file(world.at("old/b.wav")).unwrap();
+        world.delete("old/b.wav");
         let opts = World::options(|o| {
             let old = [PathBuf::from("old")];
             o.exclude = Exclusions::new(if exclude { &old } else { &[] }).unwrap();
@@ -3887,7 +3924,7 @@ fn a_track_without_a_fingerprint_goes_where_the_link_in_its_place_leads() {
     for revalidate in [false, true] {
         let world = library(&[("x/a.wav", 3), ("b.wav", 6)]);
         without_fingerprint(&world, "x/a.wav");
-        std::fs::rename(world.at("x"), world.at("y")).unwrap();
+        world.rename("x", "y");
         std::os::unix::fs::symlink("y", world.at("x")).unwrap();
         if revalidate {
             prune_each(&world, &[world.root()], |_| {});
@@ -3961,7 +3998,7 @@ fn a_scan_costs_no_unknown_track_that_has_an_unsupported_file_in_its_place() {
 #[test]
 fn a_preview_is_of_a_prune_whether_or_not_the_options_say_so() {
     let world = library(&[("a.wav", 3), ("b.wav", 6)]);
-    std::fs::remove_file(world.at("a.wav")).unwrap();
+    world.delete("a.wav");
     let done = preview_each(&world.db, &[world.root()], &ScanOptions::default());
     let (stats, pruned) = done.into_iter().next().unwrap().unwrap();
     assert_eq!((stats.pruned, &pruned[0].path), (1, &world.at("a.wav")));

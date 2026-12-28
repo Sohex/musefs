@@ -228,7 +228,9 @@ before a moved file is retargeted:
   file, even when a stored `content_hash` exists.
 - **`strict`** — require a full-hash match; if the matched candidate has no
   stored `content_hash`, refuse the retarget and insert a fresh row instead. The edited tags
-  stay with the old row, which the next prune deletes.
+  stay with the old row, which a prune treats like that of any other missing file
+  ([what a prune keeps](maintenance.md#what-a-prune-keeps)). If that row is left out by `--exclude`,
+  the file gets no row either, and the scan says so and exits with `2`.
 
 With any of them, a file whose size, times or inode have changed since the scan read it gets a
 track of its own.

@@ -135,6 +135,11 @@ twice, which must change nothing more. It takes other seeds, and more of them:
 MUSEFS_MOVES_SEED=1000 MUSEFS_MOVES_SEEDS=500 cargo test -p musefs-core --test moved_files
 ```
 
+CI runs 60 of them on every PR, and `cargo test` does here. The pre-commit hook leaves them out, so
+run them yourself if you change how `scan` or `revalidate` follow files. What they find can depend on
+the filesystem of the temporary folder: ext4 gives the inode number of a deleted file to the next new
+one, which tmpfs and btrfs do not. `TMPDIR` says where that folder is.
+
 `musefs-core/src/scan/whose_tests.rs` tries the decision alone on every library of three paths,
 also without inode numbers and with songs of two sizes, in about 20 seconds with `--release`:
 
