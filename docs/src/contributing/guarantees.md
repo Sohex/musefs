@@ -282,11 +282,22 @@ files move or drives come back.
   prune of all delete a title that they would have kept. With `--follow-symlinks`, no new track is
   for a file that has one by another name. A file that gets none is said. Commands are broken off
   after a random number of steps, which leaves the store as true as a whole one does. A scan or prune
-  finds nothing to do the second time. If tracks had the same bytes, or one had
+  finds nothing to do the second time. No scan, with `--exclude` or `--checksum none` or without, is
+  why a prune deletes a track that prunes alone would have kept, also of tracks without a fingerprint or an
+  inode number. No prune without `--confirm` deletes the only track that had a file which is there. If tracks had the same bytes, or one had
   no fingerprint, that takes up to four more runs, none of which costs a title.
 - `musefs-core/tests/moved_files.rs::a_file_that_cannot_be_looked_at_keeps_the_tracks_that_have_none`
 - `musefs-core/tests/moved_files.rs::a_renamed_file_without_a_fingerprint_keeps_its_track`
 - `musefs-core/tests/moved_files.rs::a_scan_costs_no_track_of_which_nothing_is_known`
+- `musefs-core/tests/moved_files.rs::a_scan_costs_no_unknown_track_whose_name_was_taken`
+- `musefs-core/tests/moved_files.rs::a_scan_costs_no_unknown_track_that_has_an_unsupported_file_in_its_place`
+- `musefs-core/tests/moved_files.rs::a_file_that_is_not_of_one_track_can_be_of_another`
+- `musefs-core/tests/moved_files.rs::a_file_in_an_excluded_folder_that_cannot_be_looked_at_keeps_the_tracks_that_have_none`
+- `musefs-core/tests/moved_files.rs::a_track_without_a_fingerprint_goes_where_the_link_in_its_place_leads`
+- `musefs-core/tests/moved_files.rs::a_link_leads_to_nothing_that_is_excluded`
+- `musefs-core/tests/moved_files.rs::a_copy_gets_no_track_while_a_file_cannot_be_looked_at`
+- `musefs-core/src/scan/second_writer_tests.rs::files_that_swap_names_while_they_are_read_keep_their_tags`
+- `musefs-core/src/scan/second_writer_tests.rs::a_track_does_not_move_from_a_folder_that_has_become_a_link`
 - `musefs-core/tests/moved_files.rs::a_scan_of_one_folder_makes_no_new_track_for_a_file_renamed_in_another`
 - `musefs-core/tests/moved_files.rs::a_prune_keeps_a_track_whose_file_took_a_name_outside_the_target`
 - `musefs-core/tests/moved_files.rs::a_new_file_gets_no_title_of_a_track_whose_file_took_a_name_outside_the_target`
@@ -328,6 +339,7 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_move_is_not_recognised_once_the_old_file_is_back`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_does_not_follow_a_link_out_of_its_target`
 - `musefs-core/src/scan/second_writer_tests.rs::a_prune_keeps_a_track_that_was_tagged_since_it_began`
+- `musefs-core/src/scan/second_writer_tests.rs::a_prune_of_files_keeps_a_track_that_was_tagged_since_it_began`
 - `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_without_any_of_its_files_is_kept`
 - `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_that_goes_during_the_prune_is_kept`
 - `musefs-core/src/scan/second_writer_tests.rs::a_nested_target_with_only_a_file_out_of_reach_is_kept`

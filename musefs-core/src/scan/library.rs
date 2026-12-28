@@ -112,16 +112,24 @@ impl Targets {
         (self.list.iter().enumerate()).map(|(n, target)| (TargetNo(n), target))
     }
 
-    /// The target whose pass sees to `path`, wherever its file is.
-    fn of(&self, path: &Path) -> Option<TargetNo> {
-        self.innermost(path).map(|(_, n)| n)
-    }
-
     /// The innermost target that `path` is in, and the one whose pass comes to that.
     fn innermost(&self, path: &Path) -> Option<(&Path, TargetNo)> {
         path.ancestors()
             .find_map(|above| self.all.get_key_value(above))
             .map(|(path, n)| (path.as_path(), *n))
+    }
+
+    /// Whose the track or the file of `path` is to see to. What is excluded goes by the target that it
+    /// is in. If it is in none, no more of the folders above it are left out of account than those that
+    /// are above all targets.
+    fn reach(&self, path: &Path, exclude: &Exclusions) -> Reach {
+        let within = self.innermost(path);
+        let target = within.map_or(&*self.above, |(target, _)| target);
+        if exclude.protects(path, target) {
+            Reach::Excluded
+        } else {
+            within.map_or(Reach::Outside, |(_, n)| Reach::Of(n))
+        }
     }
 }
 
@@ -161,6 +169,8 @@ pub(super) struct Walk {
     pub(super) failures: Arc<FailureTally>,
     /// What an exclusion left out.
     pub(super) left_out: Vec<PathBuf>,
+    /// What has the name of a song, and could not be looked at.
+    pub(super) unseen: Vec<PathBuf>,
 }
 
 impl Walk {
@@ -184,6 +194,7 @@ impl Walk {
                 skips,
                 failures,
                 left_out: Vec::new(),
+                unseen: Vec::new(),
             });
         }
         let mut files = Vec::new();
@@ -192,6 +203,7 @@ impl Walk {
             doubles,
             ids,
             left_out,
+            unseen,
         } = collect_audio_with(
             root,
             &target.nested,
@@ -218,6 +230,7 @@ impl Walk {
             skips,
             failures,
             left_out,
+            unseen,
         })
     }
 }
@@ -230,17 +243,28 @@ pub(super) struct File {
     pub(super) names: Vec<(PathBuf, TargetNo)>,
 }
 
-/// The files of all these walks.
-pub(super) fn files_of(targets: &Targets, walks: &mut [Walk]) -> Vec<File> {
+/// The files of all these walks. A walk goes by its own target. A link can have led it into another
+/// one, or out of all of them, to what is left out there.
+pub(super) fn files_of(targets: &Targets, walks: &mut [Walk], exclude: &Exclusions) -> Vec<File> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut by_id: HashMap<FileId, usize> = HashMap::new();
     let mut files: Vec<File> = Vec::new();
+    let mut behind_links = 0;
     for (n, walk) in walks.iter_mut().enumerate() {
         for Name { path, id } in std::mem::take(&mut walk.names) {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let target = targets.of(&path).unwrap_or(TargetNo(n));
+            let target = match targets.reach(&path, exclude) {
+                Reach::Excluded => {
+                    log::debug!("excluded, though a link leads there: {}", path.display());
+                    behind_links += 1;
+                    walk.left_out.push(path);
+                    continue;
+                }
+                Reach::Of(target) => target,
+                Reach::Outside => TargetNo(n),
+            };
             let name = (path, target);
             let known = id.and_then(|id| by_id.get(&id).copied());
             if let Some(at) = known {
@@ -252,6 +276,9 @@ pub(super) fn files_of(targets: &Targets, walks: &mut [Walk]) -> Vec<File> {
             }
             files.push(File { names: vec![name] });
         }
+    }
+    if behind_links > 0 {
+        log::info!("excluded where links lead to: {behind_links}");
     }
     for file in &mut files {
         file.names.sort_by(|a, b| a.0.cmp(&b.0));
@@ -289,19 +316,13 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Of a track, by its path. What is excluded goes by the target that it is in. If it is in none,
-    /// no more of the folders above it are left out of account than those that are above all targets.
+    /// Of a track, by its path.
     pub(super) fn of_track(&self, path: &Path) -> Reach {
-        let within = self.targets.innermost(path);
-        let target = within.map_or(&*self.targets.above, |(target, _)| target);
-        if self.opts.exclude.protects(path, target) {
-            Reach::Excluded
-        } else {
-            within.map_or(Reach::Outside, |(_, n)| Reach::Of(n))
-        }
+        self.targets.reach(path, &self.opts.exclude)
     }
 
-    /// Of a file that a walk has come to. With links followed that can lie outside all targets.
+    /// Of a file that a walk has come to. With links followed that can lie outside all targets. What is
+    /// excluded is none of these.
     pub(super) fn of_file(&self, path: &Path) -> Option<TargetNo> {
         self.walked.get(path).copied()
     }
@@ -309,6 +330,6 @@ impl<'a> Scope<'a> {
     /// Whether a forced scan gives the track of `path` the tags of the file that is there, whosever
     /// that was.
     pub(super) fn is_forced(&self, path: &Path) -> bool {
-        self.opts.force && self.of_file(path).is_some() && self.of_track(path) != Reach::Excluded
+        self.opts.force && self.of_file(path).is_some()
     }
 }

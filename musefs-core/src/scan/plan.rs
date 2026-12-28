@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use musefs_db::Track;
 
-use super::library::{Reach, Scope};
-use super::moves::{self, Chain, Hidden, LeftBehind, Move, Refusal, SongFile};
+use super::library::Scope;
+use super::moves::{self, Chain, LeftBehind, Move, Open, Refusal, SongFile};
 use super::survey::Survey;
 use super::whose::{
-    Bytes, Fate, FileFact, FileNo, OutOfReach, Prunes, Song, There, TrackNo, decide,
+    Bytes, Clue, Fate, FileFact, FileNo, OutOfReach, Prunes, Song, There, TrackNo, Tracks, decide,
 };
 use super::{InodeKeeping, MatchStrictness, ScanOptions};
 use crate::freshness::BackingStamp;
@@ -23,6 +23,7 @@ type Confirm<'a> =
 /// Which moves a command makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Makes {
+    /// Those of a revalidate.
     All,
     /// Those to a new name. Tracks that only change places are left to a revalidate.
     ToNew,
@@ -58,7 +59,7 @@ pub(super) enum OfTrack {
     /// This can be its file. It is kept without `--confirm`.
     Perhaps(PathBuf),
     /// The same, but nothing is known of what was in its file, so what is at its path can be as
-    /// well.
+    /// well, and no other track has that.
     Guess(PathBuf),
     /// Its file is known to be there, but it cannot go there. No flag deletes it.
     Held(PathBuf),
@@ -113,6 +114,8 @@ pub(super) struct Plan {
     pub(super) chains: Vec<Chain>,
     tracks: HashMap<i64, OfTrack>,
     pub(super) files: BTreeMap<PathBuf, OfFile>,
+    /// Each of these files as it was then.
+    pub(super) seen: HashMap<PathBuf, BackingStamp>,
     /// The files that could not be read.
     pub(super) unreadable: Vec<(PathBuf, u64)>,
 }
@@ -128,11 +131,9 @@ struct Around<'a> {
     /// The track that goes there, or would.
     comes: HashMap<FileNo, TrackNo>,
     held_at: HashMap<FileNo, TrackNo>,
-    /// What the tracks had whose file can be one of several.
-    unclear: HashMap<&'a str, Vec<TrackNo>>,
-    /// The tracks of which it is not known what they had, and that are without a file, by the size
-    /// of that.
-    unknown: HashMap<u64, TrackNo>,
+    /// The tracks that are without their file, by what there is to know that by. Of each clue those
+    /// first that something keeps from being settled.
+    suspects: HashMap<Clue<'a>, Vec<TrackNo>>,
     /// What is in the files that have no track at their path.
     new: HashSet<&'a str>,
     /// The tracks for which a file was refused by `--match`.
@@ -140,23 +141,25 @@ struct Around<'a> {
 }
 
 impl Plan {
-    /// Make the plan of a command. `rows` are all tracks of the store, and `files` as for
-    /// [`Survey::take`].
+    /// Make the plan of a command. `rows` are all tracks of the store, `open` as for
+    /// [`Survey::take`], and `may_go` as for [`decide`].
     pub(super) fn make(
         rows: Vec<Track>,
-        files: Vec<(PathBuf, BackingStamp)>,
+        open: Open,
         scope: &Scope<'_>,
         makes: Makes,
-        hidden: &mut Hidden,
         opts: &ScanOptions,
         inodes: &InodeKeeping,
+        may_go: &mut dyn FnMut(&Track) -> bool,
     ) -> Plan {
-        let survey = Survey::take(rows, files, scope, opts, inodes);
-        let prunes = match (opts.prune, opts.prune_confirmed) {
-            (false, _) => Prunes::None,
-            (true, false) => Prunes::Certain,
-            (true, true) => Prunes::Confirmed,
+        let prunes = match makes {
+            // A scan deletes none, whatever its options are for besides.
+            Makes::ToNew | Makes::ToNewFromNothing => Prunes::None,
+            Makes::All if !opts.prune => Prunes::None,
+            Makes::All if opts.prune_confirmed => Prunes::Confirmed,
+            Makes::All => Prunes::Certain,
         };
+        let survey = Survey::take(rows, open, scope, prunes, opts, inodes);
         let confirm = |track: &Track, path: &Path, stamp, song: &Song| {
             // One outside the targets is not for this command to write to.
             if scope.of_file(path).is_some() {
@@ -166,10 +169,7 @@ impl Plan {
             }
         };
         let is_strict = opts.strictness == MatchStrictness::Strict;
-        Plan::of(&survey, prunes, makes, is_strict, &confirm, &mut |track| {
-            matches!(scope.of_track(&track.backing_path), Reach::Of(_))
-                && hidden.doubt(track, None, opts).is_none()
-        })
+        Plan::of(&survey, prunes, makes, is_strict, &confirm, may_go)
     }
 
     /// `may_go` is as for [`decide`], and `is_strict` whether `--match` takes nothing but a full
@@ -183,11 +183,13 @@ impl Plan {
         may_go: &mut dyn FnMut(&Track) -> bool,
     ) -> Plan {
         let (tracks, files) = (&survey.tracks, &survey.files);
+        let facts = survey.facts();
         let mut hashes: HashMap<FileNo, Option<String>> = HashMap::new();
         let mut refused_to: HashSet<TrackNo> = HashSet::new();
         let fates = decide(
-            &survey.facts(),
+            &facts,
             files,
+            survey.is_one_unseen,
             prunes,
             &mut |n, f| {
                 let FileFact { path, stamp, bytes } = &files[f];
@@ -217,12 +219,11 @@ impl Plan {
             own: HashMap::new(),
             comes: HashMap::new(),
             held_at: HashMap::new(),
-            unclear: HashMap::new(),
-            unknown: HashMap::new(),
+            suspects: suspects(&facts, &fates),
             new: HashSet::new(),
             refused_to,
         };
-        for (n, (track, there)) in tracks.iter() {
+        for (n, (_, there)) in tracks.iter() {
             if let There::File(f) = there {
                 around.own.insert(*f, n);
             }
@@ -233,18 +234,12 @@ impl Plan {
                 Fate::Held(f) => {
                     around.held_at.insert(f, n);
                 }
-                Fate::Perhaps(_) => {
-                    if let Some(had) = &track.fingerprint {
-                        around.unclear.entry(had).or_default().push(n);
-                    }
-                }
-                Fate::Guess(_) => {
-                    let has_one = |f: FileNo| files[f].bytes != Bytes::NoSong;
-                    if !matches!(there, There::File(f) if has_one(*f)) {
-                        around.unknown.entry(track.backing_size).or_insert(n);
-                    }
-                }
-                Fate::Stays | Fate::Adopts | Fate::Displaced | Fate::Missing => {}
+                Fate::Stays
+                | Fate::Adopts
+                | Fate::Displaced
+                | Fate::Missing
+                | Fate::Perhaps(_)
+                | Fate::Guess(_) => {}
             }
         }
         for (f, file) in files.iter() {
@@ -273,6 +268,7 @@ impl Plan {
             if file.bytes == Bytes::Unread {
                 plan.unreadable.push((file.path.clone(), file.stamp.size));
             }
+            plan.seen.insert(file.path.clone(), file.stamp);
             plan.files
                 .insert(file.path.clone(), around.outcome(f, file, confirm));
         }
@@ -296,6 +292,30 @@ impl Plan {
     }
 }
 
+/// What there is to see to first, if a track is without its file.
+fn hindrance(there: There) -> u8 {
+    match there {
+        There::OutOfReach(OutOfReach::Excluded) => 0,
+        There::OutOfReach(OutOfReach::Link | OutOfReach::Unreadable) => 1,
+        _ => 2,
+    }
+}
+
+fn suspects<'a>(facts: &'a Tracks, fates: &super::whose::Plan) -> HashMap<Clue<'a>, Vec<TrackNo>> {
+    let mut suspects: HashMap<_, Vec<TrackNo>> = HashMap::new();
+    for (n, track) in facts.iter() {
+        if matches!(fates[n], Fate::Perhaps(_)) {
+            for clue in Clue::of_track(track) {
+                suspects.entry(clue).or_default().push(n);
+            }
+        }
+    }
+    for tracks in suspects.values_mut() {
+        tracks.sort_by_key(|&n| (hindrance(facts[n].there), &facts[n].path));
+    }
+    suspects
+}
+
 impl Around<'_> {
     /// Of the file by itself, whether or not a chain goes there.
     fn outcome(&self, f: FileNo, file: &FileFact, confirm: &Confirm<'_>) -> OfFile {
@@ -313,38 +333,44 @@ impl Around<'_> {
             };
         }
         // Of one that is held up it is known which file it has.
-        let same = match &file.bytes {
-            Bytes::Known(song) => self.unclear.get(song.fingerprint.as_str()),
-            _ => None,
-        };
-        let same = same.map_or(&[][..], Vec::as_slice);
-        // A prune keeps a track of which nothing is known for as long as a file of its size has
-        // none. So a scan must not give it one.
-        let unknown = self.unknown.get(&file.stamp.size).copied();
-        let can_be_of = self.held_at.contains_key(&f) || !same.is_empty() || unknown.is_some();
+        // A prune keeps a track for as long as a file that can be its own has none. So a scan must
+        // not give it one.
+        let can_be_of = self.held_at.contains_key(&f) || self.suspects_of(file).next().is_some();
         match own {
             Some((_, Fate::Stays | Fate::Adopts)) => OfFile::Has,
             Some((_, Fate::Moves(_) | Fate::Displaced)) if !can_be_of => OfFile::Freed,
             None if !can_be_of => OfFile::New,
             None | Some((_, Fate::Moves(_) | Fate::Displaced)) => OfFile::Undecided {
-                why: self.why_undecided(same, unknown),
-                is_refused: self.is_refused(f, file, same, confirm),
+                why: self.why_undecided(file),
+                is_refused: self.is_refused(f, file, confirm),
             },
             Some((n, _)) => OfFile::Left(self.why_left(f, file, n)),
         }
     }
 
-    fn why_undecided(&self, same: &[TrackNo], unknown: Option<TrackNo>) -> String {
-        let mut blocked = same.iter().filter_map(|&n| match &self.survey.tracks[n] {
-            (_, There::OutOfReach(OutOfReach::Gone)) => None,
-            (track, There::OutOfReach(why)) => Some((track, *why)),
-            _ => None,
-        });
+    /// The tracks that this file can be of, by each clue there is.
+    fn suspects_of<'f>(
+        &'f self,
+        file: &'f FileFact,
+    ) -> impl Iterator<Item = (Clue<'f>, &'f [TrackNo])> {
+        Clue::of_file(file).filter_map(|clue| {
+            // One with other bytes was moved and retagged, which is a new file.
+            let is_moot = matches!(clue, Clue::Inode(_));
+            let tracks = self.suspects.get(&clue).filter(|_| !is_moot)?;
+            Some((clue, tracks.as_slice()))
+        })
+    }
+
+    fn why_undecided(&self, file: &FileFact) -> String {
         // The others only count once that is seen to.
-        let first = blocked
-            .clone()
-            .find(|(_, why)| *why == OutOfReach::Excluded)
-            .or_else(|| blocked.next());
+        let first = (self.suspects_of(file))
+            .map(|(_, tracks)| &self.survey.tracks[tracks[0]])
+            .min_by_key(|(_, there)| hindrance(*there))
+            .and_then(|(track, there)| match there {
+                There::OutOfReach(OutOfReach::Gone) => None,
+                There::OutOfReach(why) => Some((track, *why)),
+                _ => None,
+            });
         let because = |track: &Track, why: OutOfReach| match why {
             OutOfReach::Excluded if self.is_strict && track.content_hash.is_none() => {
                 "`--exclude` leaves out. A scan without that and without `--match strict` can tell"
@@ -364,29 +390,30 @@ impl Around<'_> {
                 track.backing_path.display(),
                 because(track, why)
             ),
-            None if same.is_empty() && unknown.is_some() => {
-                let had = unknown.map(|n| self.survey.tracks[n].0.backing_path.display());
-                format!(
+            None if file.bytes == Bytes::Unread => "it cannot be read, and can be that of a track \
+                     that is without its file. A scan can tell once it is readable"
+                .to_owned(),
+            None => match self.suspects_of(file).next() {
+                Some((Clue::AsLarge(_), &[n, ..])) => format!(
                     "it is as large as {}, and the store has no checksum of that to tell. `musefs \
                      revalidate --prune --confirm` deletes that track, and the next scan adds this file",
-                    had.map_or_else(String::new, |path| path.to_string())
-                )
-            }
-            None => "it can be that of more than one track, or of one that cannot be looked at. \
-                     `musefs revalidate --prune --confirm` deletes those tracks, and the next scan \
-                     adds this file"
-                .to_owned(),
+                    self.survey.tracks[n].0.backing_path.display()
+                ),
+                _ => "it can be that of more than one track, or of one that cannot be looked at. \
+                      `musefs revalidate --prune --confirm` deletes those tracks, and the next scan \
+                      adds this file"
+                    .to_owned(),
+            },
         }
     }
 
-    fn is_refused(
-        &self,
-        f: FileNo,
-        file: &FileFact,
-        same: &[TrackNo],
-        confirm: &Confirm<'_>,
-    ) -> bool {
-        let (&[n], Bytes::Known(song)) = (same, &file.bytes) else {
+    /// Whether `--match` rules out all that it can be of. That takes the full hash of each, so it is
+    /// asked for one, and one of which nothing is known is never ruled out.
+    fn is_refused(&self, f: FileNo, file: &FileFact, confirm: &Confirm<'_>) -> bool {
+        let mut suspects = self.suspects_of(file);
+        let (Some((Clue::Bytes(_), &[n])), None, Bytes::Known(song)) =
+            (suspects.next(), suspects.next(), &file.bytes)
+        else {
             return false;
         };
         let (track, there) = &self.survey.tracks[n];

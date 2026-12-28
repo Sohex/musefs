@@ -31,15 +31,26 @@ pub(super) struct SongFile {
     pub(super) song: Song,
 }
 
-/// The files, each with what a look at it says, that are not known to be those of their tracks.
-pub(super) fn with_stamps(paths: Vec<PathBuf>, opts: &ScanOptions) -> Vec<(PathBuf, BackingStamp)> {
+/// The files that are not known to be those of their tracks, by a look at each.
+#[derive(Debug, Default)]
+pub(super) struct Open {
+    pub(super) files: Vec<(PathBuf, BackingStamp)>,
+    /// There is one that could not be looked at. It can be the file of any track, so nothing is taken
+    /// for that by its bytes alone.
+    pub(super) is_one_unseen: bool,
+}
+
+pub(super) fn with_stamps(paths: Vec<PathBuf>, opts: &ScanOptions) -> Open {
     let stamps = ask_all(&paths, opts, |path| {
         let meta = std::fs::metadata(path).ok()?;
         Some(BackingStamp::from_metadata(&meta))
     });
-    (paths.into_iter().zip(stamps))
-        .filter_map(|(path, stamp)| Some((path, stamp?)))
-        .collect()
+    let is_one_unseen = stamps.contains(&None);
+    let files = (paths.into_iter().zip(stamps)).filter_map(|(path, stamp)| Some((path, stamp?)));
+    Open {
+        files: files.collect(),
+        is_one_unseen,
+    }
 }
 
 /// What the plan found at the old path of a track that goes to another.
@@ -295,7 +306,12 @@ fn make_batch(
     // Read before the store is locked.
     let read = ask_all(&moves, opts, |m| read_again(m, opts, inodes));
     let mut links = HashMap::new();
-    let mut is_reached = |m: &Move| linked_folder(&m.to.path, &mut links).is_none();
+    // Nor is what is missing behind a link known to be gone.
+    let mut is_reached = |m: &Move| {
+        linked_folder(&m.to.path, &mut links).is_none()
+            && (!matches!(m.left_behind, LeftBehind::Nothing)
+                || linked_folder(&m.track.backing_path, &mut links).is_none())
+    };
     let read: Vec<Option<Read>> = (moves.iter().zip(read))
         .map(|(m, read)| read.filter(|_| is_reached(m)))
         .collect();
@@ -400,8 +416,9 @@ pub(super) struct Hidden {
     /// Files that could not be read, with their sizes. One that could not even be looked at has
     /// none, and can be that of any track.
     pub(super) unreadable: Vec<(PathBuf, Option<u64>)>,
-    /// What `left_out` has: each of them, with the sizes in it.
-    listed: Option<Vec<(PathBuf, HashSet<u64>)>>,
+    /// What `left_out` has: each of them, with the sizes in it, and `None` for a file that cannot be
+    /// looked at, as above.
+    listed: Option<Vec<(PathBuf, HashSet<Option<u64>>)>>,
 }
 
 impl Hidden {
@@ -446,17 +463,25 @@ impl Hidden {
         });
         listed
             .iter()
-            .find(|(_, sizes)| sizes.contains(&size))
+            .find(|(_, sizes)| sizes.contains(&None) || sizes.contains(&Some(size)))
             .map(|(path, _)| (path.clone(), FolderState::LeftOut))
     }
 }
 
-fn sizes_in(path: &Path, sizes: &mut HashSet<u64>, opts: &ScanOptions) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
+fn sizes_in(path: &Path, sizes: &mut HashSet<Option<u64>>, opts: &ScanOptions) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) if is_gone(path) => return,
+        // Its name is all there is to see of it.
+        Err(_) => {
+            if is_supported_audio(path) {
+                sizes.insert(None);
+            }
+            return;
+        }
     };
     if meta.is_file() && is_supported_audio(path) {
-        sizes.insert(meta.len());
+        sizes.insert(Some(meta.len()));
     } else if meta.is_dir()
         && let Ok(entries) = std::fs::read_dir(path)
     {

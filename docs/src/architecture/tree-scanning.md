@@ -418,7 +418,7 @@ that leave no room for two answers:
    Otherwise each name is a file of its own.
 2. `Survey` (`scan/survey.rs`) looks at the store and at these files. Most files are
    their tracks' own by a look alone. One is read only if a track that is without its file had one
-   as large. Once a track is without its file, the survey looks at the whole store and not just at
+   as large, or if it is at the path of a track without a fingerprint, to know that there is a song in it. Once a track is without its file, the survey looks at the whole store and not just at
    the targets, since that file can be at the path of any other track. What is at the path of a track
    is one `There`: nothing, a file, a link that leads to a file with its bytes, or out of reach and
    why.
@@ -426,8 +426,9 @@ that leave no room for two answers:
    writes nothing, so it can be tried on every small library there is. A file is given to a track in
    one step (`Deal::give`), which refuses one that has a track already.
 4. `Plan` (`scan/plan.rs`) makes chains and rings of moves of that, and has one outcome for each track
-   (`OfTrack`) and one for each file (`OfFile`). A track that can be of a file by what is known of both
-   (`Perhaps`) is not the same as one of which nothing is known (`Guess`).
+   (`OfTrack`) and one for each file (`OfFile`). A track that is without its file, which can be a certain
+   one (`Perhaps`), is not the same as one that has a song at its path and of which nothing else is
+   known (`Guess`).
 5. `scan/add.rs` and `scan/refresh.rs` share that out to the targets, for the report, and carry it
    out. A dry run is the second of these without a writer.
 
@@ -437,10 +438,31 @@ paths by hand beside them:
 | Question | Answer |
 | -------- | ------ |
 | Does a file look like the one that a track had? | `Looks::of` (`scan/whose.rs`) |
-| Is a path excluded, and which target sees to it? | `Scope` (`scan/library.rs`) |
+| Is a track or a file excluded, and which target sees to it? | `Targets::reach` (`scan/library.rs`) |
+| Can a file be the one of a track that is without its own? | `Clue` (`scan/whose.rs`), from the track for a prune, and from the file for a scan |
+| Is a file that a link or an inode number points to that of the track? | `is_proven` (`scan/whose.rs`) |
+| Is what was read still the file that the plan saw? | `Seen::is_still` (`scan.rs`) |
+| Is a track still as it was when the command began? | `is_as_begun` (`scan/refresh.rs`) |
 | What is at a path, links not followed? | `Here::at` (`scan.rs`) |
 | Can the file of a track that is to be deleted still be somewhere? | `Hidden::doubt` (`scan/moves.rs`) |
 | Whose is each file? | `Plan::make` (`scan/plan.rs`), for `scan` and `revalidate` |
+
+Each write goes by a plan that can be hours old, so each asks again just before:
+
+| Write | What it takes | What is asked again |
+| ----- | ------------- | ------------------- |
+| A new track | No track that is without its file can have had this one (`Clue`) | It is the file that the plan saw, and nothing has added a track for it |
+| What is stored of a file, anew | The file is the track's own, or a new version of it | The same, and the track is still there |
+| A track goes to another path | Its file is there by the inode number and the bytes, or by the bytes if no other file or track can be meant | Both files, both rows, and that no folder has become a link |
+| A track is deleted, its file gone | Nothing found, left out or unreadable can be its file, and its folder shows that the storage is there | The path and its folders, and that the row is as the command first read it |
+| A track is deleted, in the way of another | The same, and the other is certain | The same, in the transaction of the move |
+| A track is deleted, its file not served | It is the file that was refused, or its own can be nowhere else | The file is the one that was refused, and the row as above |
+
+What is not known is never taken for a no. A file that was not read, or could not be, can be that of any
+track that had one as large. One that could not even be looked at can be that of any track, so as long
+as there is one no file goes to a track by its bytes alone. Two things are not known and not taken into
+account: what is in a folder that cannot be listed, and what is outside the targets. `scan --force` gives
+the paths that the store knows whatever is there, since that is what it is for.
 
 `decide` goes from what is certain to what is not. A file with the inode number of the track at its
 path is that track's, whatever its size: it was changed where it is. Then each file goes to the
@@ -473,6 +495,11 @@ known to be none of the tracks. `--force` reads every path that the store knows 
 move from one that has another file, and adds a new file that is unclear. Whether a track is excluded
 is one answer for the whole command (`Scope::of_track`): it goes by the target that the track is in.
 
+A new file that a track can have had gets no track of its own. With one it would no longer count as a
+file that can be that of the other, whose track the next prune would delete. So both ask by the same
+`Clue`s. The exception is a file with the inode number of a track and other bytes: it was moved and
+retagged, and is a new file.
+
 A file gets one track, by the first of its names that is free, and none if a track that has its path
 at one of them is its own (`OfTrack::has_its_path`). If it gets none, that is said once.
 
@@ -481,7 +508,7 @@ A file that is left out for a track that cannot be looked at is said with what k
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
 whose file may be there is kept without `--confirm`. One that could not even be looked at has no
-size, and may be the file of any track.
+size, and may be the file of any track. That goes for those in an excluded folder too.
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned
 root whose backing file is gone, or is present but refused as unsupported (a

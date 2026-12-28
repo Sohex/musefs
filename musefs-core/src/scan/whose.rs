@@ -99,7 +99,8 @@ pub(super) struct Song {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Bytes {
     Known(Song),
-    /// Not read: no track that is without its file had one as large.
+    /// Not read: no track that is without its file had one as large, and the one at its path, if any,
+    /// had other bytes.
     NotAsked,
     /// Read, and nothing that a track can have had.
     NoSong,
@@ -209,10 +210,10 @@ pub(super) enum Fate {
     Displaced,
     /// Its file is not found. What a prune makes of it is for the prune, unless `perhaps`.
     Missing,
-    /// It is not known which file it has. By what is known of both, it can be this one.
+    /// It is without its file, and by what is known of both that can be this one.
     Perhaps(FileNo),
-    /// Nothing is known of what was in its file, so it can be this one as well as any other. That
-    /// says nothing against what is at its path.
+    /// Nothing is known of what was in its file, so it can be this one, which is as large. That
+    /// says nothing against what is at its path, which is no other track's.
     Guess(FileNo),
     /// Its file is known to be this one, but it cannot go there. Nothing deletes it.
     Held(FileNo),
@@ -221,16 +222,6 @@ pub(super) enum Fate {
 pub(super) type Tracks = Numbered<TrackNo, TrackFact>;
 pub(super) type Files = Numbered<FileNo, FileFact>;
 pub(super) type Plan = Numbered<TrackNo, Fate>;
-
-impl Fate {
-    fn unsure(track: &TrackFact, can_be: FileNo) -> Fate {
-        if track.fingerprint.is_some() {
-            Fate::Perhaps(can_be)
-        } else {
-            Fate::Guess(can_be)
-        }
-    }
-}
 
 /// Which file goes to which track, so far. A file is given with the fate that says so, in one
 /// step, and only if no track has it.
@@ -283,9 +274,10 @@ fn has_its_bytes(track: &TrackFact, file: &FileFact) -> bool {
     matches!((&track.fingerprint, &file.bytes), (Some(had), Bytes::Known(has)) if *had == has.fingerprint)
 }
 
-/// Whether a file with the inode number of `track` is sure to be its own. If nothing is known of what
-/// was in it, the size and time will do, as for one that is where it was.
-fn is_proven(track: &TrackFact, file: &FileFact) -> bool {
+/// Whether a file that something points to as that of `track`, its inode number or a link in its
+/// place, is sure to be its own. If nothing is known of what was in it, the inode number with the size
+/// and time will do, as for one that is where it was.
+pub(super) fn is_proven(track: &TrackFact, file: &FileFact) -> bool {
     let looks = Looks::of(&track.stamp, &file.stamp);
     has_its_bytes(track, file)
         || track.fingerprint.is_none()
@@ -311,66 +303,74 @@ pub(super) fn may_be_its_file(
     {
         return Some(at);
     }
+    // What is at its path is judged by itself.
     let can_be = |&&f: &&FileNo| {
-        let file = &files[f];
-        let unknown = file.bytes == Bytes::Unread
-            || track.fingerprint.is_none() && file.bytes != Bytes::NoSong;
-        owner[f].is_none()
-            && (is_the_file(track, file)
-                || has_its_bytes(track, file)
-                || unknown && file.stamp.size == track.stamp.size)
-            // What is at its path is judged by itself.
-            && (track.there != There::File(f) || is_the_file(track, file))
+        owner[f].is_none() && (track.there != There::File(f) || is_the_file(track, &files[f]))
     };
-    let same = track
-        .fingerprint
-        .as_deref()
-        .and_then(|had| by.bytes.get(had));
-    let as_large = if track.fingerprint.is_some() {
-        by.unread.get(&track.stamp.size)
-    } else {
-        by.size.get(&track.stamp.size)
-    };
-    let its_own = identity(&track.stamp).and_then(|had| by.inode.get(&had));
-    let places = [its_own, same, as_large].into_iter().flatten();
+    let places = Clue::of_track(track).filter_map(|clue| by.0.get(&clue));
     places.flatten().find(can_be).copied()
 }
 
-/// The files by what is known of them.
-#[derive(Default)]
-pub(super) struct Index<'a> {
-    inode: HashMap<Identity, Vec<FileNo>>,
-    bytes: HashMap<&'a str, Vec<FileNo>>,
-    size: HashMap<u64, Vec<FileNo>>,
-    unread: HashMap<u64, Vec<FileNo>>,
+/// What a track and a file have in common if the file can be that of the track. This is the one place
+/// that says so: for a prune, which has a track and looks for a file, and for a scan, which has a file
+/// and looks for a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Clue<'a> {
+    Inode(Identity),
+    Bytes(&'a str),
+    /// The store has nothing of the bytes that the track had, so any file as large will do.
+    AsLarge(u64),
+    /// The file was not read, so any track that had one as large will do.
+    Unread(u64),
 }
+
+impl<'a> Clue<'a> {
+    /// The best first.
+    pub(super) fn of_track(track: &'a TrackFact) -> impl Iterator<Item = Clue<'a>> {
+        let size = track.stamp.size;
+        let of_bytes = match &track.fingerprint {
+            Some(had) => [Some(Clue::Bytes(had)), Some(Clue::Unread(size))],
+            None => [Some(Clue::AsLarge(size)), None],
+        };
+        let inode = identity(&track.stamp).map(Clue::Inode);
+        std::iter::once(inode).chain(of_bytes).flatten()
+    }
+
+    pub(super) fn of_file(file: &'a FileFact) -> impl Iterator<Item = Clue<'a>> {
+        let as_large = Some(Clue::AsLarge(file.stamp.size));
+        let of_bytes = match &file.bytes {
+            Bytes::Known(song) => [Some(Clue::Bytes(&song.fingerprint)), as_large],
+            Bytes::Unread => [Some(Clue::Unread(file.stamp.size)), as_large],
+            Bytes::NotAsked => [as_large, None],
+            Bytes::NoSong => [None, None],
+        };
+        let inode = identity(&file.stamp).map(Clue::Inode);
+        std::iter::once(inode).chain(of_bytes).flatten()
+    }
+}
+
+/// The files by what is known of them.
+pub(super) struct Index<'a>(HashMap<Clue<'a>, Vec<FileNo>>);
 
 impl<'a> Index<'a> {
     /// In this order, so that nothing turns on that of the files.
     fn of(files: &'a Files, order: &[FileNo]) -> Index<'a> {
-        let mut by = Index::default();
+        let mut by: HashMap<_, Vec<FileNo>> = HashMap::new();
         for &f in order {
-            let file = &files[f];
-            if let Some(identity) = identity(&file.stamp) {
-                by.inode.entry(identity).or_default().push(f);
+            for clue in Clue::of_file(&files[f]) {
+                by.entry(clue).or_default().push(f);
             }
-            if let Bytes::Known(song) = &file.bytes {
-                by.bytes.entry(&song.fingerprint).or_default().push(f);
-            }
-            if file.bytes == Bytes::Unread {
-                by.unread.entry(file.stamp.size).or_default().push(f);
-            }
-            by.size.entry(file.stamp.size).or_default().push(f);
         }
-        by
+        Index(by)
     }
 }
 
 /// Say what becomes of each track. `confirm` compares the full hash of a file with that of a
-/// track. `may_go` says whether a prune could delete a track for all that is not known here.
+/// track. `is_one_unseen` is that of the survey. `may_go` says whether a prune could delete a track for all that is not known here.
 pub(super) fn decide(
     tracks: &Tracks,
     files: &Files,
+    is_one_unseen: bool,
     prunes: Prunes,
     confirm: &mut dyn FnMut(TrackNo, FileNo) -> bool,
     may_go: &mut dyn FnMut(TrackNo) -> bool,
@@ -447,7 +447,7 @@ pub(super) fn decide(
             }
         } else {
             for &n in &had {
-                deal.fate[n] = Some(Fate::unsure(&tracks[n], links[0]));
+                deal.fate[n] = Some(Fate::Perhaps(links[0]));
             }
             for &f in links {
                 in_doubt[f] = true;
@@ -506,6 +506,7 @@ pub(super) fn decide(
             (&[n], Some(f))
                 if deal.fate[n].is_none()
                     && !matches!(tracks[n].there, There::OutOfReach(_))
+                    && !is_one_unseen
                     && !unread.contains(&tracks[n].stamp.size)
                     && confirm(n, f) =>
             {
@@ -517,7 +518,7 @@ pub(super) fn decide(
             deal.moves(n, f);
         } else {
             for n in tracks_with {
-                deal.fate[n].get_or_insert(Fate::unsure(&tracks[n], copies[0]));
+                deal.fate[n].get_or_insert(Fate::Perhaps(copies[0]));
             }
             for &f in copies {
                 in_doubt[f] = true;
@@ -559,28 +560,23 @@ pub(super) fn decide(
     }
 
     // What has the path of a track by now, and is no other's.
-    let held: BTreeSet<FileNo> = (deal.fate.iter())
-        .filter_map(|(_, fate)| match fate {
-            Some(Fate::Held(f)) => Some(*f),
-            _ => None,
-        })
-        .collect();
     for &n in &by_path {
         if deal.fate[n].is_some() {
             continue;
         }
         let track = &tracks[n];
         let perhaps = may_be_its_file(n, track, files, &index, &deal.owner);
-        deal.fate[n] = Some(match (track.there, perhaps) {
-            (There::File(f), _) if held.contains(&f) => Fate::Missing,
-            (_, Some(f)) if prunes != Prunes::Confirmed => Fate::unsure(track, f),
-            (There::File(f), _)
-                if !in_doubt[f] && matches!(files[f].bytes, Bytes::Known(_) | Bytes::NotAsked) =>
-            {
-                Fate::Adopts
+        let has_one = matches!(track.there, There::File(f) if deal.is_free(f)
+            && !in_doubt[f]
+            && matches!(files[f].bytes, Bytes::Known(_) | Bytes::NotAsked));
+        deal.fate[n] = Some(match perhaps {
+            Some(_) if has_one && prunes == Prunes::Confirmed => Fate::Adopts,
+            Some(f) if has_one && track.fingerprint.is_none() && !is_the_file(track, &files[f]) => {
+                Fate::Guess(f)
             }
-            (_, Some(f)) => Fate::unsure(track, f),
-            _ => Fate::Missing,
+            Some(f) => Fate::Perhaps(f),
+            None if has_one => Fate::Adopts,
+            None => Fate::Missing,
         });
     }
     (deal.fate.iter())

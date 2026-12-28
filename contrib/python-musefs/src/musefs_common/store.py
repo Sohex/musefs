@@ -461,6 +461,8 @@ def prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False, con
     read as a deletion (#692). ``os.path.exists`` is deliberately not used: it
     collapses "absent" and "cannot stat" into one ``False``. This mirrors
     ``musefs revalidate --prune``, which deletes only on ``ErrorKind::NotFound``.
+    Unlike that, it does not look for files that were renamed or moved: to it, their
+    tracks are those of deleted files.
 
     When ``track_ids`` is provided, only those tracks are checked and
     potentially pruned. Otherwise, every track in the database is checked.

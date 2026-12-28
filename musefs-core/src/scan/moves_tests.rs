@@ -17,11 +17,15 @@ fn plan_of(db: &Db, root: &Path, files: Vec<PathBuf>, opts: &ScanOptions) -> Pla
     let files = moves::with_stamps(files, opts);
     let targets = library::Targets::one(root, &opts.exclude).unwrap();
     let mut walks = [library::Walk::of(targets.iter().next().unwrap().1, opts).unwrap()];
-    let in_all = library::files_of(&targets, &mut walks);
+    let in_all = library::files_of(&targets, &mut walks, &opts.exclude);
     let scope = library::Scope::new(&targets, &in_all, opts);
     let (rows, inodes) = (db.list_tracks().unwrap(), InodeKeeping::default());
     let hidden = &mut moves::Hidden::default();
-    Plan::make(rows, files, &scope, Makes::All, hidden, opts, &inodes)
+    let may_go = &mut |track: &musefs_db::Track| {
+        matches!(scope.of_track(&track.backing_path), library::Reach::Of(_))
+            && hidden.doubt(track, None, opts).is_none()
+    };
+    Plan::make(rows, files, &scope, Makes::All, opts, &inodes, may_go)
 }
 
 fn wav(song: u8) -> Vec<u8> {

@@ -579,6 +579,7 @@ struct WalkTally<'a> {
     /// How much each exclusion left out.
     excluded: Vec<u64>,
     left_out: Vec<PathBuf>,
+    unseen: Vec<PathBuf>,
 }
 
 /// What [`collect_audio_with`] found besides the files.
@@ -589,6 +590,8 @@ struct Walked {
     ids: HashMap<FileId, usize>,
     /// What an exclusion left out.
     left_out: Vec<PathBuf>,
+    /// What has the name of a song, and could not be looked at.
+    unseen: Vec<PathBuf>,
 }
 
 impl WalkTally<'_> {
@@ -733,6 +736,7 @@ fn collect_audio_with(
         exclude,
         excluded: vec![0; exclude.len()],
         left_out: Vec::new(),
+        unseen: Vec::new(),
     };
     if follow_symlinks && let Ok(meta) = std::fs::metadata(root) {
         visited.insert(dir_key(&meta));
@@ -759,6 +763,7 @@ fn collect_audio_with(
         doubles: tally.doubles,
         ids: files_visited,
         left_out: tally.left_out,
+        unseen: tally.unseen,
     })
 }
 
@@ -815,6 +820,9 @@ fn collect_audio_inner(
                     SkipReason::WalkUnreadable,
                     format_args!("skipping {}: {e}", path.display()),
                 );
+                if is_supported_audio(&path) {
+                    tally.unseen.push(path);
+                }
                 continue;
             }
         };
@@ -2953,6 +2961,38 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
     scan_directory_with(db, root, &ScanOptions::default())
 }
 
+/// A file to read and store.
+struct ToRead {
+    path: PathBuf,
+    seen: Seen,
+}
+
+/// What was seen of a file when it was settled what becomes of it. Reading them all can take hours,
+/// in which files can be renamed: what is at the path by then can be the file of another track.
+#[derive(Debug, Clone, Copy)]
+enum Seen {
+    As(BackingStamp),
+    /// It could not be looked at, so nothing was settled.
+    Not,
+    /// The user has asked for whatever is there.
+    Any,
+}
+
+impl Seen {
+    /// Whether that is the file which was read. It may have been changed where it is.
+    fn is_still(self, read: &BackingStamp) -> bool {
+        match self {
+            // It is read with an inode number only where that is kept.
+            Seen::As(seen) => {
+                let seen = seen.recordable(read.ino.is_some());
+                whose::Looks::of(&seen, read) != whose::Looks::Other
+            }
+            Seen::Not => false,
+            Seen::Any => true,
+        }
+    }
+}
+
 /// Probe `files` across `jobs` workers (no DB access) and write the results from a
 /// single writer (this thread) in batched transactions. Per-file errors are
 /// counted, not fatal: every one of them is recorded in `failures` (which also
@@ -2965,7 +3005,7 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline(
     writer: Option<&Db>,
-    files: Vec<PathBuf>,
+    files: Vec<ToRead>,
     opts: &ScanOptions,
     policy: WritePolicy,
     failures: &Arc<FailureTally>,
@@ -3005,7 +3045,9 @@ fn run_pipeline(
         workers.push(std::thread::spawn(move || {
             loop {
                 let i = cursor.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = files.get(i) else { break };
+                let Some(ToRead { path, seen }) = files.get(i) else {
+                    break;
+                };
                 // Every path here is canonical: the root was canonicalized up
                 // front (#440), and the symlink walk resolved each link it
                 // followed once and handed on the resolved path (#766). The probe
@@ -3018,6 +3060,10 @@ fn run_pipeline(
                 fire_after_resolve(path);
                 let probe = probe_file_caught(&abs_path, window, tier, &inodes);
                 match probe {
+                    Ok(ProbeOutcome::Probed(_, stamp, _)) if !seen.is_still(&stamp) => {
+                        changed_since(&failures, path);
+                        raced.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(ProbeOutcome::Probed(probed, stamp, checksums)) => {
                         // Reject an over-cap file here, before its payload is
                         // charged to the budget and buffered into a batch: a
@@ -3509,7 +3555,7 @@ impl std::fmt::Display for FolderState {
             }
             FolderState::Link => "a link now, and they are not where it leads",
             FolderState::LeftOut => {
-                "left out, and has files of the same size, so they may have been moved there"
+                "left out, and has files of the same size, or whose size cannot be told, so they may have been moved there"
             }
             FolderState::Unread => {
                 "of the same size and could not be read, so it may be one of them"

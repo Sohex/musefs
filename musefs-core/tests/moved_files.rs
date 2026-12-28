@@ -36,6 +36,10 @@ impl Rng {
 fn write_song(path: &Path, song: u32) {
     let mut data = song.to_le_bytes().repeat(64 + song as usize % 3);
     data.truncate(data.len() / 4 * 4);
+    write_wav(path, &data);
+}
+
+fn write_wav(path: &Path, data: &[u8]) {
     let len = u32::try_from(data.len()).unwrap();
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + len).to_le_bytes());
@@ -493,6 +497,105 @@ impl World {
         }
     }
 
+    /// A scan, of whatever, is never why a prune deletes a track that it would have kept. This goes for
+    /// tracks of which nothing is known as well. And no prune without `--confirm` deletes the one track
+    /// that had a file which is there, wherever that is and whatever the command may look at.
+    fn scan_first(&self) {
+        let one = [PathBuf::from("1")];
+        let had = self.db.list_tracks().unwrap();
+        let there: BTreeSet<u64> = self.files().iter().map(|path| inode(path)).collect();
+        let is_its_only = |track: &musefs_db::Track| {
+            let same = |other: &&musefs_db::Track| other.backing_ino == track.backing_ino;
+            // One without the number can have it as well.
+            let has_it = |other: &musefs_db::Track| {
+                other.id != track.id
+                    && serves(other)
+                    && Some(inode(&other.backing_path)) == track.backing_ino
+            };
+            track.backing_ino.is_some_and(|ino| there.contains(&ino))
+                && had.iter().filter(same).count() == 1
+                && !had.iter().any(has_it)
+        };
+        // By what the judge knows: its file is not there, and each that is the same is another's.
+        let is_nowhere = |track: &musefs_db::Track| {
+            let Some(title) = title(&self.db, track.id) else {
+                return false;
+            };
+            let Some(song) = self.of_song.get(&title) else {
+                return false;
+            };
+            self.files().into_iter().all(|path| {
+                let given = self.titles.get(&inode(&path));
+                let is_of_another = given.is_some_and(|given| {
+                    !given.is_empty() && given.iter().all(|(other, _)| *other != title)
+                });
+                Some(inode(&path)) != track.backing_ino
+                    && std::fs::read(&path).is_ok()
+                    && (song_at(&path) != *song || is_of_another)
+            })
+        };
+        let run = |scan: Option<(&PathBuf, &ScanOptions)>, prune: &ScanOptions, times: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = (self.db)
+                .copy_for_test(&dir.path().join("copy.db"))
+                .unwrap();
+            if let Some((target, opts)) = scan {
+                scan_directory_with(&db, target, opts).unwrap();
+            }
+            for _ in 0..times {
+                // One that would delete all is refused, and deletes nothing.
+                let _ = revalidate_with(&db, &self.root(), prune);
+            }
+            let tracks = db.list_tracks().unwrap();
+            tracks.iter().map(|track| track.id).collect::<BTreeSet<_>>()
+        };
+        let excluding = |excluded: bool, checksum| {
+            Self::options(|o| {
+                (o.checksum, o.follow_symlinks) = (checksum, self.follow);
+                o.exclude = Exclusions::new(if excluded { &one } else { &[] }).unwrap();
+            })
+        };
+        let [plain, excluded, bare] = [
+            excluding(false, ChecksumTier::Fingerprint),
+            excluding(true, ChecksumTier::Fingerprint),
+            excluding(false, ChecksumTier::None),
+        ];
+        for (how, opts) in [("", &plain), (" --exclude 1", &excluded)] {
+            let mut prune = opts.clone();
+            (prune.prune, prune.prune_recursive) = (true, true);
+            // What one prune settles can settle more for the next, scan or no scan.
+            let direct = run(None, &prune, 4);
+            for track in &had {
+                assert!(
+                    direct.contains(&track.id) || !is_its_only(track),
+                    "prune{how} deletes the track of {}, whose file is there",
+                    track.backing_path.display()
+                );
+            }
+            let [all, zero] = [self.root(), self.at("0")];
+            for (target, scan) in [
+                (&all, &plain),
+                (&all, &excluded),
+                (&all, &bare),
+                (&zero, &plain),
+            ] {
+                let after = run(Some((target, scan)), &prune, 1);
+                // One that has looked where the prune may not can tell that a file is gone.
+                let saw_more = !how.is_empty() && !std::ptr::eq(scan, &raw const excluded);
+                for track in had.iter().filter(|track| direct.contains(&track.id)) {
+                    assert!(
+                        after.contains(&track.id) || saw_more && is_nowhere(track),
+                        "prune{how} deletes the track of {} after a scan of {} with --checksum {:?} --exclude {:?}",
+                        track.backing_path.display(),
+                        target.display(),
+                        scan.checksum,
+                        scan.exclude
+                    );
+                }
+            }
+        }
+    }
+
     /// The moves, with the inode that each is to, and the deletions of a prune of these targets. `None` if one is refused.
     fn foreseen(&self, targets: &[PathBuf], confirmed: bool) -> Option<Foreseen> {
         let opts = pruning(|o| {
@@ -947,8 +1050,11 @@ fn change(world: &mut World, rng: &mut Rng) -> String {
             // A track is as an older version has left it.
             if world.db.get_track_by_path(&one).unwrap().is_some() {
                 let name = one.strip_prefix(world.root()).unwrap().to_owned();
-                without_inode(world, name.to_str().unwrap());
-                if rng.below(2) == 0 {
+                let what = rng.below(3);
+                if what != 0 {
+                    without_inode(world, name.to_str().unwrap());
+                }
+                if what != 1 {
                     without_fingerprint(world, name.to_str().unwrap());
                 }
             }
@@ -1100,6 +1206,7 @@ fn one_world(seed: u64) -> std::thread::Result<()> {
                 if in_any_order {
                     world.targets_in_any_order();
                     world.scan_in_any_order();
+                    world.scan_first();
                 }
             });
             if let Err(why) = std::panic::catch_unwind(run) {
@@ -3676,4 +3783,236 @@ fn a_scan_costs_no_track_of_which_nothing_is_known() {
     world.scan();
     let paths: Vec<String> = stored(&world).into_keys().collect();
     assert_eq!(paths, ["b.wav", "new.wav"]);
+}
+
+/// Nor if the name of that one has another song by now, whose track waits for it.
+#[test]
+fn a_scan_costs_no_unknown_track_whose_name_was_taken() {
+    for (inode_too, scan_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+        for name in ["a.wav", "b.wav"] {
+            without_fingerprint(&world, name);
+        }
+        if inode_too {
+            without_inode(&world, "b.wav");
+        }
+        std::fs::copy(world.at("b.wav"), world.at("new.wav")).unwrap();
+        rename(&world, &[("a.wav", "b.wav")]);
+        if scan_first {
+            let stats =
+                scan_directory_with(&world.db, &world.root(), &ScanOptions::default()).unwrap();
+            assert_eq!((stats.scanned, stats.failed), (0, 1));
+        }
+        prune_each(&world, &[world.root()], |_| {});
+        assert_eq!(
+            titles(&world),
+            pairs(&[("a.wav", "Song 3"), ("b.wav", "Song 6")]),
+            "{inode_too} {scan_first}"
+        );
+    }
+}
+
+/// The folder that is left out can be listed, and not entered. So what is in it is known by name.
+#[test]
+fn a_file_in_an_excluded_folder_that_cannot_be_looked_at_keeps_the_tracks_that_have_none() {
+    for exclude in ["old", "new.wav"] {
+        let world = library(&[("0/a.wav", 3), ("0/b.wav", 6)]);
+        rename(&world, &[("0/a.wav", "old/new.wav")]);
+        set_mode(&world.at("old"), 0o400);
+        if std::fs::metadata(world.at("old/new.wav")).is_ok() {
+            set_mode(&world.at("old"), 0o700);
+            return; // root can
+        }
+        let done = prune_each(&world, &[world.root()], |o| {
+            o.exclude = Exclusions::new(&[PathBuf::from(exclude)]).unwrap();
+        });
+        let stats = done[0].as_ref().unwrap();
+        assert_eq!((stats.pruned, stats.kept), (0, 1), "{exclude}");
+        set_mode(&world.at("old"), 0o700);
+    }
+}
+
+/// That a file is not the one of a track with a full hash says nothing of another track, of which
+/// nothing is known.
+#[test]
+fn a_file_that_is_not_of_one_track_can_be_of_another() {
+    for exclude in [true, false] {
+        let world = library(&[("old/k.wav", 9), ("k.wav", 12)]);
+        // The same but for a byte that the fingerprint does not see.
+        for (name, byte) in [("old/a.wav", 1), ("old/b.wav", 2)] {
+            let mut data = vec![0; 200_000];
+            data[70_000] = byte;
+            write_wav(&world.at(name), &data);
+        }
+        let full = World::options(|o| o.checksum = ChecksumTier::Full);
+        scan_directory_with(&world.db, &world.root(), &full).unwrap();
+        without_fingerprint(&world, "old/a.wav");
+        let tracks = world.db.list_tracks().unwrap();
+        let id = |name: &str| {
+            let mut tracks = tracks.iter();
+            tracks
+                .find(|t| t.backing_path == world.at(name))
+                .unwrap()
+                .id
+        };
+        let (a, b) = (id("old/a.wav"), id("old/b.wav"));
+        assert!(
+            world
+                .db
+                .get_track(b)
+                .unwrap()
+                .unwrap()
+                .content_hash
+                .is_some()
+        );
+        rename(&world, &[("old/a.wav", "new.wav")]);
+        std::fs::remove_file(world.at("old/b.wav")).unwrap();
+        let opts = World::options(|o| {
+            let old = [PathBuf::from("old")];
+            o.exclude = Exclusions::new(if exclude { &old } else { &[] }).unwrap();
+        });
+        let stats = scan_directory_with(&world.db, &world.root(), &opts).unwrap();
+        let wanted = if exclude { (0, 1) } else { (1, 0) };
+        assert_eq!((stats.scanned, stats.failed), wanted, "{exclude}");
+        prune_each(&world, &[world.root()], |_| {});
+        let track = world.db.get_track(a).unwrap().unwrap();
+        assert_eq!(track.backing_path, world.at("new.wav"), "{exclude}");
+    }
+}
+
+/// The inode number, size and time tell that a link leads to the file of a track, if the store has no
+/// more of it.
+#[test]
+fn a_track_without_a_fingerprint_goes_where_the_link_in_its_place_leads() {
+    for revalidate in [false, true] {
+        let world = library(&[("x/a.wav", 3), ("b.wav", 6)]);
+        without_fingerprint(&world, "x/a.wav");
+        std::fs::rename(world.at("x"), world.at("y")).unwrap();
+        std::os::unix::fs::symlink("y", world.at("x")).unwrap();
+        if revalidate {
+            prune_each(&world, &[world.root()], |_| {});
+        } else {
+            world.scan();
+        }
+        assert_eq!(
+            titles(&world),
+            pairs(&[("b.wav", "Song 6"), ("y/a.wav", "Song 3")]),
+            "{revalidate}"
+        );
+    }
+}
+
+/// What a target leaves out is left out by whatever way the command comes to it, and so is what it
+/// comes to outside of all targets.
+#[test]
+fn a_link_leads_to_nothing_that_is_excluded() {
+    for targets in [&["x", "y"][..], &["y", "x"], &["x"]] {
+        for (force, to_folder) in [(false, false), (true, false), (true, true)] {
+            let world = library(&[("x/k.wav", 9), ("y/k.wav", 12), ("y/old/deep/song.wav", 3)]);
+            let to = if to_folder {
+                "y/old/deep"
+            } else {
+                "y/old/deep/song.wav"
+            };
+            std::os::unix::fs::symlink(world.at(to), world.at("x/link.wav")).unwrap();
+            write_song(&world.at("y/old/deep/new.wav"), 15);
+            let targets: Vec<PathBuf> = targets.iter().map(|name| world.at(name)).collect();
+            let opts = World::options(|o| {
+                (o.follow_symlinks, o.force) = (true, force);
+                o.exclude = Exclusions::new(&[PathBuf::from("old")]).unwrap();
+            });
+            let done = scan_each(&world.db, &targets, &opts);
+            assert!(done.iter().all(|stats| stats.failed == 0));
+            let now = stored(&world);
+            let kept = &now["y/old/deep/song.wav"];
+            assert_eq!(*kept, (Some(3), Some(title_of(3))), "{targets:?} {force}");
+            assert!(
+                !now.contains_key("y/old/deep/new.wav"),
+                "{targets:?} {force}"
+            );
+        }
+    }
+}
+
+/// Nor if what is at its path is of no use, which takes a look into it to know.
+#[test]
+fn a_scan_costs_no_unknown_track_that_has_an_unsupported_file_in_its_place() {
+    for scan_first in [false, true] {
+        let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+        without_fingerprint(&world, "a.wav");
+        without_inode(&world, "a.wav");
+        rename(&world, &[("a.wav", "new.wav")]);
+        write_unsupported(&world.at("a.wav"), 10);
+        let size = |name: &str| std::fs::metadata(world.at(name)).unwrap().len();
+        assert_ne!(size("a.wav"), size("new.wav"));
+        if scan_first {
+            world.scan();
+        }
+        prune_each(&world, &[world.root()], |_| {});
+        let kept = titles(&world);
+        assert_eq!(
+            kept,
+            pairs(&[("a.wav", "Song 3"), ("b.wav", "Song 6")]),
+            "{scan_first}"
+        );
+    }
+}
+
+#[test]
+fn a_preview_is_of_a_prune_whether_or_not_the_options_say_so() {
+    let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+    std::fs::remove_file(world.at("a.wav")).unwrap();
+    let done = preview_each(&world.db, &[world.root()], &ScanOptions::default());
+    let (stats, pruned) = done.into_iter().next().unwrap().unwrap();
+    assert_eq!((stats.pruned, &pruned[0].path), (1, &world.at("a.wav")));
+}
+
+/// A target that fails ends the command. One after it that is not there is not come to.
+#[test]
+fn only_the_first_target_that_fails_is_said() {
+    let world = library(&[("0/a.wav", 3), ("old/b.wav", 6)]);
+    std::os::unix::fs::symlink("old", world.at("link")).unwrap();
+    let opts = World::options(|o| o.exclude = Exclusions::new(&[PathBuf::from("old")]).unwrap());
+    let targets = ["0", "link", "gone"].map(|name| world.at(name));
+    let failed = |targets: &[PathBuf]| {
+        let done = revalidate_each(&world.db, targets, &opts);
+        done.iter()
+            .map(std::result::Result::is_err)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        failed(&[targets[0].clone(), targets[2].clone()]),
+        [false, true]
+    );
+    assert_eq!(failed(&targets), [true]);
+}
+
+/// It may be the file itself, for which a copy would then get the tags.
+#[test]
+fn a_copy_gets_no_track_while_a_file_cannot_be_looked_at() {
+    for revalidate in [false, true] {
+        let world = library(&[("0/a.wav", 3), ("0/b.wav", 6)]);
+        without_inode(&world, "0/a.wav");
+        write_song(&world.at("0/copy.wav"), 3);
+        rename(&world, &[("0/a.wav", "1/new.wav")]);
+        set_mode(&world.at("1"), 0o400);
+        if std::fs::metadata(world.at("1/new.wav")).is_ok() {
+            set_mode(&world.at("1"), 0o700);
+            return; // root can
+        }
+        if revalidate {
+            prune_each(&world, &[world.root()], |_| {});
+        } else {
+            let stats =
+                scan_directory_with(&world.db, &world.root(), &ScanOptions::default()).unwrap();
+            // Neither that nor the copy.
+            assert_eq!((stats.scanned, stats.failed), (0, 2));
+        }
+        set_mode(&world.at("1"), 0o700);
+        assert_eq!(
+            titles(&world),
+            pairs(&[("0/a.wav", "Song 3"), ("0/b.wav", "Song 6")]),
+            "{revalidate}"
+        );
+    }
 }

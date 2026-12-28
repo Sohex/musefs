@@ -402,6 +402,137 @@ fn a_prune_keeps_a_track_that_was_tagged_since_it_began() {
     assert_eq!(lib.names(), ["c"]);
 }
 
+/// The same for targets that are files, for which the store is read again once something is open.
+/// There the track is in the way of a file that was renamed.
+#[test]
+fn a_prune_of_files_keeps_a_track_that_was_tagged_since_it_began() {
+    for by_file in [false, true] {
+        let lib = Library::with(&["a", "b", "c"]);
+        std::fs::rename(lib.path("a"), lib.path("b")).unwrap();
+        let (other, path) = (lib.other(), lib.path("b"));
+        set_hook(&AFTER_KNOWN_HOOK, move || retitle(&other, &path, "curated"));
+        let opts = ScanOptions {
+            prune: true,
+            ..ScanOptions::default()
+        };
+        let target = if by_file {
+            lib.path("b")
+        } else {
+            lib.root.clone()
+        };
+        let pruned = revalidate_with(&lib.db, &target, &opts).unwrap().pruned;
+        clear_hook(&AFTER_KNOWN_HOOK);
+        assert_eq!(pruned, 0, "{by_file}");
+        assert_eq!(lib.names(), ["a", "b", "c"], "{by_file}");
+        assert_eq!(lib.title("b").as_deref(), Some("curated"), "{by_file}");
+        // The next one began with it.
+        let pruned = revalidate_with(&lib.db, &target, &opts).unwrap().pruned;
+        assert_eq!((pruned, lib.names().len()), (1, 2), "{by_file}");
+    }
+}
+
+/// By the time that a track is moved its old folder can have become a link. Then it is not known that
+/// its file has gone from there.
+#[test]
+fn a_track_does_not_move_from_a_folder_that_has_become_a_link() {
+    let lib = Library::with(&["old/a", "b"]);
+    let id = lib
+        .db
+        .get_track_by_path(&lib.path("old/a"))
+        .unwrap()
+        .unwrap()
+        .id;
+    std::fs::rename(lib.path("old/a"), lib.path("new")).unwrap();
+    std::fs::create_dir(lib.dir.path().join("elsewhere")).unwrap();
+    let (old, to) = (lib.place("old"), lib.dir.path().join("elsewhere"));
+    set_hook(&BEFORE_MOVE_HOOK, move || {
+        if std::fs::remove_dir(&old).is_ok() {
+            std::os::unix::fs::symlink(&to, &old).unwrap();
+        }
+    });
+    let stats = revalidate(&lib.db, &lib.root).unwrap();
+    clear_hook(&BEFORE_MOVE_HOOK);
+    assert_eq!((stats.moved.len(), stats.raced), (0, 1));
+    assert_eq!(
+        lib.db.get_track(id).unwrap().unwrap().backing_path,
+        lib.path("old/a")
+    );
+}
+
+/// Files can take each other's names while the others are read. What a pass has settled is of the
+/// files that it found, so it stores nothing of others.
+#[test]
+fn files_that_swap_names_while_they_are_read_keep_their_tags() {
+    for new_ones in [false, true] {
+        let lib = Library::with(&["a", "b", "c"]);
+        for name in ["a", "b"] {
+            retitle(&lib.db, &lib.path(name), name);
+        }
+        let ids = ["a", "b"].map(|name| {
+            lib.db
+                .get_track_by_path(&lib.path(name))
+                .unwrap()
+                .unwrap()
+                .id
+        });
+        let (a, b, parked) = (lib.path("a"), lib.path("b"), lib.path("parked"));
+        if new_ones {
+            // One is renamed over a new file, which the scan has seen before.
+            lib.write("n", 9);
+            let n = lib.path("n");
+            set_after_resolve_hook(n.clone(), move || {
+                let _ = std::fs::rename(&a, &n);
+            });
+        } else {
+            for name in ["a", "b"] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(lib.path(name))
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
+            let mut done = false;
+            set_after_resolve_hook(a.clone(), move || {
+                if !std::mem::replace(&mut done, true) {
+                    std::fs::rename(&a, &parked).unwrap();
+                    std::fs::rename(&b, &a).unwrap();
+                    std::fs::rename(&parked, &b).unwrap();
+                }
+            });
+        }
+        let opts = ScanOptions {
+            jobs: 1,
+            ..ScanOptions::default()
+        };
+        let raced = if new_ones {
+            scan_directory_with(&lib.db, &lib.root, &opts)
+                .unwrap()
+                .raced
+        } else {
+            revalidate_with(&lib.db, &lib.root, &opts).unwrap().raced
+        };
+        clear_after_resolve_hook();
+        assert!(raced > 0, "{new_ones}");
+        // The next one sees where they are.
+        if new_ones {
+            scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+        }
+        let prune = ScanOptions {
+            prune: true,
+            ..opts
+        };
+        revalidate_with(&lib.db, &lib.root, &prune).unwrap();
+        let at = ids.map(|id| lib.db.get_track(id).unwrap().unwrap().backing_path);
+        let wanted = if new_ones {
+            [lib.path("n"), lib.path("b")]
+        } else {
+            [lib.path("b"), lib.path("a")]
+        };
+        assert_eq!(at, wanted, "{new_ones}");
+    }
+}
+
 /// A drive that is a target by itself has the protection of one, also in the pass it shares
 /// with the library around it. Only `--confirm` says that it is there.
 #[test]

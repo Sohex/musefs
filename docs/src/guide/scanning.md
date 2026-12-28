@@ -125,7 +125,9 @@ musefs scan /mnt/music --db library.db --exclude lost+found --exclude '.Trash-*'
 musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
 ```
 
-- Without a slash it is a **name**, and counts at any depth below the target. `*` stands for
+- Without a slash it is a **name**, and counts at any depth below the target. With
+  `--follow-symlinks` it counts where a link leads as well: in another target, as for that one, and
+  outside of all, for each folder that is not above the targets too. `*` stands for
   any characters, and `?` for one. Quote those, or the shell may expand them. `'*.wav'`
   leaves out files. Upper and lower case differ.
 - With a slash it is the **path** of one folder or file, as it would be for a target:

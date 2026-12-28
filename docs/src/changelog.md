@@ -1056,6 +1056,14 @@ see the [Release notes](release-notes.md).
   `scan library favorites --exclude incoming`, where `favorites` leads into
   `library/incoming`. It scanned that after all, and with `--force` replaced the tags there.
 
+- **Files that are renamed while a scan or revalidate runs keep their tags.** If two swapped names
+  before their turn came, each got the title of the other for good. Now such a file is left out,
+  counted as changed, and seen to by the next run. A file that a tagger replaces meanwhile is too.
+
+- **A link no longer leads a scan to what `--exclude` leaves out.** With `--follow-symlinks`, a link
+  in one target to a song in an excluded folder of another had it read after all, and with `--force`
+  its tags replaced. The same goes for an excluded folder outside of all targets.
+
 - **`migrate` says so if the store is an empty file**, where it stopped with
   `no such table: main.art`.
 

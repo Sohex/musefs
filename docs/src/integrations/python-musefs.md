@@ -304,7 +304,8 @@ for a custom write loop)
 - `prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False,
   confirm=False)` → count — delete
   tracks whose backing file is *confirmed* gone (every track, or just
-  `track_ids`). Only a `FileNotFoundError` from `os.lstat` counts as gone: a path
+  `track_ids`). It does not look for files that were renamed or moved, as `musefs revalidate --prune`
+  does: to it, their tracks are those of deleted files. Only a `FileNotFoundError` from `os.lstat` counts as gone: a path
   that cannot be stat'd for any other reason (a parent directory's permissions,
   an unreachable network or removable mount) keeps its row, because the cascade
   would take that track's plugin-written tags and art with it. Pass a list as

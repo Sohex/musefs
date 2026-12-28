@@ -7,15 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use musefs_db::Db;
+use musefs_db::{Db, Track};
 
 use super::library::{File, Reach, Scope, Target, TargetNo, Targets, Walk, files_of, resolve};
-use super::moves::{self, Hidden, LeftBehind};
+use super::moves::{self, LeftBehind, Open};
 use super::plan::{Left, Makes, OfFile, Plan};
 use super::survey::Survey;
 use super::{
-    InodeKeeping, ScanOptions, ScanProgress, ScanStats, WritePolicy, changed_since, is_there,
-    log_failure_summaries, run_pipeline, still_as_probed, unsettled,
+    InodeKeeping, ScanOptions, ScanProgress, ScanStats, Seen, ToRead, WritePolicy, changed_since,
+    is_there, log_failure_summaries, run_pipeline, still_as_probed, unsettled,
 };
 use crate::error::Result;
 use crate::freshness::BackingStamp;
@@ -24,7 +24,7 @@ use crate::freshness::BackingStamp;
 #[derive(Default)]
 struct Share {
     /// The names whose files are read and stored.
-    to_read: Vec<PathBuf>,
+    to_read: Vec<ToRead>,
     already_present: u64,
     /// The files that are left as they are, and why.
     left: Vec<(PathBuf, String)>,
@@ -42,11 +42,6 @@ pub(super) fn scan_all_in(
     inodes: &Arc<InodeKeeping>,
     each: &mut dyn FnMut(usize, Result<ScanStats>),
 ) -> Result<()> {
-    // It deletes none, whatever these options are for besides.
-    let opts = &ScanOptions {
-        prune: false,
-        ..opts.clone()
-    };
     let (mut list, mut walks, mut stopped) = (Vec::new(), Vec::new(), None);
     for path in targets {
         let walked = resolve(path, &opts.exclude).and_then(|path| {
@@ -66,12 +61,13 @@ pub(super) fn scan_all_in(
         }
     }
     let targets = Targets::new(list);
-    let files = files_of(&targets, &mut walks);
+    let files = files_of(&targets, &mut walks, &opts.exclude);
+    let is_one_unseen = walks.iter().any(|walk| !walk.unseen.is_empty());
     let known = known_among(db, &files)?;
     #[cfg(test)]
     super::fire_hook(&super::AFTER_KNOWN_HOOK);
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
-    let mut shares = settle(db, &targets, &files, &known, opts, inodes)?;
+    let mut shares = settle(db, &targets, &files, is_one_unseen, &known, opts, inodes)?;
 
     let policy = if opts.force {
         WritePolicy::Full
@@ -163,6 +159,7 @@ fn settle(
     db: &Db,
     targets: &Targets,
     files: &[File],
+    is_one_unseen: bool,
     known: &HashMap<PathBuf, i64>,
     opts: &ScanOptions,
     inodes: &InodeKeeping,
@@ -176,10 +173,12 @@ fn settle(
     let open: Vec<PathBuf> = (open.flat_map(|file| &file.names))
         .map(|(path, _)| path.clone())
         .collect();
-    let open = moves::with_stamps(open, opts);
-    let stamps: HashMap<PathBuf, BackingStamp> = open.iter().cloned().collect();
+    let mut open = moves::with_stamps(open, opts);
+    open.is_one_unseen |= is_one_unseen;
+    let mut stamps: HashMap<PathBuf, BackingStamp> = open.files.iter().cloned().collect();
     let scope = Scope::new(targets, files, opts);
-    let plan = plan_for(db, &scope, open, opts, inodes)?;
+    let mut plan = plan_for(db, &scope, open, opts, inodes)?;
+    stamps.extend(std::mem::take(&mut plan.seen));
 
     let mut shares: HashMap<usize, Share> = HashMap::new();
     let chains: Vec<&moves::Chain> = plan.chains.iter().collect();
@@ -228,6 +227,14 @@ fn settle_one(
     opts: &ScanOptions,
     shares: &mut HashMap<usize, Share>,
 ) {
+    let to_read = |path: &PathBuf| ToRead {
+        path: path.clone(),
+        seen: match stamps.get(path) {
+            _ if opts.force => Seen::Any,
+            Some(stamp) => Seen::As(*stamp),
+            None => Seen::Not,
+        },
+    };
     let mut free = None;
     let mut has_track = false;
     for (path, target) in &file.names {
@@ -245,7 +252,7 @@ fn settle_one(
         // Each name that has a track is a row of its own to keep up to date.
         let share = shares.entry(target.0).or_default();
         if opts.force {
-            share.to_read.push(path.clone());
+            share.to_read.push(to_read(path));
         } else {
             share.already_present += 1;
         }
@@ -270,7 +277,7 @@ fn settle_one(
                 share.changed.push(path.clone());
             }
         }
-        _ => share.to_read.push(path.clone()),
+        _ => share.to_read.push(to_read(path)),
     }
 }
 
@@ -331,11 +338,11 @@ fn warn_of_one_outside(m: &moves::Move, plan: &Plan, scope: &Scope<'_>) {
 fn plan_for(
     db: &Db,
     scope: &Scope<'_>,
-    open: Vec<(PathBuf, BackingStamp)>,
+    open: Open,
     opts: &ScanOptions,
     inodes: &InodeKeeping,
 ) -> Result<Plan> {
-    if Survey::is_settled(db, &open, scope, opts)? {
+    if Survey::is_settled(db, &open.files, scope, opts)? {
         return Ok(Plan::default());
     }
     let makes = if opts.force {
@@ -343,14 +350,8 @@ fn plan_for(
     } else {
         Makes::ToNew
     };
-    let hidden = &mut Hidden::default();
-    Ok(Plan::make(
-        db.list_tracks()?,
-        open,
-        scope,
-        makes,
-        hidden,
-        opts,
-        inodes,
-    ))
+    let rows = db.list_tracks()?;
+    // It deletes none.
+    let may_go = &mut |_: &Track| false;
+    Ok(Plan::make(rows, open, scope, makes, opts, inodes, may_go))
 }

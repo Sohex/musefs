@@ -1,7 +1,8 @@
 //! One look at the store and at all targets of a command, before anything is written.
 //!
 //! What it finds is what [`super::whose::decide`] goes by. A file is settled by a look at it
-//! where that will do, and is read only if a track that is without its file had one as large.
+//! where that will do, and is read only if a track that is without its file had one as large, or
+//! if it is at the path of a track of which nothing else is known.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 use musefs_db::{Db, Track};
 
 use super::library::{Reach, Scope};
-use super::moves::{ask_all, look_at};
+use super::moves::{Open, ask_all, look_at};
 use super::whose::{
-    Bytes, FileFact, FileNo, Files, Looks, Numbered, OutOfReach, There, TrackFact, TrackNo, Tracks,
+    Bytes, FileFact, FileNo, Files, Looks, Numbered, OutOfReach, Prunes, There, TrackFact, TrackNo,
+    Tracks, is_proven,
 };
 use super::{Here, InodeKeeping, ScanOptions, is_gone, linked_folder};
 use crate::error::Result;
@@ -23,6 +25,8 @@ pub(super) struct Survey {
     /// Each with what is at its path.
     pub(super) tracks: Numbered<TrackNo, (Track, There)>,
     pub(super) files: Files,
+    /// See [`Open::is_one_unseen`].
+    pub(super) is_one_unseen: bool,
 }
 
 impl Survey {
@@ -50,21 +54,19 @@ impl Survey {
 
     /// The tracks, for [`super::whose::decide`].
     pub(super) fn facts(&self) -> Tracks {
-        let facts = self.tracks.iter().map(|(_, (track, there))| TrackFact {
-            path: track.backing_path.clone(),
-            stamp: BackingStamp::from_track(track),
-            fingerprint: track.fingerprint.clone(),
-            there: *there,
-        });
-        facts.collect()
+        let facts = self.tracks.iter();
+        facts
+            .map(|(_, (track, there))| fact_of(track, *there))
+            .collect()
     }
 
-    /// `tracks` are those of the store, and `files` those of the targets that can be of another
+    /// `tracks` are those of the store, and `open` has the files of the targets that can be of another
     /// track than the one at their path, or of one if they have none, by canonical path.
     pub(super) fn take(
         tracks: Vec<Track>,
-        files: Vec<(PathBuf, BackingStamp)>,
+        open: Open,
         scope: &Scope<'_>,
+        prunes: Prunes,
         opts: &ScanOptions,
         inodes: &InodeKeeping,
     ) -> Survey {
@@ -75,7 +77,7 @@ impl Survey {
         // The files that are not those of the track at their path, so far as a look tells.
         let mut stamps: HashMap<PathBuf, BackingStamp> = HashMap::new();
         let mut in_place: HashSet<usize> = HashSet::new();
-        for (path, stamp) in files {
+        for (path, stamp) in open.files {
             match at.get(path.as_path()) {
                 Some(&n) if looks(&tracks[n], &stamp) == Looks::Untouched => {
                     in_place.insert(n);
@@ -100,7 +102,7 @@ impl Survey {
             if in_place.contains(&n) || scope.is_forced(path) || stamps.contains_key(path) {
                 continue;
             }
-            is_one_lost |= opts.prune && matches!(scope.of_track(path), Reach::Of(_));
+            is_one_lost |= prunes != Prunes::None && matches!(scope.of_track(path), Reach::Of(_));
             if open_sizes.contains(&track.backing_size) {
                 first.push(n);
             } else {
@@ -145,16 +147,25 @@ impl Survey {
                 sought.insert(tracks[n].backing_size);
             }
         }
+        // If nothing is known of what the file of a track was, one at its path will do as well as any
+        // other, whatever its size. But only if there is a song in it.
+        let is_all_there_is =
+            |path: &Path| (at.get(path)).is_some_and(|&n| tracks[n].fingerprint.is_none());
         let mut paths: Vec<(PathBuf, BackingStamp)> = stamps.into_iter().collect();
         paths.sort_by(|a, b| a.0.cmp(&b.0));
         let to_read: Vec<PathBuf> = (paths.iter())
-            .filter(|(path, stamp)| sought.contains(&stamp.size) && !is_its_own(path, stamp))
+            .filter(|(path, stamp)| {
+                (sought.contains(&stamp.size) || is_all_there_is(path)) && !is_its_own(path, stamp)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         let read = ask_all(&to_read, opts, |path| look_at(path, opts, inodes));
         let mut read: HashMap<PathBuf, _> = to_read.into_iter().zip(read).collect();
 
-        let mut survey = Survey::default();
+        let mut survey = Survey {
+            is_one_unseen: open.is_one_unseen,
+            ..Survey::default()
+        };
         let mut file_at: HashMap<PathBuf, FileNo> = HashMap::new();
         for (path, stamp) in paths {
             // What was read is newer than the look at it.
@@ -182,11 +193,8 @@ impl Survey {
                 (None, Some(false)) => {
                     let leads_to = std::fs::canonicalize(path).ok();
                     let leads_to = leads_to.and_then(|real| file_at.get(&real).copied());
-                    let has_its_bytes = |f: &FileNo| match &survey.files[*f].bytes {
-                        Bytes::Known(song) => Some(&song.fingerprint) == track.fingerprint.as_ref(),
-                        _ => false,
-                    };
-                    if let Some(f) = leads_to.filter(has_its_bytes) {
+                    let fact = fact_of(&track, There::Nothing);
+                    if let Some(f) = leads_to.filter(|f| is_proven(&fact, &survey.files[*f])) {
                         There::LeadsTo(f)
                     } else if is_gone(path) {
                         There::OutOfReach(OutOfReach::Gone)
@@ -202,6 +210,15 @@ impl Survey {
             survey.tracks.push((track, there));
         }
         survey
+    }
+}
+
+fn fact_of(track: &Track, there: There) -> TrackFact {
+    TrackFact {
+        path: track.backing_path.clone(),
+        stamp: BackingStamp::from_track(track),
+        fingerprint: track.fingerprint.clone(),
+        there,
     }
 }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use musefs_db::{Db, Format, Track};
 
 use super::library::{File, Reach, Scope, Target, TargetNo, Targets, Walk, files_of};
-use super::moves::{self, Chain, Hidden};
+use super::moves::{self, Chain, Hidden, Open};
 use super::plan::{Makes, OfFile, OfTrack, Plan};
 use super::whose::Looks;
 #[cfg(test)]
@@ -18,10 +18,10 @@ use super::{
 };
 use super::{
     ChecksumTier, FailureTally, FolderState, InodeKeeping, Kept, MovedTrack, PruneNeeds,
-    PruneReason, PrunedTrack, Refused, RevalidateStats, ScanOptions, ScanProgress, ScanStats,
-    SkipReason, WritePolicy, changed_since, cut_short_at_the_ceiling, is_dotted, is_gone, is_there,
-    linked_folder, log_failure_summaries, refuse_if_all_gone, run_pipeline, still_as_probed,
-    unsettled, vanished_folder,
+    PruneReason, PrunedTrack, Refused, RevalidateStats, ScanOptions, ScanProgress, ScanStats, Seen,
+    SkipReason, ToRead, WritePolicy, changed_since, cut_short_at_the_ceiling, is_dotted, is_gone,
+    is_there, linked_folder, log_failure_summaries, refuse_if_all_gone, run_pipeline,
+    still_as_probed, unsettled, vanished_folder,
 };
 use crate::error::{CoreError, Result};
 use crate::freshness::BackingStamp;
@@ -56,7 +56,7 @@ impl Stored {
 /// What is to be done for one target. No two have the same file, track or move.
 #[derive(Default)]
 struct Share {
-    changed: Vec<PathBuf>,
+    changed: Vec<(PathBuf, BackingStamp)>,
     /// The chains, by their number.
     chains: Vec<usize>,
     unchanged: u64,
@@ -83,6 +83,24 @@ struct Command<'a, M> {
     /// Of the tracks that go with their files, whether they have by now, or did not after all.
     made: HashMap<i64, bool>,
     has_pruned: bool,
+}
+
+/// Whether a track is the one that the command began with. Someone may have tagged it since, and it is
+/// their tags that a prune would take with it, or another scan may have found its file. This is asked
+/// of each track before it is deleted, for whatever reason. A new ctime alone does not count as a new
+/// `content_version`.
+fn is_as_begun(existing: &HashMap<PathBuf, Stored>, track: &Track) -> bool {
+    let now = Stored::of(track);
+    let is = (existing.get(&track.backing_path)).is_some_and(|read| {
+        (read.id, read.content_version, read.stamp) == (now.id, now.content_version, now.stamp)
+    });
+    if !is {
+        log::info!(
+            "kept {}: its track has changed meanwhile",
+            track.backing_path.display()
+        );
+    }
+    is
 }
 
 /// Where the file of a track is, by the plan and what has come of it.
@@ -156,7 +174,7 @@ pub(super) fn revalidate_all_in<M>(
             }
         }
     }
-    let files = files_of(targets, &mut walks);
+    let files = files_of(targets, &mut walks, &opts.exclude);
     if let Some(writer) = writer {
         writer.apply_bulk_pragmas_self()?;
     }
@@ -166,6 +184,8 @@ pub(super) fn revalidate_all_in<M>(
     let mut hidden = Hidden::default();
     for walk in &walks {
         hidden.left_out.extend(walk.left_out.iter().cloned());
+        let unseen = walk.unseen.iter().map(|path| (path.clone(), None));
+        hidden.unreadable.extend(unseen);
     }
     let mut command = Command {
         db,
@@ -238,7 +258,8 @@ impl<M> Command<'_, M> {
                     continue;
                 }
             };
-            stamps.push((path.clone(), BackingStamp::from_metadata(&meta)));
+            let seen = BackingStamp::from_metadata(&meta);
+            stamps.push((path.clone(), seen));
             // The walk yields canonical paths, followed or not (#766), so the walked
             // path is the stored `backing_path` it is looked up under.
             let Some(row) = self.existing.get(path).copied() else {
@@ -271,7 +292,7 @@ impl<M> Command<'_, M> {
             // whose stat is malformed.
             let needs_ino = stamp.ino.is_none() && inodes.at_path(path, &meta);
             let needs_bounds = cut_short_at_the_ceiling(row.format, stamp.size, row.audio_end);
-            if stamp.matches_live(&BackingStamp::from_metadata(&meta))
+            if stamp.matches_live(&seen)
                 && !needs_backfill
                 && !needs_checksum
                 && !needs_ino
@@ -279,7 +300,7 @@ impl<M> Command<'_, M> {
             {
                 share.unchanged += 1;
             } else {
-                share.changed.push(path.clone());
+                share.changed.push((path.clone(), seen));
                 is_open = true;
             }
         }
@@ -296,8 +317,20 @@ impl<M> Command<'_, M> {
             } else {
                 rows
             };
-            let (makes, hidden) = (Makes::All, &mut self.hidden);
-            self.plan = Plan::make(rows, stamps, &self.scope, makes, hidden, opts, inodes);
+            // No others have been added so far.
+            let is_one_unseen = !self.hidden.unreadable.is_empty();
+            let (scope, existing, hidden) = (&self.scope, &self.existing, &mut self.hidden);
+            // The rows can have been read anew just now, and so be newer than what this began with.
+            let may_go = &mut |track: &Track| {
+                matches!(scope.of_track(&track.backing_path), Reach::Of(_))
+                    && is_as_begun(existing, track)
+                    && hidden.doubt(track, None, opts).is_none()
+            };
+            let open = Open {
+                files: stamps,
+                is_one_unseen,
+            };
+            self.plan = Plan::make(rows, open, scope, Makes::All, opts, inodes, may_go);
             let unread = self.plan.unreadable.iter();
             let unread = unread.map(|(path, size)| (path.clone(), Some(*size)));
             self.hidden.unreadable.extend(unread);
@@ -311,10 +344,10 @@ impl<M> Command<'_, M> {
         }
         for (share, walk) in shares.iter_mut().zip(walks) {
             let changed = std::mem::take(&mut share.changed);
-            for path in changed {
+            for (path, seen) in changed {
                 match self.plan.files.get(&path) {
                     None | Some(OfFile::Has | OfFile::New | OfFile::Unserved) => {
-                        share.changed.push(path);
+                        share.changed.push((path, seen));
                     }
                     Some(OfFile::Gets(_)) => {}
                     Some(OfFile::Left(left)) => {
@@ -361,23 +394,6 @@ impl<M> Command<'_, M> {
         self.hidden.doubt(track, perhaps.as_ref(), self.opts)
     }
 
-    /// Whether a track is the one that this command began with. Someone may have tagged it
-    /// since, and it is their tags that a prune would take with it, or another scan may
-    /// have found its file. A new ctime alone does not count as a new `content_version`.
-    fn is_as_begun(&self, track: &Track) -> bool {
-        let now = Stored::of(track);
-        let is = (self.existing.get(&track.backing_path)).is_some_and(|read| {
-            (read.id, read.content_version, read.stamp) == (now.id, now.content_version, now.stamp)
-        });
-        if !is {
-            log::info!(
-                "kept {}: its track has changed meanwhile",
-                track.backing_path.display()
-            );
-        }
-        is
-    }
-
     /// Do the share of one target.
     fn pass(&mut self, n: TargetNo, target: &Target, walk: &Walk, share: Share) -> Outcome {
         let (opts, failures) = (self.opts, &walk.failures);
@@ -388,9 +404,13 @@ impl<M> Command<'_, M> {
             });
         }
         let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
+        let to_read = (share.changed.into_iter()).map(|(path, seen)| ToRead {
+            path,
+            seen: Seen::As(seen),
+        });
         let mut scan = run_pipeline(
             self.writer,
-            share.changed,
+            to_read.collect(),
             opts,
             WritePolicy::StructuralOnly,
             failures,
@@ -613,7 +633,7 @@ impl<M> Command<'_, M> {
                 kept.add(place, needs);
                 return false;
             }
-            is_gone(path) && self.is_as_begun(track)
+            is_gone(path) && is_as_begun(&self.existing, track)
         });
 
         // A stored file this build refuses to serve — a chained Ogg an older
@@ -629,7 +649,7 @@ impl<M> Command<'_, M> {
                 continue;
             };
             let is_going = matches!(self.place(track.id), Place::At(_) | Place::Displaced);
-            if !self.is_as_begun(&track) || is_going {
+            if !is_as_begun(&self.existing, &track) || is_going {
                 continue;
             }
             // Its own file, that this version does not serve, or one that has come in the place

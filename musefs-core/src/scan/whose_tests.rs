@@ -119,6 +119,7 @@ fn plan(world: &World, prunes: Prunes) -> Plan {
     decide(
         &world.tracks,
         &world.files,
+        false,
         prunes,
         &mut |n, _| Some(&world.tracks[n].path) != differs.as_ref(),
         &mut |_| true,
