@@ -92,6 +92,21 @@ its file, but is known as the file of another track, both are kept and the file 
 two can have been hard links, or the other was renamed. With `--confirm` the other track gets the
 file.
 
+### Do not rename files during a run
+
+`scan`, `revalidate` and `--prune` first look at all files, then decide, then write. If you rename,
+move or replace files meanwhile, as a tagger does, musefs leaves alone what it sees has changed,
+and the next run sees to it. It cannot notice everything, though: a song can lose the tags you
+edited in the store, or get those of another. So do not use a tagger on the files at the same time,
+and set the [timer](../integrations/systemd.md) to an hour at which you do not.
+
+The tags you edited are only in the store, so keep a copy of it. This makes one, also while
+musefs is running:
+
+```bash
+sqlite3 library.db ".backup library-backup.db"
+```
+
 ### What a prune keeps
 
 A drive that is not mounted looks much like a library that was deleted, so `--prune`
@@ -144,8 +159,7 @@ in all the targets you gave it. If it may not look somewhere, it keeps the track
 `--confirm`: when a file as large as the missing one is in a folder that
 [`--exclude`](scanning.md#leaving-folders-out) leaves out, or cannot be read,
 or could be the file of more than one track. If it cannot even look at a file, only see its name,
-that keeps every missing track. That goes for one in a folder that is left out as well.
-Nor does a track go to a file that only has the same bytes while there is such a one in the targets. The same goes for a track without a fingerprint,
+that keeps every missing track. That goes for one in a folder that is left out as well. The same goes for a track without a fingerprint,
 as all of them are after an [upgrade](#upgrading-the-store-musefs-migrate) until the first
 `revalidate`, if there is a new file of its size. It only looks at the sizes in a folder that is left
 out, so a deleted song of which a snapshot or the trash has a copy keeps its track too. What it

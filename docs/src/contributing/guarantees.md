@@ -222,10 +222,19 @@ A plain `scan` adds tracks and changes no tags of one that is there. `revalidate
 no tags, adds no track, and deletes none without `--prune`. A prune deletes the tracks of
 files that are gone, or that musefs does not serve, under its target and nowhere else. All
 of this holds while plugins, other scans and prunes write to the same store, and while
-files move or drives come back.
+drives go or come back. It is promised for files that nobody renames, moves or replaces while a
+command runs.
 
 **Limits**
 
+- If files are renamed, moved or replaced, or folders turned into links, while a scan, revalidate or
+  prune runs, musefs looks again before it writes, and leaves alone what it sees has changed. That is
+  best effort: it does not catch every case, and a song can then lose its edited tags or get those of
+  another. So can one of a folder whose files can be listed but not looked at, if there is an
+  identical copy of it. The cases that are known are in
+  [#900](https://github.com/Sohex/musefs/issues/900).
+- `--exclude` covers where a link leads, but not every folder on the way there: a link that leads
+  through an excluded folder by a second link inside it is followed.
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
 - A copy that is scanned or revalidated while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).

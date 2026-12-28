@@ -447,7 +447,8 @@ paths by hand beside them:
 | Can the file of a track that is to be deleted still be somewhere? | `Hidden::doubt` (`scan/moves.rs`) |
 | Whose is each file? | `Plan::make` (`scan/plan.rs`), for `scan` and `revalidate` |
 
-Each write goes by a plan that can be hours old, so each asks again just before:
+Each write goes by a plan that can be hours old, so each asks again just before. That is best effort.
+What is [promised](../contributing/guarantees.md) is for files that nobody changes meanwhile:
 
 | Write | What it takes | What is asked again |
 | ----- | ------------- | ------------------- |
@@ -460,7 +461,8 @@ Each write goes by a plan that can be hours old, so each asks again just before:
 
 What is not known is never taken for a no. A file that was not read, or could not be, can be that of any
 track that had one as large. One that could not even be looked at can be that of any track, so as long
-as there is one no file goes to a track by its bytes alone. Two things are not known and not taken into
+as there is one no file goes to a track by its bytes alone. Not every such file gets that far: one at a
+path that has a track, or in an excluded folder, does not. Two things are not known and not taken into
 account: what is in a folder that cannot be listed, and what is outside the targets. `scan --force` gives
 the paths that the store knows whatever is there, since that is what it is for.
 
