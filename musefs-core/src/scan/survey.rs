@@ -10,7 +10,7 @@ use musefs_db::Track;
 
 use super::moves::{Found, ask_all, look_at_all};
 use super::whose::{Bytes, FileFact, There, TrackFact};
-use super::{InodeKeeping, ScanOptions, linked_folder};
+use super::{InodeKeeping, ScanOptions, is_gone, linked_folder};
 use crate::freshness::BackingStamp;
 
 /// The tracks and files that are not known to belong together by a look at them.
@@ -18,11 +18,20 @@ use crate::freshness::BackingStamp;
 pub(super) struct Survey {
     pub(super) tracks: Vec<Track>,
     pub(super) track_facts: Vec<TrackFact>,
-    /// The tracks that are excluded, by their index.
-    pub(super) excluded: HashSet<usize>,
+    /// Why a track cannot be looked at, by its index.
+    pub(super) out_of_reach: HashMap<usize, OutOfReach>,
     /// Each with its stamp and, if it was read, what is in it.
     pub(super) files: Vec<(BackingStamp, Option<Found>)>,
     pub(super) file_facts: Vec<FileFact>,
+}
+
+/// What keeps a track with an unknown file from being settled, by a prune as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutOfReach {
+    Excluded,
+    /// It is a link by now, or behind one.
+    Link,
+    Unreadable,
 }
 
 /// Whether nothing that a look tells has changed.
@@ -204,7 +213,8 @@ impl Survey {
                 (None, None) => continue,
             };
             let there = if is_excluded(&track.backing_path) {
-                survey.excluded.insert(survey.tracks.len());
+                let n = survey.tracks.len();
+                survey.out_of_reach.insert(n, OutOfReach::Excluded);
                 There::Unsure
             } else if there == There::Unsure
                 && let Ok(real) = std::fs::canonicalize(&track.backing_path)
@@ -213,6 +223,13 @@ impl Survey {
                 && Some(bytes) == track.fingerprint.as_ref()
             {
                 There::LeadsTo(f)
+            } else if there == There::Unsure && !is_gone(&track.backing_path) {
+                // A prune deletes no track whose path has something, whatever flag it is given.
+                let is_link = track.backing_path.is_symlink()
+                    || linked_folder(&track.backing_path, &mut links).is_some();
+                let why = [OutOfReach::Unreadable, OutOfReach::Link][usize::from(is_link)];
+                survey.out_of_reach.insert(survey.tracks.len(), why);
+                there
             } else {
                 there
             };

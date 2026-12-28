@@ -265,18 +265,18 @@ pub(super) fn make(
     Ok(made)
 }
 
-/// How many of these chains to make at a time: one at least, however long.
+/// How many of these chains to make at a time: as many as are within the limits, or one that is not
+/// by itself.
 pub(super) fn batch_of(chains: &[&Chain], max_bytes: u64) -> usize {
     let (mut files, mut bytes) = (0, 0u64);
     let fit = chains.iter().take_while(|chain| {
-        let is_open = files < BATCH_FILES && bytes < max_bytes;
         files += chain.moves.len();
         for Move { track, .. } in &chain.moves {
             // All but the audio, so no less than what is kept of it.
             let audio = track.bounds.audio_length();
             bytes = bytes.saturating_add(track.backing_size.saturating_sub(audio));
         }
-        is_open
+        files <= BATCH_FILES && bytes <= max_bytes
     });
     fit.count().max(1)
 }

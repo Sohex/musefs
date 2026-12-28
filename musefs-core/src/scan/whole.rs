@@ -3,12 +3,13 @@
 //! and a dry run says it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use musefs_db::Track;
 
+use super::ScanOptions;
 use super::moves::{Chain, Found, LeftBehind, Move, Refusal};
-use super::survey::Survey;
+use super::survey::{OutOfReach, Survey};
 use super::whose::{Bytes, Fate, Rules, There, decide};
 use crate::freshness::BackingStamp;
 
@@ -54,17 +55,26 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    /// `may_go` is as for [`decide`].
+    /// Whether a scan makes the move to `path`. One that only changes places is for a revalidate, and
+    /// a forced scan gives a path that has another file by now the tags of that.
+    pub(super) fn is_for_a_scan(&self, path: &Path, opts: &ScanOptions) -> bool {
+        let chain = self.goes_to.get(path).map(|n| &self.chains[*n]);
+        chain.is_some_and(|chain| !chain.is_ring() && (!opts.force || chain.leaves_nothing()))
+    }
+
+    /// `may_go` is as for [`decide`], and `is_strict` whether `--match` takes nothing but a full
+    /// hash.
     pub(super) fn plan(
         survey: Survey,
         rules: Rules,
+        is_strict: bool,
         confirm: &Confirm<'_>,
         may_go: &mut dyn FnMut(&Track) -> bool,
     ) -> Whole {
         let Survey {
             tracks,
             track_facts,
-            excluded,
+            out_of_reach,
             files,
             file_facts,
         } = survey;
@@ -158,12 +168,30 @@ impl Whole {
                 }
                 None if !can_be_of => {}
                 None | Some((_, Fate::Moves(_) | Fate::Displaced)) => {
-                    let left_out = (same.into_iter().flatten()).find(|n| excluded.contains(n));
-                    let why = match left_out {
-                        Some(&n) => format!(
-                            "it can be that of {}, which `--exclude` leaves out. A scan without \
-                             that can tell",
-                            tracks[n].backing_path.display()
+                    let mut blocked = (same.into_iter().flatten())
+                        .filter_map(|n| Some((&tracks[*n], *out_of_reach.get(n)?)));
+                    // The others only count once that is seen to.
+                    let first = blocked
+                        .clone()
+                        .find(|(_, why)| *why == OutOfReach::Excluded)
+                        .or_else(|| blocked.next());
+                    let why = match first {
+                        Some((track, why)) => format!(
+                            "it can be that of {}, which {}",
+                            track.backing_path.display(),
+                            match why {
+                                OutOfReach::Excluded
+                                    if is_strict && track.content_hash.is_none() =>
+                                    "`--exclude` leaves out. A scan without that and without \
+                                     `--match strict` can tell",
+                                OutOfReach::Excluded =>
+                                    "`--exclude` leaves out. A scan without that can tell",
+                                OutOfReach::Link =>
+                                    "is a link by now, or behind one. If its file is not where \
+                                     that leads, remove the link and scan again",
+                                OutOfReach::Unreadable =>
+                                    "cannot be looked at. A scan can tell once that is readable",
+                            }
                         ),
                         None => "it can be that of more than one track, or of one that cannot be \
                                  looked at. `musefs revalidate --prune --confirm` deletes those \
@@ -173,7 +201,10 @@ impl Whole {
                     whole.undecided.insert(fact.path.clone(), why);
                     if let (Some(&[n]), Some(found)) = (same.map(Vec::as_slice), &files[f].1)
                         && !held_at.contains_key(&f)
-                        && (refused_to.contains(&n) || excluded.contains(&n))
+                        // Without a full hash of it, nobody has said that it is another.
+                        && (refused_to.contains(&n)
+                            || out_of_reach.get(&n) == Some(&OutOfReach::Excluded)
+                                && tracks[n].content_hash.is_some())
                         && confirm(&tracks[n], found).is_err_and(|why| why == Refusal::Another)
                     {
                         whole.refused.insert(fact.path.clone());

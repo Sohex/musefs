@@ -456,9 +456,14 @@ move from one that has another file. Whether a track is excluded is one answer f
 command (`Targets::exclude`): it goes by the target that the track is in.
 
 A command does each file once (`Targets::seen_to`), also if one target is inside another or has a
-link to what is in it. Where links are followed, all names of a file count as that file
-(`OneFile`): it gets one track, by the first of its names, and none if a track has one of them or
-goes there. For that the targets are listed before the first pass, if there are several.
+link to what is in it. Where links are followed, all names of a file in the targets count as that
+file, by its device and inode number (`OneFile`). It gets one track, by the first of its names that
+is free, and none if one of them has a track that is the file's (`HasTrack`). A track that may be of
+another file is for the plan to tell. For that the targets are listed before the first pass, if there
+are several.
+
+A file that is left out for a track that cannot be looked at is said with what keeps that
+(`survey::OutOfReach`), since `--confirm` deletes no track that is excluded or whose path has a link.
 
 `moves::Hidden` has the sizes of what is left out, and the files that could not be read. A track
 whose file may be there is kept without `--confirm`.

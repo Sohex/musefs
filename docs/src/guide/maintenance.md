@@ -77,7 +77,8 @@ tracks without a file, it is not known whose they are, and none of these tracks 
 deleted until you add `--confirm`, which deletes them. A track whose file is known to be at another
 path is never deleted. `scan` does not add a file that can be that of several tracks, and counts it
 as failed: with a track of its own it would look like a new file, and the next prune would delete
-the others. After `revalidate --prune --confirm` it is added like any other. To add it without
+the others. After `revalidate --prune --confirm` it is added like any other. If one of the tracks is excluded, or
+has a link in the place of its file, that does not delete it, and `scan` says what to do instead. To add it without
 that, and give up what those tracks have, use `scan --force` with its path.
 
 All targets of a command are looked at before anything is changed. So the order in which you give

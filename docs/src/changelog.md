@@ -1030,7 +1030,7 @@ see the [Release notes](release-notes.md).
   where it is now moves them there. It added second ones, with the tags in the files.
 
 - **`scan --follow-symlinks` gives a file with several names one track**, also if it was renamed or
-  several folders are scanned at once.
+  its names are in several folders that are scanned at once.
 
 - **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their

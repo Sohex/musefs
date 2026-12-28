@@ -584,8 +584,9 @@ struct WalkTally<'a> {
 /// What [`collect_audio_with`] found besides the files.
 struct Walked {
     skips: SkipTally,
-    /// For [`OneFile`].
     doubles: Vec<Double>,
+    /// Where each file is in those of the walk, if it follows links.
+    ids: HashMap<FileId, usize>,
     /// What an exclusion left out.
     left_out: Vec<PathBuf>,
 }
@@ -606,8 +607,8 @@ impl WalkTally<'_> {
 #[derive(Debug, PartialEq, Eq)]
 struct Double {
     path: PathBuf,
-    /// Where in the walk's files the one is that it took for the same file.
-    of: Option<usize>,
+    /// The file that the walk had come to by another name.
+    of: Option<FileId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -756,76 +757,88 @@ fn collect_audio_with(
     Ok(Walked {
         skips: tally.skips,
         doubles: tally.doubles,
+        ids: files_visited,
         left_out: tally.left_out,
     })
 }
 
-/// The files that walks which follow links came to by several names. Each is one file, and is
-/// ingested once (#302).
+/// What a file is by, whatever its name: the device and inode number.
+type FileId = (u64, u64);
+
+/// The files of a command that follows links, by all names that it comes to. One with several is
+/// one file, and is ingested once (#302), whichever targets these are in.
 #[derive(Debug, Default)]
 struct OneFile {
-    names: Vec<BTreeSet<PathBuf>>,
-    /// Which of these has each name.
-    by_name: HashMap<PathBuf, usize>,
+    /// The first name that was found of each.
+    first: HashMap<FileId, PathBuf>,
+    /// All of them, of those that have several.
+    names: HashMap<FileId, BTreeSet<PathBuf>>,
+    by_name: HashMap<PathBuf, FileId>,
+}
+
+/// Whether a name of a file has a track, which is then the one of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HasTrack {
+    Yes,
+    /// None, or one that is about to go.
+    No,
+    /// One that stays, but is of another file.
+    OfAnother,
+    /// One that may be of another file. Only a plan can tell.
+    Unclear,
 }
 
 impl OneFile {
-    fn add(&mut self, files: &[PathBuf], doubles: &[Double]) {
-        for Double { path, of } in doubles {
-            let Some(of) = of.filter(|_| is_supported_audio(path)) else {
-                continue;
-            };
-            let pair = [&files[of], path];
-            let known: BTreeSet<usize> = (pair.iter())
-                .filter_map(|name| self.by_name.get(*name).copied())
-                .collect();
-            let n = known.first().copied().unwrap_or_else(|| {
-                self.names.push(BTreeSet::new());
-                self.names.len() - 1
-            });
-            // Another walk can have come to them apart.
-            let mut names: BTreeSet<PathBuf> = pair.into_iter().cloned().collect();
-            for other in known.into_iter().filter(|&other| other != n) {
-                names.append(&mut self.names[other]);
-            }
-            self.by_name
-                .extend(names.iter().map(|name| (name.clone(), n)));
-            self.names[n].append(&mut names);
+    fn add(&mut self, id: FileId, path: &Path) {
+        let first = (self.first.entry(id)).or_insert_with(|| path.to_path_buf());
+        if first == path {
+            return;
+        }
+        let names = self.names.entry(id).or_default();
+        for name in [first.as_path(), path] {
+            self.by_name.insert(name.to_path_buf(), id);
+            names.insert(name.to_path_buf());
         }
     }
 
-    /// Leave one name of each file in `files`: the first of all that it has, whichever of them a
-    /// folder happens to list first. If that is not in `files`, it is for another pass. If the file
-    /// `is_known` by one, another is not to get a track, and none is left.
+    /// Leave one name of each file in `files`: the first of all that can get a track, whichever of
+    /// them a folder happens to list first. If that is not in `files`, it is for another pass. If
+    /// the file has a track by one, another is not to get a second, and none is left. Returns those
+    /// that are left, but for which only a plan can tell.
     fn leave_one(
         &self,
         files: &mut BTreeSet<PathBuf>,
-        is_known: impl Fn(&Path) -> Result<bool>,
-    ) -> Result<()> {
-        let all: BTreeSet<usize> = (files.iter())
+        has_track: impl Fn(&Path) -> Result<HasTrack>,
+    ) -> Result<HashSet<PathBuf>> {
+        let all: BTreeSet<FileId> = (files.iter())
             .filter_map(|path| self.by_name.get(path).copied())
             .collect();
-        for names in all.into_iter().map(|n| &self.names[n]) {
-            let mut is_one_known = false;
-            for name in names {
-                is_one_known |= is_known(name)?;
-            }
-            for name in names.iter().skip(usize::from(!is_one_known)) {
-                files.remove(name);
+        let mut unclear = HashSet::new();
+        for names in all.iter().map(|id| &self.names[id]) {
+            let states: Vec<HasTrack> =
+                names.iter().map(|n| has_track(n)).collect::<Result<_>>()?;
+            let free = states.iter().position(|state| *state == HasTrack::No);
+            let one = free.filter(|_| !states.contains(&HasTrack::Yes));
+            for (n, name) in names.iter().enumerate() {
+                if one != Some(n) {
+                    files.remove(name);
+                } else if states.contains(&HasTrack::Unclear) && files.contains(name) {
+                    unclear.insert(name.clone());
+                }
             }
         }
-        Ok(())
+        Ok(unclear)
     }
 
     /// The same for what a walk found. Each name that has a track is a row of its own to keep up to
-    /// date, though, and stays. What the command has said of a file by another name holds.
+    /// date, though, and stays.
     fn leave_one_or_tracked<M>(
         &self,
         db: &Db<M>,
         files: &mut Vec<PathBuf>,
         walked: &[PathBuf],
-        seen_to: &HashSet<PathBuf>,
-    ) -> Result<()> {
+        has_track: impl Fn(&Path) -> Result<HasTrack>,
+    ) -> Result<HashSet<PathBuf>> {
         files.retain(|path| !self.by_name.contains_key(path));
         let mut new: BTreeSet<PathBuf> = BTreeSet::new();
         for path in walked
@@ -838,12 +851,44 @@ impl OneFile {
                 new.insert(path.clone());
             }
         }
-        self.leave_one(&mut new, |path| {
-            Ok(seen_to.contains(path) || db.get_track_by_path(path)?.is_some())
-        })?;
+        let unclear = self.leave_one(&mut new, has_track)?;
         files.extend(new);
-        Ok(())
+        Ok(unclear)
     }
+}
+
+/// See [`HasTrack`]. Once there is a plan, that alone says whose a file is.
+fn has_track<M>(
+    db: &Db<M>,
+    path: &Path,
+    whole: Option<&whole::Whole>,
+    opts: &ScanOptions,
+) -> Result<HasTrack> {
+    if whole.is_some_and(|whole| whole.goes_to.contains_key(path)) {
+        return Ok(HasTrack::Yes);
+    }
+    let Some(track) = db.get_track_by_path(path)? else {
+        return Ok(HasTrack::No);
+    };
+    // A forced scan gives the track the tags of the file that is there, whosever it was.
+    if opts.force {
+        return Ok(HasTrack::Yes);
+    }
+    Ok(match whole {
+        Some(whole) => match whole.goes.get(&track.id) {
+            Some(to) if whole.is_for_a_scan(to, opts) => HasTrack::No,
+            _ if whole.left.contains_key(path) => HasTrack::OfAnother,
+            _ => HasTrack::Yes,
+        },
+        None => match survey::look_for(&track, &mut HashMap::new()) {
+            survey::Look::Its => HasTrack::Yes,
+            // It was changed where it is.
+            survey::Look::Other(has) if has.ino.is_some() && has.ino == track.backing_ino => {
+                HasTrack::Yes
+            }
+            _ => HasTrack::Unclear,
+        },
+    })
 }
 
 /// Add all of `doubles` to `files`. Each name of a file can be the new one of a track, so a
@@ -1091,7 +1136,7 @@ fn push_file(
         Some(m) => Some(dir_key(m)),
         None => std::fs::metadata(path).ok().map(|m| dir_key(&m)),
     };
-    if let Some(&of) = key.and_then(|key| files_visited.get(&key)) {
+    if let Some(of) = key.filter(|key| files_visited.contains_key(key)) {
         log::debug!("skipping duplicate backing target {}", path.display());
         doubles.push(Double {
             path: path.to_path_buf(),
@@ -2226,6 +2271,7 @@ impl Targets {
         let whole = whole::Whole::plan(
             survey,
             rules,
+            opts.strictness == MatchStrictness::Strict,
             // One outside the targets is not for this command to write to.
             &|track, found| {
                 if within.contains(&found.path) {
@@ -2355,17 +2401,16 @@ impl Targets {
                     &FailureTally::default(),
                 ) {
                     all.left_out.extend(walked.left_out);
-                    self.one_file().add(&files, &walked.doubles);
                     with_all_names(&mut files, &walked.doubles);
                 }
-                for path in files.into_iter().filter(|path| is_supported_audio(path)) {
-                    opts.looked();
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        let stamp = BackingStamp::from_metadata(&meta);
-                        if names.insert(path.clone()) {
-                            all.files.push((path, stamp));
-                        }
+                files.retain(|path| is_supported_audio(path) && names.insert(path.clone()));
+                let metas = moves::ask_all(&files, opts, |path| std::fs::metadata(path).ok());
+                for (path, meta) in files.into_iter().zip(metas) {
+                    let Some(meta) = meta else { continue };
+                    if opts.follow_symlinks {
+                        self.one_file().add(dir_key(&meta), &path);
                     }
+                    all.files.push((path, BackingStamp::from_metadata(&meta)));
                 }
             }
             all
@@ -3271,7 +3316,12 @@ fn scan_directory_in(
             tally.record(root);
         }
     } else {
-        let Walked { skips, doubles, .. } = collect_audio_with(
+        let Walked {
+            skips,
+            doubles,
+            ids,
+            ..
+        } = collect_audio_with(
             root,
             &[],
             &opts.exclude,
@@ -3283,16 +3333,24 @@ fn scan_directory_in(
         tally = skips;
         walked.clone_from(&files);
         with_all_names(&mut walked, &doubles);
-        opts.targets.one_file().add(&files, &doubles);
-        let (one_file, seen_to) = (opts.targets.one_file(), opts.targets.seen_to());
-        one_file.leave_one_or_tracked(db, &mut files, &walked, &seen_to)?;
+        let mut one_file = opts.targets.one_file();
+        for (id, n) in ids {
+            one_file.add(id, &files[n]);
+        }
+        for Double { path, of } in doubles {
+            if let Some(id) = of {
+                one_file.add(id, &path);
+            }
+        }
     }
-    if root.is_file() {
-        // Its folder can be a target too, and have other names for it.
-        let (one_file, seen_to) = (opts.targets.one_file(), opts.targets.seen_to());
-        let own = files.clone();
-        one_file.leave_one_or_tracked(db, &mut files, &own, &seen_to)?;
-    }
+    // Of a file with several names, one is enough. One that is a target can have others too.
+    let of_unclear_names = {
+        let all = if root.is_file() { &files } else { &walked }.clone();
+        let whole = opts.targets.0.whole.get().map(AsRef::as_ref);
+        (opts.targets.one_file()).leave_one_or_tracked(db, &mut files, &all, |path| {
+            has_track(db, path, whole, opts)
+        })?
+    };
     if opts.targets.are_several() {
         // A target can be inside another, or have a link to what is in another.
         let mut seen_to = opts.targets.seen_to();
@@ -3336,6 +3394,9 @@ fn scan_directory_in(
     // Whether the plan is to say whose the file is. This does not judge that itself: if each track
     // that it can be of has its file, the plan would say the same, and is not worth making.
     let is_for_the_plan = |unit: &Unit| -> Result<bool> {
+        if of_unclear_names.contains(&unit.abs_path) {
+            return Ok(true);
+        }
         let Some(fingerprint) = &unit.fingerprint else {
             return Ok(false);
         };
@@ -3408,16 +3469,12 @@ fn scan_directory_in(
         let whole = opts
             .targets
             .plan(db, root, Vec::new(), files, hidden, opts, inodes)?;
-        let is_to_be_made = |to: &Path| {
-            let chain = whole.goes_to.get(to).map(|n| &whole.chains[*n]);
-            chain.is_some_and(|chain| !chain.is_ring() && (!opts.force || chain.leaves_nothing()))
-        };
         // Those that only change places are left to a revalidate, as they are if there is no
         // new file. So nothing turns on what else is new.
         let to_new = {
             let before = opts.targets.walked();
             let before = before.iter().filter(|_| !is_planned);
-            let to_new = (here.iter().chain(before)).filter(|path| is_to_be_made(path));
+            let to_new = (here.iter().chain(before)).filter(|path| whole.is_for_a_scan(path, opts));
             let to_new = to_new.map(PathBuf::as_path);
             opts.targets.take(&whole, to_new)
         };
@@ -3480,20 +3537,8 @@ fn scan_directory_in(
             }
         }
         // Of several names one is enough, and none if a track has gone to another.
-        let candidates = new.clone();
-        // A path of which the track is still to go is as free as if it had.
-        let has_track = |path: &Path| -> Result<bool> {
-            let track = db.get_track_by_path(path)?;
-            Ok(track.is_some_and(|track| {
-                let to = whole.goes.get(&track.id);
-                !to.is_some_and(|to| is_to_be_made(to))
-            }))
-        };
-        opts.targets.one_file().leave_one(&mut new, |path| {
-            Ok(whole.goes_to.contains_key(path)
-                || !candidates.contains(path) && opts.targets.seen_to().contains(path)
-                || has_track(path)?)
-        })?;
+        (opts.targets.one_file())
+            .leave_one(&mut new, |path| has_track(db, path, Some(&whole), opts))?;
         // With a track of its own it would look as if it were none of the files that are
         // missing, and a prune would delete the tracks that it can be of.
         // One that `--match` has refused is known to be none of these, and `--force` is to add it.
@@ -3511,7 +3556,6 @@ fn scan_directory_in(
                 stats.raced += 1;
                 continue;
             }
-            opts.targets.seen_to().insert(path.clone());
             unsettled(&failures, &path, why);
             stats.failed += 1;
         }

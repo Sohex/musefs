@@ -345,30 +345,46 @@ impl World {
         let had: BTreeSet<i64> = (self.db.list_tracks().unwrap().iter())
             .map(|track| track.id)
             .collect();
-        // Another target can have a link to it, and does not know the names that it has here.
-        let linked_to: BTreeSet<PathBuf> = (self.links().iter())
-            .filter_map(|link| link.canonicalize().ok())
-            .collect();
-        for folder in targets.iter().filter(|_| self.follow) {
-            let of_file = |track: &&musefs_db::Track| {
+        let is_asked_for = |path: &Path| {
+            let is_left_out = exclude == Some(&PathBuf::from("c*"))
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes()[0] == b'c');
+            targets.iter().any(|folder| path.starts_with(folder)) && !is_left_out
+        };
+        let of_files: Vec<_> = (tracks.iter())
+            .filter(|track| {
                 let path = &track.backing_path;
-                let is_left_out = exclude == Some(&PathBuf::from("c*"))
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name.as_encoded_bytes()[0] == b'c');
-                path.starts_with(folder) && !is_left_out && !path.is_symlink() && path.is_file()
-            };
-            for new in tracks.iter().filter(of_file) {
-                let file = inode(&new.backing_path);
-                let mut others = tracks.iter().filter(of_file).filter(|t| t.id != new.id);
-                assert!(
-                    had.contains(&new.id)
-                        || linked_to.contains(&new.backing_path)
-                        || others.all(|t| inode(&t.backing_path) != file),
-                    "{} is a file with a track",
-                    new.backing_path.display()
-                );
-            }
+                is_asked_for(path) && !path.is_symlink() && path.is_file()
+            })
+            .map(|track| (track, inode(&track.backing_path), &track.backing_path))
+            .collect();
+        // One that is of another file, and cannot go there yet, is not the one of this.
+        let is_its_own =
+            |track: &musefs_db::Track, file: u64| serves(track) || track.backing_ino == Some(file);
+        for (new, file, path) in of_files.iter().filter(|_| self.follow) {
+            let mut others = of_files.iter().filter(|(other, ..)| other.id != new.id);
+            assert!(
+                had.contains(&new.id)
+                    || others.all(|(track, other, _)| other != file || !is_its_own(track, *file)),
+                "{} is a file with a track",
+                path.display()
+            );
+        }
+        // What gets no track is said.
+        for path in self
+            .files()
+            .iter()
+            .filter(|path| failed == 0 && is_asked_for(path))
+        {
+            let mut all = of_files.iter();
+            let has_track =
+                all.any(|(_, file, at)| *at == path || self.follow && *file == inode(path));
+            assert!(
+                has_track,
+                "{} has no track, and nothing says so",
+                path.display()
+            );
         }
         let tracks = tracks.into_iter().map(|track| {
             let (title, is_served) = (title(&db, track.id), serves(&track));
@@ -3345,5 +3361,115 @@ fn a_file_that_is_a_target_next_to_its_folder_gets_one_track() {
             ["0/a.wav", "0/k.wav"],
             "{targets:?}"
         );
+    }
+}
+
+/// A name of a file in one target, and another in the other. Neither folder has two of them.
+#[test]
+fn a_file_with_a_name_in_each_target_gets_one_track() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        for has_track in [false, true] {
+            let mut songs = vec![("0/k.wav", 6), ("1/l.wav", 9)];
+            songs.extend(has_track.then_some(("0/z.wav", 3)));
+            let world = library(&songs);
+            if !has_track {
+                write_song(&world.at("0/z.wav"), 3);
+            }
+            std::fs::hard_link(world.at("0/z.wav"), world.at("1/a.wav")).unwrap();
+            let targets = targets.map(|name| world.at(name));
+            let opts = World::options(|o| {
+                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+                o.follow_symlinks = true;
+            });
+            for target in &targets {
+                scan_directory_with(&world.db, target, &opts).unwrap();
+            }
+            let now = stored(&world);
+            assert_eq!(now.len(), 3, "{targets:?}");
+            assert!(now.contains_key("0/z.wav"));
+            // So the track is there to go to the name that is left.
+            std::fs::remove_file(world.at("0/z.wav")).unwrap();
+            revalidate_with(
+                &world.db,
+                &world.root(),
+                &pruning(|o| o.follow_symlinks = true),
+            )
+            .unwrap();
+            let now = stored(&world);
+            assert_eq!(
+                now.keys().collect::<Vec<_>>(),
+                ["0/k.wav", "1/a.wav", "1/l.wav"]
+            );
+            assert_eq!(now["1/a.wav"].1.is_some(), has_track);
+        }
+    }
+}
+
+/// A file with two names has taken that of a track which goes elsewhere. The other name comes
+/// first, or last, or is in another target.
+#[test]
+fn a_file_that_takes_a_freed_name_and_has_another_gets_a_track() {
+    for other in ["0/a.wav", "0/zz.wav", "1/a.wav"] {
+        for targets in [["0", "1"], ["1", "0"]] {
+            let world = library(&[("0/k.wav", 6), ("1/l.wav", 9), ("0/z.wav", 3)]);
+            rename_each(&world, &[("0/z.wav", "0/moved.wav")]);
+            write_song(&world.at(other), 12);
+            std::fs::hard_link(world.at(other), world.at("0/z.wav")).unwrap();
+            let targets = targets.map(|name| world.at(name));
+            let opts = World::options(|o| {
+                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+                o.follow_symlinks = true;
+            });
+            let mut scanned = 0;
+            for target in &targets {
+                scanned += scan_directory_with(&world.db, target, &opts)
+                    .unwrap()
+                    .scanned;
+            }
+            assert_eq!(scanned, 2, "{other} {targets:?}");
+            let now = stored(&world);
+            assert_eq!(now.len(), 4);
+            assert_eq!(now["0/moved.wav"].1, Some(title_of(3)));
+            assert!(
+                now.contains_key(other.min("0/z.wav")),
+                "{other} {targets:?}"
+            );
+        }
+    }
+}
+
+/// `--match strict` wants a full hash, and a track without one says nothing against a file.
+#[test]
+fn a_strict_scan_leaves_a_file_that_an_excluded_track_can_have_had() {
+    for (tier, song, is_added) in [
+        (ChecksumTier::Fingerprint, 3, false),
+        (ChecksumTier::Full, 3, false),
+        // Another song that is known to be one.
+        (ChecksumTier::Full, 12, true),
+    ] {
+        let world = library(&[("0/k.wav", 6), ("1/a.wav", 3)]);
+        let full = World::options(|o| o.checksum = tier);
+        revalidate_with(&world.db, &world.root(), &full).unwrap();
+        std::fs::remove_file(world.at("1/a.wav")).unwrap();
+        write_song(&world.at("0/a.wav"), song);
+        let excluding = World::options(|o| {
+            o.strictness = MatchStrictness::Strict;
+            o.exclude = Exclusions::new(&["1".into()]).unwrap();
+        });
+        let stats = scan_directory_with(&world.db, &world.root(), &excluding).unwrap();
+        let added = u64::from(is_added);
+        assert_eq!(
+            (stats.scanned, stats.failed),
+            (added, 1 - added),
+            "{tier:?}"
+        );
+        scan_directory_with(&world.db, &world.root(), &World::options(|_| {})).unwrap();
+        let now = stored(&world);
+        let (at, len) = if is_added {
+            ("1/a.wav", 3)
+        } else {
+            ("0/a.wav", 2)
+        };
+        assert_eq!((&now[at].1, now.len()), (&Some(title_of(3)), len));
     }
 }

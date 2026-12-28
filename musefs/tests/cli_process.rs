@@ -2655,3 +2655,48 @@ fn a_file_with_the_name_of_a_deleted_one_is_not_served_under_its_title() {
     assert_eq!(library.tracks(), ["1.flac"]);
     assert_eq!(title(&library, "1.flac").as_deref(), Some("two"));
 }
+
+/// What a scan says of a file that it leaves out can be done, and settles it.
+#[cfg(unix)]
+#[test]
+fn what_is_said_of_a_file_that_is_left_out_helps() {
+    let setup = || {
+        let library = Excluding::new(&["old/a.flac"]);
+        std::fs::create_dir(library.root.join("new")).unwrap();
+        assert_eq!(library.run(&["scan", "."]).0, Some(0));
+        std::fs::rename(
+            library.root.join("old/a.flac"),
+            library.root.join("new/a.flac"),
+        )
+        .unwrap();
+        library
+    };
+
+    let library = setup();
+    let link = library.root.join("old/a.flac");
+    std::os::unix::fs::symlink("/nowhere/a.flac", &link).unwrap();
+    let (code, said) = library.run(&["scan", "."]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(
+        said.contains("old/a.flac, which is a link by now, or behind one"),
+        "{said}"
+    );
+    assert!(!said.contains("--confirm"), "{said}");
+    std::fs::remove_file(link).unwrap();
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    assert_eq!(library.tracks(), ["new/a.flac"]);
+
+    let library = setup();
+    let strict = ["scan", ".", "--match", "strict", "--exclude", "old"];
+    let (code, said) = library.run(&strict);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(
+        said.contains("A scan without that and without `--match strict` can tell"),
+        "{said}"
+    );
+    let (code, said) = library.run(&["scan", ".", "--exclude", "old"]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("A scan without that can tell"), "{said}");
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    assert_eq!(library.tracks(), ["new/a.flac"]);
+}

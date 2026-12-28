@@ -342,8 +342,13 @@ fn a_batch_of_chains_has_its_limits() {
     );
     assert_eq!(moves::batch_of(&[chain; 3], u64::MAX), 3);
     assert_eq!(moves::batch_of(&[chain; 3], 88), 2);
-    assert_eq!(moves::batch_of(&[chain; 3], 89), 3);
+    assert_eq!(moves::batch_of(&[chain; 3], 131), 2);
+    assert_eq!(moves::batch_of(&[chain; 3], 132), 3);
     assert_eq!(moves::batch_of(&[ring; 3], 88), 1);
+    // One that is long does not come on top of those before it.
+    let mut mixed = vec![chain; BATCH_FILES - 1];
+    mixed.push(ring);
+    assert_eq!(moves::batch_of(&mixed, u64::MAX), BATCH_FILES - 1);
     assert_eq!(moves::batch_of(&[ring; 3], 0), 1);
 }
 

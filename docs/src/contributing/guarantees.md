@@ -232,7 +232,10 @@ files move or drives come back.
 - A prune finds files that have moved within the targets of the command, or to the path of another
   track, wherever that is. One that is elsewhere outside the targets, or in a folder that cannot be
   listed, counts as gone.
-- A file that `scan --match` refuses gets a track of its own. The old track keeps the edited tags,
+- With `--follow-symlinks`, a file is known by its other names in the targets of the command. One
+  that has its track by a name outside them gets a second, as every name does without that flag.
+- A file that `scan --match` refuses gets a track of its own, unless an excluded track without a full
+  hash can have had it. The old track keeps the edited tags,
   and is deleted like any other whose file is gone. If its old path has another song by now, a
   `revalidate` takes that for a new version.
 - A track without a fingerprint, or whose file was both moved and retagged, is not recognised
@@ -274,7 +277,7 @@ files move or drives come back.
   name above the targets makes no difference to a scan, and a forced scan leaves no file that it can
   read without a track. No scan of a part, in any order or with `--exclude`, is why a later scan and
   prune of all delete a title that they would have kept. With `--follow-symlinks`, no new track is
-  for a file that has one by another name.
+  for a file that has one by another name. A file that gets none is said.
 - `musefs-core/tests/moved_files.rs::a_scan_of_one_folder_makes_no_new_track_for_a_file_renamed_in_another`
 - `musefs-core/tests/moved_files.rs::a_prune_keeps_a_track_whose_file_took_a_name_outside_the_target`
 - `musefs-core/tests/moved_files.rs::a_new_file_gets_no_title_of_a_track_whose_file_took_a_name_outside_the_target`
@@ -287,6 +290,10 @@ files move or drives come back.
 - `musefs-core/tests/moved_files.rs::a_renamed_file_with_a_new_hard_link_gets_no_second_track`
 - `musefs-core/tests/moved_files.rs::a_forced_scan_takes_up_a_file_that_is_left_with_the_track_of_another`
 - `musefs-core/tests/moved_files.rs::a_scan_adds_nothing_outside_its_target`
+- `musefs-core/tests/moved_files.rs::a_file_with_a_name_in_each_target_gets_one_track`
+- `musefs-core/tests/moved_files.rs::a_file_that_takes_a_freed_name_and_has_another_gets_a_track`
+- `musefs-core/tests/moved_files.rs::a_strict_scan_leaves_a_file_that_an_excluded_track_can_have_had`
+- `musefs/tests/cli_process.rs::what_is_said_of_a_file_that_is_left_out_helps`
 - `musefs-core/src/scan/moves_tests.rs::of_many_chains_only_those_with_a_change_are_not_made`
 - `musefs-core/src/scan/whose_tests.rs::no_library_of_three_paths_loses_a_track_that_may_have_a_file`:
   every library of three paths, each with any track and any file. No track is deleted while a file

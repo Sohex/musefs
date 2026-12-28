@@ -24,7 +24,8 @@ symlinks are logged and skipped).
 A followed link is judged by the file it points at, not by its own name: a link
 named `track` or `notes.txt` that points at a FLAC is scanned as that FLAC, and
 one named `song.flac` that points at a text file counts as skipped. It is stored
-under the path it resolves to. A file with several names (hard links) gets one track then.
+under the path it resolves to. A file with several names (hard links) in the
+folders that you scan gets one track then.
 
 `--exclude` leaves something out: see [below](#leaving-folders-out).
 
@@ -156,7 +157,8 @@ that size is in what is left out ([what a prune keeps](maintenance.md#what-a-pru
 does a track that is left out move along with its file: if you moved a song out of such a folder,
 `scan` leaves it out, says so and exits with `2`. A scan without `--exclude` takes the track along,
 with the tags you gave it. Or `scan --force` with the path of the file adds it as a new one, with
-the tags in the file. With `-v`, a line says how much each one left out. A target that is itself
+the tags in the file. `--match strict` changes nothing about that, unless the track has a full hash
+that says it is another file. With `-v`, a line says how much each one left out. A target that is itself
 left out is an error, and so is a link to one, one whose own name is left out, or one inside
 another target that leaves it out. What a link of that name leads to is only known by the link:
 give the path of the link, not its name, if another target names the folder behind it.
