@@ -458,8 +458,8 @@ command (`Targets::exclude`): it goes by the target that the track is in.
 A command does each file once (`Targets::seen_to`), also if one target is inside another or has a
 link to what is in it. Where links are followed, all names of a file in the targets count as that
 file, by its device and inode number (`OneFile`). It gets one track, by the first of its names that
-is free, and none if one of them has a track that is the file's (`HasTrack`). A track that may be of
-another file is for the plan to tell. For that the targets are listed before the first pass, if there
+is free, and none if one of them has a track that is the file's (`HasTrack`). If a track may be of
+another file, the plan is made first, before the scan reads any file. For that the targets are listed before the first pass, if there
 are several.
 
 A file that is left out for a track that cannot be looked at is said with what keeps that

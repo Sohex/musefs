@@ -774,6 +774,8 @@ struct OneFile {
     /// All of them, of those that have several.
     names: HashMap<FileId, BTreeSet<PathBuf>>,
     by_name: HashMap<PathBuf, FileId>,
+    /// Those that get no track, which the command has said. It does not by another name again.
+    refused: HashSet<FileId>,
 }
 
 /// Whether a name of a file has a track, which is then the one of the file.
@@ -801,33 +803,60 @@ impl OneFile {
         }
     }
 
+    /// Those of `files` that have other names.
+    fn among<'a>(&self, files: impl IntoIterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
+        let files = files.into_iter();
+        files
+            .filter(|path| self.by_name.contains_key(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// None of `files` was set aside. Those that have no track by now were refused.
+    fn note_refused<M>(
+        &mut self,
+        db: &Db<M>,
+        files: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<()> {
+        for path in files {
+            if let Some(id) = self.by_name.get(&path)
+                && db.get_track_by_path(&path)?.is_none()
+            {
+                self.refused.insert(*id);
+            }
+        }
+        Ok(())
+    }
+
     /// Leave one name of each file in `files`: the first of all that can get a track, whichever of
     /// them a folder happens to list first. If that is not in `files`, it is for another pass. If
-    /// the file has a track by one, another is not to get a second, and none is left. Returns those
-    /// that are left, but for which only a plan can tell.
+    /// the file has a track by one, another is not to get a second, and none is left. Returns
+    /// whether it takes a plan to tell that of one that is left.
     fn leave_one(
         &self,
         files: &mut BTreeSet<PathBuf>,
         has_track: impl Fn(&Path) -> Result<HasTrack>,
-    ) -> Result<HashSet<PathBuf>> {
+    ) -> Result<bool> {
         let all: BTreeSet<FileId> = (files.iter())
             .filter_map(|path| self.by_name.get(path).copied())
             .collect();
-        let mut unclear = HashSet::new();
-        for names in all.iter().map(|id| &self.names[id]) {
+        let mut is_unclear = false;
+        for id in &all {
+            let names = &self.names[id];
             let states: Vec<HasTrack> =
                 names.iter().map(|n| has_track(n)).collect::<Result<_>>()?;
             let free = states.iter().position(|state| *state == HasTrack::No);
-            let one = free.filter(|_| !states.contains(&HasTrack::Yes));
+            let one =
+                free.filter(|_| !states.contains(&HasTrack::Yes) && !self.refused.contains(id));
             for (n, name) in names.iter().enumerate() {
                 if one != Some(n) {
                     files.remove(name);
                 } else if states.contains(&HasTrack::Unclear) && files.contains(name) {
-                    unclear.insert(name.clone());
+                    is_unclear = true;
                 }
             }
         }
-        Ok(unclear)
+        Ok(is_unclear)
     }
 
     /// The same for what a walk found. Each name that has a track is a row of its own to keep up to
@@ -838,7 +867,7 @@ impl OneFile {
         files: &mut Vec<PathBuf>,
         walked: &[PathBuf],
         has_track: impl Fn(&Path) -> Result<HasTrack>,
-    ) -> Result<HashSet<PathBuf>> {
+    ) -> Result<bool> {
         files.retain(|path| !self.by_name.contains_key(path));
         let mut new: BTreeSet<PathBuf> = BTreeSet::new();
         for path in walked
@@ -851,9 +880,9 @@ impl OneFile {
                 new.insert(path.clone());
             }
         }
-        let unclear = self.leave_one(&mut new, has_track)?;
+        let is_unclear = self.leave_one(&mut new, has_track)?;
         files.extend(new);
-        Ok(unclear)
+        Ok(is_unclear)
     }
 }
 
@@ -877,7 +906,7 @@ fn has_track<M>(
     Ok(match whole {
         Some(whole) => match whole.goes.get(&track.id) {
             Some(to) if whole.is_for_a_scan(to, opts) => HasTrack::No,
-            _ if whole.left.contains_key(path) => HasTrack::OfAnother,
+            _ if whole.astray.contains(&track.id) => HasTrack::OfAnother,
             _ => HasTrack::Yes,
         },
         None => match survey::look_for(&track, &mut HashMap::new()) {
@@ -3343,14 +3372,28 @@ fn scan_directory_in(
             }
         }
     }
-    // Of a file with several names, one is enough. One that is a target can have others too.
-    let of_unclear_names = {
-        let all = if root.is_file() { &files } else { &walked }.clone();
-        let whole = opts.targets.0.whole.get().map(AsRef::as_ref);
-        (opts.targets.one_file()).leave_one_or_tracked(db, &mut files, &all, |path| {
-            has_track(db, path, whole, opts)
-        })?
+    // One plan for the whole command, from before it writes any of what the plan is about.
+    let plan = |files: Vec<PathBuf>| {
+        let files = moves::with_stamps(files, opts);
+        let hidden = &mut moves::Hidden::default();
+        (opts.targets).plan(db, root, Vec::new(), files, hidden, opts, inodes)
     };
+    let mut whole = opts.targets.0.whole.get().cloned();
+    let is_planned = whole.is_some();
+    // Of a file with several names, one is enough. One that is a target can have others too.
+    let all = if root.is_file() { &files } else { &walked }.clone();
+    loop {
+        let mut left = files.clone();
+        let is_unclear =
+            (opts.targets.one_file()).leave_one_or_tracked(db, &mut left, &all, |path| {
+                has_track(db, path, whole.as_deref(), opts)
+            })?;
+        if !is_unclear || whole.is_some() {
+            files = left;
+            break;
+        }
+        whole = Some(plan(all.clone())?);
+    }
     if opts.targets.are_several() {
         // A target can be inside another, or have a link to what is in another.
         let mut seen_to = opts.targets.seen_to();
@@ -3394,9 +3437,6 @@ fn scan_directory_in(
     // Whether the plan is to say whose the file is. This does not judge that itself: if each track
     // that it can be of has its file, the plan would say the same, and is not worth making.
     let is_for_the_plan = |unit: &Unit| -> Result<bool> {
-        if of_unclear_names.contains(&unit.abs_path) {
-            return Ok(true);
-        }
         let Some(fingerprint) = &unit.fingerprint else {
             return Ok(false);
         };
@@ -3405,7 +3445,7 @@ fn scan_directory_in(
             return Ok(false);
         }
         // The passes before have moved some of the tracks by now, so the store does not tell.
-        if let Some(whole) = opts.targets.0.whole.get() {
+        if let Some(whole) = &whole {
             let path = &unit.abs_path;
             return Ok(whole.undecided.contains_key(path) || whole.goes_to.contains_key(path));
         }
@@ -3433,6 +3473,7 @@ fn scan_directory_in(
         Ok(is_open)
     };
     let mut aside = moves::Aside::new(&is_for_the_plan);
+    let asked = opts.targets.one_file().among(&files);
     let unsupported = Arc::default();
     let total = files.len() as u64;
     let mut stats = run_pipeline(
@@ -3445,7 +3486,9 @@ fn scan_directory_in(
         inodes,
         Some(&mut aside),
     )?;
-    let is_planned = opts.targets.0.whole.get().is_some();
+    let set_aside: HashSet<&PathBuf> = aside.found.iter().map(|found| &found.path).collect();
+    let asked = asked.into_iter().filter(|path| !set_aside.contains(path));
+    opts.targets.one_file().note_refused(db, asked)?;
     if opts.targets.are_several() && !is_planned {
         let own = root.is_file().then(|| root.to_path_buf());
         opts.targets
@@ -3453,22 +3496,17 @@ fn scan_directory_in(
             .extend(walked.iter().cloned().chain(own));
     }
     // With a plan, each pass does its part. One that is over had none yet, so that part is done now.
-    if !aside.found.is_empty() || is_planned {
+    if !aside.found.is_empty() || whole.is_some() {
         let mut new: BTreeSet<PathBuf> = aside.found.iter().map(|f| f.path.clone()).collect();
-        // A file target is one of these too.
-        let files = if root.is_file() {
-            new.iter().cloned().collect()
-        } else {
-            walked.clone()
-        };
-        let files = moves::with_stamps(files, opts);
         // With links followed, a file is walked once, but can have moved to its other name.
         let own = root.is_file().then(|| root.to_path_buf());
         let here: HashSet<PathBuf> = (walked.iter().chain(&new).chain(&own)).cloned().collect();
-        let hidden = &mut moves::Hidden::default();
-        let whole = opts
-            .targets
-            .plan(db, root, Vec::new(), files, hidden, opts, inodes)?;
+        let whole = match &whole {
+            Some(whole) => Arc::clone(whole),
+            // A file target is one of the new ones too.
+            None if root.is_file() => plan(new.iter().cloned().collect())?,
+            None => plan(walked.clone())?,
+        };
         // Those that only change places are left to a revalidate, as they are if there is no
         // new file. So nothing turns on what else is new.
         let to_new = {
@@ -3558,7 +3596,9 @@ fn scan_directory_in(
             }
             unsettled(&failures, &path, why);
             stats.failed += 1;
+            opts.targets.one_file().note_refused(db, [path])?;
         }
+        let asked = opts.targets.one_file().among(&new);
         let rest = run_pipeline(
             Some(db),
             new.into_iter().collect(),
@@ -3573,6 +3613,7 @@ fn scan_directory_in(
         stats.already_present += rest.already_present;
         stats.failed += rest.failed;
         stats.raced += rest.raced;
+        opts.targets.one_file().note_refused(db, asked)?;
     }
     // skipped is tallied during the walk, not the pipeline
     stats.skipped = tally.total;

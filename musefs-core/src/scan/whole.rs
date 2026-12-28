@@ -32,6 +32,8 @@ pub(super) struct Whole {
     pub(super) chains: Vec<Chain>,
     /// Where each track of these is, or will be once the pass over its target has moved it.
     pub(super) goes: HashMap<i64, PathBuf>,
+    /// The tracks that are known not to have the file at their path.
+    pub(super) astray: HashSet<i64>,
     /// The chain that each of their new paths is in.
     pub(super) goes_to: HashMap<PathBuf, usize>,
     /// The tracks that are deleted along with these.
@@ -113,6 +115,13 @@ impl Whole {
         for (n, fate) in fates.iter().enumerate() {
             if let There::File(f) = track_facts[n].there {
                 own.insert(f, n);
+            }
+            // Of a track without a fingerprint, any file as large can be the one. That says nothing
+            // against what is at its path.
+            let is_a_guess =
+                matches!(fate, Fate::Perhaps(_)) && track_facts[n].fingerprint.is_none();
+            if !matches!(fate, Fate::Stays | Fate::Adopts) && !is_a_guess {
+                whole.astray.insert(tracks[n].id);
             }
             match fate {
                 Fate::Moves(f) => {

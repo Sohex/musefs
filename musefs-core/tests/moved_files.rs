@@ -3473,3 +3473,87 @@ fn a_strict_scan_leaves_a_file_that_an_excluded_track_can_have_had() {
         assert_eq!((&now[at].1, now.len()), (&Some(title_of(3)), len));
     }
 }
+
+/// A file that musefs does not serve has two names, and a track is at one of them that goes
+/// elsewhere, or stays since it is not known whose file is whose. That the file gets none is said
+/// once, whichever target is first.
+#[test]
+fn a_file_with_two_names_that_is_not_served_is_said_once() {
+    for (other, stays) in [
+        ("0/a.wav", false),
+        ("0/zz.wav", false),
+        ("1/a.wav", false),
+        ("0/a.wav", true),
+        ("0/zz.wav", true),
+        ("1/a.wav", true),
+    ] {
+        for targets in [["0", "1"], ["1", "0"]] {
+            let songs = [
+                ("0/k.wav", 6),
+                ("1/l.wav", 9),
+                ("0/m.wav", 3),
+                ("1/n.wav", 3),
+            ];
+            let world = library(&songs[..if stays { 4 } else { 3 }]);
+            if stays {
+                std::fs::remove_file(world.at("1/n.wav")).unwrap();
+                std::fs::remove_file(world.at("0/m.wav")).unwrap();
+                write_song(&world.at("0/moved.wav"), 3);
+            } else {
+                rename_each(&world, &[("0/m.wav", "0/moved.wav")]);
+            }
+            write_unsupported(&world.at(other), 12);
+            std::fs::hard_link(world.at(other), world.at("0/m.wav")).unwrap();
+            let targets = targets.map(|name| world.at(name));
+            let opts = World::options(|o| {
+                o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+                o.follow_symlinks = true;
+            });
+            let failed: u64 = (targets.iter())
+                .map(|target| {
+                    scan_directory_with(&world.db, target, &opts)
+                        .unwrap()
+                        .failed
+                })
+                .sum();
+            // It is not known either whose the moved one is.
+            let wanted = if stays { 2 } else { 1 };
+            assert_eq!(failed, wanted, "{other} {stays} {targets:?}");
+        }
+    }
+}
+
+/// A track from before an upgrade has only a size to go by, and the file at its path has another
+/// name. That a new file elsewhere is as large does not make it one that has no track.
+#[test]
+fn a_file_with_a_track_without_a_fingerprint_gets_no_second_one() {
+    for targets in [["0", "1"], ["1", "0"]] {
+        let world = library(&[("0/k.wav", 6), ("1/c.wav", 3)]);
+        without_fingerprint(&world, "1/c.wav");
+        let size = std::fs::metadata(world.at("1/c.wav")).unwrap().len();
+        // Another version, which is longer, and a new song that is not.
+        let mut longer = std::fs::read(world.at("1/c.wav")).unwrap();
+        longer.extend(b"junk\x04\0\0\0abcd");
+        std::fs::write(world.at("1/l.wav"), longer).unwrap();
+        std::fs::remove_file(world.at("1/c.wav")).unwrap();
+        std::fs::hard_link(world.at("1/l.wav"), world.at("1/c.wav")).unwrap();
+        write_song(&world.at("0/new.wav"), 12);
+        assert_eq!(
+            std::fs::metadata(world.at("0/new.wav")).unwrap().len(),
+            size
+        );
+        let targets = targets.map(|name| world.at(name));
+        let opts = World::options(|o| {
+            o.targets = Targets::new(targets.iter().map(|t| (t.clone(), Vec::new())).collect());
+            o.follow_symlinks = true;
+        });
+        for target in &targets {
+            scan_directory_with(&world.db, target, &opts).unwrap();
+        }
+        let now = stored(&world);
+        assert_eq!(
+            now.keys().collect::<Vec<_>>(),
+            ["0/k.wav", "0/new.wav", "1/c.wav"]
+        );
+    }
+}

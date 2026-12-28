@@ -292,6 +292,8 @@ files move or drives come back.
 - `musefs-core/tests/moved_files.rs::a_scan_adds_nothing_outside_its_target`
 - `musefs-core/tests/moved_files.rs::a_file_with_a_name_in_each_target_gets_one_track`
 - `musefs-core/tests/moved_files.rs::a_file_that_takes_a_freed_name_and_has_another_gets_a_track`
+- `musefs-core/tests/moved_files.rs::a_file_with_two_names_that_is_not_served_is_said_once`
+- `musefs-core/tests/moved_files.rs::a_file_with_a_track_without_a_fingerprint_gets_no_second_one`
 - `musefs-core/tests/moved_files.rs::a_strict_scan_leaves_a_file_that_an_excluded_track_can_have_had`
 - `musefs/tests/cli_process.rs::what_is_said_of_a_file_that_is_left_out_helps`
 - `musefs-core/src/scan/moves_tests.rs::of_many_chains_only_those_with_a_change_are_not_made`
