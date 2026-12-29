@@ -36,6 +36,10 @@ A new feature goes into the harness that checks its promise:
 
 ## Test tiers beyond `cargo test`
 
+`cargo test` builds with `opt-level = 1`, which makes the tests faster. Overflow checks and debug
+assertions stay on. If a debugger shows variables as optimised out, or a backtrace lacks functions,
+set `CARGO_PROFILE_TEST_OPT_LEVEL=0`.
+
 ### Property tests
 
 `proptest` invariants — panic-freedom, the byte-identical-audio guarantee,
