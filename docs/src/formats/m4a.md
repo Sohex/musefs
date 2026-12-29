@@ -38,6 +38,10 @@ segment model these layouts plug into, see
   tag, and used in a [path template](../guide/mounting.md#path-templates) with one more colon:
   `${mp4:©nrt:}`. An atom that is not all text, such as the mark for explicit songs (`rtng`), is a binary
   tag, and is served as it was. The sort names are left out, see below.
+- **Such an atom with a language code** (a locale other than 0) on any of its values is kept whole as
+  a binary tag, also if it is text. It is served as it was, with its codes, but cannot be edited as
+  text or used in a path template. If you want to use such a tag in a path template,
+  [open an issue](https://github.com/Sohex/musefs/issues), and this will be looked at again.
 - **Values a number atom cannot hold** go to a `----` freeform under the same key
   rather than being dropped. `trkn`, `disk`, `tmpo`, `cpil`, `pgap` and `stik` hold one
   number each: the atom takes the first value that fits, so a second value, a
@@ -78,6 +82,8 @@ original from one to the other changes its path in the mount with the next scan.
 - The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped at scan time. A plugin
   writes an edited one under another name (`artistsort`), and the atom would still have the old
   one ([#886](https://github.com/Sohex/musefs/issues/886)).
+- The title, the artist and the other tags that musefs has a name for keep their text, and can be
+  edited and used in path templates, but lose the code that says which language the text is in.
 - A tag that a plugin writes under a name of its own does not replace the atom for the same thing:
   Picard's name of the movement leaves `mp4:©mvn` as it is.
 - A custom tag (`----`) whose name is `mp4:` and that of an atom that musefs has no name for, such as

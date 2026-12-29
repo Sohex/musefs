@@ -516,6 +516,8 @@ served as it was in the original until someone edits it.
   served as the atom.
 - A file that was in the store before 2.0.0 needs a `scan --force`.
 - UTF-16 text is served as UTF-8.
+- One with a language code is a binary tag, also if it is text: it is served with its code, but
+  cannot be edited as text or used in a path template.
 - These tags count towards [the limits](../architecture/store.md#what-one-track-can-hold) of a
   file like any other, and a file over them is refused.
 

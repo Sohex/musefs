@@ -52,6 +52,16 @@ def test_only_the_edited_values_are_left():
             assert value not in found, f"{row['name']}: stale {value!r} in {found}"
 
 
+def _raw(path, atom):
+    """The bytes of one tag of an M4A, as mutagen finds it."""
+    with open(path, "rb") as fh:
+        ilst = mutagen.mp4.Atoms(fh).path(b"moov", b"udta", b"meta", b"ilst")[-1]
+        (found,) = [child for child in ilst.children if child.name == atom]
+        ok, data = found.read(fh)
+        assert ok
+        return data
+
+
 def test_an_m4a_is_served_with_the_tags_that_musefs_has_no_name_for():
     """In the file as it is served before any edit (#932)."""
     originals = glob.glob(os.path.join(BASE, "*.original.m4a"))
@@ -62,6 +72,10 @@ def test_an_m4a_is_served_with_the_tags_that_musefs_has_no_name_for():
         for atom in ("\xa9nrt", "\xa9pub", "desc", "ldes", "\xa9mvn", "\xa9mvi", "rtng"):
             assert before[atom], atom
             assert after.get(atom) == before[atom], atom
+        # mutagen does not show the codes that say which language each text is in.
+        texts = _raw(original, b"sdes")
+        assert b"\x15\xc7In English" in texts and b"\x1a\x41En fran" in texts
+        assert _raw(original.replace(".original.", ".unedited."), b"sdes") == texts
         # The limit: the names to sort by are left out.
         assert before["soar"]
         assert "soar" not in after

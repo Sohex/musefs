@@ -1038,6 +1038,12 @@ fn data(type_code: u32, value: &[u8]) -> Vec<u8> {
     )
 }
 
+/// UTF-8 `data` with a code for the language it is in.
+fn localized(locale: u32, value: &[u8]) -> Vec<u8> {
+    let parts = [&1u32.to_be_bytes()[..], &locale.to_be_bytes(), value];
+    atom(b"data", &parts.concat())
+}
+
 fn freeform(name: &str, type_code: u32, value: &[u8]) -> Vec<u8> {
     atom(
         b"----",
@@ -1113,6 +1119,14 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
         atom(b"\xa9mvi", &data(21, &[0, 3])),
         atom(b"rtng", &data(21, &[4])),
         atom(b"soar", &data(1, b"Atom Sort")),
+        atom(
+            b"sdes",
+            &[
+                localized(0x15C7, b"In English"),
+                localized(0x1A41, b"En fran\xc3\xa7ais"),
+            ]
+            .concat(),
+        ),
         freeform("LABEL", 1, b"Freeform Label"),
         // Named after the number atoms below, holding what those cannot (#776).
         freeform("bpm", 1, b"about 119.98"),
@@ -1177,7 +1191,12 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
             ("LABEL", "Freeform Label"),
             ("comment", "Keyed Comment"),
         ]),
-        binary: vec!["----:com.apple.iTunes:OPAQUE", "mp4:rtng", "mp4:©mvi"],
+        binary: vec![
+            "----:com.apple.iTunes:OPAQUE",
+            "mp4:rtng",
+            "mp4:sdes",
+            "mp4:©mvi",
+        ],
         pictures: vec![(3, "", png("cover one")), (3, "", png("cover two"))],
         losers: vec!["Keyed Artist", "Atom Sort"],
     }

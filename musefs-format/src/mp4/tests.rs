@@ -4570,3 +4570,20 @@ fn text_beside_what_is_not_is_measured_and_not_copied() {
         assert_eq!(dropped[0].bytes, datas.len());
     }
 }
+
+#[test]
+fn text_with_a_language_code_is_kept_as_it_is() {
+    let one = data_atom_locale(1, 0x15C7, b"English");
+    // One code is enough: the values of an atom stay together.
+    let two = [data_atom(1, b"any"), data_atom_locale(1, 1, b"other")].concat();
+    let moov = moov_with_ilst(&[bx(b"desc", &one), bx(b"ldes", &two)].concat());
+    assert!(read_tags(&moov).is_empty());
+    let kept: Vec<_> = read_binary_tags(&moov, usize::MAX)
+        .into_iter()
+        .map(|t| (t.key, t.payload))
+        .collect();
+    assert_eq!(
+        kept,
+        [("mp4:desc".to_string(), one), ("mp4:ldes".to_string(), two)]
+    );
+}

@@ -826,9 +826,13 @@ fn data_text(data: &[u8]) -> Option<String> {
     }
 }
 
-/// Whether [`data_text`] can read it, without a copy: what is not text can be of any size,
-/// and is for the caller to measure first.
+/// Whether [`data_text`] can read it with nothing lost, without a copy: what is not text can
+/// be of any size, and is for the caller to measure first. A text tag has no place for the
+/// locale, which says what language the text is in.
 fn is_text(data: &[u8]) -> bool {
+    if data[4..8] != [0; 4] {
+        return false;
+    }
     match data[..4] {
         [0, 0, 0, 1] => std::str::from_utf8(&data[8..]).is_ok(),
         [0, 0, 0, 2] => {
