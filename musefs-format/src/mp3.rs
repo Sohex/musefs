@@ -410,6 +410,17 @@ fn split_promoted(tags: &[TagInput]) -> (Promoted<'_>, Vec<&TagInput>) {
     (promoted, rest)
 }
 
+/// `tags` with one value in each row. A NUL inside a value separates values, as it does in the
+/// frames. Stores scanned before the reader split `TXXX` and `COMM` text hold such rows.
+pub(crate) fn split_rows(tags: &[TagInput]) -> Cow<'_, [TagInput]> {
+    if !tags.iter().any(|t| t.value.contains('\0')) {
+        return tags.into();
+    }
+    tags.iter()
+        .flat_map(|t| split_values(&t.value).map(|v| TagInput::new(&t.key, v)))
+        .collect()
+}
+
 /// Build the ID3v2.4 tag region for `tags`/`arts`: an inline 10-byte header
 /// followed by text/`TXXX` frames and `APIC` frames whose image bytes are
 /// streamed as `ArtImage` segments. Returns the segments (no backing audio) and
@@ -428,18 +439,7 @@ pub fn build_id3v2_segments(
     for t in tags {
         reject_embedded_nul("tag key", &t.key)?;
     }
-    // A NUL inside a value separates values, as it does in the frames. Stores
-    // scanned before the reader split `TXXX` and `COMM` text hold such rows.
-    let split: Vec<TagInput>;
-    let tags = if tags.iter().any(|t| t.value.contains('\0')) {
-        split = tags
-            .iter()
-            .flat_map(|t| split_values(&t.value).map(|v| TagInput::new(&t.key, v)))
-            .collect();
-        &split[..]
-    } else {
-        tags
-    };
+    let tags = &*split_rows(tags);
     for art in arts {
         reject_embedded_nul("art mime", &art.mime)?;
         reject_embedded_nul("art description", &art.description)?;

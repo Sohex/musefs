@@ -45,7 +45,7 @@ def test_a_sync_replaces_what_is_in_the_same_place_of_the_file(ext, tmp_path):
     conn = connect(str(db))
     tracks = [row[0] for row in conn.execute("SELECT id FROM tracks ORDER BY id")]
     assert len(tracks) == len(SPELLINGS)
-    for at, (track, name) in enumerate(zip(tracks, SPELLINGS, strict=True)):
+    for at, (track, name) in enumerate(zip(tracks, SPELLINGS)):
         replace_tags(conn, track, [("title", str(at)), (name, "1999")])
     conn.commit()
 

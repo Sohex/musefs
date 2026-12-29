@@ -45,7 +45,8 @@ def _values(day):
             values[field] = [f"{singular} one", f"{singular} two"]
         else:
             values[field] = f"{field} one" if field in _core.TWINS.values() else f"a {field}"
-    values["artist"] = " feat. ".join(values["artists"])
+    if "artists" in values:  # beets has it since 2.0
+        values["artist"] = " feat. ".join(values["artists"])
     values["day"] = values["original_day"] = day
     return values
 

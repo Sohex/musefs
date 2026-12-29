@@ -159,8 +159,8 @@ def test_date_assembled_and_parts_not_emitted():
 )
 def test_a_date_is_as_exact_as_beets_knows_it(parts, date):
     names = ["year", "month", "day"]
-    assert dict(map_fields(item(**dict(zip(names, parts, strict=True))))).get("date") == date
-    it = item(**{f"original_{name}": part for name, part in zip(names, parts, strict=True)})
+    assert dict(map_fields(item(**dict(zip(names, parts))))).get("date") == date
+    it = item(**{f"original_{name}": part for name, part in zip(names, parts)})
     it._media_tag_fields = [f"original_{name}" for name in names]
     want = {"originaldate": date} if date else {}
     assert dict(map_fields(it)) == want
