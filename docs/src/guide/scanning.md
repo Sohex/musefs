@@ -159,6 +159,12 @@ whose own name is left out, or one inside another target that leaves it out. Wha
 known by the link: give the path of the link, not its name, if another target names the folder
 behind it.
 
+With `--follow-symlinks`, a link can lead to another link that is in a folder you left out. What
+that second link leads to, if it is outside the folder, is scanned as if the folder were not
+there. With `--force` too, that replaces the tags you edited. Files that are in the folder itself
+are left alone. To leave out such a song as well, name the first link, or the place where the
+song is.
+
 ### Files musefs does not serve
 
 A file counted `unsupported` is one musefs understands and cannot serve, or will not.
