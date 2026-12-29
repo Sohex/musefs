@@ -513,3 +513,35 @@ alternatives = """
 - More: find out where each track went and move it there. That was #902.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "in-diff-at-least-five-shards"
+proposed = 2026-12-29
+change = """
+The mutation tests of a pull request run on at least five runners if there are more than 5 mutants.
+Now it is one runner for each 50, so up to 50 mutants run one after the other.
+
+- Up to 5 mutants: one runner, as now.
+- 6 to 250: five.
+- More than 250: one for each 50, as now.
+
+The same mutants are tested, and one that no test catches still fails the check. The scheduled run over
+all of the code does not change.
+"""
+direction = "loosens"
+where = [".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The 38 mutants of #934 took 35 minutes on one runner, about 55 seconds each, and each push starts them
+again. By those numbers five runners would take about 12 minutes.
+"""
+cost = """
+Each runner first installs cargo-mutants, and builds and tests the code without a mutant: about 4 minutes
+for #934. So four more runners take about 16 minutes more of runner time in all. They also take five
+places in the queue, where other jobs may wait for them.
+"""
+alternatives = """
+- Nothing: up to 50 mutants, and about 45 minutes, on one runner.
+- Less: one runner for each 15 mutants. That is three for #934, and about 16 minutes.
+- Make each mutant cheaper, by how the test builds are optimised. That is #903, and needs measuring.
+"""
+signed_off = ""
