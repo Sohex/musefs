@@ -3,6 +3,7 @@ metadata in several representations at once, and every value was then edited in
 the store. An old value found here survived in a representation musefs did not
 rewrite."""
 
+import glob
 import json
 import os
 
@@ -49,3 +50,18 @@ def test_only_the_edited_values_are_left():
             assert value in found, f"{row['name']}: {value!r} missing from {found}"
         for value in row["gone"]:
             assert value not in found, f"{row['name']}: stale {value!r} in {found}"
+
+
+def test_an_m4a_is_served_with_the_tags_that_musefs_has_no_name_for():
+    """In the file as it is served before any edit (#932)."""
+    originals = glob.glob(os.path.join(BASE, "*.original.m4a"))
+    assert len(originals) == 4
+    for original in originals:
+        before = mutagen.mp4.MP4(original).tags
+        after = mutagen.mp4.MP4(original.replace(".original.", ".unedited.")).tags
+        for atom in ("\xa9nrt", "\xa9pub", "desc", "ldes", "\xa9mvn", "\xa9mvi", "rtng"):
+            assert before[atom], atom
+            assert after.get(atom) == before[atom], atom
+        # The limit: the names to sort by are left out.
+        assert before["soar"]
+        assert "soar" not in after

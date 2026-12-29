@@ -4413,3 +4413,160 @@ fn every_chunk_of_every_track_is_looked_at() {
         assert_eq!(with([0, u32::MAX, 16], wide), Some(OUTSIDE));
     }
 }
+
+#[test]
+fn an_atom_without_a_name_in_musefs_is_kept_under_its_own() {
+    let text = [data_atom(1, b"Ann"), data_atom(1, b"Bob")].concat();
+    let utf16 = data_atom(2, &[0, b'H', 0, b'i']);
+    // Not all of it is text, so none of it is taken for text.
+    let mixed = [data_atom(1, b"words"), data_atom(21, &[4])].concat();
+    let not_utf8 = data_atom(1, &[0xff]);
+    let moov = moov_with_ilst(
+        &[
+            bx(b"\xa9nrt", &text),
+            bx(b"ldes", &utf16),
+            bx(b"rtng", &data_atom_locale(21, 7, &[1])),
+            bx(b"abcd", &mixed),
+            bx(b"efgh", &not_utf8),
+        ]
+        .concat(),
+    );
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let (tags, skipped) = read_tags_reporting(&moov);
+    assert_eq!(
+        tags,
+        [
+            pair("mp4:©nrt", "Ann"),
+            pair("mp4:©nrt", "Bob"),
+            pair("mp4:ldes", "Hi"),
+        ]
+    );
+    assert_eq!(skipped, Skipped::default());
+    let binary: Vec<_> = read_binary_tags(&moov, usize::MAX)
+        .into_iter()
+        .map(|t| (t.key, t.payload))
+        .collect();
+    assert_eq!(
+        binary,
+        [
+            ("mp4:rtng".to_string(), data_atom_locale(21, 7, &[1])),
+            ("mp4:abcd".to_string(), mixed),
+            ("mp4:efgh".to_string(), not_utf8),
+        ]
+    );
+}
+
+#[test]
+fn atoms_that_are_known_or_hold_no_value_are_not_kept_as_they_are() {
+    let mut atoms: Vec<u8> = NOT_KEPT
+        .iter()
+        .flat_map(|kind| bx(kind, &data_atom(21, &[1])))
+        .collect();
+    for kind in [b"\xa9nam", b"stik", b"cprt", b"ab\x01d", b"ab\x9fd"] {
+        atoms.extend(bx(kind, &data_atom(21, &[1])));
+    }
+    atoms.extend(bx(b"none", b""));
+    atoms.extend(bx(b"shor", &bx(b"data", &[0; 7])));
+    atoms.extend(bx(b"othr", &bx(b"name", &[0; 9])));
+    let moov = moov_with_ilst(&atoms);
+    let is_unlisted = |key: &str| key.starts_with("mp4:");
+    assert!(!read_tags(&moov).iter().any(|(k, _)| is_unlisted(k)));
+    assert!(
+        !read_binary_tags(&moov, usize::MAX)
+            .iter()
+            .any(|t| is_unlisted(&t.key))
+    );
+}
+
+#[test]
+fn an_unlisted_atom_can_be_as_large_as_a_binary_tag() {
+    let datas = data_atom(21, &[1]);
+    let moov = moov_with_ilst(&bx(b"rtng", &datas));
+    let (tags, dropped) = read_binary_tags_reporting(&moov, datas.len());
+    assert_eq!((tags.len(), dropped.len()), (1, 0));
+    let (tags, dropped) = read_binary_tags_reporting(&moov, datas.len() - 1);
+    assert!(tags.is_empty());
+    assert_eq!(
+        dropped,
+        [OversizeDrop {
+            descriptor: "mp4:rtng".into(),
+            bytes: datas.len(),
+        }]
+    );
+}
+
+#[test]
+fn only_a_key_that_a_scan_gives_names_an_atom() {
+    assert_eq!(unlisted_atom("mp4:©nrt"), Some(*b"\xa9nrt"));
+    assert_eq!(unlisted_atom("mp4:rtng"), Some(*b"rtng"));
+    // Written as that atom, these would double or break one that musefs writes itself.
+    for key in [
+        "mp4:covr",
+        "mp4:----",
+        "mp4:©nam",
+        "mp4:trkn",
+        "mp4:stik",
+        "mp4:soar",
+        "mp4:abc",
+        "mp4:abcde",
+        "mp4:中bcd",
+        "rtng",
+        "©nrt",
+    ] {
+        assert_eq!(unlisted_atom(key), None, "{key}");
+    }
+}
+
+#[test]
+fn an_unlisted_atom_is_served_as_the_atom_it_was() {
+    let buf = mk_mp4(true, b"AUDIODATA", &[42]);
+    let scan = read_structure(&buf).unwrap();
+    let datas = data_atom_locale(21, 7, &[1]);
+    let bins = [BinaryTagInput {
+        key: "mp4:rtng".into(),
+        payload_id: 7,
+        len: BlobLen::new(datas.len() as u64).unwrap(),
+    }];
+    let tags = [
+        TagInput::new("mp4:©nrt", "Ann"),
+        TagInput::new("mp4:©nrt", "Bob"),
+        TagInput::new("mp4:covr", "text"),
+    ];
+    let layout = synthesize_layout(&scan, &tags, &bins, &[]).unwrap();
+    let mut served = Vec::new();
+    for seg in layout.segments() {
+        match seg {
+            Segment::Inline(b) => served.extend_from_slice(b),
+            Segment::BinaryTag { .. } => served.extend_from_slice(&datas),
+            Segment::BackingAudio { .. } => served.extend_from_slice(b"AUDIODATA"),
+            other => panic!("unexpected segment: {other:?}"),
+        }
+    }
+    let served = read_structure(&served).unwrap().moov;
+    let has = |atom: &[u8]| served.windows(atom.len()).any(|w| w == atom);
+    assert!(has(&bx(
+        b"\xa9nrt",
+        &[data_atom(1, b"Ann"), data_atom(1, b"Bob")].concat()
+    )));
+    assert!(has(&bx(b"rtng", &datas)));
+    // Not an atom of its own: a player would take it for a picture.
+    assert!(read_tags(&served).contains(&("mp4:covr".into(), "text".into())));
+}
+
+#[test]
+fn text_beside_what_is_not_is_measured_and_not_copied() {
+    let bad_utf16: [&[u8]; 2] = [&[0, b'H', 0], &[0xD8, 0, 0, b'H']];
+    for (type_code, value) in [(21, &[4][..]), (2, bad_utf16[0]), (2, bad_utf16[1])] {
+        let datas = [data_atom(1, &[b'x'; 5000]), data_atom(type_code, value)].concat();
+        // Both variants borrow from the file, so telling them apart copies no value.
+        let Some(Unlisted::Opaque(found)) = read_unlisted(&datas) else {
+            panic!("{type_code}: taken for text");
+        };
+        assert_eq!(found.as_ptr_range(), datas.as_ptr_range());
+        let moov = moov_with_ilst(&bx(b"abcd", &datas));
+        assert!(read_tags(&moov).is_empty());
+        let (tags, dropped) = read_binary_tags_reporting(&moov, 5000);
+        assert!(tags.is_empty());
+        assert_eq!(dropped[0].bytes, datas.len());
+    }
+}

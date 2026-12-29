@@ -369,9 +369,14 @@ the old paths no longer find those songs: change the extension in them. Rescan t
 media server, which can take such a song for a new one, and drop its play count or rating. A sync
 tool copies them again. Opus files stay `.opus`.
 
-The mark in an M4A or M4B file that says it is an audiobook is served as well now. For a file that is
-in the store already, that takes a `scan --force`, which replaces the tags you edited with those in
-the file. If you edited some, set the tag `itunesmediatype` to `2` in the store instead.
+The mark in an M4A or M4B file that says it is an audiobook is served as well now, and so are its
+narrator, publisher, descriptions and other tags that musefs has no name for
+([#932](https://github.com/Sohex/musefs/issues/932)). For a file that
+is in the store already, that takes a `scan --force`, which replaces the tags you edited with those in
+the file. If you edited some, set the tags in the store instead: `itunesmediatype` to `2`, and
+`mp4:©nrt` to the narrator, for example. A file with such a tag that is over
+[a limit](architecture/store.md#what-one-track-can-hold), 16 MB or so for one tag, was served without
+it, and is refused now. The scan names it and counts it as `oversize`.
 
 **`scan` exits `2` when the store rejects a file** ([#662]). A constraint
 violation on one file used to stop the scan with exit `1`. Now that file fails,

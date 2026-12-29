@@ -91,7 +91,8 @@ any tag key in the store works):
   `:02`. Widths go up to 255, and a malformed spec (`${title:2x}`) or a spec on
   a `$!{…}` path field is rejected at mount time like any other template error.
   A tag key that itself contains a colon takes one more after it, an empty spec,
-  anywhere in a chain: `${my:key:}`, `${my:key:|title}`. That includes the MP3
+  anywhere in a chain: `${my:key:}`, `${my:key:|title}`. That includes the
+  M4A tags that musefs has no name for (`${mp4:©nrt:}`), and the MP3
   comment and lyrics keys, some of which already end in a colon: a comment with
   a language and no description is stored as `id3:COMM:eng:`, so write
   `${id3:COMM:eng::}`.
