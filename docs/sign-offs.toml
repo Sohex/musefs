@@ -300,3 +300,76 @@ alternatives = """
   someone asked for that".
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-keeps-unknown-tags"
+proposed = 2026-12-29
+change = """
+A new promise, in the guarantees and on the M4A page: a tag in an M4A or M4B that musefs has no name
+for is served as it was in the original, until someone edits it. Until now the scan dropped it.
+Text is stored under the name it has in the file (`mp4:©nrt` for the narrator) and can be edited.
+Anything else is a binary tag.
+
+The limits, in both places:
+  1. The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are still dropped (#886).
+  2. A plugin that writes the same thing under another name leaves the old tag beside it: Picard's
+     name of the movement does not replace `mp4:©mvn`.
+  3. A custom tag (`----`) whose name is `mp4:` and that of such an atom is served as the atom.
+     An MP3 does the same with a `TXXX` named `id3:COMM:eng:note`.
+  4. A file that is in the store already needs a `scan --force`.
+  5. UTF-16 text is served as UTF-8, as for every other tag in an M4A.
+
+The test has mutagen compare the tags of the original with those of the served file.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+  "musefs-format/src/mp4/synth.rs",
+]
+reason = """
+Audiobooks lose their narrator, publisher, descriptions and series in the mount, and the scan does
+not say so (#932). MP3 keeps such tags already.
+"""
+cost = """
+A promise to keep, with a test. The keys have the names of the atoms, which mean little to a reader,
+and take one more colon in a path template (`${mp4:©nrt:}`). Once 2.0.0 is out they are in people's
+stores, so giving one a better name later (#886) means reading the old one as well.
+"""
+alternatives = """
+- Nothing: the tags are dropped, as the M4A page says.
+- Less: names for the audiobook tags only. The next one that is missing is dropped again.
+- Less: keep the tags, but promise nothing in the guarantees.
+- More: names for the tags to sort by as well. That is #886, for all formats.
+"""
+signed_off = ""
+
+[[change]]
+id = "m4a-unknown-tags-oversize"
+proposed = 2026-12-29
+change = """
+The limits on the tags of a file count the tags of an M4A that musefs has no name for as well. A scan
+refuses the file, as `oversize`, if one of them is over the limit (16,777,215 bytes of text, or
+16,711,680 of anything else), or if they bring the file to more than 4,096 text tags or 4,096 binary
+ones. Until now such a tag was dropped, and the file served without it.
+"""
+direction = "tightens"
+where = [
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+It comes with keeping these tags: the store and the mount have those limits for every tag, and a file
+with any other tag over them is refused already. Nobody is known to have such a file.
+"""
+cost = """
+A file that has one, and that 1.3.0 served, is not in the mount after a scan of it. The scan names the
+file and the reason.
+"""
+alternatives = """
+- Leave out the tag that is too large, and log it. The file stays in the mount without it, as now. It
+  takes code of its own, and differs from how other tags that are too large are treated.
+- Nothing: only possible if the tags are dropped, as now.
+"""
+signed_off = ""
