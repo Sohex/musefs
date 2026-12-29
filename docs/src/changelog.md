@@ -2466,6 +2466,10 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **Validators check how the served files are built** ([#920](https://github.com/Sohex/musefs/issues/920)):
+  `ogginfo`, `opusinfo`, `mp3val`, MediaInfo and ExifTool may not complain of a served file if
+  they do not of its source. They found no fault.
+
 - **TagLib reads the served files too** ([#919](https://github.com/Sohex/musefs/issues/919)),
   and its tags and pictures are compared with what the store has. Only mutagen did before, and
   many players use TagLib. It found no fault.

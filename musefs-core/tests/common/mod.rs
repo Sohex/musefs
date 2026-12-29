@@ -3,6 +3,7 @@
 use std::path::Path;
 
 pub mod corpus;
+pub mod encoded;
 pub mod report;
 
 pub use musefs_format::fuzz_check::fixtures::{
