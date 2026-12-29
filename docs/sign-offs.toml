@@ -446,3 +446,57 @@ alternatives = """
 - Nothing: the promise is not true for such a file.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "revalidate-distrusts-another-tracks-file"
+proposed = 2026-12-29
+change = """
+A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
+the file for that track.
+
+The evidence is the fingerprint. If the file of a track has changed, and what the track had is now
+found in another file, or the file now has what another track had, `revalidate` does not update the
+track. It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
+The mount does not serve the track, since the file is not the one it knows. musefs does not try to
+find out what happened.
+
+- All of this is decided before the first write, so one update cannot remove the evidence for another.
+- `--prune` keeps the track of a missing file while another track is refused because it has that file.
+- `scan` does not change. To settle it, put the files back, or run `scan --force`, which takes the tags
+  from the files and replaces the edited ones.
+
+Limits, to be named in the guarantees:
+- With no such evidence, a changed file is a new version of the same song, as now. That goes for a file
+  that was renamed and retagged, and for a song replaced by one that musefs has never seen.
+- A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
+  until the first `revalidate`.
+- If the target is a single file, only the store is asked, not the files beside it.
+- If two tracks have identical files and one of the files is changed, that one is refused too.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/maintenance.md",
+  "musefs-core/src/scan.rs",
+]
+reason = """
+Who plays a song should get that song. Today, after two files swap names, or an album is renumbered,
+`revalidate` accepts each file under the title of another and reports success (#890). Few will meet it,
+since musefs is there so that the originals need not be renamed. But what comes of it is the wrong song,
+and nothing says so.
+"""
+cost = """
+Such a track cannot be played, and each `revalidate` exits `2`, the daily one of the timer included,
+until someone settles it. `scan --force` settles it at the cost of the edited tags.
+Before it writes, `revalidate` reads a few more files, up to 24 KiB of audio and the header of each: only
+those whose size is that of another track whose file is changed or gone.
+"""
+alternatives = """
+- Nothing: keep it as a documented limit, as in 1.3.0.
+- Less: look only at each file as it is written. It finds a swap, but can miss a renumbered album, where
+  the update of one track removes the evidence for the next.
+- More: refuse every file whose content changed. That needs no evidence, but a file that Picard saved, or
+  that was encoded again, would then be refused as well.
+- More: find out where each track went and move it there. That was #902.
+"""
+signed_off = ""
