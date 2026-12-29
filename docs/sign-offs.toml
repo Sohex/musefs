@@ -372,7 +372,7 @@ alternatives = """
   takes code of its own, and differs from how other tags that are too large are treated.
 - Nothing: only possible if the tags are dropped, as now.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "options-before-code"
