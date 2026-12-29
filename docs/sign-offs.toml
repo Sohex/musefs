@@ -605,3 +605,40 @@ alternatives = """
 - More: a general list of files to ignore. That is the precedent that this is not to set.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "exclude-path-case-limit"
+proposed = 2026-12-29
+change = """
+The guide names a case that `--exclude` with a path does not cover. The code stays as it is. In
+"Leaving folders out", at the end of what it says of a path:
+
+Type it in the same upper and lower case as on the disk, also on a filesystem that ignores case, as that
+of macOS does by default. If the folder is gone by now, or a link has taken its place, nothing else tells
+musefs how its name was written, and tracks that are stored from it are not left out under another spelling.
+"""
+direction = "adds"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+`--exclude` promises that tracks stored from a folder that a link has replaced are left alone. With the
+name typed in another case they are not (#888). It takes a filesystem that ignores case, a folder that is
+gone or replaced by a link, and a name in another case. Nobody has reported it: it was found by reading.
+"""
+cost = """
+A known way to lose edited tags stays, with only a line in the guide against it, and "Data Safety" in
+CLAUDE.md says that a warning is not a safeguard. But there is a safeguard by now, which the issue does
+not know of: `revalidate --prune` keeps such tracks, says so and exits with 2. They go only with
+`--confirm`, for a folder that is a link, or with `--recursive`, for one that is gone. `--exclude` also
+warns that there is nothing at the path if the folder is gone.
+This was tried on Linux, with a name in another case that is not there. It was not tried on macOS, where
+the name in another case does lead to the link, so that `--exclude` has nothing to warn of.
+"""
+alternatives = """
+- Nothing: it stays unsaid, and #888 is closed for what the prune keeps.
+- A fix for the link alone: take its name from the folder that it is in, by device and inode. It is small,
+  but does not cover what comes after the link (`usb/PRIVATE`), nor a folder that is gone. The test needs a
+  filesystem that ignores case, so it would run in the macOS job only.
+- More: compare without regard to case, by the rules of the filesystem that each path is on. That covers all
+  of it, and is a good deal of work. For a drive that is not there, nobody can tell what its rules are.
+"""
+signed_off = ""
