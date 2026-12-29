@@ -404,3 +404,45 @@ alternatives = """
 - Less: without the last sentence, which names the mistake that was made.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-language-codes-binary"
+proposed = 2026-12-29
+change = """
+An exception to `m4a-keeps-unknown-tags`, which says that text can be edited. If any value of such a tag
+has a language code (a locale other than 0), the whole tag is kept as a binary tag. It is served as it
+was, with its codes, but cannot be edited as text or used in a path template.
+
+The guarantees list it as a limit. The M4A page says it too, and adds:
+
+If you want to use such a tag in a path template, open an issue, and this will be looked at again.
+
+The M4A page also gets a sentence, under "Lossy edges", on what has always been so for the tags that
+musefs does have a name for:
+
+The title, the artist and the other tags that musefs has a name for keep their text, and can be edited
+and used in path templates, but lose the code that says which language the text is in.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+The store has no place for the language of a text tag, so all of them are served with the code 0. A
+description in English and in French comes out as two texts that do not say which is which, and the
+promise is that such a tag is served as it was. A review found it, and a mount showed it. Nobody is
+known to have such a file.
+"""
+cost = """
+Who has one cannot edit that tag as text. If a program puts a code on every tag it writes, that goes for
+all of the tags in its files that musefs has no name for, the narrator included.
+"""
+alternatives = """
+- Less: name the loss as a limit of the promise. All text can be edited, and the codes are lost.
+- More: put the language in the key, as for the comments of an MP3. Nothing is lost and all of it can
+  be edited, but it is a new kind of key to support for good.
+- Nothing: the promise is not true for such a file.
+"""
+signed_off = ""
