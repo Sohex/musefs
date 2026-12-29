@@ -172,6 +172,8 @@ fn the_breakdown_names_them_only_if_there_were_any() {
     tally.record_appledouble(0);
     assert_eq!(tally.summary(), None);
     tally.record(Path::new("cover.jpg"));
+    tally.record_appledouble(0);
+    assert_eq!(tally.summary().as_deref(), Some("skipped 1: jpg=1"));
     tally.record_appledouble(2);
     assert_eq!(
         tally.summary().as_deref(),
