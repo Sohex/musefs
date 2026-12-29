@@ -4,7 +4,7 @@
 
 By default the mount presents the launching process's uid/gid and read-only
 permission bits (`555` dirs, `444` files), and is reachable only by the user who
-performed the mount (and root).
+performed the mount.
 
 To present a different owner — e.g. a media-server service account — and let that
 account actually reach the mount, pass `--owner`/`--group` (or `--allow-other`).
@@ -33,19 +33,11 @@ musefs as root. (This is FUSE system policy, not a musefs restriction.) The
 published container images already include this line, so non-root `allow_other`
 mounts work out of the box there.
 
-**`--allow-other` grants other users — but not root.** A FUSE mount made with
-`allow_other` (not `allow_root`) is reachable by other unprivileged users, yet
-**root specifically cannot traverse or stat it** when it is owned by another
-user. This surprises root-run tooling (Ansible, boot scripts):
-
-- `mountpoint -q <mnt>` / `stat <mnt>` run as root report it as *not a
-  mountpoint* — they try to stat *through* the mount and get EACCES. Detect the
-  mount from root with `findmnt <mnt>` or `/proc/mounts` instead, which read the
-  mount table rather than the filesystem.
-- Don't have root manage the mountpoint **directory** while it is mounted: a
-  root task that re-asserts the directory (e.g. Ansible `file: state=directory`)
-  fails with EACCES/EEXIST on every run after the first. Create the directory
-  before mounting, or run such tasks as the mounting user.
+**Without `--allow-other`, not even root can use the mount.** The kernel lets in only the
+account that mounted. For root-run tools such as Ansible or boot scripts, `stat` and
+`mountpoint -q` on the mount then fail. Look for it with `findmnt <mnt>` or in
+`/proc/mounts`, and create its directory before mounting. With `--allow-other` root gets
+in, whatever the owner and mode bits say.
 
 ## Configuring with environment variables
 

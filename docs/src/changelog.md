@@ -1025,6 +1025,11 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **`--allow-other` lets other accounts in** ([#943](https://github.com/Sohex/musefs/pull/943)). With it, and with
+  `--owner` or `--group`, every account but the one that mounted still got "Permission denied", and
+  neither NFS nor Samba could share the mount. Root gets in now as well.
+  [Who can read what](guide/configuration.md#ownership-and-permissions).
+
 - **Tags that a plugin writes are where players look for them**
   ([#886](https://github.com/Sohex/musefs/issues/886)). About 40 fields went to custom tags in an MP3, a WAV or an M4A,
   such as `artistsort`, `label` and `media`. A total is with its number now, `3/9`.

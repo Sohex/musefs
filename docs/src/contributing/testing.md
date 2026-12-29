@@ -30,6 +30,7 @@ A new feature goes into the harness that checks its promise:
 | Where the audio of a file is | `musefs-core/tests/decoders.rs` |
 | A command, or a mode of the mount | `musefs/tests/{originals,at_size,failures}.rs` |
 | How musefs tells that a file changed | `musefs/tests/library_filesystems.rs` |
+| Who can use the mount | `musefs/tests/shared_mount.rs` |
 | The Lidarr plugin | `contrib/lidarr/tests/{test_overlap,test_ownership,test_shared,test_at_size}.py` |
 | The beets plugin | `contrib/beets/tests/{test_foreign_tags,test_at_size}.py` |
 
@@ -153,6 +154,16 @@ cargo test -p musefs --test library_filesystems -- --ignored
 It has to be named: `cargo test -p musefs -- --ignored` leaves it out, and so does
 `cargo clippy --all-targets`, so CI lints it by itself. It starts a Samba of its own, and takes
 back its mounts and its NFS export at the end.
+
+### A mount that other accounts use
+
+`musefs/tests/shared_mount.rs` mounts as you, and reads as you, as root and as `nobody`. It has to be
+named too, and needs `sudo` without a password. `/etc/fuse.conf` has to exist. The test puts one of
+its own over it, which only its own processes see.
+
+```bash
+cargo test -p musefs --test shared_mount -- --ignored
+```
 
 What it does not see: a NAS of another make, the clients of macOS and FreeBSD, and files that
 are written through the mount. With NFS 4.2 and Linux 7.0 on both sides, such a file can get
