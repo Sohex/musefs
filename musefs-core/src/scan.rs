@@ -132,21 +132,23 @@ fn clear_after_resolve_hook() {
 /// the suite cannot provoke on a real filesystem. Process-wide and keyed by path
 /// for the same reason as the resolve hook above.
 #[cfg(test)]
-static CHECKSUM_FAULT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static CHECKSUM_FAULTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 fn checksum_fault(probed: &Path) -> Option<std::io::Error> {
-    CHECKSUM_FAULT
+    CHECKSUM_FAULTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_deref()
-        .is_some_and(|p| p == probed)
+        .iter()
+        .any(|p| p == probed)
         .then(|| std::io::Error::other("injected checksum read failure"))
 }
 #[cfg(test)]
-fn set_checksum_fault(path: Option<PathBuf>) {
-    *CHECKSUM_FAULT
+fn set_checksum_fault(path: &Path, on: bool) {
+    let mut faults = CHECKSUM_FAULTS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    faults.retain(|p| p != path);
+    faults.extend(on.then(|| path.to_path_buf()));
 }
 
 /// A progress event emitted during a scan or revalidate. Borrows the current
@@ -299,6 +301,9 @@ enum SkipReason {
     /// `revalidate` has evidence that the file is not the song of its track (#890): see
     /// [`distrust`].
     Distrusted,
+    /// `revalidate` could not read the file to see whether it is the song of its track, and
+    /// then could: see [`distrust`].
+    Unchecked,
     /// The file changed under the probe, so nothing was committed (#276).
     Raced,
     /// A directory or directory entry the walk could not read or classify.
@@ -315,7 +320,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 13] = [
+    const ALL: [SkipReason; 14] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -324,6 +329,7 @@ impl SkipReason {
         SkipReason::Panicked,
         SkipReason::Checksum,
         SkipReason::Distrusted,
+        SkipReason::Unchecked,
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
@@ -333,7 +339,7 @@ impl SkipReason {
 
     /// The reasons that increment `ScanStats::failed`. They partition it
     /// exactly, which is what makes the `failed N: ...` breakdown trustworthy.
-    const FAILED: [SkipReason; 8] = [
+    const FAILED: [SkipReason; 9] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -342,6 +348,7 @@ impl SkipReason {
         SkipReason::Panicked,
         SkipReason::Checksum,
         SkipReason::Distrusted,
+        SkipReason::Unchecked,
     ];
 
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
@@ -366,6 +373,7 @@ impl SkipReason {
             SkipReason::Panicked => "panicked",
             SkipReason::Checksum => "checksum-failed",
             SkipReason::Distrusted => "another-track",
+            SkipReason::Unchecked => "not-checked",
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
@@ -2025,6 +2033,9 @@ struct Queued {
     /// Its stamp when the pass decided to update it. That holds for no other file, so one
     /// with another stamp by the time it is probed counts as raced (#890).
     decided_at: Option<BackingStamp>,
+    /// Whether it could not be read for that decision. It is probed all the same, for why it
+    /// fails, but not stored if it does not.
+    unchecked: bool,
 }
 
 /// One probed file ready to write, plus its art-byte weight for backpressure.
@@ -3200,6 +3211,7 @@ fn scan_directory_in(
         .map(|path| Queued {
             path,
             decided_at: None,
+            unchecked: false,
         })
         .collect();
     let mut stats = run_pipeline(
@@ -3325,7 +3337,12 @@ fn run_pipeline(
         workers.push(std::thread::spawn(move || {
             loop {
                 let i = cursor.fetch_add(1, Ordering::Relaxed);
-                let Some(Queued { path, decided_at }) = files.get(i) else {
+                let Some(Queued {
+                    path,
+                    decided_at,
+                    unchecked,
+                }) = files.get(i)
+                else {
                     break;
                 };
                 // Every path here is canonical: the root was canonicalized up
@@ -3350,6 +3367,16 @@ fn run_pipeline(
                             ),
                         );
                         raced.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(ProbeOutcome::Probed(..)) if *unchecked => {
+                        failures.record(
+                            SkipReason::Unchecked,
+                            format_args!(
+                                "skipping {}: it could not be read when it was checked",
+                                path.display()
+                            ),
+                        );
+                        failed.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(ProbeOutcome::Probed(probed, stamp, checksums)) => {
                         // Reject an over-cap file here, before its payload is
@@ -4022,6 +4049,8 @@ struct Distrusted {
     /// The fingerprint that each of them has now, and which file that is. A prune keeps the
     /// tracks these belong to: they are the evidence.
     held: HashMap<String, PathBuf>,
+    /// The files that could not be read, so that nothing is known of them.
+    unchecked: HashSet<PathBuf>,
 }
 
 /// Which of the `changed` files there is evidence against: that they are not a new version
@@ -4045,8 +4074,7 @@ fn distrust<M>(
     known: &dyn Fn(&Path) -> bool,
     looked: &dyn Fn(),
 ) -> Result<Distrusted> {
-    // Only the fingerprint is kept of each probe. A file whose probe fails is left to the
-    // pipeline, which fails on it too, or finds that the file has changed.
+    // Only the fingerprint is kept of each probe.
     let mut found_now: HashMap<i64, String> = HashMap::new();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -4090,6 +4118,7 @@ fn distrust<M>(
     let mut found = Distrusted::default();
     for file in changed {
         let Some(now) = found_now.get(&file.id) else {
+            found.unchecked.insert(file.path.clone());
             continue;
         };
         let stored = db.get_track(file.id)?.and_then(|track| track.fingerprint);
@@ -4328,6 +4357,7 @@ fn revalidate_pass<M>(
             skip_failed += 1;
         } else {
             queue.push(Queued {
+                unchecked: distrusted.unchecked.contains(&path),
                 path,
                 decided_at: Some(live),
             });
@@ -4488,6 +4518,7 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
+        let unchecked = failures.count(SkipReason::Unchecked);
         // `still` is why the track goes. It is asked again once nothing else can write.
         let mut prune = |track: musefs_db::Track,
                          reason: PruneReason,
@@ -4500,6 +4531,14 @@ fn revalidate_pass<M>(
                     "kept {}: what its track had is now {}",
                     path.display(),
                     holder.display()
+                );
+                return Ok(());
+            }
+            if unchecked > 0 {
+                log::warn!(
+                    "kept {}: {unchecked} changed file(s) could not be checked, and one may be \
+                     what its track had; run it again",
+                    path.display()
                 );
                 return Ok(());
             }

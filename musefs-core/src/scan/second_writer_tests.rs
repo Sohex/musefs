@@ -265,6 +265,32 @@ fn a_file_replaced_since_it_was_decided_on_is_not_stored() {
     assert_eq!(lib.db.list_tracks().unwrap(), before);
 }
 
+/// A file that could not be read when it was checked, and then can be, is not known to be the
+/// song of its track. What it had may be that of a track whose file is gone, so none is
+/// pruned either.
+#[test]
+fn a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned() {
+    let lib = Library::with(&["a", "b", "c"]);
+    std::fs::rename(lib.path("a"), lib.path("b")).unwrap();
+    let b = lib.path("b");
+    set_checksum_fault(&b, true);
+    set_hook(&AFTER_DISTRUST_HOOK, move || set_checksum_fault(&b, false));
+    let before = lib.db.list_tracks().unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    clear_hook(&AFTER_DISTRUST_HOOK);
+    assert_eq!((stats.updated, stats.failed, stats.pruned), (0, 1, 0));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+
+    // Once it can be read, it is known to be another song.
+    let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!((stats.updated, stats.failed, stats.pruned), (0, 1, 0));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+}
+
 /// The file that a track moves to, or that a new track is for, is looked at again as well,
 /// whenever it is that it was replaced. The track of the other file keeps its own tags.
 #[test]

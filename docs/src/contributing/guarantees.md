@@ -284,7 +284,8 @@ another track, or another track has the one that it had. Both files are logged,
 the track counts as failed, and the rest goes on. The track keeps its old freshness stamp, so
 [the mount's checks](#after-a-refresh-a-read-gets-the-file-as-the-store-now-describes-it-or-fails)
 continue to apply. A prune keeps the track of a missing file while another one is refused for having that
-file.
+file. A file that could not be read for this, and then can be, is not accepted either, and nothing is
+pruned in that run.
 
 **Limits**
 
@@ -310,6 +311,7 @@ file.
 - `musefs-core/tests/another_tracks_file.rs::a_new_song_under_the_name_of_one_that_was_renamed_is_refused`
 - `musefs-core/tests/another_tracks_file.rs::identical_files_are_refused_only_once_one_is_another`
 - `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_decided_on_is_not_stored`
+- `musefs-core/src/scan/second_writer_tests.rs::a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned`
 - `musefs/tests/cli_process.rs::a_revalidate_of_swapped_files_names_them_and_exits_2`
 
 ### After `musefs migrate`, there is always a store or a snapshot that opens

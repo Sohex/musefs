@@ -62,7 +62,7 @@ it. Raising verbosity during an interactive scan is safe.
   [Scanning](scanning.md#scan).
 - The end-of-scan failure summaries: `failed 38: unparseable=30, io=5,
   oversize=2, rejected=1` (these reasons, plus `unsupported`, `panicked`,
-  `another-track` and `checksum-failed`, partition the `failed` count the CLI reports and the
+  `another-track`, `not-checked` and `checksum-failed`, partition the `failed` count the CLI reports and the
   exit-`2` signal keys on; empty buckets are omitted) and `walk errors 12: unreadable=9, symlink=3` for entries the
   walk never queued. Neither fires on a healthy library.
 - Metadata read in part: `<path>: stored without what could not be read of its
