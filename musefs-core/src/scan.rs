@@ -3355,10 +3355,16 @@ fn run_pipeline(
                 let abs_path = path.clone();
                 #[cfg(test)]
                 fire_after_resolve(path);
-                match probe_file_caught(&abs_path, window, tier, &inodes) {
-                    Ok(ProbeOutcome::Probed(_, stamp, _))
-                        if decided_at.is_some_and(|then| !is_stamp(then, stamp)) =>
-                    {
+                let outcome = probe_file_caught(&abs_path, window, tier, &inodes);
+                let stamp = match &outcome {
+                    Ok(ProbeOutcome::Probed(_, stamp, _)) => Some(*stamp),
+                    Ok(ProbeOutcome::Failed(failure)) => failure.stamp,
+                    _ => None,
+                };
+                let is_another =
+                    (decided_at.zip(stamp)).is_some_and(|(then, now)| !is_stamp(then, now));
+                match outcome {
+                    Ok(_) if is_another => {
                         failures.record(
                             SkipReason::Raced,
                             format_args!(
@@ -4518,7 +4524,8 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        let unchecked = failures.count(SkipReason::Unchecked);
+        // What is at the path of such a file now may be what another track had.
+        let unknown = failures.count(SkipReason::Unchecked) + failures.count(SkipReason::Raced);
         // `still` is why the track goes. It is asked again once nothing else can write.
         let mut prune = |track: musefs_db::Track,
                          reason: PruneReason,
@@ -4534,10 +4541,10 @@ fn revalidate_pass<M>(
                 );
                 return Ok(());
             }
-            if unchecked > 0 {
+            if unknown > 0 {
                 log::warn!(
-                    "kept {}: {unchecked} changed file(s) could not be checked, and one may be \
-                     what its track had; run it again",
+                    "kept {}: {unknown} file(s) could not be checked or changed meanwhile, and one \
+                     may be what its track had; run it again",
                     path.display()
                 );
                 return Ok(());

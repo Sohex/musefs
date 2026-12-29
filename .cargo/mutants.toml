@@ -144,30 +144,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3540:22:',
+'musefs-core/src/scan\.rs:3546:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3635:33:',
+'musefs-core/src/scan\.rs:3641:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3635:48:',
+'musefs-core/src/scan\.rs:3641:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3635:63:',
+'musefs-core/src/scan\.rs:3641:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3649:37:',
+'musefs-core/src/scan\.rs:3655:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3651:41:',
+'musefs-core/src/scan\.rs:3657:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3651:56:',
+'musefs-core/src/scan\.rs:3657:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3651:71:',
+'musefs-core/src/scan\.rs:3657:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3636:21:',
+'musefs-core/src/scan\.rs:3642:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3652:29:',
+'musefs-core/src/scan\.rs:3658:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -185,13 +185,10 @@ exclude_re = [
     # collect_audio yields only existing regular files, so a just-collected file's
     # metadata() fails solely under a TOCTOU race — not reachable from a
     # deterministic test. (The walk yields canonical paths, so there is no second
-    # canonicalize() arm to exclude since #766.) With skip_failed identically 0,
-    # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
-    # (the `+`->`*` variant IS caught, so only `-` is excluded here).
+    # canonicalize() arm to exclude since #766.) The other `skip_failed += 1` counts
+    # the files that are another track's (#890), and is tested.
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:4295:29:',
-    # guard: op="+" fn="revalidate_pass" rows=1
-'musefs-core/src/scan\.rs:4608:29: replace \+ with -',
+'musefs-core/src/scan\.rs:4301:29:',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are

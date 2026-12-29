@@ -93,7 +93,9 @@ back, or if the track has been tagged, scanned or given another file since the p
 that target began. Without `--confirm` it also keeps it if a folder above the file has become a link.
 
 It also keeps the track of a missing file if another track's file has turned out
-[to be that file](#files-that-took-each-others-names).
+[to be that file](#files-that-took-each-others-names). And it deletes nothing in a run in which another
+file changed while it was read, or could not be read at first: that one may be the missing file. Run it
+again.
 
 It does not look for files that have moved. One that was renamed since the last `scan`
 counts as gone, and its track goes with the tags you gave it, so

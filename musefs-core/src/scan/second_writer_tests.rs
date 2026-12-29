@@ -291,6 +291,77 @@ fn a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned() {
     assert_eq!(lib.db.list_tracks().unwrap(), before);
 }
 
+/// What is renamed over a file between the look at it and its update is not known to be the
+/// song of a track whose file is gone by then, whether or not the first look succeeded.
+#[test]
+fn nothing_is_pruned_if_a_file_changed_since_it_was_decided_on() {
+    for unread in [false, true] {
+        let lib = Library::with(&["a", "b", "c"]);
+        let (a, b) = (lib.path("a"), lib.path("b"));
+        if unread {
+            std::fs::rename(&a, &b).unwrap();
+        } else {
+            lib.write("b", 7);
+        }
+        set_checksum_fault(&b, unread);
+        set_hook(&AFTER_DISTRUST_HOOK, move || {
+            set_checksum_fault(&b, false);
+            if unread {
+                std::fs::File::open(&b)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            } else {
+                std::fs::rename(&a, &b).unwrap();
+            }
+        });
+        let before = lib.db.list_tracks().unwrap();
+        let opts = ScanOptions {
+            prune: true,
+            ..ScanOptions::default()
+        };
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        clear_hook(&AFTER_DISTRUST_HOOK);
+        let did = (stats.updated, stats.failed, stats.raced, stats.pruned);
+        assert_eq!(did, (0, 0, 1, 0), "unread: {unread}");
+        assert_eq!(lib.db.list_tracks().unwrap(), before);
+        // The next run finds that it is the song of the other track.
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        assert_eq!((stats.updated, stats.failed, stats.pruned), (0, 1, 0));
+    }
+}
+
+/// One that is replaced by a file that musefs does not serve has changed as well. A prune
+/// does not go by that before the next run has looked at it.
+#[test]
+fn a_file_replaced_by_a_refused_one_since_it_was_decided_on_keeps_its_track() {
+    let wav = |id: &[u8], sample: u8| {
+        let mut wav = [id, b"\x28\0\0\0WAVEfmt \x10\0\0\0"].concat();
+        wav.extend([1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+        wav.extend(b"data\x04\0\0\0");
+        wav.extend([sample; 4]);
+        wav
+    };
+    let lib = Library::with(&["a"]);
+    let song = lib.root.join("song.wav");
+    std::fs::write(&song, wav(b"RIFF", 1)).unwrap();
+    scan_directory(&lib.db, &lib.root).unwrap();
+    std::fs::write(&song, [&wav(b"RIFF", 2)[..], &[0; 8]].concat()).unwrap();
+    let refused = [&wav(b"RF64", 2)[..], &[0; 20]].concat();
+    set_hook(&AFTER_DISTRUST_HOOK, move || {
+        std::fs::write(&song, &refused).unwrap();
+    });
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    clear_hook(&AFTER_DISTRUST_HOOK);
+    assert_eq!((stats.failed, stats.raced, stats.pruned), (0, 1, 0));
+    let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    assert_eq!((stats.failed, stats.raced, stats.pruned), (1, 0, 1));
+}
+
 /// The file that a track moves to, or that a new track is for, is looked at again as well,
 /// whenever it is that it was replaced. The track of the other file keeps its own tags.
 #[test]
