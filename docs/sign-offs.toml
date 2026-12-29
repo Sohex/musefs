@@ -544,4 +544,4 @@ alternatives = """
 - Less: one runner for each 15 mutants. That is three for #934, and about 16 minutes.
 - Make each mutant cheaper, by how the test builds are optimised. That is #903, and needs measuring.
 """
-signed_off = ""
+signed_off = "Conor Futro"
