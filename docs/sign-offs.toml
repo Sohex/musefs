@@ -125,3 +125,29 @@ alternatives = """
   that is pushed to one of its branches.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "v2-before-the-rule"
+proposed = 2026-12-28
+change = """
+Every material change that is on `v2.0.0` and not on `main`, up to and including commit
+d04bdadd6d6b63e880982fd76cbf81e751f7c589: 446 commits, taken as a whole. It covers nothing after that commit.
+"""
+direction = "adds"
+where = ["*"]
+reason = """
+They were made, reviewed and merged before the rule. To go through them again one by one would
+decide little.
+"""
+cost = """
+It holds all four directions, whatever `direction` says. It also accepts changes that were never
+raised with the maintainer. One is known: the 15% limit for the cost of the fingerprint was taken
+out of the docs (a54837c; #909 is still to settle that). Nobody has looked for others, so there may
+be some.
+"""
+alternatives = """
+- A list of all of them, each with its own decision.
+- A list of only those that were never raised.
+- Nothing: they are merged to `main` with no record of a decision.
+"""
+signed_off = ""
