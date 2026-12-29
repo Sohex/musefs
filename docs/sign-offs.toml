@@ -300,3 +300,32 @@ alternatives = """
   someone asked for that".
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "exclude-links-wording"
+proposed = 2026-12-28
+change = """
+The paragraph from `exclude-links-limit`, at the end of "Leaving folders out", is replaced by this:
+
+With `--follow-symlinks`, `--exclude` misses one case. If a symlink outside an excluded directory
+points to a symlink inside it, and that second symlink points to a file or directory outside it,
+that file or directory is still scanned. With `--force`, this replaces the tags you edited for those
+files. Files stored in the excluded directory itself are not affected. To exclude the scanned files
+too, pass the path of the file or directory that the second symlink points to as another `--exclude`.
+"""
+direction = "tightens"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+The signed text is vague: it speaks of "the place where the song is", and not of files and
+directories. Its advice to name the first link is also incomplete: if another symlink leads to
+the same file, the file is still scanned, and `--force` replaces its tags.
+"""
+cost = """
+None in the code. The limit is the same. The advice to exclude the first symlink goes, though it is
+enough where no other symlink leads to the file.
+"""
+alternatives = """
+- Nothing: the text stays as it was signed.
+- Less: change only the last sentence.
+"""
+signed_off = ""
