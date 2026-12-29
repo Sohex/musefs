@@ -264,7 +264,7 @@ alternatives = """
 - More: keep 15% as a limit for the SSD run. Then it has to be measured again now, and by someone
   after each change to the fingerprint.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "exclude-links-limit"
@@ -299,4 +299,4 @@ alternatives = """
 - More: say it on the guarantees page as well, as a limit of "Curated tags and tracks go only when
   someone asked for that".
 """
-signed_off = ""
+signed_off = "Conor Futro"
