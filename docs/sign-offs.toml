@@ -915,4 +915,4 @@ alternatives = """
 - Less: Ogg and MP3 only. M4A, which musefs rewrites the most, stays unchecked.
 - Nothing: mutagen, TagLib and the decoders go on reading the files, and they are not strict.
 """
-signed_off = ""
+signed_off = "Conor Futro"
