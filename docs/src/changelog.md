@@ -2427,6 +2427,9 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- The Rust tests are built with `opt-level = 1`, so that they run faster
+  ([#915](https://github.com/Sohex/musefs/issues/915)). Overflow checks and debug assertions stay on.
+
 - CI gained three checks it never ran. The `check` job builds the docs with
   rustdoc warnings denied, after 21 broken or private intra-doc links, an
   unescaped `Option<Instant>` and a bare URL had accumulated unseen. A new

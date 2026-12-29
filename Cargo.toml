@@ -54,6 +54,11 @@ trivially_copy_pass_by_ref = "allow" # `&[u8; 4]` FourCCs read better than `*b".
 items_after_statements = "allow"     # helper structs/consts defined adjacent to their use
 assert_is_empty = "allow"       # `assert!(x.is_empty())` reads better than `assert_eq!(x, [] as [T; 0])`
 
+# The tests run faster and take a little longer to build. Overflow checks and debug assertions
+# stay on. To debug a test, build it without: `CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test …`.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 # "debuginfo" (not "symbols"/true): keep the symbol table so field panic
 # backtraces stay symbolicated, while still dropping the bulk of the size. This
