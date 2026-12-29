@@ -18,7 +18,7 @@
 #   reason        why, and who has the problem in actual use
 #   cost          what it costs, or what is lost
 #   alternatives  what else could be done, doing less or nothing included
-#   signed_off    the date, and the maintainer's words
+#   signed_off    the maintainers name, with notes if any
 
 [[change]]
 id = "sign-off-check"
