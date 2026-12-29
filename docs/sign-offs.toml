@@ -150,7 +150,7 @@ alternatives = """
 - A list of only those that were never raised.
 - Nothing: they are merged to `main` with no record of a decision.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "material-change-rules"
@@ -189,7 +189,7 @@ this entry was there to sign, since the maintainer had already approved it.
 alternatives = """
 - Nothing: the rules are not written down in the repository.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "working-rules"
