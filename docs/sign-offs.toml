@@ -93,24 +93,34 @@ alternatives = """
 signed_off = ""
 
 [[change]]
-id = "sign-off-check-action-versions"
+id = "sign-off-check-versions"
 proposed = 2026-12-28
 change = """
-In a workflow, the check `sign-off-check` does not count a line that differs only in the version
-of an action: the part after the `@` in `uses: owner/action@version`, and a comment after it.
+The check `sign-off-check` needs no entry for a workflow or the commit hook if only versions in it
+changed: of an action, a tool, a language, a runner or a download. A version is
+  - a number with a dot in it, such as `0.19`, `v1.14.3` or `24.04`;
+  - `v` and a number, such as `v4`;
+  - the id of a commit (40 hex digits) or a SHA-256 (64).
+The glibc of a build target, such as `gnu.2.17`, does not count as one: it is the oldest that a
+release runs on. If anything else in the file changed too, it needs an entry as before.
 """
 direction = "loosens"
 where = ["scripts/check_sign_offs.py"]
 reason = """
-Dependabot looks for new versions of actions each week, and its pull requests change the
-workflows. It cannot write an entry, so the maintainer would have to add and sign one, each time.
+Versions are raised all the time, and Dependabot looks for new ones of actions each week. It cannot
+write an entry, so the maintainer would have to add and sign one, each time.
 """
 cost = """
-A new version of an action can change what a job does, and this check would not say so. The pull
-request still shows it.
+A new version of an action or a tool can change what a job checks, and an older one can be put
+back, and this check would not say so. The pull request still shows it. A limit written with a dot,
+such as `0.15`, looks like a version: there is none in those files now.
+It does not cover the guarantees, CLAUDE.md or the flags: a version there, such as the oldest kernel
+that something works on, is a limit of a promise.
 """
 alternatives = """
 - Nothing: an entry and a signature for each of those pull requests.
+- Less: only the versions of actions, which is what Dependabot changes there.
+- More: versions in the guarantees, CLAUDE.md and the flags too.
 - Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
   that is pushed to one of its branches.
 """
