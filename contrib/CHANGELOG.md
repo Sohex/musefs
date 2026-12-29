@@ -254,10 +254,6 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Fixed
 
-- **A sync no longer deletes the musical key for a custom tag that only looks like it.**
-  Names were compared in any case by the rules of Unicode, where the sign for kelvin is a
-  `K`. Now only the case of ASCII letters is ignored, as the mount does.
-
 - **The Lidarr guide says what an upgrade to another format does with hard links**
   (musefs #918): the file's name changes, so it gets a track of its own, and the old one is
   removed. The guide said that the new file always takes the old one's name. That, renames

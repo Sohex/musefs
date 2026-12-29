@@ -480,6 +480,19 @@ pub fn build_id3v2_segments(
                 buf.extend_from_slice(&data);
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
+            Some(crate::tagmap::Id3Slot::AsSpelled) => {
+                let mut left = tags.clone();
+                while let Some(&TagInput { key, .. }) = left.first() {
+                    let (same, others): (Vec<&TagInput>, _) =
+                        left.into_iter().partition(|t| t.key == *key);
+                    let values: Vec<&str> = same.iter().map(|t| t.value.as_str()).collect();
+                    let data = txxx_frame_data(key, &values.join("\0"));
+                    push_frame_header(&mut buf, b"TXXX", data.len())?;
+                    buf.extend_from_slice(&data);
+                    frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
+                    left = others;
+                }
+            }
             Some(crate::tagmap::Id3Slot::Comment) => {
                 let data = comm_like_frame_data("XXX", "", &joined);
                 push_frame_header(&mut buf, b"COMM", data.len())?;
@@ -2393,6 +2406,31 @@ mod tests {
             "promoted: {tags:?}"
         );
         assert_eq!(read_tags(&tag), own(text), "text: {tags:?}");
+    }
+
+    /// ffmpeg writes such a `TXXX` when it converts a FLAC. Only the key itself is the id of
+    /// the recording, and any other spelling is a custom tag, served as it was.
+    #[test]
+    fn a_custom_tag_named_like_the_recording_id_stays_one() {
+        for name in ["MUSICBRAINZ_TRACKID", "MusicBrainz_TrackId"] {
+            assert_served(
+                &[(name, "a"), (name, "b")],
+                &[],
+                &[(name, "a"), (name, "b")],
+            );
+            // Beside the built-in one, and beside a further value of that.
+            let all = [
+                (name, "a"),
+                ("musicbrainz_trackid", "id"),
+                ("musicbrainz_trackid", "c"),
+                (name, "b"),
+            ];
+            assert_served(
+                &all,
+                &[("musicbrainz_trackid", "id")],
+                &[("musicbrainz_trackid", "c"), (name, "a"), (name, "b")],
+            );
+        }
     }
 
     /// #774: a frame that holds one value takes the first that fits it, and every

@@ -16,6 +16,9 @@ pub(crate) enum Id3Slot {
     Text(&'static [u8; 4]),
     /// A `TXXX` user-defined text frame with this fixed, exact-case description.
     Txxx(&'static str),
+    /// `TXXX` frames named as the key is spelled, for what does not go to a frame that is
+    /// rebuilt from the key itself. A scan takes no other spelling for that key.
+    AsSpelled,
     /// The `COMM` comment frame.
     Comment,
     /// The `USLT` unsynchronised-lyrics frame.
@@ -343,11 +346,11 @@ const VOCAB: &[Entry] = &[
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Status"),
         vorbis: "RELEASESTATUS",
     },
-    // An MP3 has the first one in a `UFID`. A `TXXX` named `MusicBrainz Track Id` is another
-    // place, and so a tag of its own.
+    // An MP3 has the first one in a `UFID`. A `TXXX` of such a name in any other spelling is
+    // another place, and so a tag of its own.
     Entry {
         key: "musicbrainz_trackid",
-        id3: Id3Slot::Txxx("MUSICBRAINZ_TRACKID"),
+        id3: Id3Slot::AsSpelled,
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Track Id"),
         vorbis: "MUSICBRAINZ_TRACKID",
     },

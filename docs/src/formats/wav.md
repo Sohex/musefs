@@ -116,7 +116,8 @@ A file fails to parse, and is counted `unparseable`, when:
   is in `ITRK` as it is in `TRCK`: `3/9`.
 - **Binary ID3 frames and promoted tags** (`POPM`→`rating`/`playcount`,
   MusicBrainz `UFID`→`musicbrainz_trackid`, opaque `PRIV`/`GEOB`/… byte-exact)
-  — classification identical to MP3, only the chunk extraction differs.
+  — classification identical to MP3, only the chunk extraction differs. That goes for a custom
+  `MUSICBRAINZ_TRACKID` too, which [stays one](mp3.md#what-round-trips).
 - **Embedded pictures**: `APIC` frames inside the `id3 ` chunk, MIME +
   picture type + description preserved, image bytes streamed.
 - **Structural chunks**: `fmt ` (required) and `fact` (when present) are
