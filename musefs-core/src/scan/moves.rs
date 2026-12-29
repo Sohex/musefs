@@ -9,6 +9,7 @@
 //! files, since they are not the ones that it has the sizes and times of.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -63,7 +64,7 @@ pub(super) enum LeftBehind {
 }
 
 impl LeftBehind {
-    fn is_still_at(self, path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
+    pub(super) fn is_still_at(self, path: &Path, links: &mut HashMap<PathBuf, bool>) -> bool {
         match self {
             LeftBehind::Nothing => is_gone(path),
             LeftBehind::File(stamp) => still_as_probed(path, stamp),
@@ -245,17 +246,18 @@ pub(super) fn make(
     inodes: &InodeKeeping,
 ) -> Result<Vec<bool>> {
     let mut made = Vec::with_capacity(chains.len());
-    while made.len() < chains.len() {
-        let rest = &chains[made.len()..];
-        let batch = &rest[..batch_of(rest, opts.batch_bytes)];
+    let mut rest = chains;
+    while !rest.is_empty() {
+        let (batch, others) = rest.split_at(batch_of(rest, opts.batch_bytes).get());
         made.extend(make_batch(db, batch, opts, inodes)?);
+        rest = others;
     }
     Ok(made)
 }
 
 /// How many of these chains to make at a time: as many as are within the limits, or one that is not
 /// by itself.
-pub(super) fn batch_of(chains: &[&Chain], max_bytes: u64) -> usize {
+pub(super) fn batch_of(chains: &[&Chain], max_bytes: u64) -> NonZeroUsize {
     let (mut files, mut bytes) = (0, 0u64);
     let fit = chains.iter().take_while(|chain| {
         files += chain.len();
@@ -266,14 +268,14 @@ pub(super) fn batch_of(chains: &[&Chain], max_bytes: u64) -> usize {
         }
         files <= BATCH_FILES && bytes <= max_bytes
     });
-    fit.count().max(1)
+    NonZeroUsize::new(fit.count()).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// What is to be stored of the file that a track goes to: its place in it, and the full hash.
-type Read = (Probed, Option<String>);
+pub(super) type Read = (Probed, Option<String>);
 
 /// Read a file again, or `None` if it is another by now.
-fn read_again(m: &Move, opts: &ScanOptions, inodes: &InodeKeeping) -> Option<Read> {
+pub(super) fn read_again(m: &Move, opts: &ScanOptions, inodes: &InodeKeeping) -> Option<Read> {
     let tier = match opts.checksum {
         ChecksumTier::None => ChecksumTier::Fingerprint,
         tier => tier,
@@ -392,7 +394,7 @@ fn write(store: &mut BulkWriter<'_>, chain: &Chain, files: Vec<Read>) -> Result<
     };
     // No two tracks can have one path, not even for a moment. So until the others are out of
     // its way, each has one that is not canonical, as that of a file always is.
-    if chain.len() > 1 {
+    if !chain.rest.is_empty() {
         for m in chain.moves() {
             point(store, m, Path::new(&format!("//{}", m.track.id)))?;
         }

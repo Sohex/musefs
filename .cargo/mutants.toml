@@ -607,4 +607,27 @@ exclude_re = [
     # as fs_name above. It has a name of its own so that this entry cannot also
     # hide the Linux body's mutant, which the tests kill.
     'musefs-db/src/migrate\.rs:\d+:\d+: replace no_replacing_rename_here -> ',
+
+    # What a scan or revalidate spares itself when there is nothing to find out. With each of
+    # these it asks the store or the plan for more than it needs, and comes to the same: a plan
+    # of files that are all where they were changes nothing. That a command says the same with and
+    # without is what `whose_tests` and the random libraries of `tests/moved_files.rs` check.
+    #
+    # known_among: names are looked up one by one if they are few, or all are read at once.
+    # guard: op=">" fn="known_among" rows=3
+    'musefs-core/src/scan/add\.rs:144:24:',
+    # Survey::is_settled `Ok(false)`: a plan is made though none is needed. `Ok(true)` is caught.
+    'musefs-core/src/scan/survey\.rs:\d+:\d+: replace Survey::is_settled -> Result<bool> with Ok\(false\)',
+    # Survey::take, the guard for a file that is as it was: it is then known by its number instead,
+    # as one that was touched. The guard as `true` is caught.
+    'musefs-core/src/scan/survey\.rs:\d+:\d+: replace match guard looks\(&tracks.n., &stamp\) == Looks::Untouched with false in Survey::take',
+    # Command::settle `is_open`: the same, for a track outside the targets, or one that the walk
+    # came to and that is gone since.
+    # guard: op="&&" fn="Command<'_, M>::settle" rows=1
+    'musefs-core/src/scan/refresh\.rs:311:21:',
+    # guard: op="&&" fn="Command<'_, M>::settle" rows=1
+    'musefs-core/src/scan/refresh\.rs:312:21:',
+    # Command::prune: for a file all rows are read, of which `is_for` takes its own.
+    # guard: op="||" fn="Command<'_, M>::prune" rows=1
+    'musefs-core/src/scan/refresh\.rs:541:38:',
 ]

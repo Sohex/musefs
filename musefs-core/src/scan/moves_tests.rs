@@ -3,6 +3,8 @@
 use super::moves::{self, Chain, make};
 use super::plan::{Makes, Plan};
 use super::*;
+use crate::warn_limit::log_capture::{self, messages_containing};
+use musefs_db::{NewArt, NewTrack, TrackArt};
 
 /// Two songs that have swapped names, a third whose name went to a fourth, and what a
 /// search makes of that.
@@ -28,7 +30,7 @@ fn plan_of(db: &Db, root: &Path, files: Vec<PathBuf>, opts: &ScanOptions) -> Pla
     Plan::make(rows, files, &scope, Makes::All, opts, &inodes, may_go)
 }
 
-fn wav(song: u8) -> Vec<u8> {
+pub(super) fn wav(song: u8) -> Vec<u8> {
     let mut wav = b"RIFF\x64\0\0\0WAVEfmt \x10\0\0\0".to_vec();
     wav.extend([1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
     wav.extend(b"data\x40\0\0\0");
@@ -110,7 +112,7 @@ fn a_ring_and_a_chain_are_made() {
 #[test]
 fn a_chain_of_which_something_has_changed_is_not_made() {
     type Change = fn(&Swapped);
-    let changes: [(&str, [bool; 2], Change); 7] = [
+    let changes: [(&str, [bool; 2], Change); 8] = [
         ("a file of the ring", [false, true], |world| {
             std::fs::write(world.at("1.wav"), wav(9)).unwrap();
         }),
@@ -119,6 +121,20 @@ fn a_chain_of_which_something_has_changed_is_not_made() {
         }),
         ("a track of the ring is gone", [false, true], |world| {
             world.db.delete_track(world.id("1.wav")).unwrap();
+        }),
+        ("another scan has read its file", [true, false], |world| {
+            let track = world.db.get_track(world.id("4.wav")).unwrap().unwrap();
+            let read = NewTrack {
+                backing_path: track.backing_path,
+                format: track.format,
+                audio_offset: track.bounds.audio_offset(),
+                audio_length: track.bounds.audio_length(),
+                backing_size: track.backing_size,
+                backing_mtime_ns: track.backing_mtime_ns + 1,
+                backing_ctime_ns: track.backing_ctime_ns,
+                backing_ino: track.backing_ino,
+            };
+            world.db.upsert_track(&read).unwrap();
         }),
         ("the file of the chain", [true, false], |world| {
             std::fs::write(world.at("3.wav"), wav(9)).unwrap();
@@ -228,6 +244,7 @@ fn a_drive_that_goes_after_the_moves_loses_no_more_tracks() {
 /// to be there, which `--confirm` says nothing against.
 #[test]
 fn a_track_that_is_held_up_outlasts_a_confirmed_prune() {
+    log_capture::install();
     let dir = tempfile::tempdir().unwrap();
     let (root, store) = (dir.path().join("music"), dir.path().join("musefs.db"));
     std::fs::create_dir(&root).unwrap();
@@ -253,6 +270,15 @@ fn a_track_that_is_held_up_outlasts_a_confirmed_prune() {
     AFTER_KNOWN_HOOK.with(|hook| *hook.borrow_mut() = None);
     assert_eq!((stats.pruned, stats.raced), (0, 1));
     assert_eq!(db.list_tracks().unwrap().len(), 3);
+    // Each of the two is told of.
+    let (one, two) = (root.join("1.wav"), root.join("2.wav"));
+    let (one, two) = (one.display(), two.display());
+    for said in [
+        format!("skipping {one}: changed since it was read"),
+        format!("kept the track of {two}: its file is {one} now"),
+    ] {
+        assert!(!messages_containing(&said).is_empty(), "{said}");
+    }
     // Then nobody is in between, and it goes through.
     let stats = revalidate_with(&db, &root, &opts).unwrap();
     assert_eq!((stats.pruned, stats.moved.len(), stats.failed), (1, 1, 0));
@@ -342,24 +368,25 @@ fn a_batch_of_chains_has_its_limits() {
     assert_eq!((ring.len(), chain.len()), (2, 1));
     assert_eq!((kept_of(ring), kept_of(chain)), (88, 44));
 
+    let batch_of = |chains: &[&Chain], max| moves::batch_of(chains, max).get();
     assert_eq!(
-        moves::batch_of(&vec![chain; BATCH_FILES + 1], u64::MAX),
+        batch_of(&vec![chain; BATCH_FILES + 1], u64::MAX),
         BATCH_FILES
     );
     assert_eq!(
-        moves::batch_of(&vec![ring; BATCH_FILES], u64::MAX),
+        batch_of(&vec![ring; BATCH_FILES], u64::MAX),
         BATCH_FILES / 2
     );
-    assert_eq!(moves::batch_of(&[chain; 3], u64::MAX), 3);
-    assert_eq!(moves::batch_of(&[chain; 3], 88), 2);
-    assert_eq!(moves::batch_of(&[chain; 3], 131), 2);
-    assert_eq!(moves::batch_of(&[chain; 3], 132), 3);
-    assert_eq!(moves::batch_of(&[ring; 3], 88), 1);
+    assert_eq!(batch_of(&[chain; 3], u64::MAX), 3);
+    assert_eq!(batch_of(&[chain; 3], 88), 2);
+    assert_eq!(batch_of(&[chain; 3], 131), 2);
+    assert_eq!(batch_of(&[chain; 3], 132), 3);
+    assert_eq!(batch_of(&[ring; 3], 88), 1);
     // One that is long does not come on top of those before it.
     let mut mixed = vec![chain; BATCH_FILES - 1];
     mixed.push(ring);
-    assert_eq!(moves::batch_of(&mixed, u64::MAX), BATCH_FILES - 1);
-    assert_eq!(moves::batch_of(&[ring; 3], 0), 1);
+    assert_eq!(batch_of(&mixed, u64::MAX), BATCH_FILES - 1);
+    assert_eq!(batch_of(&[ring; 3], 0), 1);
 }
 
 /// Each answer is that of the item at its place, however many are asked at a time.
@@ -390,4 +417,173 @@ fn what_is_asked_of_many_comes_back_in_their_order() {
         let most = most.load(std::sync::atomic::Ordering::SeqCst);
         assert!(most <= jobs && (jobs == 1) == (most == 1), "{jobs}: {most}");
     }
+}
+
+/// Of what is read again nothing is taken if it is another file by now.
+#[test]
+fn a_file_that_is_another_by_now_is_not_read_for_a_move() {
+    let world = Swapped::new();
+    let (opts, inodes) = (ScanOptions::default(), InodeKeeping::default());
+    let planned = world.plan.chains[0].last();
+    let of = |change: fn(&mut moves::SongFile)| {
+        let mut to = planned.to.clone();
+        change(&mut to);
+        moves::Move {
+            track: planned.track.clone(),
+            left_behind: planned.left_behind,
+            to,
+        }
+    };
+    let is_read = |m: &moves::Move| moves::read_again(m, &opts, &inodes).is_some();
+    assert!(is_read(&of(|_| {})));
+    assert!(!is_read(&of(|to| to.stamp.mtime_ns += 1)));
+    assert!(!is_read(&of(|to| to.song.fingerprint.push('0'))));
+}
+
+/// A link that led to the file of a track has to be one still, and to lead there.
+#[test]
+fn a_link_is_only_what_it_was_if_it_leads_to_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (file, link) = (root.join("a.wav"), root.join("link.wav"));
+    std::fs::write(&file, wav(1)).unwrap();
+    std::fs::write(root.join("b.wav"), wav(2)).unwrap();
+    let stamp = BackingStamp::from_metadata(&std::fs::metadata(&file).unwrap());
+    let is_as_found =
+        |path: &Path| moves::LeftBehind::LinkTo(stamp).is_still_at(path, &mut HashMap::new());
+    std::os::unix::fs::symlink("a.wav", &link).unwrap();
+    assert!(is_as_found(&link));
+    assert!(!is_as_found(&file));
+    std::fs::remove_file(&link).unwrap();
+    assert!(!is_as_found(&link));
+    std::os::unix::fs::symlink("b.wav", &link).unwrap();
+    assert!(!is_as_found(&link));
+}
+
+/// Only a file as large as that of the track can be it, and none that is not music, or not there.
+#[test]
+fn what_a_prune_cannot_find_a_file_in_is_a_matter_of_sizes() {
+    let world = Swapped::new();
+    let track = world.db.list_tracks().unwrap().remove(0);
+    let root = world.dir.path().canonicalize().unwrap();
+    let size = track.backing_size;
+    let opts = ScanOptions::default();
+    let folder = |left_out: Vec<PathBuf>, unreadable: Vec<(PathBuf, Option<u64>)>| {
+        let mut hidden = moves::Hidden::default();
+        (hidden.left_out, hidden.unreadable) = (left_out, unreadable);
+        let doubt = hidden.doubt(&track, None, &opts);
+        doubt.map(|(_, needs)| needs.folder)
+    };
+    let unread = root.join("unread.wav");
+    for (has, state) in [
+        (Some(size), Some(FolderState::Unread)),
+        (None, Some(FolderState::Unread)),
+        (Some(size + 1), None),
+    ] {
+        assert_eq!(
+            folder(vec![], vec![(unread.clone(), has)]),
+            state,
+            "{has:?}"
+        );
+    }
+
+    let left_out = root.join("left out");
+    std::fs::create_dir(&left_out).unwrap();
+    assert_eq!(folder(vec![root.join("gone.wav")], vec![]), None);
+    std::fs::write(left_out.join("cover.jpg"), wav(1)).unwrap();
+    std::fs::write(left_out.join("long.wav"), [wav(1), wav(1)].concat()).unwrap();
+    assert_eq!(folder(vec![left_out.clone()], vec![]), None);
+    std::fs::write(left_out.join("a.wav"), wav(1)).unwrap();
+    assert_eq!(folder(vec![left_out], vec![]), Some(FolderState::LeftOut));
+}
+
+/// It takes one file that is there, or one of which it is not known that it is gone.
+#[test]
+fn a_target_is_refused_if_all_of_its_files_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name);
+    std::fs::write(at("a.wav"), wav(1)).unwrap();
+    std::os::unix::fs::symlink("a.wav", at("link.wav")).unwrap();
+    let refused = |names: &[&str]| {
+        let paths: Vec<PathBuf> = names.iter().map(|name| at(name)).collect();
+        match refuse_if_all_gone(&root, paths.iter()) {
+            Ok(()) => None,
+            Err(crate::error::CoreError::LibraryMissing { tracks, .. }) => Some(tracks),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(refused(&["b.wav", "c.wav", "link.wav"]), Some(3));
+    assert_eq!(refused(&["b.wav", "a.wav"]), None);
+    assert_eq!(refused(&["link.wav"]), None);
+    assert_eq!(refused(&[]), None);
+}
+
+/// Someone tags the track of a file that is gone, once the prune has begun. It is kept, and that is
+/// said, but not of one that is as it was.
+#[test]
+fn a_track_that_was_tagged_since_a_prune_began_is_kept() {
+    log_capture::install();
+    let dir = tempfile::tempdir().unwrap();
+    let (root, store) = (dir.path().join("music"), dir.path().join("musefs.db"));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let db = Db::open(&store).unwrap();
+    let [tagged, gone] = ["1.wav", "2.wav"].map(|name| root.join(name));
+    for (path, song) in [(&tagged, 1), (&gone, 2), (&root.join("3.wav"), 3)] {
+        std::fs::write(path, wav(song)).unwrap();
+    }
+    let mut opts = ScanOptions::default();
+    scan_directory_with(&db, &root, &opts).unwrap();
+    std::fs::remove_file(&tagged).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    let path = tagged.clone();
+    AFTER_KNOWN_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let other = Db::open(&store).unwrap();
+            let track = other.get_track_by_path(&path).unwrap().unwrap();
+            let tag = Tag::new("title", "new", 0);
+            other.replace_tags(track.id, &[tag]).unwrap();
+        }));
+    });
+    opts.prune = true;
+    let stats = revalidate_with(&db, &root, &opts).unwrap();
+    AFTER_KNOWN_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(stats.pruned, 1);
+    let is_said = |path: &Path| {
+        let said = format!("kept {}: its track has changed meanwhile", path.display());
+        !messages_containing(&said).is_empty()
+    };
+    assert!(is_said(&tagged) && !is_said(&gone));
+    assert!(db.get_track_by_path(&tagged).unwrap().is_some());
+}
+
+/// Its picture goes with the track that another one displaced, also if the target is a file.
+#[test]
+fn a_prune_of_a_file_deletes_the_pictures_that_no_track_has() {
+    let world = Swapped::new();
+    let id = world.id("3.wav");
+    let art = NewArt {
+        data: vec![0xEE; 16],
+    };
+    let art_id = world.db.upsert_art(&art).unwrap();
+    let link = TrackArt {
+        art_id,
+        picture_type: 3,
+        description: String::new(),
+        mime: "image/png".to_owned(),
+        width: None,
+        height: None,
+        colors: 0,
+        depth: 0,
+        ordinal: 0,
+    };
+    world.db.set_track_art(id, &[link]).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let stats = revalidate_with(&world.db, &world.at("3.wav"), &opts).unwrap();
+    assert_eq!((stats.pruned, stats.moved.len()), (1, 1));
+    assert!(world.db.get_art(art_id).unwrap().is_none());
 }

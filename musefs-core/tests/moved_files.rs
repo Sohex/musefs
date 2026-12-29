@@ -4053,3 +4053,169 @@ fn a_copy_gets_no_track_while_a_file_cannot_be_looked_at() {
         );
     }
 }
+
+/// Two tracks had the same song. A forced scan gives one the tags of what is at its path now, so the
+/// song that has a new name can only be that of the other.
+#[test]
+fn a_forced_scan_does_not_count_a_track_that_it_reads_anew() {
+    let world = library(&[("a.wav", 3), ("b.wav", 3), ("k.wav", 6)]);
+    let of_b = world.db.get_track_by_path(&world.at("b.wav")).unwrap();
+    write_song(&world.at("new"), 9);
+    world.rename("new", "a.wav");
+    std::fs::copy(world.at("b.wav"), world.at("n.wav")).unwrap();
+    world.delete("b.wav");
+    let forced = World::options(|o| o.force = true);
+    scan_directory_with(&world.db, &world.root(), &forced).unwrap();
+    let at_n = world.db.get_track_by_path(&world.at("n.wav")).unwrap();
+    assert_eq!(at_n.map(|t| t.id), of_b.map(|t| t.id));
+    assert_eq!(world.db.list_tracks().unwrap().len(), 3);
+}
+
+/// A forced scan takes no track from a path that has a file, though that is outside its target.
+#[test]
+fn a_forced_scan_leaves_no_file_without_a_track() {
+    for force in [false, true] {
+        let world = library(&[("in/k.wav", 6), ("out/a.wav", 3)]);
+        world.rename("out/a.wav", "in/n.wav");
+        write_song(&world.at("out/a.wav"), 9);
+        let opts = World::options(|o| o.force = force);
+        scan_directory_with(&world.db, &world.at("in"), &opts).unwrap();
+        let has_moved = !stored(&world).contains_key("out/a.wav");
+        assert_eq!(has_moved, !force);
+        assert!(stored(&world).contains_key("in/n.wav"));
+    }
+}
+
+/// What is at an excluded path is not there for a scan, so it does not count among the files that a
+/// track can go to, even if its track had another.
+#[test]
+fn a_file_over_an_excluded_one_does_not_keep_a_track_from_a_copy() {
+    let world = library(&[("ex/x.wav", 3), ("b.wav", 6), ("k.wav", 9)]);
+    world.rename("b.wav", "ex/x.wav");
+    std::fs::copy(world.at("ex/x.wav"), world.at("n.wav")).unwrap();
+    let excluding = World::options(|o| o.exclude = Exclusions::new(&["ex".into()]).unwrap());
+    let stats = scan_directory_with(&world.db, &world.root(), &excluding).unwrap();
+    assert_eq!((stats.scanned, stats.failed), (1, 0));
+    assert_eq!(stored(&world)["n.wav"], (Some(6), Some(title_of(6))));
+}
+
+/// The file of a track went over another one, of another size. A copy of it is not it.
+#[test]
+fn a_file_that_went_over_one_of_another_size_is_found_there() {
+    // 3 and 6 are as large, and 4 is larger.
+    let world = library(&[("a.wav", 3), ("b.wav", 4), ("k.wav", 6)]);
+    world.rename("a.wav", "b.wav");
+    std::fs::copy(world.at("b.wav"), world.at("n.wav")).unwrap();
+    world.scan();
+    let now = stored(&world);
+    assert_eq!(now["a.wav"].1, Some(title_of(3)));
+    assert_ne!(
+        now.get("n.wav").and_then(|n| n.1.clone()),
+        Some(title_of(3))
+    );
+}
+
+/// With links followed a file goes by all of its names. One that is no song's is none of them.
+#[test]
+fn a_hard_link_with_another_ending_gets_no_track() {
+    let mut world = World::new(0);
+    // Whichever of the two a folder has first.
+    for n in 0..8 {
+        let [song, other] = [format!("s{n}.wav"), format!("a{n}.txt")];
+        let [first, second] = if n % 2 == 0 {
+            [&song, &other]
+        } else {
+            [&other, &song]
+        };
+        write_song(&world.at(first), 3 * n + 3);
+        std::fs::hard_link(world.at(first), world.at(second)).unwrap();
+    }
+    world.follow = true;
+    let follow = World::options(|o| o.follow_symlinks = true);
+    scan_directory_with(&world.db, &world.root(), &follow).unwrap();
+    let names: Vec<String> = stored(&world).into_keys().collect();
+    let songs: Vec<String> = (0..8).map(|n| format!("s{n}.wav")).collect();
+    assert_eq!(names, songs);
+}
+
+/// All that is left of a target is where a link leads out of it, which says nothing of the drive that
+/// the target is on. So no track goes there with a prune that is refused.
+#[test]
+fn a_prune_that_is_refused_moves_nothing_out_of_its_target() {
+    let refused = |prune: bool, confirmed: bool| {
+        let world = library(&[("in/a.wav", 3), ("in/b.wav", 6), ("in/c.wav", 9)]);
+        rename(&world, &[("in/a.wav", "out/a.wav")]);
+        world.delete("in/b.wav");
+        world.delete("in/c.wav");
+        std::os::unix::fs::symlink("../out", world.at("in/link")).unwrap();
+        let before = stored(&world);
+        let opts = World::options(|o| {
+            (o.prune, o.prune_confirmed, o.follow_symlinks) = (prune, confirmed, true);
+        });
+        let done = revalidate_with(&world.db, &world.at("in"), &opts);
+        let has_moved = stored(&world).contains_key("out/a.wav");
+        assert_eq!(stored(&world) == before, !has_moved);
+        assert_eq!(done.is_err(), !has_moved, "{done:?}");
+        !has_moved
+    };
+    assert!(refused(true, false));
+    assert!(!refused(true, true));
+    assert!(!refused(false, false));
+}
+
+/// The file of the track can be one that cannot be read, so it stays as it is. Once that is confirmed
+/// to be no matter, what is at its path is its file.
+#[test]
+fn a_confirmed_prune_takes_what_is_in_the_place_of_a_file() {
+    let world = library(&[("a.wav", 3), ("k.wav", 6)]);
+    world.rename("a.wav", "x.wav");
+    write_song(&world.at("a.wav"), 9);
+    // Not by its inode number, which would tell.
+    std::fs::copy(world.at("x.wav"), world.at("n.wav")).unwrap();
+    world.delete("x.wav");
+    set_mode(&world.at("n.wav"), 0);
+    if std::fs::File::open(world.at("n.wav")).is_ok() {
+        return; // root
+    }
+    prune_each(&world, &[world.root()], |_| {});
+    assert_eq!(stored(&world)["a.wav"], (None, Some(title_of(3))));
+    prune_each(&world, &[world.root()], |o| o.prune_confirmed = true);
+    assert_eq!(stored(&world)["a.wav"], (Some(9), Some(title_of(3))));
+}
+
+/// The full hash says that it is another file, though it looks the same. So it is a new one, also if
+/// the track that it is not of is excluded.
+#[test]
+fn a_file_that_the_match_refuses_for_an_excluded_track_is_a_new_one() {
+    for (differs, scanned) in [(false, 0), (true, 1)] {
+        let world = library(&[("ex/a.wav", 3), ("k.wav", 6)]);
+        let full = World::options(|o| o.checksum = ChecksumTier::Full);
+        revalidate_with(&world.db, &world.root(), &full).unwrap();
+        if differs {
+            let track = world.db.get_track_by_path(&world.at("ex/a.wav")).unwrap();
+            let hash = "0".repeat(64);
+            let keep = musefs_db::ChecksumWrite::Keep;
+            let other = musefs_db::ChecksumWrite::Set(&hash);
+            (world.db)
+                .set_track_checksums(track.unwrap().id, keep, other)
+                .unwrap();
+        }
+        std::fs::copy(world.at("ex/a.wav"), world.at("n.wav")).unwrap();
+        world.delete("ex/a.wav");
+        let excluding = World::options(|o| o.exclude = Exclusions::new(&["ex".into()]).unwrap());
+        let stats = scan_directory_with(&world.db, &world.root(), &excluding).unwrap();
+        assert_eq!((stats.scanned, stats.failed), (scanned, 1 - scanned));
+    }
+}
+
+/// A file that is no song is not that of a track, also if it is a target next to its folder.
+#[test]
+fn a_target_that_is_no_song_keeps_no_track() {
+    let world = library(&[("a.wav", 3), ("b.wav", 6)]);
+    world.rename("b.wav", "b.txt");
+    set_mode(&world.at("b.txt"), 0);
+    let done = prune_each(&world, &[world.root(), world.at("b.txt")], |_| {});
+    let done = done[0].as_ref().unwrap();
+    assert_eq!((done.pruned, done.kept, done.failed), (1, 0, 0));
+    assert_eq!(stored(&world), titled(&[("a.wav", 3)]));
+}

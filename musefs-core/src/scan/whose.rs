@@ -265,11 +265,6 @@ fn identity(stamp: &BackingStamp) -> Option<Identity> {
     Some((stamp.ino?, stamp.size))
 }
 
-fn is_the_file(track: &TrackFact, file: &FileFact) -> bool {
-    let had = identity(&track.stamp);
-    had.is_some() && had == identity(&file.stamp)
-}
-
 fn has_its_bytes(track: &TrackFact, file: &FileFact) -> bool {
     matches!((&track.fingerprint, &file.bytes), (Some(had), Bytes::Known(has)) if *had == has.fingerprint)
 }
@@ -303,10 +298,9 @@ pub(super) fn may_be_its_file(
     {
         return Some(at);
     }
-    // What is at its path is judged by itself.
-    let can_be = |&&f: &&FileNo| {
-        owner[f].is_none() && (track.there != There::File(f) || is_the_file(track, &files[f]))
-    };
+    // What is at its path is judged by itself. If that has the inode number of the one before, the
+    // track has it already.
+    let can_be = |&&f: &&FileNo| owner[f].is_none() && track.there != There::File(f);
     let places = Clue::of_track(track).filter_map(|clue| by.0.get(&clue));
     places.flatten().find(can_be).copied()
 }
@@ -571,9 +565,7 @@ pub(super) fn decide(
             && matches!(files[f].bytes, Bytes::Known(_) | Bytes::NotAsked));
         deal.fate[n] = Some(match perhaps {
             Some(_) if has_one && prunes == Prunes::Confirmed => Fate::Adopts,
-            Some(f) if has_one && track.fingerprint.is_none() && !is_the_file(track, &files[f]) => {
-                Fate::Guess(f)
-            }
+            Some(f) if has_one && track.fingerprint.is_none() => Fate::Guess(f),
             Some(f) => Fate::Perhaps(f),
             None if has_one => Fate::Adopts,
             None => Fate::Missing,

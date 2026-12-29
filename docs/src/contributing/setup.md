@@ -131,7 +131,9 @@ truth — CI and local runs invoke the same scripts, so they can't drift:
   kernel module. Run by `run-local.sh` and CI.
 - `run-e2e.sh` — in-guest: `cargo test --workspace` then the `--ignored` FUSE
   e2e suite (guards that `ffmpeg` is present so the decode/encode tests don't
-  silently skip).
+  silently skip). It turns off `fuser`'s debug assertions, one of which is wrong on
+  FreeBSD and ends the refresh thread. If you run the e2e tests there by hand, pass
+  `--config profile.dev.package.fuser.debug-assertions=false` to `cargo test` too.
 - `serial-run.py` — drives the VM over its serial console (the console driver
   used by `run-local.sh`).
 

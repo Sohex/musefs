@@ -4072,6 +4072,8 @@ mod bounded_probe_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
+mod message_tests;
+#[cfg(test)]
 mod moves_tests;
 #[cfg(test)]
 mod ogg_probe_tests;

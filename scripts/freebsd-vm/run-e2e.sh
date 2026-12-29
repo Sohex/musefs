@@ -20,11 +20,18 @@ command -v ffmpeg >/dev/null 2>&1 || {
     exit 1
 }
 
+# fuser asserts, in debug builds only, that the kernel takes every byte of a message.
+# FreeBSD's takes a dropped name without the NUL at its end and reports one byte less, having
+# done what was asked, and the assertion then kills the refresh thread. Only here, since
+# fuser's other assertions are of use elsewhere, and a profile cannot be for one platform.
+# Remove this once fuser allows for it.
+NO_FUSER_ASSERTS='profile.dev.package.fuser.debug-assertions=false'
+
 # Full workspace (unit + integration, excludes the #[ignore]d FUSE e2e).
-cargo test --workspace
+cargo test --config "$NO_FUSER_ASSERTS" --workspace
 
 # The FUSE end-to-end tests (mount/read-through + ffmpeg decode/encode
 # fidelity). Passthrough-specific e2e (the `metrics`-gated tests) are Linux-only
 # and intentionally NOT run here: FreeBSD has no kernel passthrough, so
 # StructureOnly falls back to daemon serving (verified by the standard suite).
-cargo test -p musefs-fuse --no-fail-fast -- --ignored
+cargo test --config "$NO_FUSER_ASSERTS" -p musefs-fuse --no-fail-fast -- --ignored

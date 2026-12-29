@@ -387,6 +387,35 @@ mod tests {
         );
     }
 
+    /// Only if it is as it was read: its tags may be others by now.
+    #[test]
+    fn a_bulk_writer_deletes_a_track_that_is_as_it_was_read() {
+        let db = Db::open_in_memory().unwrap();
+        let id = db
+            .upsert_track(&NewTrack {
+                backing_path: "/m/a.flac".into(),
+                format: Format::Flac,
+                audio_offset: 100,
+                audio_length: 200,
+                backing_size: 300,
+                backing_mtime_ns: 1,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        let read = db.get_track(id).unwrap().unwrap();
+        db.replace_tags(id, &[Tag::new("title", "mine", 0)])
+            .unwrap();
+        let mut writer = db.bulk_writer().unwrap();
+        assert!(!writer.delete_track_as_read(&read).unwrap());
+        writer.commit().unwrap();
+        let now = db.get_track(id).unwrap().unwrap();
+        let mut writer = db.bulk_writer().unwrap();
+        assert!(writer.delete_track_as_read(&now).unwrap());
+        writer.commit().unwrap();
+        assert!(db.get_track(id).unwrap().is_none());
+    }
+
     #[test]
     fn apply_bulk_pragmas_self_sets_non_default_pragmas() {
         let db = Db::open_in_memory().unwrap();
