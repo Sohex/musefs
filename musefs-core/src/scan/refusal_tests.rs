@@ -22,13 +22,13 @@ fn fmt() -> Vec<u8> {
     )
 }
 
-fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(super) fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(8 + payload.len()).unwrap().to_be_bytes();
     [&len[..], kind, payload].concat()
 }
 
 /// An `M4A` of the boxes before `mdat`'s and after it, with a track as the scan wants.
-fn m4a(before: &[u8], after: &[u8]) -> Vec<u8> {
+pub(super) fn m4a(before: &[u8], after: &[u8]) -> Vec<u8> {
     let hdlr = [&[0; 8][..], b"soun", &[0; 12]].concat();
     let stbl = bx(b"stbl", &bx(b"stco", &[0, 0, 0, 0, 0, 0, 0, 0]));
     let mdia = [bx(b"hdlr", &hdlr), bx(b"minf", &stbl)].concat();

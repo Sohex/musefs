@@ -414,6 +414,11 @@ tags. Copy the new unit, set your library path in it, and run `systemctl --user 
 [adds new files each day as well](integrations/systemd.md#install), and has the prune as a line to
 turn on.
 
+**The `._` files that macOS writes beside songs count as `skipped`**
+([#892](https://github.com/Sohex/musefs/issues/892)), no longer as `failed`, and do not make `scan`
+exit `2`. There is nothing to do. If you left them out with a wrapper script, or did not go by the exit code
+because of them, [that is no longer needed](guide/scanning.md#files-that-macos-writes-beside-songs).
+
 **Other `scan` output a script may read:**
 
 - A file whose metadata exceeds a store limit — an oversize tag, picture or

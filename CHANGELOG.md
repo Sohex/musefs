@@ -532,6 +532,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The `._` files that macOS writes beside songs no longer fail a scan**
+  ([#892](https://github.com/Sohex/musefs/issues/892)). On exFAT and FAT drives and many network
+  shares there is a `._01.flac` for each `01.flac`. Every `scan` counted them as failed and exited
+  `2`, so `scan && mount` never got to the mount. They are `skipped` now, by their name and their first
+  bytes. [More in the guide](docs/src/guide/scanning.md#files-that-macos-writes-beside-songs).
+
 - **An M4A keeps the tags that musefs has no name for**
   ([#932](https://github.com/Sohex/musefs/issues/932)), such as the narrator, the publisher and the
   descriptions of an audiobook. They were dropped. They are kept under the name they have in the

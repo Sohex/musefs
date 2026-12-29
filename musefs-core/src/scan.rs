@@ -173,9 +173,10 @@ pub enum ScanProgress<'a> {
         total: u64,
         path: &'a Path,
     },
-    /// A dispatched file finished without being committed — it failed to probe
-    /// or raced. `done` shares the same 1..=total sequence as [`Self::Ingested`],
-    /// so together they always reach `total` however many files fail (#655).
+    /// A dispatched file finished without being committed — it failed to probe,
+    /// raced, or was no song but a file of macOS beside one (#892). `done` shares
+    /// the same 1..=total sequence as [`Self::Ingested`], so together they always
+    /// reach `total` however many files fail (#655).
     ///
     /// There is no `path`: the failure was recorded on a probe worker, and only
     /// the count crosses back to the writer thread a [`ProgressSink`] may be
@@ -246,6 +247,15 @@ impl SkipTally {
             .and_then(|e| e.to_str())
             .map_or_else(|| "<none>".to_string(), str::to_ascii_lowercase);
         *self.by_ext.entry(ext).or_insert(0) += 1;
+    }
+
+    /// Record `n` files that [`is_appledouble`] found, under a name of their own: by their
+    /// extension they would look like songs that were left out.
+    fn record_appledouble(&mut self, n: u64) {
+        if n > 0 {
+            self.total += n;
+            *self.by_ext.entry("appledouble".into()).or_insert(0) += n;
+        }
     }
 
     /// The end-of-scan summary line, e.g. `skipped 42: jpg=20, cue=10, log=8,
@@ -670,6 +680,39 @@ fn is_supported_audio(path: &Path) -> bool {
         || has_ext(path, "m4b")
         || has_ogg_ext(path)
         || has_ext(path, "wav")
+}
+
+/// How an AppleDouble file begins: its number, and version 2. The number alone is not
+/// enough, since an M4A whose first box has that size begins with it too.
+const APPLEDOUBLE: [u8; 8] = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00];
+
+/// Is this one of the files that macOS writes beside each song on a drive or share that has
+/// no room for its extra file data (#892)? `scan` counts those as skipped, not as failed.
+///
+/// This is an exception for one kind of file, and no precedent. It is made because
+///
+/// 1. the system writes them, not the user, who has nothing to fix, and they come back;
+/// 2. the system gives them the extension of music, `._01.flac` for `01.flac`, which is the
+///    only reason why a scan takes them for songs at all;
+/// 3. they are known by a fixed signature, not guessed to be no music as they did not parse;
+/// 4. no song is lost: no format that musefs serves has a file with that name and those bytes.
+///
+/// A file that is common, a nuisance or probably junk is still a failure if it does not
+/// parse. The contents still do not choose the parser. Another exception needs the
+/// maintainer's sign-off, as this one did (`scan-skips-appledouble` in `docs/sign-offs.toml`),
+/// and meeting these four points does not grant it.
+///
+/// One that cannot be read is not known to be one, and is left to the probe to report.
+fn is_appledouble(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileExt;
+    if !(path.file_name()).is_some_and(|name| name.as_bytes().starts_with(b"._")) {
+        return false;
+    }
+    let mut start = [0; APPLEDOUBLE.len()];
+    crate::freshness::open_backing(path)
+        .and_then(|file| file.read_exact_at(&mut start, 0))
+        .is_ok_and(|()| start == APPLEDOUBLE)
 }
 
 /// Walk `root` with a throwaway failure tally — the callers that do not
@@ -3129,7 +3172,8 @@ fn ingest_bulk(
 /// a single audio file (only that file is scanned) or a directory (walked
 /// recursively). Files whose extension is not a supported audio format
 /// increment `ScanStats::skipped` and are tallied by extension for the
-/// end-of-scan summary log line (#341); supported-extension files with a
+/// end-of-scan summary log line (#341), and so do the files that macOS writes
+/// beside songs (#892); supported-extension files with a
 /// per-file I/O or parse error increment `ScanStats::failed` and do not abort
 /// the scan. Those failures are tallied by reason and summarized at the end too
 /// (#651), and their per-file warns are capped per reason so a whole unreadable
@@ -3228,7 +3272,8 @@ fn scan_directory_in(
         &Arc::default(),
         inodes,
     )?;
-    // skipped is tallied during the walk, not the pipeline
+    // The rest of the skipped files is tallied during the walk, not the pipeline.
+    tally.record_appledouble(stats.skipped);
     stats.skipped = tally.total;
     stats.already_present += already_present;
     // Per-extension breakdown of the skip count, so a large `skipped` is
@@ -3262,7 +3307,7 @@ fn log_failure_summaries(failures: &FailureTally) {
     }
 }
 
-/// Dispatched files that finished without being committed: probe failures plus
+/// Probed files that finished without being committed: probe failures plus
 /// races. Both leave the writer with nothing to persist, so both have to
 /// advance the progress sequence for it to reach the walked total (#655).
 ///
@@ -3315,6 +3360,7 @@ fn run_pipeline(
     let budget = Arc::new(ByteBudget::new(cap));
     let failed = Arc::new(AtomicU64::new(0));
     let raced = Arc::new(AtomicU64::new(0));
+    let appledouble = Arc::new(AtomicU64::new(0));
     let failed_before = failures.failed_total();
 
     // Work queue: a shared slice with an atomic cursor — each worker claims the
@@ -3331,6 +3377,7 @@ fn run_pipeline(
         let budget = Arc::clone(&budget);
         let failed = Arc::clone(&failed);
         let raced = Arc::clone(&raced);
+        let appledouble = Arc::clone(&appledouble);
         let failures = Arc::clone(failures);
         let unsupported = Arc::clone(unsupported);
         let inodes = Arc::clone(inodes);
@@ -3355,6 +3402,13 @@ fn run_pipeline(
                 let abs_path = path.clone();
                 #[cfg(test)]
                 fire_after_resolve(path);
+                // Only a scan: a revalidate gets here with the file of a track, and if that
+                // is no song any more, it has to say so.
+                if policy.writes_metadata() && is_appledouble(path) {
+                    log::debug!("skipping {}: an AppleDouble file of macOS", path.display());
+                    appledouble.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let outcome = probe_file_caught(&abs_path, window, tier, &inodes);
                 let stamp = match &outcome {
                     Ok(ProbeOutcome::Probed(_, stamp, _)) => Some(*stamp),
@@ -3604,7 +3658,7 @@ fn run_pipeline(
         let tallied = uncommitted_total(
             failed.load(Ordering::Relaxed),
             raced.load(Ordering::Relaxed),
-        );
+        ) + appledouble.load(Ordering::Relaxed);
         // A bounded `for` rather than a `while` advancing its own cursor: the
         // loop cannot outrun the tally, and it holds no increment whose failure
         // to advance would spin forever.
@@ -3699,7 +3753,8 @@ fn run_pipeline(
 
     let stats = ScanStats {
         scanned,
-        skipped: 0,            // counted at walk time; filled in by scan_directory_with
+        // Those that the walk skipped are added by scan_directory_with.
+        skipped: appledouble.load(Ordering::Relaxed),
         already_present: left, // and those known before, by scan_directory_with
         failed: failed.load(Ordering::Relaxed),
         raced: raced.load(Ordering::Relaxed),
@@ -3715,13 +3770,13 @@ fn run_pipeline(
         "every scan failure must be tallied by reason"
     );
     // The companion invariant for the progress bar: every dispatched file is
-    // committed, failed, or raced, so the two progress events must together
+    // committed, failed, raced, or skipped here, so the two progress events must together
     // account for the walked total. If this ever trips, the bar has silently
     // gone back to stalling short of 100% (#655).
     debug_assert_eq!(
         finished, total,
-        "progress must reach the walked total (scanned {} + left {} + failed {} + raced {})",
-        stats.scanned, left, stats.failed, stats.raced
+        "progress must reach the walked total (scanned {} + left {} + skipped {} + failed {} + raced {})",
+        stats.scanned, left, stats.skipped, stats.failed, stats.raced
     );
     Ok(stats)
 }
@@ -4871,6 +4926,8 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
     hook.with(|h| *h.borrow_mut() = None);
 }
 
+#[cfg(test)]
+mod appledouble_tests;
 #[cfg(test)]
 mod bounded_probe_tests;
 #[cfg(test)]
