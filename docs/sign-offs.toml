@@ -800,3 +800,70 @@ alternatives = """
 - Less: add `artists` and leave `artist` as it is. No folder moves, but `artist` is not what beets writes.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "original-year-not-stored"
+proposed = 2026-12-29
+change = """
+The beets plugin writes the original date as `originaldate` only, and not `original_year` beside it. This
+replaces that part of point 2 of `standard-tag-keys`; the rest of it stays. `original_year` goes into the
+table of old and new names in the release notes. Whoever wants the year alone adds
+`original_year: original_year` to `fields:` in the beets config. For a song without one, that line then
+writes nothing, where it writes `0` today.
+"""
+direction = "removes"
+where = ["contrib/beets/beetsplug/_core.py", "docs/src/release-notes.md", "docs/src/integrations/beets.md"]
+reason = """
+Two tags for one date can disagree: a tool that sets `originaldate` in the store leaves the old
+`original_year`, until beets syncs again. The store should not make up for what a template cannot do.
+"""
+cost = """
+A template with `$original_year` gives `Unknown` from the next sync on, until it is changed or the line is
+added to the config. Only the release notes and the beets page say so.
+"""
+alternatives = """
+- Nothing: both are stored, as signed in `standard-tag-keys`.
+- More: a template that can take the year out of a date. That is #938, and can follow.
+"""
+signed_off = ""
+
+[[change]]
+id = "names-of-one-field"
+proposed = 2026-12-29
+change = """
+A rule for two names of the same thing, such as `initialkey` from beets and `key` from Picard: they are one
+field if the file has one place for them, and else two. So a sync of beets
+  - replaces and removes the other name where both go to the same place: the key in an MP3, a WAV or an
+    M4A, or `TPUB` for the `label` of an MP3;
+  - leaves it where the file has a place for each: `KEY` beside `INITIALKEY` in FLAC and Ogg, and
+    `REMIXER` beside `REMIXERS` in an M4A.
+The one exception: with the original date of an M4A it also replaces `ORIGINAL YEAR`, a second place that
+beets itself writes the date to, and reads first.
+
+In the guarantee "The beets plugin changes only the tags that it wrote", the limit "A tag of the same name as
+a field that beets manages is the plugin's, whoever wrote it" also covers another name for the same place
+in the file, and that exception. The rule goes into the page on `python-musefs`.
+Tests: beets and Picard write the same track, in either order, in each kind of file.
+"""
+direction = "loosens"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/integrations/python-musefs.md",
+  "contrib/python-musefs/src/musefs_common/store.py",
+]
+reason = """
+With both names in the store, a file with one place for them would have the old value beside the new one.
+Where there are two places, beets leaves the other alone in a real file too, and musefs does not guess which
+of them somebody wants.
+"""
+cost = """
+If the key is cleared in beets, a `key` that Picard wrote for that MP3 goes with it. And a player that reads
+only `REMIXER` in an M4A shows what Picard wrote, also after an edit in beets.
+"""
+alternatives = """
+- One field everywhere: nothing old is left, but beets would remove tags that Picard wrote, and that have
+  their own place in the file.
+- Picard's names only: beets then does not find its key in FLAC and Ogg, or its remixers in an M4A.
+- Nothing: the code does this, and the guarantee does not say so.
+"""
+signed_off = ""
