@@ -159,11 +159,11 @@ whose own name is left out, or one inside another target that leaves it out. Wha
 known by the link: give the path of the link, not its name, if another target names the folder
 behind it.
 
-With `--follow-symlinks`, a link can lead to another link that is in a folder you left out. What
-that second link leads to, if it is outside the folder, is scanned as if the folder were not
-there. With `--force` too, that replaces the tags you edited. Files that are in the folder itself
-are left alone. To leave out such a song as well, name the first link, or the place where the
-song is.
+With `--follow-symlinks`, `--exclude` misses one case. If a symlink outside an excluded directory
+points to a symlink inside it, and that second symlink points to a file or directory outside it,
+that file or directory is still scanned. With `--force`, this replaces the tags you edited for those
+files. Files stored in the excluded directory itself are not affected. To exclude the scanned files
+too, pass the path of the file or directory that the second symlink points to as another `--exclude`.
 
 ### Files musefs does not serve
 
