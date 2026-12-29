@@ -84,7 +84,7 @@ list.
 
 `cargo install musefs` compiles the latest release; building needs Rust 1.95
 or newer (2024 edition) plus a C compiler, for the bundled SQLite, and `make`,
-for jemalloc. No FUSE headers or `pkg-config` are needed: musefs does not link
+for jemalloc (not on FreeBSD). No FUSE headers or `pkg-config` are needed: musefs does not link
 libfuse (on Linux it mounts through `fusermount3`). To install the latest
 development version instead:
 
@@ -101,7 +101,7 @@ resident memory for the long-lived mount daemon under heavy concurrent reads).
 Distribution packagers or anyone debugging memory with valgrind/heaptrack can
 build against the system allocator instead with
 `cargo build -p musefs --no-default-features` (or `cargo install musefs
---no-default-features`).
+--no-default-features`). On FreeBSD it always uses the system's, which is jemalloc too.
 
 ## Platform support
 

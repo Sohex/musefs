@@ -1,6 +1,9 @@
 use musefs_cli::run;
 
-#[cfg(feature = "jemalloc")]
+// Not on FreeBSD, whose own allocator is jemalloc. A second one takes over the
+// `_malloc_thread_cleanup` that its thread library calls, so the first keeps what it had for
+// threads that are gone, and a later thread crashes on that as it starts.
+#[cfg(all(feature = "jemalloc", not(target_os = "freebsd")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -8,7 +11,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// pages to the OS (the RSS-creep fix in #360). Best-effort: unsupported on some
 /// platforms (notably macOS), where it logs at debug and continues — jemalloc
 /// stays active and still purges on allocation activity.
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(target_os = "freebsd")))]
 fn enable_jemalloc_background_thread() {
     if let Err(e) = tikv_jemalloc_ctl::background_thread::write(true) {
         log::debug!("jemalloc background_thread unavailable: {e}");
@@ -20,7 +23,7 @@ fn enable_jemalloc_background_thread() {
 /// this binary installs jemalloc as the `#[global_allocator]`; `musefs-fuse`
 /// stays allocator-agnostic and receives this via `set_alloc_probe`. Best-effort:
 /// any ctl failure maps to `None` rather than panicking.
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", not(target_os = "freebsd")))]
 fn jemalloc_stats() -> Option<musefs_fuse::AllocatorStats> {
     use tikv_jemalloc_ctl::{epoch, stats};
     epoch::advance().ok()?;
@@ -53,7 +56,7 @@ fn main() -> std::process::ExitCode {
             .build();
     let level = logger.filter();
     musefs_cli::install_logger(Box::new(logger), level);
-    #[cfg(feature = "jemalloc")]
+    #[cfg(all(feature = "jemalloc", not(target_os = "freebsd")))]
     {
         enable_jemalloc_background_thread();
         musefs_fuse::set_alloc_probe(jemalloc_stats);
@@ -67,7 +70,22 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(all(test, feature = "jemalloc"))]
+#[cfg(all(test, target_os = "freebsd"))]
+mod freebsd_tests {
+    /// With a second jemalloc in the program this ends in a crash.
+    #[test]
+    fn threads_can_start_after_others_have_ended() {
+        for _ in 0..500 {
+            std::thread::scope(|scope| {
+                for n in 1..9 {
+                    scope.spawn(move || std::hint::black_box(vec![0u8; n * 100]));
+                }
+            });
+        }
+    }
+}
+
+#[cfg(all(test, feature = "jemalloc", not(target_os = "freebsd")))]
 mod tests {
     #[cfg(target_os = "linux")]
     #[test]
