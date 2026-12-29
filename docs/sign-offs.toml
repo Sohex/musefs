@@ -212,9 +212,6 @@ Fail safe. Where an action could lose data in the store and the evidence is uncl
 - Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
 - Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
 - Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
-
-## Heavy Jobs
-Run mutation tests, fuzzing and VMs under a memory cap, one at a time, and check first that the free memory is enough. Keep their scratch files on disk: `/tmp` may be in RAM.
 """
 direction = "adds"
 where = ["CLAUDE.md"]
