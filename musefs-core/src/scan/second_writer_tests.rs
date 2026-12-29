@@ -362,6 +362,49 @@ fn a_file_replaced_by_a_refused_one_since_it_was_decided_on_keeps_its_track() {
     assert_eq!((stats.failed, stats.raced, stats.pruned), (1, 0, 1));
 }
 
+/// The pass over one target can prune the track that would be the evidence in the next, since
+/// nothing is worked out across targets. A preview of both foresees that.
+#[test]
+fn a_preview_leaves_out_the_tracks_that_an_earlier_target_would_prune() {
+    let lib = Library::with(&["one/a", "one/b", "two/c", "two/d"]);
+    std::fs::rename(lib.path("one/a"), lib.path("two/c")).unwrap();
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let targets = [lib.place("one"), lib.place("two")];
+    let mut before = Previewed::default();
+    let told = targets.each_ref().map(|target| {
+        preview_prune(&lib.db, target, &opts, &mut before)
+            .unwrap()
+            .0
+    });
+    let done = targets
+        .each_ref()
+        .map(|target| revalidate_with(&lib.db, target, &opts).unwrap());
+    assert_eq!(told, done);
+    assert_eq!((done[0].pruned, done[1].updated), (1, 1));
+}
+
+/// The run says how many tracks it refused, and what to do about it.
+#[test]
+fn a_revalidate_says_how_to_settle_what_it_refused() {
+    crate::warn_limit::log_capture::install();
+    // A number that no other test refuses, since they share the log.
+    let names: Vec<String> = (0..23).map(|n| n.to_string()).collect();
+    let lib = Library::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let aside = lib.path("aside");
+    std::fs::rename(lib.path("0"), &aside).unwrap();
+    for pair in names.windows(2) {
+        std::fs::rename(lib.path(&pair[1]), lib.path(&pair[0])).unwrap();
+    }
+    std::fs::rename(&aside, lib.path("22")).unwrap();
+    assert_eq!(revalidate(&lib.db, &lib.root).unwrap().failed, 23);
+    let said = crate::warn_limit::log_capture::messages_containing("23 track(s) were not updated");
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("musefs scan --force"), "{said:?}");
+}
+
 /// The file that a track moves to, or that a new track is for, is looked at again as well,
 /// whenever it is that it was replaced. The track of the other file keeps its own tags.
 #[test]
