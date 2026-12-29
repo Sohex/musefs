@@ -133,9 +133,9 @@ A few plugins ignore that gate or are redundant in this mode:
 - **Names in path templates:** some fields go under the name that they have in files, and not
   the one in beets: `albumstatus` is `$releasestatus`, `albumtype` `$releasetype`, `catalognum`
   `$catalognumber`, `country` `$releasecountry`, `disctitle` `$discsubtitle`, `encoder`
-  `$encodedby`, and `initial_key` `$initialkey`. The original date is `$originaldate`, and its
-  year `$original_year`. To have one under the name in beets as well, add it to `fields:`, as
-  in `country: country`.
+  `$encodedby`, and `initial_key` `$initialkey`. The original date is `$originaldate`. To have
+  one under the name in beets as well, add it to `fields:`, as in `country: country`. With
+  `original_year: original_year` a template can use the year alone.
 - **Artists** are as beets has them: `artist` is one text, "A feat. B", and `artists` has "A"
   and "B".
 - **Merge, not replace:** beets' values win for the fields it manages; any other

@@ -390,11 +390,16 @@ all others, whatever is set in the environment.
   in them. That is what it is for.
 - `--revalidate` removes the tracks of files that are gone, as `musefs revalidate --prune`
   does.
-- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it.
+- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it. So is
+  one with another name for the same place in the file: the `key` that Picard wrote to an MP3,
+  where beets has `initialkey`. In an M4A, `ORIGINAL YEAR` goes with the original date, since
+  beets writes both.
 - beets art replaces a track's pictures, when the album has any.
 
 **Tests**
 
+- `contrib/beets/tests/test_two_taggers.py::test_beets_and_picard_write_the_same_track`: what
+  mutagen reads after each of them wrote, in either order.
 - `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
   random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
 - `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`

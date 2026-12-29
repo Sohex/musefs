@@ -184,9 +184,8 @@ _OLD_TWINS = {
     "albumartists_credit": "albumartist_credit",
 }
 
-# Assembled into `date` and `originaldate`; never emitted under their own names, but for
-# `original_year`: a path template cannot take the year out of a date.
-_DATE_PARTS = ("year", "month", "day", "original_month", "original_day")
+# Assembled into `date` and `originaldate`; emitted under their own names only by `fields:`.
+_DATE_PARTS = ("year", "month", "day", "original_year", "original_month", "original_day")
 
 # Output keys dropped when their numeric value is zero, because beets uses 0 as
 # the "unset" sentinel for these integer fields, so a stored 0 is noise rather
@@ -200,7 +199,6 @@ _DROP_IF_ZERO = {
     "disctotal",
     "compilation",
     "bpm",
-    "original_year",
 }
 
 # Used when an item has no _media_tag_fields (older beets / non-beets test stubs).
@@ -358,6 +356,8 @@ def map_fields(item, extra_fields=None):
             for raw in _iter_values(getattr(item, beets_field, None)):
                 if raw is None or (isinstance(raw, str) and not raw.strip()):
                     continue
+                if beets_field in _DATE_PARTS and not _to_int(raw):
+                    continue  # not known
                 values.append(_stringify(raw, store_key))
             if values:
                 for key in [k for k in emitted if _fold(k) == _fold(store_key)]:

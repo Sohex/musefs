@@ -425,9 +425,17 @@ From the beets plugin, with the first sync:
 | `$disctitle` | `$discsubtitle` |
 | `$encoder` | `$encodedby` |
 | `$initial_key` | `$initialkey` |
-| `$original_month`, `$original_day` | in `$originaldate`; `$original_year` stays |
+| `$original_year`, `$original_month`, `$original_day` | in `$originaldate` |
 
-Or keep an old name beside the new, with `fields: {country: country}` in the beets config.
+Or keep an old name beside the new, with a line for it under `fields:` in the beets config. **For
+folders by the original year**, that is the way, since a template cannot take the year out of a date yet
+([#938](https://github.com/Sohex/musefs/issues/938)):
+
+```yaml
+musefs:
+  fields:
+    original_year: original_year
+```
 
 From the tags of an MP3 or a WAV, for files that are scanned from now on:
 

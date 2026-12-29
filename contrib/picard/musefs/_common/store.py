@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import os
+import re
 import sqlite3
 import stat
 import struct
@@ -613,8 +614,11 @@ def _replace_tags(conn, track_id, pairs):
     )
 
 
-# Key -> what else the same field of an MP3, a WAV or an M4A can be called in the store: mostly
-# its name in the file, which a scan by a release before 2.0.0 took.
+# Two names are one field if a file has one place for them, and else two, which leave each
+# other alone. These are the other names of a key, by kind of file: mostly its name in the
+# file, which a scan by a release before 2.0.0 took.
+#
+# For an MP3 and a WAV:
 NATIVE_NAMES = {
     "acoustid_fingerprint": ("Acoustid Fingerprint",),
     "acoustid_id": ("Acoustid Id",),
@@ -638,8 +642,7 @@ NATIVE_NAMES = {
     "musicbrainz_releasetrackid": ("MusicBrainz Release Track Id",),
     "musicbrainz_trackid": ("MusicBrainz Track Id",),
     "musicbrainz_workid": ("MusicBrainz Work Id",),
-    # beets writes the last one beside `ORIGINALDATE` in an M4A, and reads it first.
-    "originaldate": ("TDOR", "TORY", "ORIGINAL YEAR"),
+    "originaldate": ("TDOR", "TORY"),
     "releasecountry": ("MusicBrainz Album Release Country",),
     "releasestatus": ("MusicBrainz Album Status",),
     "releasetype": ("MusicBrainz Album Type",),
@@ -647,7 +650,14 @@ NATIVE_NAMES = {
     "subtitle": ("TIT3",),
     "titlesort": ("TSOT",),
 }
-# The same for the other formats, where only this one has another name.
+# For an M4A: the same, without the names of frames.
+M4A_NAMES = {
+    key: tuple(name for name in names if not re.fullmatch("T[A-Z0-9]{3}", name))
+    for key, names in NATIVE_NAMES.items()
+}
+# This is a second place. But beets writes the date to both, and reads this one first.
+M4A_NAMES["originaldate"] = ("ORIGINAL YEAR",)
+# For FLAC and Ogg:
 VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
 
 
@@ -679,8 +689,8 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # exact-case delete would leave the scan row and render a duplicate (#407).
     cleared = set(by_key) | set(delete_keys or ())
     row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    # A name of one kind of file is another field in the other.
-    names = NATIVE_NAMES if row and row[0] in ("mp3", "wav", "m4a") else VORBIS_NAMES
+    by_format = {"mp3": NATIVE_NAMES, "wav": NATIVE_NAMES, "m4a": M4A_NAMES}
+    names = by_format.get(row and row[0], VORBIS_NAMES)
     cleared |= {name for key in cleared for name in names.get(key.lower(), ())}
     for key in cleared:
         conn.execute(

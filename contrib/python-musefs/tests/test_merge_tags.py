@@ -5,7 +5,14 @@ import pytest
 from conftest import insert_track, text_tags
 
 from musefs_common import connect
-from musefs_common.store import NATIVE_NAMES, VORBIS_NAMES, merge_tags, replace_tags, tags_for_track
+from musefs_common.store import (
+    M4A_NAMES,
+    NATIVE_NAMES,
+    VORBIS_NAMES,
+    merge_tags,
+    replace_tags,
+    tags_for_track,
+)
 
 
 def test_merge_overwrites_managed_keeps_unmanaged(db_path):
@@ -121,35 +128,34 @@ def test_merge_delete_keys_clears_case_variant(db_path):
 
 
 @pytest.mark.parametrize("fmt", ["flac", "mp3", "m4a", "opus", "vorbis", "oggflac", "wav"])
-@pytest.mark.parametrize(
-    "canonical, native",
-    sorted((key, name) for key, names in NATIVE_NAMES.items() for name in names),
-)
-def test_a_key_replaces_the_name_an_older_scan_gave_the_same_field(canonical, native, fmt, db_path):
+def test_a_key_replaces_the_other_names_of_the_same_field(fmt, db_path):
     """A store of 1.x has the field of an MP3 or an M4A under its name in the file. The mount
-    makes one field of both, which would have the old value beside the new one. In the other
-    formats a tag of that name is another field."""
+    makes one field of both, which would have the old value beside the new one. Where a file
+    has a place for each they are two fields, and one is not to be deleted for the other."""
+    tables = {"mp3": NATIVE_NAMES, "wav": NATIVE_NAMES, "m4a": M4A_NAMES}
+    own = tables.get(fmt, VORBIS_NAMES)
     conn = connect(db_path)
-    for removed in (False, True):
-        track = insert_track(conn, f"/m/{removed}", fmt)
-        replace_tags(conn, track, [(native.upper(), "old"), ("TIT2", "stays")])
-        merge_tags(conn, track, [] if removed else [(canonical, "new")], [canonical])
-        left = [(tag.key, tag.value) for tag in tags_for_track(conn, track)]
-        want = [("TIT2", "stays")] + ([] if removed else [(canonical, "new")])
-        if fmt not in ("mp3", "m4a", "wav"):
-            want.append((native.upper(), "old"))
-        assert sorted(left) == sorted(want)
+    pairs = {
+        (k, n) for t in (NATIVE_NAMES, M4A_NAMES, VORBIS_NAMES) for k, v in t.items() for n in v
+    }
+    for at, (canonical, native) in enumerate(sorted(pairs)):
+        for removed in (False, True):
+            track = insert_track(conn, f"/m/{at}/{removed}", fmt)
+            replace_tags(conn, track, [(native.upper(), "old"), ("TIT2", "stays")])
+            merge_tags(conn, track, [] if removed else [(canonical, "new")], [canonical])
+            left = [(tag.key, tag.value) for tag in tags_for_track(conn, track)]
+            want = [("TIT2", "stays")] + ([] if removed else [(canonical, "new")])
+            if native not in own.get(canonical, ()):
+                want.append((native.upper(), "old"))
+            assert sorted(left) == sorted(want), (canonical, native)
     conn.close()
 
 
-@pytest.mark.parametrize("canonical, native", [(k, n) for k, v in VORBIS_NAMES.items() for n in v])
-def test_a_key_replaces_the_name_that_flac_has_for_it(canonical, native, db_path):
-    conn = connect(db_path)
-    track = insert_track(conn, "/m/a", "flac")
-    replace_tags(conn, track, [(native, "old")])
-    merge_tags(conn, track, [(canonical, "new")], [])
-    assert text_tags(conn, track) == {canonical: ["new"]}
-    conn.close()
+def test_a_tag_that_only_looks_like_the_name_of_a_field_stays():
+    assert "ORIGINAL YEAR" not in NATIVE_NAMES["originaldate"]  # a custom tag in an MP3
+    assert M4A_NAMES["originaldate"] == ("ORIGINAL YEAR",)
+    assert (M4A_NAMES["label"], M4A_NAMES["key"]) == ((), ("initialkey",))
+    assert "musicbrainz_workid" in M4A_NAMES
 
 
 def test_every_field_with_another_name_in_files_is_known():

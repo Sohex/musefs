@@ -163,9 +163,11 @@ def test_a_date_is_as_exact_as_beets_knows_it(parts, date):
     it = item(**{f"original_{name}": part for name, part in zip(names, parts, strict=True)})
     it._media_tag_fields = [f"original_{name}" for name in names]
     want = {"originaldate": date} if date else {}
-    if parts[0]:
-        want["original_year"] = str(parts[0])  # for path templates
     assert dict(map_fields(it)) == want
+    # Who wants the year alone in a path template maps it.
+    if parts[0]:
+        want["original_year"] = str(parts[0])
+    assert dict(map_fields(it, {"original_year": "original_year"})) == want
 
 
 def test_fields_with_another_name_in_files_go_under_that():
@@ -233,7 +235,7 @@ def test_real_item_bare_emits_no_zero_sentinel_fields():
     it.original_year = 1999
     it.bpm = 128
     d = dict(map_fields(it))
-    assert d["original_year"] == "1999"
+    assert d["originaldate"] == "1999"
     assert d["bpm"] == "128"
 
 
