@@ -90,7 +90,7 @@ alternatives = """
 - A commit written in the script, from which on it counts. That checks the part of #754 that is
   newer, but each of those changes was checked in its own pull request.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "sign-off-check-versions"
@@ -124,4 +124,4 @@ alternatives = """
 - Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
   that is pushed to one of its branches.
 """
-signed_off = ""
+signed_off = "Conor Futro"
