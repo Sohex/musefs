@@ -615,7 +615,8 @@ right, it refuses.
   precedent. It is made because the system writes these files, so there is nothing that the
   user could fix; because the system gives them the extension of music, which is the only reason
   why a scan takes them for songs at all; because a fixed signature says what they are; and
-  because no song has both that name and those first bytes. A file that is merely common, a
+  because no real song has both that name and those first bytes. One that is constructed to
+  have them is skipped too. A file that is merely common, a
   nuisance or probably junk stays a failure. Another exception needs a
   sign-off of its own, and meeting these four points does not grant it.
 - A refusal is no failure of a plugin's sync as a whole. It says which files it left out.

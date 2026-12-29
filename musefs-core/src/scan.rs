@@ -695,7 +695,7 @@ const APPLEDOUBLE: [u8; 8] = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00];
 /// 2. the system gives them the extension of music, `._01.flac` for `01.flac`, which is the
 ///    only reason why a scan takes them for songs at all;
 /// 3. they are known by a fixed signature, not guessed to be no music as they did not parse;
-/// 4. no song is lost: no format that musefs serves has a file with that name and those bytes.
+/// 4. no real song has that name and those bytes. An M4A can be constructed that does.
 ///
 /// A file that is common, a nuisance or probably junk is still a failure if it does not
 /// parse. The contents still do not choose the parser. Another exception needs the

@@ -129,8 +129,8 @@ lost there.
 This is the only kind of file that is treated so. Everything else that has the extension of
 a song and does not parse is a failure, also if it is junk. These files are different: the
 system writes them and not you, so there is nothing to fix. It gives them the extension of
-music, which is the only reason why a scan takes them for songs. And they can be told
-from a song with certainty. To leave out others, use `--exclude`.
+music, which is the only reason why a scan takes them for songs. And no real song has
+both that name and those bytes, though one could be constructed. To leave out others, use `--exclude`.
 
 ### Leaving folders out
 
