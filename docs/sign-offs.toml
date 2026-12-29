@@ -454,9 +454,11 @@ change = """
 A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
 the file for that track.
 
-The evidence is the fingerprint. If a track's file no longer has its stored fingerprint, and what the track
-had is now found in another file, or the file now has what another track had, `revalidate` does not update the
-track. The other file can be one that has not changed, such as one that `scan` has just added. It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
+The evidence is the fingerprints in the store. If a track's file no longer has its stored fingerprint,
+`revalidate` does not update the track
+- if the file now has the stored fingerprint of another track, or
+- if another track has the stored fingerprint of this one, or its file turns out to have it now.
+It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
 The track keeps its old freshness stamp, so the mount's existing freshness checks continue to apply.
 musefs does not try to find out what happened.
 
@@ -472,7 +474,9 @@ Limits, to be named in the guarantees:
   that was renamed and retagged, and for a song replaced by one that musefs has never seen.
 - A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
   until the first `revalidate`.
-- If the target is a single file, only the store is asked, not the files beside it.
+- Only the store and the files that this pass over this target updates are asked. A file that has no
+  track yet is not, so `scan` comes first, as the docs say and the timer does. Nothing is worked out
+  across targets, across runs, or with other programs that write meanwhile.
 - If the fingerprint is the same and only the full hash differs, as `--checksum=full` can find, this
   does not apply, and the track is updated as now.
 - If two tracks have identical files and one no longer has that fingerprint, that one is refused too. Until
@@ -494,8 +498,8 @@ and nothing says so.
 cost = """
 Such a track is as a rule not playable, since its file is stale to the mount, and each `revalidate` exits `2`, the daily one of the timer included,
 until someone settles it. `scan --force` settles it at the cost of the edited tags.
-Before it writes, `revalidate` probes some files once more: only those that a match in size, or in the
-stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
+Before it writes, `revalidate` probes some changed files once more: only those that a match in size, or in
+the stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
 tags and pictures and up to 24 KiB of audio, never the whole file. At worst, as when a library with two
 copies of each file is moved to another drive, each file is probed twice. Of each probe only the path,
 the stamp and the fingerprint are kept, about 200 bytes and the path.
