@@ -4010,8 +4010,6 @@ fn revalidate_in(
 struct Changed {
     path: PathBuf,
     id: i64,
-    /// The size its row has.
-    stored_size: u64,
     /// What the file was when the pass looked at it.
     live: BackingStamp,
 }
@@ -4030,137 +4028,92 @@ struct Distrusted {
 /// of the song of their track, but another song (#890).
 ///
 /// The evidence is that a file no longer has the fingerprint its track has, and has that of
-/// another track, or that the file of another track has the one it had.
-/// What happened to the files is not worked out. It takes the store as it is before the
-/// first update, since an update replaces the fingerprint that could be the evidence for
-/// another file.
+/// another track, or that another track has the one it had. What happened to the files is
+/// not worked out. It takes the store as it is before the first update, since an update
+/// replaces the fingerprint that could be the evidence for another file.
 ///
-/// Most files need no probe for that. A file that was only renamed keeps its size, so only
-/// those are probed whose size, now or in the store, is that of another one, or whose
-/// fingerprint another track has too. `stored_sizes` says how many tracks there are of each
-/// size. Without it, for a target that is a file, there is only one to probe.
+/// Every changed file is probed for this. Its size does not tell which of them need not be:
+/// a tag after the audio changes the size and not the fingerprint.
 ///
 /// `known` says whether a track is still as the store has it: a preview leaves out what the
 /// passes before it would have changed.
 fn distrust<M>(
     db: &Db<M>,
     changed: &[Changed],
-    stored_sizes: Option<&HashMap<u64, u64>>,
     opts: &ScanOptions,
     inodes: &InodeKeeping,
     known: &dyn Fn(&Path) -> bool,
     looked: &dyn Fn(),
 ) -> Result<Distrusted> {
-    /// A file to probe, and the fingerprint its track has.
-    struct Suspect<'a> {
-        file: &'a Changed,
-        stored: Option<String>,
-    }
-
-    let other_track = |fp: &str, id: i64, wanted: &dyn Fn(&musefs_db::Track) -> bool| {
-        db.track_with_fingerprint(fp, |t| t.id != id && known(&t.backing_path) && wanted(t))
-    };
-    let mut live_sizes: HashMap<u64, u64> = HashMap::new();
-    for file in changed {
-        *live_sizes.entry(file.live.size).or_default() += 1;
-    }
-    let mut suspects = Vec::new();
-    for file in changed {
-        // Leaving out the file itself, which is among both if its size is what it was.
-        let own = u64::from(file.live.size == file.stored_size);
-        let has_other =
-            |sizes: &HashMap<u64, u64>, size: u64| sizes.get(&size).is_some_and(|n| *n > own);
-        let same_size = stored_sizes.is_none_or(|stored| {
-            has_other(stored, file.live.size) || has_other(&live_sizes, file.stored_size)
-        });
-        let Some(track) = db.get_track(file.id)? else {
-            continue;
-        };
-        let stored = track.fingerprint;
-        let shared = match &stored {
-            Some(fp) if !same_size => other_track(fp, file.id, &|_| true)?.is_some(),
-            _ => false,
-        };
-        if same_size || shared {
-            suspects.push(Suspect { file, stored });
-        }
-    }
-
-    // Only the fingerprint is kept of each probe. One that fails is left to the pipeline,
-    // which fails on it too, or finds that the file has changed.
-    let mut now: Vec<Option<String>> = vec![None; suspects.len()];
+    // Only the fingerprint is kept of each probe. A file whose probe fails is left to the
+    // pipeline, which fails on it too, or finds that the file has changed.
+    let mut found_now: HashMap<i64, String> = HashMap::new();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
-        for _ in 0..effective_jobs(opts.jobs).min(suspects.len()) {
-            let (tx, cursor, suspects) = (tx.clone(), &cursor, &suspects);
+        for _ in 0..effective_jobs(opts.jobs).min(changed.len()) {
+            let (tx, cursor) = (tx.clone(), &cursor);
             scope.spawn(move || {
-                loop {
-                    let i = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(suspect) = suspects.get(i) else {
-                        break;
-                    };
-                    let probed = probe_file_caught(
-                        &suspect.file.path,
-                        opts.window,
-                        ChecksumTier::Fingerprint,
-                        inodes,
-                    );
-                    let fingerprint = match probed {
+                while let Some(file) = changed.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+                    let tier = ChecksumTier::Fingerprint;
+                    let fingerprint = match probe_file_caught(&file.path, opts.window, tier, inodes)
+                    {
                         Ok(ProbeOutcome::Probed(_, _, checksums)) => checksums.fingerprint,
                         _ => None,
                     };
-                    if tx.send((i, fingerprint)).is_err() {
+                    if tx.send((file.id, fingerprint)).is_err() {
                         break;
                     }
                 }
             });
         }
         drop(tx);
-        for (i, fingerprint) in rx {
+        for (id, fingerprint) in rx {
             looked();
-            now[i] = fingerprint;
+            found_now.extend(fingerprint.map(|fingerprint| (id, fingerprint)));
         }
     });
 
     // Of several files with one fingerprint any will do: a file that this is asked for does
     // not have it itself.
-    let holders: HashMap<&str, &Path> = (suspects.iter().zip(&now))
-        .filter_map(|(suspect, now)| Some((now.as_deref()?, suspect.file.path.as_path())))
+    let holders: HashMap<&str, &Path> = (changed.iter())
+        .filter_map(|file| Some((found_now.get(&file.id)?.as_str(), file.path.as_path())))
         .collect();
-    // A track whose file has changed as well does not show that the song is still there: two
-    // names of one file, or two copies, can have been given the same new tags. One whose file
-    // is missing may have it, on a drive that is away.
-    let may_have_its_file = |track: &musefs_db::Track| {
-        std::fs::metadata(&track.backing_path).map_or(true, |meta| {
-            BackingStamp::from_track(track).matches_live(&BackingStamp::from_metadata(&meta))
-        })
+    let other_track = |fp: &str, wanted: &dyn Fn(i64) -> bool| {
+        let track =
+            db.track_with_fingerprint(fp, |track| known(&track.backing_path) && wanted(track.id))?;
+        Ok::<_, crate::error::CoreError>(track.map(|track| track.backing_path))
     };
-    // Asked once for each fingerprint: the answer is the same for all tracks that had it and
-    // whose files do not, and there can be many.
-    let mut elsewhere: HashMap<&String, Option<PathBuf>> = HashMap::new();
+    // Where each fingerprint is that a file no longer has. Asked once for each: the answer is
+    // the same for all tracks that had it, and there can be many.
+    let mut elsewhere: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut found = Distrusted::default();
-    for (Suspect { file, stored }, now) in suspects.iter().zip(&now) {
-        let (Some(stored), Some(now)) = (stored, now) else {
+    for file in changed {
+        let Some(now) = found_now.get(&file.id) else {
             continue;
         };
-        if stored == now {
+        let stored = db.get_track(file.id)?.and_then(|track| track.fingerprint);
+        let Some(stored) = stored.filter(|stored| stored != now) else {
             continue;
-        }
+        };
         let path = file.path.display();
-        let line = if let Some(other) = other_track(now, file.id, &|_| true)? {
+        let line = if let Some(other) = other_track(now, &|id| id != file.id)? {
             format!(
                 "skipping {path}: it is now what the track of {} had",
-                other.backing_path.display()
+                other.display()
             )
         } else {
             let holder = match elsewhere.entry(stored) {
                 Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => new.insert(match holders.get(stored.as_str()) {
-                    Some(path) => Some(path.to_path_buf()),
-                    None => other_track(stored, file.id, &may_have_its_file)?
-                        .map(|track| track.backing_path),
-                }),
+                Entry::Vacant(new) => {
+                    // Not a track whose file this pass has found to be something else as well:
+                    // two names of one file, say, that was given new tags.
+                    let holder = match holders.get(new.key().as_str()) {
+                        Some(path) => Some(path.to_path_buf()),
+                        None => other_track(new.key(), &|id| !found_now.contains_key(&id))?,
+                    };
+                    new.insert(holder)
+                }
             };
             let Some(holder) = holder else {
                 continue;
@@ -4357,7 +4310,6 @@ fn revalidate_pass<M>(
             changed.push(Changed {
                 path,
                 id: row.id,
-                stored_size: stamp.size,
                 live,
             });
         }
@@ -4366,23 +4318,8 @@ fn revalidate_pass<M>(
     let distrusted = if changed.is_empty() {
         Distrusted::default()
     } else {
-        let stored_sizes = (!single).then(|| {
-            let mut sizes: HashMap<u64, u64> = HashMap::new();
-            for row in existing.values() {
-                *sizes.entry(row.stamp.size).or_default() += 1;
-            }
-            sizes
-        });
         let known = |path: &Path| !before.pruned.contains(path) && !before.updated.contains(path);
-        distrust(
-            db,
-            &changed,
-            stored_sizes.as_ref(),
-            opts,
-            inodes,
-            &known,
-            &looked,
-        )?
+        distrust(db, &changed, opts, inodes, &known, &looked)?
     };
     let mut queue = Vec::with_capacity(changed.len());
     for Changed { path, live, .. } in changed {

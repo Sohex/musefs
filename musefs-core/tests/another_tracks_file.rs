@@ -328,8 +328,7 @@ fn identical_files_are_refused_only_once_one_is_another() {
 }
 
 /// Two copies that are given the same new tags, and a file with two names. No other file has
-/// what they had. As targets of their own the second is what the track of the first has by
-/// then, and that is refused.
+/// what they had. As targets of their own each is refused: the store says that the other has it.
 #[test]
 fn identical_files_that_change_alike_are_accepted() {
     for (linked, one_by_one) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -346,14 +345,47 @@ fn identical_files_that_change_alike_are_accepted() {
         }
         if one_by_one {
             let first = revalidate_with(&lib.db, &lib.path("1"), &options()).unwrap();
-            did(&first, 1, 0, 0);
+            did(&first, 0, 0, 1);
             let second = revalidate_with(&lib.db, &lib.path("copy"), &options()).unwrap();
             did(&second, 0, 0, 1);
-        } else {
-            did(&lib.revalidate(&pruning()), 2, 1, 0);
         }
+        did(&lib.revalidate(&pruning()), 2, 1, 0);
         assert_eq!(lib.plays("1"), mine(1, Some(1)), "{linked} {one_by_one}");
     }
+}
+
+/// The size of a file is not in its fingerprint: a trailer after the audio changes the one and
+/// not the other.
+#[test]
+fn a_song_of_another_size_than_it_had_is_still_known() {
+    let lib = Library::with(0);
+    let [a, b] = ["a.mp3", "b.mp3"].map(|name| lib.root.join(name));
+    common::write_mp3(&a, &[&[0xFF, 0xFB, 0x90, 0x00][..], &[1; 5_000]].concat());
+    common::write_mp3(&b, &[&[0xFF, 0xFB, 0x90, 0x00][..], &[2; 9_000]].concat());
+    scan_directory_with(&lib.db, &lib.root, &options()).unwrap();
+    let before = lib.db.list_tracks().unwrap();
+    std::fs::rename(&a, &b).unwrap();
+    let mut bytes = std::fs::read(&b).unwrap();
+    bytes.extend([&b"TAG"[..], &[0; 125]].concat());
+    std::fs::write(&b, bytes).unwrap();
+    let stats = lib.revalidate(&pruning());
+    assert_eq!((stats.updated, stats.pruned, stats.failed), (0, 0, 1));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+}
+
+/// The store says that the copy is the song that the track had. A `chmod` of the copy, which
+/// this pass does not look at, takes nothing from that.
+#[test]
+fn a_copy_outside_the_target_counts_after_a_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = Library::with(1);
+    std::fs::copy(lib.path("1"), lib.path("copy")).unwrap();
+    lib.scan();
+    lib.write("1", 9);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::set_permissions(lib.path("copy"), PermissionsExt::from_mode(0o600)).unwrap();
+    let stats = revalidate_with(&lib.db, &lib.path("1"), &options()).unwrap();
+    did(&stats, 0, 0, 1);
 }
 
 /// A copy of a song that is still there, over another one.

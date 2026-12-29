@@ -409,9 +409,9 @@ store.
 Before the first of these updates, `distrust` (`musefs-core/src/scan.rs`) leaves out the files
 that are another track's ([#890](https://github.com/Sohex/musefs/issues/890)). It goes by the
 fingerprints in the store, which an update would replace, so all of it is decided first. To know
-the fingerprint of a changed file takes a probe, so that is done only for one whose size, now or
-in the store, is that of another, or whose stored fingerprint another track has too, and each file is
-probed twice at most. The stamp that a file had then goes into the pipeline with it: one with
+the fingerprint of a changed file takes a probe, so each changed file is probed twice, for this and
+for the update. Its size cannot stand in for that: a tag after the audio changes the size and not the
+fingerprint. The stamp that a file had then goes into the pipeline with it: one with
 another stamp when it is probed for the update counts as changed while being read.
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned

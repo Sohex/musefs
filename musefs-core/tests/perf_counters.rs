@@ -219,8 +219,8 @@ fn ingest_reads_bounded_prefix_not_whole_file() {
     );
 }
 
-/// A revalidate probes no file more than twice: once to see whether it is the song of its
-/// track, which is only asked of some, and once for the update (#890).
+/// A revalidate probes a changed file twice, once to see whether it is the song of its track
+/// and once for the update, and any other not at all (#890).
 #[test]
 fn a_revalidate_opens_a_file_twice_at_most() {
     let _guard = METRICS_LOCK
@@ -228,14 +228,9 @@ fn a_revalidate_opens_a_file_twice_at_most() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // Six songs of a size of their own, and three that are there twice.
-    for song in 0..6u8 {
-        let audio = vec![song; 10_000 + 100 * usize::from(song)];
+    for song in 0..9u8 {
+        let audio = vec![song; 10_000];
         common::write_flac(&root.join(format!("{song}.flac")), &["TITLE=T"], &audio);
-    }
-    for song in 0..3u8 {
-        let copy = root.join(format!("copy {song}.flac"));
-        std::fs::copy(root.join(format!("{song}.flac")), copy).unwrap();
     }
     let db = musefs_db::Db::open_in_memory().unwrap();
     scan_directory(&db, root).unwrap();
@@ -259,11 +254,7 @@ fn a_revalidate_opens_a_file_twice_at_most() {
         std::fs::copy(file, &aside).unwrap();
         std::fs::rename(&aside, file).unwrap();
     }
-    assert_eq!(
-        opens(),
-        ((9, 0), 9 + 6),
-        "those that are there twice, twice"
-    );
+    assert_eq!(opens(), ((9, 0), 18));
     assert_eq!(opens(), ((0, 0), 0));
 
     // A file that is refused is not opened for an update.

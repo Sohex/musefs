@@ -280,7 +280,7 @@ files move or drives come back.
 When musefs has evidence that a file is not the song of its track, `revalidate` does not accept
 the file for that track ([#890](https://github.com/Sohex/musefs/issues/890)). The evidence
 is the fingerprints in the store: a track's file no longer has its stored fingerprint, and has that of
-another track, or the file of another track has the one that it had. Both files are logged,
+another track, or another track has the one that it had. Both files are logged,
 the track counts as failed, and the rest goes on. The track keeps its old freshness stamp, so
 [the mount's checks](#after-a-refresh-a-read-gets-the-file-as-the-store-now-describes-it-or-fails)
 continue to apply. A prune keeps the track of a missing file while another one is refused for having that
@@ -297,8 +297,8 @@ file.
   other programs that write meanwhile.
 - If only the full hash differs, and not the fingerprint, the track is updated.
 - If two tracks have identical files and one of the files is replaced, that one is refused too.
-  If both are changed alike, one pass updates both. As targets of their own, which is how the
-  plugins name files, the second is refused: it is what the track of the first has by then.
+  If both are changed, one pass that reads both updates them, since neither has the song any
+  more. As targets of their own, which is how the plugins name files, each is refused.
 
 **Tests**
 

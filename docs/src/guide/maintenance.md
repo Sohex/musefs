@@ -182,8 +182,8 @@ musefs can tell only by the fingerprints that it has stored. A file that was als
 that it has never seen, is a new version of the file that was there. So is anything that was scanned
 with `--checksum=none`. And run `scan` before `revalidate`, so that it knows the files under new names.
 If two tracks have identical files and you replace one of them, that one is refused too. The same goes
-for the second of the two, if you give both the same new tags with a program whose plugin updates one
-file at a time.
+for both, if you change them alike and their files are targets of their own, as when a plugin updates one
+file at a time. A `revalidate` of the folder with both in it then updates them.
 
 ### After replacing the storage
 
