@@ -512,4 +512,4 @@ alternatives = """
   that was encoded again, would then be refused as well.
 - More: find out where each track went and move it there. That was #902.
 """
-signed_off = ""
+signed_off = "Conor Futro"
