@@ -958,7 +958,7 @@ alternatives = """
 - FAT and exFAT only: no servers to install, but it leaves out the NAS, probably the more common case.
 - Nothing: only the unit tests of the list of filesystems, which no real mount has confirmed.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "fat-time-zone"
@@ -984,4 +984,4 @@ alternatives = """
   weakest already, and is a special case to keep.
 - Nothing: the library fails, and the docs do not say why.
 """
-signed_off = ""
+signed_off = "Conor Futro"
