@@ -891,7 +891,7 @@ fn read_ilst_tags(ilst: &[u8], skipped: &mut Skipped) -> Vec<(String, String)> {
             } else if &atom.kind == b"disk" && value.len() >= 4 {
                 out.push(("discnumber".into(), number_total(value)));
             } else if let Some(key) = crate::tagmap::mp4_integer_atom_to_key(&atom.kind) {
-                // tmpo/cpil/pgap: a big-endian unsigned integer in the value bytes.
+                // tmpo/cpil/pgap/stik: a big-endian unsigned integer in the value bytes.
                 let n = be_unsigned(&value[..value.len().min(8)]);
                 out.push((key.to_string(), n.to_string()));
             }

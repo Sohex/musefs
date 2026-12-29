@@ -121,9 +121,9 @@ tracks under `${tracknumber:02}` renders `99`, then `100`, which a plain
 lexicographic listing sorts between `10` and `11`. Use `:03` if your library
 has such albums and you sort that way; it pads every album to three digits.
 
-musefs adds the extension, so leave it out of the template. It goes by the format and
-not by the name of the original: `.flac`, `.mp3`, `.m4a` (also for an `.m4b`), `.wav`, `.opus`,
-`.ogg` for Ogg Vorbis and `.oga` for Ogg FLAC.
+musefs adds the extension, so leave it out of the template. It is `.flac`, `.mp3` or `.wav`
+as in the original, and `.m4b` for an audiobook that is called so, or else `.m4a`. For an Ogg file it
+goes by the codec, whatever the original is called: `.opus`, `.ogg` for Vorbis and `.oga` for FLAC.
 
 Anything else is literal. Name collisions get a deterministic `(2)`, `(3)`, …
 suffix. Every rendered component is capped at 255 bytes (NAME_MAX, truncated on

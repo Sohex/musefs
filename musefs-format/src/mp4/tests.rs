@@ -250,6 +250,7 @@ fn read_tags_decodes_integer_atoms() {
         bx(b"tmpo", &data_atom(21, &300u16.to_be_bytes())),
         bx(b"cpil", &data_atom(21, &[1])),
         bx(b"pgap", &data_atom(21, &[1])),
+        bx(b"stik", &data_atom(21, &[2])),
     ]
     .concat();
     let buf = mp4_with_ilst(&atoms, true);
@@ -261,6 +262,10 @@ fn read_tags_decodes_integer_atoms() {
     );
     assert!(
         tags.contains(&("gapless".into(), "1".into())),
+        "got {tags:?}"
+    );
+    assert!(
+        tags.contains(&("itunesmediatype".into(), "2".into())),
         "got {tags:?}"
     );
 }
@@ -1147,6 +1152,7 @@ fn build_udta_round_trips_integer_atoms() {
         TagInput::new("bpm", "300"),
         TagInput::new("compilation", "1"),
         TagInput::new("gapless", "1"),
+        TagInput::new("itunesmediatype", "2"),
     ];
     let (segs, _s) = build_udta(&tags, &[], &[], None).unwrap();
     let udta = materialize_udta(&segs);
@@ -1159,6 +1165,7 @@ fn build_udta_round_trips_integer_atoms() {
     assert_eq!(atom_size(b"tmpo"), 26, "tmpo value must be 2 bytes");
     assert_eq!(atom_size(b"cpil"), 25, "cpil value must be 1 byte");
     assert_eq!(atom_size(b"pgap"), 25, "pgap value must be 1 byte");
+    assert_eq!(atom_size(b"stik"), 25, "stik value must be 1 byte");
 
     let moov = boxed(b"moov", &udta).unwrap();
     let read = read_tags(&moov);
@@ -1169,6 +1176,10 @@ fn build_udta_round_trips_integer_atoms() {
     );
     assert!(
         read.contains(&("gapless".into(), "1".into())),
+        "got {read:?}"
+    );
+    assert!(
+        read.contains(&("itunesmediatype".into(), "2".into())),
         "got {read:?}"
     );
 }

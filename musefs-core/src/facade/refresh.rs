@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use musefs_db::{Db, Format};
+use musefs_db::Db;
 
 use crate::error::{CoreError, Result};
 use crate::mapping::tags_to_fields;
@@ -105,25 +105,25 @@ struct IncrementalOutcome {
 }
 
 impl Musefs {
-    /// Render a single track's path from its tags + format. The one place
+    /// Render a single track's path from its tags + extension. The one place
     /// `Template::render` is called, shared by full and incremental rebuilds.
     /// Returns `None` when `skip_on_missing` is set and a top-level template
     /// field is unresolved — the caller drops the track from the mount.
     fn render_one(
         template: &Template,
         config: &MountConfig,
-        format: musefs_db::Format,
+        extension: &str,
         tags: &[musefs_db::Tag],
     ) -> Option<String> {
         let fields = tags_to_fields(tags);
         if config.skip_on_missing {
-            template.render_checked(&fields, &config.fallbacks, format.extension())
+            template.render_checked(&fields, &config.fallbacks, extension)
         } else {
             Some(template.render(
                 &fields,
                 &config.fallbacks,
                 &config.default_fallback,
-                format.extension(),
+                extension,
             ))
         }
     }
@@ -158,9 +158,9 @@ impl Musefs {
             shown: HashMap::with_capacity(tracks.len()),
             hidden: HashMap::new(),
         };
-        for &(id, content_version, format) in &tracks {
+        for &(id, content_version, extension) in &tracks {
             let tags = tags_by_track.remove(&id).unwrap_or_default();
-            let Some(path) = Self::render_one(template, config, format, &tags) else {
+            let Some(path) = Self::render_one(template, config, extension, &tags) else {
                 snapshot.hidden.insert(id, content_version);
                 continue;
             };
@@ -171,7 +171,7 @@ impl Musefs {
                 id,
                 TrackRenderState {
                     content_version,
-                    format,
+                    extension,
                     path: Arc::clone(&path),
                 },
             );
@@ -384,8 +384,8 @@ impl Musefs {
         // Phase 3 (DB, no VFS locks): render changed ∪ added.
         let mut to_render: Vec<i64> = change.changed.clone();
         to_render.extend(change.added.iter().copied());
-        let key_of: std::collections::HashMap<i64, (i64, Format)> =
-            keys.iter().map(|&(id, cv, f)| (id, (cv, f))).collect();
+        let key_of: std::collections::HashMap<i64, (i64, &'static str)> =
+            keys.iter().map(|&(id, cv, ext)| (id, (cv, ext))).collect();
         let new_states: std::collections::HashMap<i64, TrackRenderState> = if to_render.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -393,14 +393,14 @@ impl Musefs {
             to_render
                 .iter()
                 .filter_map(|&id| {
-                    let (cv, fmt) = key_of[&id];
+                    let (cv, extension) = key_of[&id];
                     let tags = tags_by_track.remove(&id).unwrap_or_default();
-                    Self::render_one(&self.template, &self.config, fmt, &tags).map(|path| {
+                    Self::render_one(&self.template, &self.config, extension, &tags).map(|path| {
                         (
                             id,
                             TrackRenderState {
                                 content_version: cv,
-                                format: fmt,
+                                extension,
                                 path: Arc::from(path),
                             },
                         )

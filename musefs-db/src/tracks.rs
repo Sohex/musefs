@@ -50,6 +50,26 @@ macro_rules! track_select {
     };
 }
 
+/// What the path of a served file is made from, besides the tags: `(id, content_version,
+/// extension)`.
+pub type RenderKey = (i64, i64, &'static str);
+
+/// The columns of [`row_to_render_key`]. The last is whether the original is called `.m4b`,
+/// in any case. A path over the cap is not loaded to find out, as in `backing_path_cols!`.
+macro_rules! render_key_cols {
+    () => {
+        "id, content_version, format, \
+         CASE WHEN format = 'm4a' AND typeof(backing_path) = 'blob' \
+         AND length(backing_path) <= 65536 \
+         THEN lower(CAST(substr(backing_path, -4) AS TEXT)) = '.m4b' ELSE 0 END"
+    };
+}
+
+fn row_to_render_key(r: &Row<'_>) -> rusqlite::Result<RenderKey> {
+    let format = parse_format_col(&r.get::<_, String>(2)?)?;
+    Ok((r.get(0)?, r.get(1)?, format.extension(r.get(3)?)))
+}
+
 /// Parse a `format` column value, mapping an unknown name to the rusqlite
 /// conversion error every row-mapper needs (single source — three readers).
 fn parse_format_col(fmt: &str) -> rusqlite::Result<Format> {
@@ -405,20 +425,15 @@ impl<M> Db<M> {
     }
 
     /// Cheap render-key identity scan for incremental refresh: `(id, content_version,
-    /// format)` for every track, ordered by id. No tags, no path columns — just the
+    /// extension)` for every track, ordered by id. No tags, no whole paths — just the
     /// two track-level inputs that determine a rendered path. See SP2 Component 1.
-    pub fn list_render_keys(&self) -> Result<Vec<(i64, i64, Format)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, content_version, format FROM tracks ORDER BY id")?;
-        let rows = stmt.query_map([], |r| {
-            let fmt: String = r.get(2)?;
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                parse_format_col(&fmt)?,
-            ))
-        })?;
+    pub fn list_render_keys(&self) -> Result<Vec<RenderKey>> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT ",
+            render_key_cols!(),
+            " FROM tracks ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], row_to_render_key)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -461,25 +476,24 @@ impl<M> Db<M> {
 
     /// Render keys for a specific id set (the changelog ids); ids no longer in
     /// `tracks` are simply absent from the result. Chunked like `tags_for_tracks`.
-    pub fn render_keys_for(&self, ids: &[i64]) -> Result<Vec<(i64, i64, Format)>> {
+    pub fn render_keys_for(&self, ids: &[i64]) -> Result<Vec<RenderKey>> {
         let mut out = Vec::with_capacity(ids.len());
         crate::query_in_chunks(
             &self.conn,
             ids,
             |ph| {
                 format!(
-                    "SELECT id, content_version, format FROM tracks \
-                     WHERE id IN ({ph}) ORDER BY id"
+                    concat!(
+                        "SELECT ",
+                        render_key_cols!(),
+                        " FROM tracks WHERE id IN ({ph}) ORDER BY id"
+                    ),
+                    ph = ph
                 )
             },
             |rows| {
                 while let Some(r) = rows.next()? {
-                    let fmt: String = r.get(2)?;
-                    out.push((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        parse_format_col(&fmt)?,
-                    ));
+                    out.push(row_to_render_key(r)?);
                 }
                 Ok(())
             },
@@ -800,8 +814,26 @@ mod render_key_tests {
         assert_eq!(keys[1].0, b);
         assert!(keys[0].1 >= 1, "a content_version should have risen");
         assert_eq!(keys[1].1, 0, "b content_version untouched");
-        assert_eq!(keys[0].2, Format::Flac);
-        assert_eq!(keys[1].2, Format::Mp3);
+        assert_eq!(keys[0].2, "flac");
+        assert_eq!(keys[1].2, "mp3");
+    }
+
+    /// The name of the original says whether an M4A is an audiobook, and nothing else (#929).
+    #[test]
+    fn render_keys_tell_an_m4b_by_the_name_of_the_original() {
+        let db = open_mem();
+        let cases = [
+            ("/a.m4b", Format::M4a, "m4b"),
+            ("/B.M4B", Format::M4a, "m4b"),
+            ("/c.m4a", Format::M4a, "m4a"),
+            ("/d.m4b/e.m4a", Format::M4a, "m4a"),
+            ("/f.m4b", Format::Flac, "flac"),
+        ];
+        let ids = cases.map(|(path, format, _)| db.upsert_track(&new_track(path, format)).unwrap());
+        for keys in [db.list_render_keys(), db.render_keys_for(&ids)] {
+            let found = keys.unwrap().into_iter().map(|(.., extension)| extension);
+            assert!(found.eq(cases.map(|(.., extension)| extension)));
+        }
     }
 
     /// A row is owed a revalidate only while it lacks both values a probe
@@ -848,8 +880,7 @@ mod render_key_tests {
         let keys = db.list_render_keys().unwrap();
         assert_eq!(keys[0].0, id);
         assert_eq!(
-            keys[0].2,
-            Format::Mp3,
+            keys[0].2, "mp3",
             "set_format_for_test must actually UPDATE the format column"
         );
     }

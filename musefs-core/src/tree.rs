@@ -1293,12 +1293,11 @@ fn is_suffix_shaped(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::refresh_diff::TrackRenderState;
-    use musefs_db::Format;
 
     fn trs(path: &str) -> TrackRenderState {
         TrackRenderState {
             content_version: 0,
-            format: Format::Flac,
+            extension: "flac",
             path: path.into(),
         }
     }

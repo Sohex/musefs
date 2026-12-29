@@ -362,11 +362,16 @@ Syncthing or a backup tool re-copy the library once rather than twice,
 revalidate before the first sync from the new mount. A whole-second comparison
 sees only the second change. `--mode structure-only` is unaffected.
 
-**Ogg Vorbis and Ogg FLAC files have new paths** ([#923](https://github.com/Sohex/musefs/issues/923)).
-1.3.0 served them as `.vorbis` and `.oggflac`. They are `.ogg` and `.oga` now, from the first mount
-with 2.0.0. Playlists that name the old paths no longer find those songs: change the extension in
-them. Rescan the mount in your media server, which can take such a song for a new one, and drop its
-play count or rating. A sync tool copies them again. Opus files stay `.opus`.
+**Ogg Vorbis, Ogg FLAC and `.m4b` files have new paths** ([#923](https://github.com/Sohex/musefs/issues/923),
+[#929](https://github.com/Sohex/musefs/issues/929)). 1.3.0 served them as `.vorbis`, `.oggflac` and
+`.m4a`. They are `.ogg`, `.oga` and `.m4b` now, from the first mount with 2.0.0. Playlists that name
+the old paths no longer find those songs: change the extension in them. Rescan the mount in your
+media server, which can take such a song for a new one, and drop its play count or rating. A sync
+tool copies them again. Opus files stay `.opus`.
+
+The mark in an M4A or M4B file that says it is an audiobook is served as well now. For a file that is
+in the store already, that takes a `scan --force`, which replaces the tags you edited with those in
+the file. If you edited some, set the tag `itunesmediatype` to `2` in the store instead.
 
 **`scan` exits `2` when the store rejects a file** ([#662]). A constraint
 violation on one file used to stop the scan with exit `1`. Now that file fails,
@@ -573,6 +578,8 @@ directly.
     is `Db::count_tracks_awaiting_revalidate` ([#705]).
   - `DbError::FieldTooLarge` gains `unit`, saying whether it measured bytes or
     characters ([#693]).
+- `Db::list_render_keys` and `Db::render_keys_for` return the new `RenderKey`, with the
+  extension of the served file in place of its `Format` ([#929](https://github.com/Sohex/musefs/issues/929)).
 - `Db::set_track_checksums` and the retarget writer take a `ChecksumWrite`
   instead of an `Option<&str>` ([#689]).
 - `Db::open` refuses a store that needs a gated step, with
