@@ -63,7 +63,7 @@ alternatives = """
 - More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
   would be many entries that say little.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
 
 [[change]]
 id = "sign-off-check-start"
@@ -90,7 +90,7 @@ alternatives = """
 - A commit written in the script, from which on it counts. That checks the part of #754 that is
   newer, but each of those changes was checked in its own pull request.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
 
 [[change]]
 id = "sign-off-check-versions"
@@ -124,7 +124,7 @@ alternatives = """
 - Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
   that is pushed to one of its branches.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
 
 [[change]]
 id = "v2-before-the-rule"
@@ -150,7 +150,7 @@ alternatives = """
 - A list of only those that were never raised.
 - Nothing: they are merged to `main` with no record of a decision.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
 
 [[change]]
 id = "material-change-rules"
@@ -189,7 +189,7 @@ this entry was there to sign, since the maintainer had already approved it.
 alternatives = """
 - Nothing: the rules are not written down in the repository.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
 
 [[change]]
 id = "working-rules"
@@ -229,4 +229,4 @@ alternatives = """
 - The contributor docs in place of CLAUDE.md. People see them there, but an assistant reads them
   only when it looks.
 """
-signed_off = "Conor Futro 12-28-2026"
+signed_off = "Conor Futro"
