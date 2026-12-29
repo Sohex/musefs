@@ -34,6 +34,24 @@ help, gets an entry there and a test whose judge shares no code with what it che
 [conventions for data](docs/src/contributing/conventions.md#conventions-for-data) are what
 broke most often.
 
+## Material Changes
+Material changes need the maintainer's explicit permission first. A change is material if it removes, loosens, adds, or tightens:
+- a promise, limit, threshold, default, or the meaning of a flag
+- an existing test's condition, or an exception to one
+- a check or what it skips
+- a recorded decision or its reason
+
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+
+## Mutation Exclusions
+Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
+
+## Scope Discipline
+Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
+
+## Records & Benchmarks
+Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is

@@ -1,0 +1,56 @@
+# Material changes, and the maintainer's sign-off for each. What counts as one, and how to
+# raise it, is in CLAUDE.md under "Material Changes".
+#
+# How it goes:
+#   1. Whoever wants the change adds an entry here with `signed_off = ""`, and nothing else.
+#   2. The maintainer fills in `signed_off`, or removes the entry, and commits that.
+#   3. Only then does work on the change begin.
+#
+# Only the maintainer writes in `signed_off`. Nobody adds an entry to make a check pass.
+# An entry that was signed stays as it is. If the decision changes, that is a new entry.
+#
+# Fields of each [[change]], all required:
+#   id            a short name, used once
+#   proposed      the date
+#   change        what changes
+#   direction     "removes", "loosens", "adds" or "tightens"
+#   where         the files that it is in
+#   reason        why, and who has the problem in actual use
+#   cost          what it costs, or what is lost
+#   alternatives  what else could be done, doing less or nothing included
+#   signed_off    the date, and the maintainer's words
+
+[[change]]
+id = "sign-off-check"
+proposed = 2026-12-28
+change = """
+A script, run by CI on each pull request, that fails if
+  1. an entry in this file lacks a field, has an unknown one, or is not signed off;
+  2. a signature did not come in a commit of its own, that changes only this file and has no
+     `Co-Authored-By: Claude` line;
+  3. one of these files changed and no entry that is new in the pull request names it in
+     `where`: `CLAUDE.md`, the guarantees page, the CI workflows and the commit hook, or the
+     flags of the command line (`musefs-cli/src/lib.rs`, only their names, defaults and help);
+  4. a test was newly ignored, or a lint newly allowed, without such an entry.
+It also lists each assertion that was changed or removed in an existing test, and does not
+fail for those.
+"""
+direction = "adds"
+where = ["scripts/check_sign_offs.py", ".github/workflows/ci.yml"]
+reason = """
+A limit was removed from the docs (a54837c), and an exception added to a test (46a5c0f), without
+the maintainer being asked. The rule alone depends on being remembered.
+"""
+cost = """
+A change of wording in one of those files needs an entry too, since a script cannot tell it from
+a change of meaning. The check cannot prove who signed: it stops oversights, not intent. Changed
+assertions are only listed, so someone has to read the list.
+"""
+alternatives = """
+- Nothing: the rule in CLAUDE.md alone.
+- Less: points 1 and 2 only, so a proposal cannot be merged unsigned, but a change that nobody
+  proposed is not noticed.
+- More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
+  would be many entries that say little.
+"""
+signed_off = ""
