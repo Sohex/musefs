@@ -229,4 +229,4 @@ alternatives = """
 - The contributor docs in place of CLAUDE.md. People see them there, but an assistant reads them
   only when it looks.
 """
-signed_off = ""
+signed_off = "Conor Futro"
