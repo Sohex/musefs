@@ -328,6 +328,11 @@ serves_nothing(){
   [ -z "$left" ] || fail "the mount still has: $left"
 }
 downloads_untouched(){ sha256sum --quiet -c "$W/downloads.sha256" || fail "a download was changed or deleted"; }
+# Lidarr deletes the file $1 while it runs the script, and either can be done first.
+wait_deleted(){
+  for _ in $(seq 1 60); do [ ! -e "$1" ] && [ ! -L "$1" ] && return; sleep 0.5; done
+  fail "Lidarr did not delete $1"
+}
 wait_album(){
   ALBID=""; for _ in $(seq 1 40); do ALBID="$(album_id 2>/dev/null)"; [ -n "$ALBID" ] && break; sleep 2; done
   [ -n "$ALBID" ] || fail "Lidarr has no album"
@@ -357,7 +362,7 @@ echo "  [ok] the mount serves the renamed file, and only it: $(basename "$RENAME
 echo "=== delete an album with its files ==="
 wait_album
 SEEN=$(events); api -X DELETE "$B/album/$ALBID?deleteFiles=true&addImportListExclusion=false" >/dev/null; wait_sync AlbumDeleted "$SEEN"
-[ ! -e "$RENAMED" ] && [ ! -L "$RENAMED" ] || fail "Lidarr did not delete $RENAMED"
+wait_deleted "$RENAMED"
 serves_nothing; downloads_untouched
 echo "  [ok] its track is gone, and the downloads are not"
 
@@ -375,7 +380,7 @@ echo "  [ok] the mount serves the FLAC, and no longer the MP3"
 
 echo "=== delete an artist with the files ==="
 SEEN=$(events); api -X DELETE "$B/artist/$ART_ID?deleteFiles=true&addImportListExclusion=false" >/dev/null; wait_sync ArtistDeleted "$SEEN"
-[ ! -e "$NOW" ] && [ ! -L "$NOW" ] || fail "Lidarr did not delete $NOW"
+wait_deleted "$NOW"
 serves_nothing; downloads_untouched
 echo "  [ok] the artist's track is gone, and the downloads are not"
 
@@ -394,5 +399,5 @@ AFTER="$(store_rows)" || fail "cannot read the store"
 only_serves "$NOW" "$MP3"; downloads_untouched
 echo "  [ok] its track is still served, with Lidarr's tags"
 
-grep -v ' 0$' "$W/store/events.log" && fail "a sync failed"
+BAD="$(grep -vE '^[A-Za-z]+ 0$' "$W/store/events.log")" && fail "a sync failed, or had no event: $BAD"
 echo "lidarr-e2e ($LINK_MODE): PASS"

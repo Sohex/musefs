@@ -455,7 +455,18 @@ pub fn build_id3v2_segments(
 
     let tags = crate::tagmap::join_totals(tags, frame_key);
     let (promoted, rest) = split_promoted(&tags);
-    let groups = crate::tagmap::group_by_field(rest, frame_key);
+    // Each spelling of these is a field of its own, so they are not to be grouped as one.
+    let (spelled, rest): (Vec<&TagInput>, Vec<_>) = rest.into_iter().partition(|t| {
+        crate::tagmap::key_to_id3(&t.key) == Some(crate::tagmap::Id3Slot::AsSpelled)
+    });
+    let mut groups: Vec<(Cow<str>, Vec<&TagInput>)> = Vec::new();
+    for tag in spelled {
+        match groups.iter_mut().find(|(key, _)| *key == tag.key) {
+            Some((_, tags)) => tags.push(tag),
+            None => groups.push((tag.key.as_str().into(), vec![tag])),
+        }
+    }
+    groups.extend(crate::tagmap::group_by_field(rest, frame_key));
 
     let mut segments: Vec<Segment> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -481,17 +492,10 @@ pub fn build_id3v2_segments(
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             Some(crate::tagmap::Id3Slot::AsSpelled) => {
-                let mut left = tags.clone();
-                while let Some(&TagInput { key, .. }) = left.first() {
-                    let (same, others): (Vec<&TagInput>, _) =
-                        left.into_iter().partition(|t| t.key == *key);
-                    let values: Vec<&str> = same.iter().map(|t| t.value.as_str()).collect();
-                    let data = txxx_frame_data(key, &values.join("\0"));
-                    push_frame_header(&mut buf, b"TXXX", data.len())?;
-                    buf.extend_from_slice(&data);
-                    frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
-                    left = others;
-                }
+                let data = txxx_frame_data(key, &joined);
+                push_frame_header(&mut buf, b"TXXX", data.len())?;
+                buf.extend_from_slice(&data);
+                frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
             Some(crate::tagmap::Id3Slot::Comment) => {
                 let data = comm_like_frame_data("XXX", "", &joined);
@@ -2428,8 +2432,13 @@ mod tests {
             assert_served(
                 &all,
                 &[("musicbrainz_trackid", "id")],
-                &[("musicbrainz_trackid", "c"), (name, "a"), (name, "b")],
+                &[(name, "a"), (name, "b"), ("musicbrainz_trackid", "c")],
             );
+        }
+        // Each spelling is a tag of its own, also where two have the same value.
+        for other in ["a", "b"] {
+            let both = [("MUSICBRAINZ_TRACKID", "a"), ("MusicBrainz_TrackId", other)];
+            assert_served(&both, &[], &both);
         }
     }
 
