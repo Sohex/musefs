@@ -32,6 +32,16 @@ segment model these layouts plug into, see
   are rebuilt as type-21 integer atoms. So is `stik`, the media type, under the key
   `itunesmediatype`: `2` is an audiobook. In the other formats that key is a field or a `TXXX`
   frame named `ITUNESMEDIATYPE`.
+- **Atoms that musefs has no name for** are kept under their own, after `mp4:`, as an unknown
+  frame of an MP3 is. For an audiobook these are the narrator (`mp4:©nrt`), the publisher
+  (`mp4:©pub`) and the descriptions (`mp4:desc`, `mp4:ldes`). Text can be edited like any other
+  tag, and used in a [path template](../guide/mounting.md#path-templates) with one more colon:
+  `${mp4:©nrt:}`. An atom that is not all text, such as the mark for explicit songs (`rtng`), is a binary
+  tag, and is served as it was. The sort names are left out, see below.
+- **Such an atom with a language code** (a locale other than 0) on any of its values is kept whole as
+  a binary tag, also if it is text. It is served as it was, with its codes, but cannot be edited as
+  text or used in a path template. If you want to use such a tag in a path template,
+  [open an issue](https://github.com/Sohex/musefs/issues), and this will be looked at again.
 - **Values a number atom cannot hold** go to a `----` freeform under the same key
   rather than being dropped. `trkn`, `disk`, `tmpo`, `cpil`, `pgap` and `stik` hold one
   number each: the atom takes the first value that fits, so a second value, a
@@ -69,11 +79,15 @@ original from one to the other changes its path in the mount with the next scan.
   re-emitted with the `com.apple.iTunes` mean (the scan keys text freeform
   by name only). Binary freeform atoms keep their mean via the
   `----:<mean>:<name>` key.
-- `ilst` atoms outside the handled set are dropped at scan time, since they
-  are not re-emitted on synthesis: text atoms not in the shared vocabulary, and
-  binary atoms other than `trkn`/`disk`, the `tmpo`/`cpil`/`pgap`/`stik` integer
-  atoms, and `----` freeform. Among them are the narrator (`©nrt`), the publisher (`©pub`) and
-  the descriptions (`desc`, `ldes`) of an audiobook.
+- The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped at scan time. A plugin
+  writes an edited one under another name (`artistsort`), and the atom would still have the old
+  one ([#886](https://github.com/Sohex/musefs/issues/886)).
+- The title, the artist and the other tags that musefs has a name for keep their text, and can be
+  edited and used in path templates, but lose the code that says which language the text is in.
+- A tag that a plugin writes under a name of its own does not replace the atom for the same thing:
+  Picard's name of the movement leaves `mp4:©mvn` as it is.
+- A custom tag (`----`) whose name is `mp4:` and that of an atom that musefs has no name for, such as
+  `mp4:desc`, is served as the atom.
 - `covr` ingestion accepts only JPEG (type 13) and PNG (type 14) artwork;
   other type codes, and an image that states no type, are skipped, and the scan
   logs it. MP4 has no picture-type or description fields: scanned art becomes
@@ -82,7 +96,7 @@ original from one to the other changes its path in the mount with the next scan.
 - Text in an `ilst` atom is read as UTF-16 where its type says so (2) and as UTF-8
   otherwise. Text that is neither is skipped, and the scan logs it. All of it is
   served as UTF-8.
-- A `covr` image or binary `----` value larger than its size cap fails the
+- A `covr` image, a binary `----` value or a binary `mp4:` atom larger than its size cap fails the
   whole file at scan time, counted under reason `oversize`. The size is checked
   before the payload is copied out of a potentially large `moov`, so the
   oversized item is never materialized.

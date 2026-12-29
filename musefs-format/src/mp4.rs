@@ -777,6 +777,93 @@ fn number_total(value: &[u8]) -> String {
     }
 }
 
+/// The atoms of an `ilst` that have no key in the vocabulary and are not kept as they are:
+/// those that are read in a way of their own, padding, and the names to sort by. A plugin
+/// writes an edited one of those as `artistsort` or the like, which goes to a freeform. The
+/// atom would go on saying what it was before.
+const NOT_KEPT: [&[u8; 4]; 12] = [
+    b"----", b"covr", b"gnre", b"trkn", b"disk", b"free", b"skip", b"soal", b"soar", b"soaa",
+    b"sonm", b"soco",
+];
+
+/// The key of an atom that musefs has no name for, such as `mp4:©nrt`, as an ID3 frame has
+/// its own. Without the `mp4:` it could be the name of a freeform. `None` for an atom that is
+/// known, or whose name is not text.
+fn unlisted_key(kind: &[u8; 4]) -> Option<String> {
+    let listed = crate::tagmap::mp4_atom_to_key(kind).is_some()
+        || crate::tagmap::mp4_integer_atom_to_key(kind).is_some()
+        || NOT_KEPT.contains(&kind);
+    // `©` is the one byte 0xA9.
+    let name: String = kind.iter().map(|&b| char::from(b)).collect();
+    (!listed && !name.contains(char::is_control)).then(|| format!("mp4:{name}"))
+}
+
+/// The atom of a key that [`unlisted_key`] gives.
+pub(crate) fn unlisted_atom(key: &str) -> Option<[u8; 4]> {
+    let name = key.strip_prefix("mp4:")?;
+    let bytes: Vec<u8> = name
+        .chars()
+        .map(|c| u8::try_from(c).ok())
+        .collect::<Option<_>>()?;
+    let kind = bytes.try_into().ok()?;
+    unlisted_key(&kind).map(|_| kind)
+}
+
+/// What an atom that musefs has no name for holds.
+enum Unlisted<'a> {
+    /// The `data` boxes' contents, each of which is text ([`is_text`]).
+    Text(Vec<&'a [u8]>),
+    /// All of its `data` boxes, as they are: the type of a value is in there.
+    Opaque(&'a [u8]),
+}
+
+/// The text of a `data` box's contents: UTF-16 where its type says so, and else UTF-8.
+fn data_text(data: &[u8]) -> Option<String> {
+    let value = &data[8..];
+    match data[..4] {
+        [0, 0, 0, 2] => utf16_be(value),
+        _ => std::str::from_utf8(value).ok().map(str::to_string),
+    }
+}
+
+/// Whether [`data_text`] can read it with nothing lost, without a copy: what is not text can
+/// be of any size, and is for the caller to measure first. A text tag has no place for the
+/// locale, which says what language the text is in.
+fn is_text(data: &[u8]) -> bool {
+    if data[4..8] != [0; 4] {
+        return false;
+    }
+    match data[..4] {
+        [0, 0, 0, 1] => std::str::from_utf8(&data[8..]).is_ok(),
+        [0, 0, 0, 2] => {
+            let (pairs, rest) = data[8..].as_chunks::<2>();
+            let units = pairs.iter().map(|&pair| u16::from_be_bytes(pair));
+            rest.is_empty() && char::decode_utf16(units).all(|c| c.is_ok())
+        }
+        _ => false,
+    }
+}
+
+/// Text only if all of it is, so that no value is in the store twice, or gone. `None` if
+/// there is no value.
+fn read_unlisted(inner: &[u8]) -> Option<Unlisted<'_>> {
+    let boxes = child_boxes_lenient(inner);
+    let datas: Vec<&[u8]> = boxes
+        .iter()
+        .filter(|b| &b.kind == b"data")
+        .map(|b| b.payload(inner))
+        .filter(|data| data.len() >= 8)
+        .collect();
+    if datas.is_empty() {
+        return None;
+    }
+    if datas.iter().all(|data| is_text(data)) {
+        return Some(Unlisted::Text(datas));
+    }
+    let end = boxes.last().map_or(0, BoxRef::end);
+    Some(Unlisted::Opaque(&inner[..end]))
+}
+
 /// Lenient: returns empty / skips any malformed atom and never errors — this only
 /// seeds metadata from existing files, so a missing or garbled tag must simply be
 /// absent.
@@ -784,7 +871,8 @@ fn number_total(value: &[u8]) -> String {
 /// The iTunes `ilst` is read first: text atoms map via the vocabulary;
 /// `trkn`/`disk` yield track/disc numbers as `"N"`/`"N/M"`; `----` freeform atoms
 /// key on their name (folded when known). Every `data` sub-box of an atom is
-/// read, so multi-value atoms recover all their values. Other atoms are skipped.
+/// read, so multi-value atoms recover all their values. Any other atom that holds text
+/// has its own name for a key (`unlisted_key`).
 ///
 /// QuickTime keyed metadata (`keyed_items`, #771) then fills in keys the `ilst`
 /// does not define. A key name folds onto the vocabulary when it has a mapping
@@ -852,6 +940,13 @@ fn read_ilst_tags(ilst: &[u8], skipped: &mut Skipped) -> Vec<(String, String)> {
             custom.extend(read_freeform(inner));
             continue;
         }
+        if let Some(key) = unlisted_key(&atom.kind) {
+            if let Some(Unlisted::Text(values)) = read_unlisted(inner) {
+                let values = values.into_iter().filter_map(data_text);
+                out.extend(values.map(|value| (key.clone(), value)));
+            }
+            continue;
+        }
         let text_key = crate::tagmap::mp4_atom_to_key(&atom.kind);
         for data in child_boxes_lenient(inner) {
             if &data.kind != b"data" {
@@ -863,11 +958,7 @@ fn read_ilst_tags(ilst: &[u8], skipped: &mut Skipped) -> Vec<(String, String)> {
             }
             let value = &dp[8..]; // skip [type 4][locale 4]
             if let Some(key) = text_key {
-                let text = match dp[..4] {
-                    [0, 0, 0, 2] => utf16_be(value),
-                    _ => std::str::from_utf8(value).ok().map(str::to_string),
-                };
-                match text {
+                match data_text(dp) {
                     Some(text) => out.push((key.to_string(), text)),
                     None => skipped.add(|| format!("{key}: it is not UTF-8 or UTF-16")),
                 }
@@ -1013,8 +1104,8 @@ pub fn read_pictures(buf: &[u8], max_art_bytes: usize) -> Vec<EmbeddedPicture> {
     read_pictures_reporting(buf, max_art_bytes).0
 }
 
-/// Every binary-typed `----` atom's value, as `read_binary_tags` describes, and
-/// also the oversized `----` values
+/// Every binary-typed `----` atom's value and every unlisted atom that is not text, as
+/// `read_binary_tags` describes, and also the oversized ones
 /// skipped over `max_binary_tag_bytes`, so the caller can log each lossy drop.
 /// The size check still happens before any copy — an oversized value is
 /// described, never materialized. See [`OversizeDrop`].
@@ -1030,10 +1121,25 @@ pub fn read_binary_tags_reporting(
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     for atom in child_boxes_lenient(ilst) {
+        let inner = atom.payload(ilst);
+        if let Some(key) = unlisted_key(&atom.kind)
+            && let Some(Unlisted::Opaque(datas)) = read_unlisted(inner)
+        {
+            if datas.len() > max_binary_tag_bytes {
+                dropped.push(OversizeDrop {
+                    descriptor: key,
+                    bytes: datas.len(),
+                });
+            } else {
+                out.push(EmbeddedBinaryTag {
+                    key,
+                    payload: datas.to_vec(),
+                });
+            }
+        }
         if &atom.kind != b"----" {
             continue;
         }
-        let inner = atom.payload(ilst);
         // name/mean payloads carry a 4-byte FullBox prefix; default mean to iTunes.
         let Some(name) = find_box_lenient(inner, b"name").and_then(|n| {
             let p = n.payload(inner);
@@ -1092,6 +1198,9 @@ pub fn read_binary_tags_reporting(
 /// handled by `read_tags`, so the two paths never double-store. Lenient:
 /// malformed atoms are skipped. Every `data` sub-box is inspected, so a mixed
 /// atom carrying both a text and a binary value recovers the binary one.
+///
+/// An atom that musefs has no name for, and that is not all text, is there too, under
+/// `mp4:<atom>`. Its payload is all of its `data` boxes.
 ///
 /// `max_binary_tag_bytes` caps each value: a `data` payload whose value bytes
 /// (after the 8-byte `[type][locale]` header) exceed it is skipped before any

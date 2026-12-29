@@ -62,6 +62,11 @@ Fail safe. Where an action could lose data in the store and the evidence is uncl
 - After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
 
 ## Working With the Maintainer
+- Unless given explicit permission to the contrary, when an issue has multiple possible resolutions,
+  ALWAYS raise the options to the maintainer, and break down their relative advantages and
+  disadvantages, costs and benefits. Also note any material changes that each option would bring.
+  ALWAYS do this before any code is written. Being told to do an issue is not a choice between its
+  options.
 - Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
 - If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
 - Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.

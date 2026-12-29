@@ -501,6 +501,33 @@ not have, the scan refuses it, and says why.
 - `musefs-format/src/mp4/tests.rs::the_number_of_samples_does_not_say_how_long_pcm_is`
 - `musefs-format/src/mp4/tests.rs::nor_how_long_adpcm_is_that_is_counted_by_sample`
 
+### An M4A keeps the tags that musefs has no name for
+
+A tag in an M4A or M4B that musefs has no name for, such as the narrator of an audiobook, is
+served as it was in the original until someone edits it.
+
+**Limits**
+
+- The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped
+  ([#886](https://github.com/Sohex/musefs/issues/886)).
+- A plugin that writes the same thing under another name leaves the old tag beside it:
+  Picard's name of the movement does not replace `mp4:©mvn`.
+- A custom tag (`----`) whose name is `mp4:` and that of such an atom, such as `mp4:desc`, is
+  served as the atom.
+- A file that was in the store before 2.0.0 needs a `scan --force`.
+- UTF-16 text is served as UTF-8.
+- One with a language code is a binary tag, also if it is text: it is served with its code, but
+  cannot be edited as text or used in a path template.
+- These tags count towards [the limits](../architecture/store.md#what-one-track-can-hold) of a
+  file like any other, and a file over them is refused.
+
+**Tests**
+
+- `tests/interop/test_composition.py::test_an_m4a_is_served_with_the_tags_that_musefs_has_no_name_for`:
+  mutagen reads the original and the served file.
+- `musefs-core/tests/composition.rs::mp4_with_keyed_metadata_and_chapters`: what is served
+  scans back to what is in the store, before and after edits.
+
 ## The commands
 
 ### A command takes in proportion to the library

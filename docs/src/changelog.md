@@ -1019,6 +1019,12 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **An M4A keeps the tags that musefs has no name for**
+  ([#932](https://github.com/Sohex/musefs/issues/932)), such as the narrator, the publisher and the
+  descriptions of an audiobook. They were dropped. They are kept under the name they have in the
+  file, such as `mp4:©nrt`. The names to sort by are still dropped. [What to do about files that are
+  in the store already](release-notes.md#upgrading-from-v130). [More in the guide](formats/m4a.md#what-round-trips).
+
 - **Audiobooks are served as `.m4b`, and keep the mark that says what they are**
   ([#929](https://github.com/Sohex/musefs/issues/929)). They were served as `.m4a`, and the media type
   in the file (`stik`) was dropped. It is the tag `itunesmediatype` now. [What to do about files that

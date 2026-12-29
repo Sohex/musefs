@@ -223,7 +223,10 @@ pub(super) fn build_udta(
             Some(crate::tagmap::Mp4Slot::Freeform(mean, name)) => {
                 ilst_inline.extend(freeform_atom(mean, name, &values)?);
             }
-            None => ilst_inline.extend(freeform_atom("com.apple.iTunes", key, &values)?),
+            None => ilst_inline.extend(match super::unlisted_atom(key) {
+                Some(atom) => text_atom(&atom, &values)?,
+                None => freeform_atom("com.apple.iTunes", key, &values)?,
+            }),
         }
     }
 
@@ -231,11 +234,17 @@ pub(super) fn build_udta(
     let mut streamed_total: u64 = 0;
 
     for bt in binary_tags {
-        let Some((mean, name)) = parse_freeform_key(&bt.key) else {
-            // Not a `----:<mean>:<name>` key; skip defensively (no double-store path).
+        if let Some(atom) = super::unlisted_atom(&bt.key) {
+            let size = size::checked_add(8, bt.len.get())?;
+            let size = u32::try_from(size).map_err(|_| FormatError::TooLarge)?;
+            ilst_inline.extend_from_slice(&size.to_be_bytes());
+            ilst_inline.extend_from_slice(&atom);
+        } else if let Some((mean, name)) = parse_freeform_key(&bt.key) {
+            ilst_inline.extend_from_slice(&freeform_binary_prefix(mean, name, bt.len.get())?);
+        } else {
+            // A key that no scan of an M4A gives; skip defensively (no double-store path).
             continue;
-        };
-        ilst_inline.extend_from_slice(&freeform_binary_prefix(mean, name, bt.len.get())?);
+        }
         ilst_segments.push(Segment::Inline(std::mem::take(&mut ilst_inline)));
         ilst_segments.push(Segment::BinaryTag {
             payload_id: bt.payload_id,

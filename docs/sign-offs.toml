@@ -300,3 +300,149 @@ alternatives = """
   someone asked for that".
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-keeps-unknown-tags"
+proposed = 2026-12-29
+change = """
+A new promise, in the guarantees and on the M4A page: a tag in an M4A or M4B that musefs has no name
+for is served as it was in the original, until someone edits it. Until now the scan dropped it.
+Text is stored under the name it has in the file (`mp4:©nrt` for the narrator) and can be edited.
+Anything else is a binary tag.
+
+The limits, in both places:
+  1. The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are still dropped (#886).
+  2. A plugin that writes the same thing under another name leaves the old tag beside it: Picard's
+     name of the movement does not replace `mp4:©mvn`.
+  3. A custom tag (`----`) whose name is `mp4:` and that of such an atom is served as the atom.
+     An MP3 does the same with a `TXXX` named `id3:COMM:eng:note`.
+  4. A file that is in the store already needs a `scan --force`.
+  5. UTF-16 text is served as UTF-8, as for every other tag in an M4A.
+
+The test has mutagen compare the tags of the original with those of the served file.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+  "musefs-format/src/mp4/synth.rs",
+]
+reason = """
+Audiobooks lose their narrator, publisher, descriptions and series in the mount, and the scan does
+not say so (#932). MP3 keeps such tags already.
+"""
+cost = """
+A promise to keep, with a test. The keys have the names of the atoms, which mean little to a reader,
+and take one more colon in a path template (`${mp4:©nrt:}`). Once 2.0.0 is out they are in people's
+stores, so giving one a better name later (#886) means reading the old one as well.
+"""
+alternatives = """
+- Nothing: the tags are dropped, as the M4A page says.
+- Less: names for the audiobook tags only. The next one that is missing is dropped again.
+- Less: keep the tags, but promise nothing in the guarantees.
+- More: names for the tags to sort by as well. That is #886, for all formats.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-unknown-tags-oversize"
+proposed = 2026-12-29
+change = """
+The limits on the tags of a file count the tags of an M4A that musefs has no name for as well. A scan
+refuses the file, as `oversize`, if one of them is over the limit (16,777,215 bytes of text, or
+16,711,680 of anything else), or if they bring the file to more than 4,096 text tags or 4,096 binary
+ones. Until now such a tag was dropped, and the file served without it.
+"""
+direction = "tightens"
+where = [
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+It comes with keeping these tags: the store and the mount have those limits for every tag, and a file
+with any other tag over them is refused already. Nobody is known to have such a file.
+"""
+cost = """
+A file that has one, and that 1.3.0 served, is not in the mount after a scan of it. The scan names the
+file and the reason.
+"""
+alternatives = """
+- Leave out the tag that is too large, and log it. The file stays in the mount without it, as now. It
+  takes code of its own, and differs from how other tags that are too large are treated.
+- Nothing: only possible if the tags are dropped, as now.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "options-before-code"
+proposed = 2026-12-29
+change = """
+A new first point in CLAUDE.md, under "Working With the Maintainer":
+
+- Unless given explicit permission to the contrary, when an issue has multiple possible resolutions,
+  ALWAYS raise the options to the maintainer, and break down their relative advantages and
+  disadvantages, costs and benefits. Also note any material changes that each option would bring.
+  ALWAYS do this before any code is written. Being told to do an issue is not a choice between its
+  options.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+#932 listed three options. Told to do the issue, Claude chose one without asking, and wrote and
+committed the code before saying which. The choice came with a new promise and a new reason to refuse
+a file, and neither was raised.
+"""
+cost = """
+One more exchange before the work on such an issue starts. Most issues can be resolved in more than
+one way, so it will come up often. It depends on being followed: no check can see it.
+"""
+alternatives = """
+- Nothing: "Material Changes" covers this case already, but was not followed.
+- Less: only for options that differ in what musefs does, promises or refuses. That means fewer
+  questions, but leaves it to Claude to judge which ones count, and that judgment is what failed.
+- Less: without the last sentence, which names the mistake that was made.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-language-codes-binary"
+proposed = 2026-12-29
+change = """
+An exception to `m4a-keeps-unknown-tags`, which says that text can be edited. If any value of such a tag
+has a language code (a locale other than 0), the whole tag is kept as a binary tag. It is served as it
+was, with its codes, but cannot be edited as text or used in a path template.
+
+The guarantees list it as a limit. The M4A page says it too, and adds:
+
+If you want to use such a tag in a path template, open an issue, and this will be looked at again.
+
+The M4A page also gets a sentence, under "Lossy edges", on what has always been so for the tags that
+musefs does have a name for:
+
+The title, the artist and the other tags that musefs has a name for keep their text, and can be edited
+and used in path templates, but lose the code that says which language the text is in.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+The store has no place for the language of a text tag, so all of them are served with the code 0. A
+description in English and in French comes out as two texts that do not say which is which, and the
+promise is that such a tag is served as it was. A review found it, and a mount showed it. Nobody is
+known to have such a file.
+"""
+cost = """
+Who has one cannot edit that tag as text. If a program puts a code on every tag it writes, that goes for
+all of the tags in its files that musefs has no name for, the narrator included.
+"""
+alternatives = """
+- Less: name the loss as a limit of the promise. All text can be edited, and the codes are lost.
+- More: put the language in the key, as for the comments of an MP3. Nothing is lost and all of it can
+  be edited, but it is a new kind of key to support for good.
+- Nothing: the promise is not true for such a file.
+"""
+signed_off = "Conor Futro"

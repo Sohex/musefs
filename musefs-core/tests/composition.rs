@@ -1038,6 +1038,12 @@ fn data(type_code: u32, value: &[u8]) -> Vec<u8> {
     )
 }
 
+/// UTF-8 `data` with a code for the language it is in.
+fn localized(locale: u32, value: &[u8]) -> Vec<u8> {
+    let parts = [&1u32.to_be_bytes()[..], &locale.to_be_bytes(), value];
+    atom(b"data", &parts.concat())
+}
+
 fn freeform(name: &str, type_code: u32, value: &[u8]) -> Vec<u8> {
     atom(
         b"----",
@@ -1105,6 +1111,22 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
         atom(b"\xa9ART", &data(1, b"Atom Artist")),
         atom(b"cpil", &data(21, &[1])),
         atom(b"stik", &data(21, &[2])),
+        atom(b"\xa9nrt", &data(1, b"Atom Narrator")),
+        atom(b"\xa9pub", &data(1, b"Atom Publisher")),
+        atom(b"desc", &data(1, b"Atom Summary")),
+        atom(b"ldes", &data(1, b"Atom Description")),
+        atom(b"\xa9mvn", &data(1, b"Atom Series")),
+        atom(b"\xa9mvi", &data(21, &[0, 3])),
+        atom(b"rtng", &data(21, &[4])),
+        atom(b"soar", &data(1, b"Atom Sort")),
+        atom(
+            b"sdes",
+            &[
+                localized(0x15C7, b"In English"),
+                localized(0x1A41, b"En fran\xc3\xa7ais"),
+            ]
+            .concat(),
+        ),
         freeform("LABEL", 1, b"Freeform Label"),
         // Named after the number atoms below, holding what those cannot (#776).
         freeform("bpm", 1, b"about 119.98"),
@@ -1161,12 +1183,22 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
             ("BPM", "fast"),
             ("compilation", "1"),
             ("itunesmediatype", "2"),
+            ("mp4:©nrt", "Atom Narrator"),
+            ("mp4:©pub", "Atom Publisher"),
+            ("mp4:desc", "Atom Summary"),
+            ("mp4:ldes", "Atom Description"),
+            ("mp4:©mvn", "Atom Series"),
             ("LABEL", "Freeform Label"),
             ("comment", "Keyed Comment"),
         ]),
-        binary: vec!["----:com.apple.iTunes:OPAQUE"],
+        binary: vec![
+            "----:com.apple.iTunes:OPAQUE",
+            "mp4:rtng",
+            "mp4:sdes",
+            "mp4:©mvi",
+        ],
         pictures: vec![(3, "", png("cover one")), (3, "", png("cover two"))],
-        losers: vec!["Keyed Artist"],
+        losers: vec!["Keyed Artist", "Atom Sort"],
     }
 }
 
@@ -1226,6 +1258,11 @@ fn emit_composition_fixtures() {
     ]);
     for (n, f) in fixtures.enumerate() {
         let (_backing, db, id) = scan(&f.file, f.ext, &f.name);
+        if f.ext == "m4a" {
+            // As they are, for mutagen to compare the two.
+            std::fs::write(dir.join(format!("{n}.original.m4a")), &f.file).unwrap();
+            std::fs::write(dir.join(format!("{n}.unedited.m4a")), serve(&db, id)).unwrap();
+        }
         let old = stored_rows(&db, id);
         let edited: Rows = old
             .iter()
