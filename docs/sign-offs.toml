@@ -867,3 +867,52 @@ alternatives = """
 - Nothing: the code does this, and the guarantee does not say so.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "container-validators"
+proposed = 2026-12-29
+change = """
+A new test (#920) has validators look at files from real encoders, and at what musefs serves for them, with
+edited tags and with a cover. It fails if one complains of the served file and not of the source.
+  - Ogg: `ogginfo`, and `opusinfo` for Opus;
+  - MP3: `mp3val`;
+  - M4A: MediaInfo and ExifTool;
+  - WAV: ExifTool.
+FLAC gets none, since the decoder test already runs `flac` on it.
+A second part damages served files, and fails if the tools do not notice. A missing tool fails the test.
+The test is ignored by default, as the decoder test is, since it needs those programs. The `interop` job of
+each pull request installs them and runs it. Two things are left out, since the tools are wrong there:
+  - `mp3val` is not used on an MP3 in free format. It does not know the source for an MP3, and complains as soon
+    as any ID3 tag is in front of it;
+  - ExifTool's `[minor] Missing ID3 terminating frame` is ignored. A tag need not have padding.
+No existing test changes what it checks, and the guarantees get no new
+promise.
+"""
+direction = "adds"
+where = [
+  ".github/workflows/ci.yml",
+  "musefs-core/tests/validators.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+Players forgive a lot, so a wrong size or checksum in a served file can go unnoticed until somebody has a
+player or a tagger that is strict. A trial on 18 files found no fault in musefs: this is to catch later ones.
+"""
+cost = """
+Four more packages in the `interop` job (`vorbis-tools`, `mp3val`, `mediainfo`, `libimage-exiftool-perl`), and a
+new version of one can word its complaints differently, and fail the job.
+What it does not see:
+  - neither tool for M4A is a strict validator. Of 15 kinds of damage they missed two: a chunk offset far past
+    the end, which ffmpeg notices in the decoder test, and a damaged `hdlr` of the tags;
+  - ExifTool does not read big-endian WAV (RIFX), so that is not checked.
+"""
+alternatives = """
+- The tools that the issue names. gpac (`MP4Box`) is not in Ubuntu 26.04, so it needs a job on 24.04, and its
+  `gpac inspect` crashes on a cover. It also missed two of the 15, or four with a cover. JHOVE needs Java,
+  crashes on 24-bit WAV, and caught 13 of 16 damaged WAVs, where ExifTool caught 15. AtomicParsley fails on
+  nothing.
+- gpac built from source: any runner will do, but we keep the build and its version.
+- Less: Ogg and MP3 only. M4A, which musefs rewrites the most, stays unchecked.
+- Nothing: mutagen, TagLib and the decoders go on reading the files, and they are not strict.
+"""
+signed_off = "Conor Futro"

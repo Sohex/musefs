@@ -200,7 +200,29 @@ MUSEFS_DECODERS_SEED="7 8" MUSEFS_DECODERS_KEEP=/tmp/kept \
 
 CI runs it on fixed seeds, and weekly on random ones. Before you take a failure for a fault
 of musefs, look at the kept files with a second decoder: some have quirks of their own,
-which the test lists. A new format or shape of file belongs in `SOURCES` or `DAMAGES`.
+which the test lists. A new format or shape of file belongs in `SOURCES`
+(`musefs-core/tests/common/encoded.rs`) or `DAMAGES`.
+
+### Validators
+
+Players forgive a wrong size or checksum. `musefs-core/tests/validators.rs` asks tools that
+look at how a file is built: `ogginfo` and `opusinfo` for Ogg, `mp3val` for MP3, MediaInfo and
+ExifTool for M4A, and ExifTool for WAV. The files are those of the decoder test, undamaged, as
+musefs serves them before an edit, with other tags, and with a cover. A tool may not complain
+of one if it does not of the source. FLAC is left to `flac`, in the decoder test.
+
+```bash
+# needs ffmpeg, lame, ogginfo, opusinfo, mp3val, mediainfo and exiftool
+cargo test -p musefs-core --test validators -- --ignored
+```
+
+A second test damages served files, and fails if the tools do not notice. If it fails after an
+update of one, that tool sees less than it did, or says it in other words.
+
+What they do not see: neither tool for M4A is a strict validator, and a chunk offset far past
+the end, or a damaged `hdlr` of the tags, got by them. ExifTool reads no big-endian WAV
+(RIFX), and `mp3val` no MP3 in free format. ExifTool's remark that an ID3 tag lacks a
+terminating frame is ignored, since a tag need not have padding.
 
 ### Composition of metadata representations
 
