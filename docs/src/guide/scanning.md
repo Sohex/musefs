@@ -159,6 +159,12 @@ whose own name is left out, or one inside another target that leaves it out. Wha
 known by the link: give the path of the link, not its name, if another target names the folder
 behind it.
 
+With `--follow-symlinks`, `--exclude` misses one case. If a symlink outside an excluded directory
+points to a symlink inside it, and that second symlink points to a file or directory outside it,
+that file or directory is still scanned. With `--force`, this replaces the tags you edited for those
+files. Files stored in the excluded directory itself are not affected. To exclude the scanned files
+too, pass the path of the file or directory that the second symlink points to as another `--exclude`.
+
 ### Files musefs does not serve
 
 A file counted `unsupported` is one musefs understands and cannot serve, or will not.

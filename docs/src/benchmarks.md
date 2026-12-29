@@ -1080,6 +1080,13 @@ execution per file inside the batch transaction — not by SHA-256 hashing cost 
 hundred bytes is sub-microsecond). On a real HDD-backed library the probe I/O (tens-of-ms per file)
 is the bottleneck, making both the hash and the DB write negligible.
 
+**The limit of 15% (June 2026).** When this was measured, the fingerprint was meant to add at most
+15% to a scan, or SHA-256 would be looked at again. This run, at 129%, is over that. SHA-256 was
+kept all the same, since most of the cost is the database write and not the hash, and since
+303 µs per file is little next to reading from a disk. The run with the latency of an SSD, below,
+came to 8.6%, which is within it. Where the 15% came from is not known: the plan for #464 only says
+"negligible". It is not a limit that later changes are held to.
+
 ---
 
 ## Scan fingerprint overhead — SSD latency profile (#464)

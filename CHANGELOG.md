@@ -162,6 +162,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#631](https://github.com/Sohex/musefs/issues/631)). The metrics surface now answers "how
   much memory is this using" honestly.
 
+- **How to copy the store before a prune or a `scan --force`**
+  ([#909](https://github.com/Sohex/musefs/issues/909)): the guide says it, and `musefs-scan.service`
+  has a line to turn on that does it before each run.
+  [More in the guide](https://sohex.github.io/musefs/guide/maintenance.html#copying-the-store-first).
+
 ### Changed
 
 - **The systemd timer scans, and no longer prunes**

@@ -62,6 +62,15 @@ With that line:
   describes. Do not put `--recursive` or `--confirm` in the unit, where nobody has checked that the
   drives are there.
 
+### Copying the store first
+
+`musefs-scan.service` has an `ExecStartPre=` line, commented out, that
+[copies the store](../guide/maintenance.md#copying-the-store-first) before each run. It needs the
+`sqlite3` program. If your `MUSEFS_DB` is somewhere else, change both paths in it. There is one copy,
+replaced each time, so it only takes you back to before the last run. If the copy fails, the unit
+fails and nothing is scanned. That is also so while there is no store yet: scan once before you turn
+the line on.
+
 ### Turn it on
 
 ```bash
