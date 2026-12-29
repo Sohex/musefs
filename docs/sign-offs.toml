@@ -454,9 +454,9 @@ change = """
 A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
 the file for that track.
 
-The evidence is the fingerprint. If the file of a track has changed, and what the track had is now
-found in another file, or the file now has what another track had, `revalidate` does not update the
-track. It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
+The evidence is the fingerprint. If the content of a track's file has changed, and what the track had is
+now found in another file, or the file now has what another track had, `revalidate` does not update the
+track. The other file can be one that has not changed, such as one that `scan` has just added. It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
 The mount does not serve the track, since the file is not the one it knows. musefs does not try to
 find out what happened.
 
@@ -471,7 +471,9 @@ Limits, to be named in the guarantees:
 - A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
   until the first `revalidate`.
 - If the target is a single file, only the store is asked, not the files beside it.
-- If two tracks have identical files and one of the files is changed, that one is refused too.
+- If two tracks have identical files and the content of one is changed, that one is refused too. Until
+  then both are served and updated as now, each with its own tags, also after a `chmod` or a move to
+  another drive.
 """
 direction = "adds"
 where = [
@@ -488,8 +490,11 @@ and nothing says so.
 cost = """
 Such a track cannot be played, and each `revalidate` exits `2`, the daily one of the timer included,
 until someone settles it. `scan --force` settles it at the cost of the edited tags.
-Before it writes, `revalidate` reads a few more files, up to 24 KiB of audio and the header of each: only
-those whose size is that of another track whose file is changed or gone.
+Before it writes, `revalidate` probes some files once more: only those that a match in size, or in the
+stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
+tags and pictures and up to 24 KiB of audio, never the whole file. At worst, as when a library with two
+copies of each file is moved to another drive, each file is probed twice. Of each probe only the path,
+the stamp and the fingerprint are kept, about 200 bytes and the path.
 """
 alternatives = """
 - Nothing: keep it as a documented limit, as in 1.3.0.
