@@ -237,16 +237,25 @@ impl Samba {
 
 impl Drop for Samba {
     fn drop(&mut self) {
-        if self.child.try_wait().is_ok_and(|ended| ended.is_some()) {
-            return;
+        let state = self.pid_file.parent().unwrap();
+        let start = Instant::now();
+        // It is root's, and `sudo` ends along with it.
+        while !matches!(self.child.try_wait(), Ok(Some(_))) {
+            if start.elapsed() < Duration::from_secs(10) {
+                // The file is not there yet if Samba is slow to start.
+                let _ = sudo("pkill").arg("-F").arg(&self.pid_file).output();
+            } else if start.elapsed() < Duration::from_secs(20) {
+                // By its command line. The brackets keep this from finding itself.
+                let command = format!("{}/smb[.]conf", state.display());
+                let _ = sudo("pkill").args(["-KILL", "-f", &command]).output();
+            } else {
+                eprintln!("Samba does not end: {}", self.child.id());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        // Root's, and so is the file. `sudo` ends along with it.
-        let _ = sudo("pkill").arg("-F").arg(&self.pid_file).output();
-        let _ = self.child.wait();
-        // Else the folder cannot be removed.
-        if let Some(state) = self.pid_file.parent() {
-            let _ = sudo("rm").arg("-rf").arg(state).output();
-        }
+        // Root's too, so the test could not remove its folder.
+        let _ = sudo("rm").arg("-rf").arg(state).output();
     }
 }
 

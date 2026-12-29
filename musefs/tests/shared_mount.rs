@@ -10,7 +10,6 @@
 mod common;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
 use std::process::Command;
 
 use common::{make_flac, musefs};
@@ -30,17 +29,21 @@ for _ in $(seq 600); do
   sleep 0.1
 done
 read_as() {
-  as "$2" "$3" ls "$dir/mnt" > "$dir/$1.names" 2> "$dir/$1.err" || true
-  as "$2" "$3" cat "$dir/mnt/Song.flac" > "$dir/$1.song" 2>> "$dir/$1.err" || true
+  as "$2" "$3" ls "$dir/mnt" > "$dir/$1.names" 2> "$dir/$1.names.err" || true
+  as "$2" "$3" cat "$dir/mnt/Song.flac" > "$dir/$1.song" 2> "$dir/$1.song.err" || true
 }
 read_as owner "$uid" "$gid"
 read_as root 0 0
 read_as nobody "$(id -u nobody)" "$(id -g nobody)"
 "#;
 
-/// Who can list the mount and read the song, when it is mounted with `flags`. Whoever cannot has to
-/// be denied both.
-fn let_in(flags: &[&str]) -> Vec<&'static str> {
+const NOTHING: (bool, bool) = (false, false);
+const LISTS: (bool, bool) = (true, false);
+const ALL: (bool, bool) = (true, true);
+
+/// Whether the account that mounted, root and `nobody` can each list the mount, and read the song,
+/// when it is mounted with `flags`.
+fn let_in(flags: &[&str]) -> [(bool, bool); 3] {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
     // Other accounts have to get as far as the mount.
@@ -81,30 +84,40 @@ fn let_in(flags: &[&str]) -> Vec<&'static str> {
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{flags:?}: {said}");
 
-    let read = |path: &Path| std::fs::read(path).unwrap();
-    let mut let_in = Vec::new();
-    for who in ["owner", "root", "nobody"] {
-        let names = read(&path(&format!("{who}.names")));
-        let song = read(&path(&format!("{who}.song")));
-        let err = String::from_utf8(read(&path(&format!("{who}.err")))).unwrap();
+    // What an account got, or nothing if it was denied.
+    let got = |file: String| {
+        let bytes = std::fs::read(path(&file)).unwrap();
+        let err = std::fs::read_to_string(path(&format!("{file}.err"))).unwrap();
         if err.is_empty() {
-            assert_eq!(names, b"Song.flac\n", "{flags:?}: {who}");
-            assert!(song.ends_with(&audio), "{flags:?}: {who}: other audio");
-            let_in.push(who);
-        } else {
-            let denied = err.matches("Permission denied").count();
-            assert_eq!(denied, 2, "{flags:?}: {who}: {err}");
-            assert!(names.is_empty() && song.is_empty(), "{flags:?}: {who}");
+            return Some(bytes);
         }
-    }
-    let_in
+        assert!(
+            err.contains("Permission denied"),
+            "{flags:?}: {file}: {err}"
+        );
+        assert!(bytes.is_empty(), "{flags:?}: {file}");
+        None
+    };
+    ["owner", "root", "nobody"].map(|who| {
+        let names = got(format!("{who}.names"));
+        let song = got(format!("{who}.song"));
+        if let Some(names) = &names {
+            assert_eq!(names, b"Song.flac\n", "{flags:?}: {who}");
+        }
+        if let Some(song) = &song {
+            assert!(song.ends_with(&audio), "{flags:?}: {who}: other audio");
+        }
+        (names.is_some(), song.is_some())
+    })
 }
 
 #[test]
 #[ignore = "requires sudo and /dev/fuse; run with: cargo test -p musefs --test shared_mount -- --ignored"]
 fn other_accounts_get_in_as_far_as_the_modes_let_them() {
-    let restricted = ["--allow-other", "--file-mode", "440", "--dir-mode", "550"];
-    assert_eq!(let_in(&[]), ["owner"]);
-    assert_eq!(let_in(&["--allow-other"]), ["owner", "root", "nobody"]);
-    assert_eq!(let_in(&restricted), ["owner", "root"]);
+    let with_modes = |file, dir| let_in(&["--allow-other", "--file-mode", file, "--dir-mode", dir]);
+    assert_eq!(let_in(&[]), [ALL, NOTHING, NOTHING]);
+    assert_eq!(let_in(&["--allow-other"]), [ALL, ALL, ALL]);
+    assert_eq!(with_modes("440", "550"), [ALL, ALL, NOTHING]);
+    // The folder does not keep `nobody` from the song here, so its own mode has to.
+    assert_eq!(with_modes("440", "555"), [ALL, ALL, LISTS]);
 }

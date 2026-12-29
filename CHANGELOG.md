@@ -532,6 +532,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`--allow-other` lets other accounts in** ([#943](https://github.com/Sohex/musefs/pull/943)). With it, and with
+  `--owner` or `--group`, every account but the one that mounted still got "Permission denied". With the
+  default modes, [every account on the machine can now read such a mount](docs/src/release-notes.md#upgrading-from-v130),
+  and root can whatever the modes are. [More in the guide](docs/src/guide/configuration.md#ownership-and-permissions).
+
 - **The `._` files that macOS writes beside songs no longer fail a scan**
   ([#892](https://github.com/Sohex/musefs/issues/892)). On exFAT and FAT drives and many network
   shares there is a `._01.flac` for each `01.flac`. Every `scan` counted them as failed and exited
