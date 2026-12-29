@@ -14,6 +14,13 @@ categories = ["filesystem", "multimedia::audio", "command-line-utilities"]
 name = "musefs"
 path = "src/main.rs"
 
+# Mounts filesystems, for which it needs `sudo` and servers. It has to be named, so that
+# `cargo test -p musefs -- --ignored` does not run it.
+[[test]]
+name = "library_filesystems"
+path = "tests/library_filesystems.rs"
+test = false
+
 [features]
 default = ["jemalloc"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tikv-jemalloc-ctl/stats", "dep:log", "dep:musefs-fuse"]

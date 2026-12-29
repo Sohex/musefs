@@ -2466,6 +2466,10 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **Libraries on FAT, exFAT, NFS and SMB are tested** ([#921](https://github.com/Sohex/musefs/issues/921)),
+  each mounted by the kernel, over remounts and changes. The tests only ran on the disk of the
+  CI machine before.
+
 - **Validators check how the served files are built** ([#920](https://github.com/Sohex/musefs/issues/920)):
   `ogginfo`, `opusinfo`, `mp3val`, MediaInfo and ExifTool may not complain of a served file if
   they do not of its source. They found no fault.

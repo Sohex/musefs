@@ -107,6 +107,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy for the test that has to be named
+        run: cargo clippy -p musefs --test library_filesystems -- -D warnings
       - name: Rustdoc
         # The docs docs.rs publishes. Nothing else builds them, so broken or
         # private intra-doc links and stray HTML in doc comments accumulated
@@ -417,6 +419,10 @@ jobs:
           echo "MUSEFS_1_3_0=$PWD/musefs" >> "$GITHUB_ENV"
       - name: Binary-level end-to-end tests (musefs)
         run: cargo test -p musefs -- --ignored
+      - name: Install file servers and the tools for exFAT
+        run: ./scripts/apt-install.sh samba cifs-utils nfs-kernel-server exfatprogs dosfstools
+      - name: Libraries on FAT, exFAT, NFS and SMB
+        run: cargo test -p musefs --test library_filesystems -- --ignored
       - name: latencyfs end-to-end tests
         run: cargo test -p musefs-latencyfs -- --ignored
 
