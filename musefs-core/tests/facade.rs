@@ -60,6 +60,53 @@ fn lookup_getattr_readdir_and_read_through_the_facade() {
     );
 }
 
+/// The names of the formats in the store will not do: no player looks for a `.vorbis` or an
+/// `.oggflac` file (#923).
+#[test]
+fn each_format_is_served_with_the_extension_that_players_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let audio = [0x11; 64];
+    let picture = common::picture_block_body(b"picture");
+    common::write_flac(&at("a.flac"), &[], &audio);
+    common::write_mp3(
+        &at("a.mp3"),
+        musefs_format::fuzz_check::fixtures::MP3_FIXTURE_AUDIO,
+    );
+    common::write_m4a(&at("a.m4a"), &audio);
+    // Each Ogg file under a name that is right for another codec: the codec decides.
+    common::write_ogg(&at("opus.ogg"), &audio);
+    common::write_ogg_vorbis(&at("vorbis.oga"), &[], None, &audio);
+    common::write_oggflac_with_art(&at("flac.opus"), &[], &picture, &audio);
+    common::write_wav(&at("a.wav"), &audio);
+
+    // The two ways to render a path.
+    for skip_on_missing in [false, true] {
+        let db = musefs_db::Db::open_in_memory().unwrap();
+        scan_directory(&db, dir.path()).unwrap();
+        let mut config = config();
+        config.template = "song".to_string();
+        config.skip_on_missing = skip_on_missing;
+        let fs = Musefs::open(db, config).unwrap();
+
+        let entries = fs.readdir(VirtualTree::ROOT).unwrap();
+        let mut names: Vec<_> = entries.iter().map(|(name, ..)| name.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "song.flac",
+                "song.m4a",
+                "song.mp3",
+                "song.oga",
+                "song.ogg",
+                "song.opus",
+                "song.wav"
+            ]
+        );
+    }
+}
+
 #[test]
 fn parent_exposes_the_tree_hierarchy() {
     let dir = tempfile::tempdir().unwrap();

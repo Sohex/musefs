@@ -27,6 +27,16 @@ impl Format {
     pub fn as_str(self) -> &'static str {
         self.into()
     }
+
+    /// The extension of a served file, without the dot. [`Format::as_str`] will not do for
+    /// it: that is the name in the store, and no player looks for a `.vorbis` file.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Vorbis => "ogg",
+            Format::OggFlac => "oga",
+            Format::Flac | Format::Mp3 | Format::M4a | Format::Opus | Format::Wav => self.as_str(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -57,6 +67,24 @@ mod tests {
         assert_eq!(expected.len(), Format::iter().count());
         for (f, s) in expected {
             assert_eq!(f.as_str(), s);
+        }
+    }
+
+    /// They are in the path of every served file, so playlists and media servers keep them.
+    #[test]
+    fn extensions_are_pinned() {
+        let expected = [
+            (Format::Flac, "flac"),
+            (Format::Mp3, "mp3"),
+            (Format::M4a, "m4a"),
+            (Format::Opus, "opus"),
+            (Format::Vorbis, "ogg"),
+            (Format::OggFlac, "oga"),
+            (Format::Wav, "wav"),
+        ];
+        assert_eq!(expected.len(), Format::iter().count());
+        for (f, s) in expected {
+            assert_eq!(f.extension(), s);
         }
     }
 }

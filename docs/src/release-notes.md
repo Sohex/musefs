@@ -362,6 +362,12 @@ Syncthing or a backup tool re-copy the library once rather than twice,
 revalidate before the first sync from the new mount. A whole-second comparison
 sees only the second change. `--mode structure-only` is unaffected.
 
+**Ogg Vorbis and Ogg FLAC files have new paths** ([#923](https://github.com/Sohex/musefs/issues/923)).
+1.3.0 served them as `.vorbis` and `.oggflac`. They are `.ogg` and `.oga` now, from the first mount
+with 2.0.0. Playlists that name the old paths no longer find those songs: change the extension in
+them. Rescan the mount in your media server, which can take such a song for a new one, and drop its
+play count or rating. A sync tool copies them again. Opus files stay `.opus`.
+
 **`scan` exits `2` when the store rejects a file** ([#662]). A constraint
 violation on one file used to stop the scan with exit `1`. Now that file fails,
 everything else is stored, and the scan exits `2` with the file counted under
