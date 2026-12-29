@@ -6,8 +6,8 @@ user account — no root, no `CAP_SYS_ADMIN`.
 ## Files
 
 - `musefs.service` — the mount daemon (`musefs mount`); blocks until stopped.
-- `musefs-scan.service` + `musefs-scan.timer` — optional daily
-  `musefs revalidate --prune` over the library.
+- `musefs-scan.service` + `musefs-scan.timer` — optional daily `musefs scan` and
+  `musefs revalidate` over the library.
 - `musefs.conf.example` — the common `MUSEFS_*` settings, commented with
   defaults.
 
@@ -22,20 +22,47 @@ systemctl --user daemon-reload
 systemctl --user enable --now musefs.service
 ```
 
-Enable the periodic re-scan too (edit the library path in `musefs-scan.service`
-first). It runs `musefs revalidate <library> --prune`, which refreshes the rows
-of files that changed on disk, and deletes the rows of files that are gone or
-that this version [refuses as
-unsupported](../guide/scanning.md#files-musefs-does-not-serve), taking their
-curated tags with them. It adds no new files; run `musefs scan` over the library
-for those, and also after you rename or move files, before the timer next runs: a prune
-[takes a renamed file for a deleted one](../guide/maintenance.md#what-a-prune-keeps). If the library, or part of it, is on a drive that is not mounted, those
-tracks are kept and the unit fails. It fails too as long as there is no store, which
-the first `musefs scan` makes. It also fails, and keeps them, after you delete a
-whole folder: run the prune by hand with `--recursive` then, as [the maintenance
-page](../guide/maintenance.md#what-a-prune-keeps) describes. Do not put
-`--recursive` or `--confirm` in the unit, where nobody has checked that the drives are
-there.
+Enable the periodic re-scan too, after you have set the library path in
+`musefs-scan.service`. Once a day it runs two commands:
+
+- **`musefs scan` adds every new file in the library** to the store. A file that was
+  [moved](../guide/scanning.md#content-checksums-and-move-re-identification) keeps its track.
+  **If there is no store yet, this makes one**, at `MUSEFS_DB`.
+- **`musefs revalidate` refreshes the tracks of files that changed** on disk.
+
+It deletes no track, so the mount goes on listing files that are gone. The second command runs
+even if the first had failures, and the unit fails if either did: `systemctl --user --failed`
+lists it, and `journalctl --user -u musefs-scan` has the reason. A single file that musefs cannot
+read is enough for that. The timer goes on all the same.
+
+### Deleting the tracks of files that are gone
+
+`musefs-scan.service` has a second `ExecStart=` line, commented out, with `--prune`. Use it in place
+of the first if you delete music now and then and want its tracks to go by themselves.
+
+Leave it out if you edit tags in musefs and part of the library can be away, or if you tag and
+rename files yourself. A deleted track takes its edited tags with it, and nobody is there to look
+at what goes. You can prune by hand instead, and see first what would be deleted:
+
+```bash
+musefs revalidate ~/Music --prune --dry-run --db ~/.local/share/musefs/library.db
+```
+
+With that line:
+
+- It prunes only after a scan without failures.
+- It also deletes the tracks of files that this version [refuses as
+  unsupported](../guide/scanning.md#files-musefs-does-not-serve).
+- If the whole library is on a drive that is not mounted, its tracks are kept and the unit fails.
+  **Name a drive that is mounted inside the library as a target of its own**, as in
+  `sh %h/Music %h/Music/usb`. Without that, its tracks are deleted while it is away if there is
+  anything in its folder that is not hidden.
+- After you delete a whole folder, its tracks are kept and the unit fails. Run the prune by hand
+  with `--recursive` then, as [the maintenance page](../guide/maintenance.md#what-a-prune-keeps)
+  describes. Do not put `--recursive` or `--confirm` in the unit, where nobody has checked that the
+  drives are there.
+
+### Turn it on
 
 ```bash
 systemctl --user enable --now musefs-scan.timer

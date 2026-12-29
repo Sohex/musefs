@@ -383,6 +383,13 @@ the new [`--exclude`](guide/scanning.md#leaving-folders-out):
 musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
 ```
 
+**The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
+Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
+That takes a file that was renamed since the last `scan` for a deleted one, and deletes its edited
+tags. Copy the new unit, set your library path in it, and run `systemctl --user daemon-reload`. It
+[adds new files each day as well](integrations/systemd.md#install), and has the prune as a line to
+turn on.
+
 **Other `scan` output a script may read:**
 
 - A file whose metadata exceeds a store limit — an oversize tag, picture or

@@ -2493,3 +2493,71 @@ fn a_test_whose_mount_does_not_start_says_why() {
     let dir = tempfile::tempdir().unwrap();
     common::Mounted::new(&dir.path().join("none.db"), &[]);
 }
+
+/// The script of each `ExecStart=` of the scan unit, as systemd gives it to the shell: the one that is
+/// on, and the one with `--prune`. `None` in the published crate, which does not have the unit.
+fn scripts_of_the_scan_unit() -> Option<[String; 2]> {
+    let unit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contrib/systemd/musefs-scan.service");
+    let unit = std::fs::read_to_string(unit).ok()?;
+    let script = |start: &str| {
+        let mut lines = unit.lines().filter_map(|line| line.strip_prefix(start));
+        let line = lines.next().unwrap();
+        assert_eq!(lines.next(), None);
+        line.split('\'').nth(1).unwrap().replace("$$", "$")
+    };
+    Some([script("ExecStart="), script("#ExecStart=")])
+}
+
+#[test]
+fn the_scan_unit_keeps_the_tags_of_a_moved_file_and_prunes_only_if_told_to() {
+    let Some([plain, pruning]) = scripts_of_the_scan_unit() else {
+        return;
+    };
+    let (_dir, library, db) = library_with_one_flac();
+    let other = make_flac(&["ARTIST=Bob", "TITLE=Other"], &[0xCD; 32]);
+    std::fs::write(library.join("b.flac"), &other).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_musefs")).parent().unwrap();
+    let run = |script: &str| {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.env_clear().env("PATH", bin).env("MUSEFS_DB", &db);
+        let out = command.args(["-c", script, "sh"]).arg(&library).output();
+        out.unwrap().status.code()
+    };
+    let titles = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let sql = "SELECT value FROM tags WHERE key = 'title' ORDER BY value";
+        let mut found = conn.prepare(sql).unwrap();
+        let found = found.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        found.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+
+    assert_eq!(run(&plain), Some(0), "without a store");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("UPDATE tags SET value = 'Mine' WHERE value = 'Song'")
+        .unwrap();
+    drop(conn);
+    std::fs::rename(library.join("a.flac"), library.join("c.flac")).unwrap();
+    assert_eq!(run(&pruning), Some(0));
+    assert_eq!(titles(), ["Mine", "Other"], "a file was moved");
+
+    // One that cannot be read: the unit fails, but what changed is refreshed. Nothing is pruned.
+    std::fs::write(library.join("bad.flac"), b"fLaCxx").unwrap();
+    std::fs::remove_file(library.join("b.flac")).unwrap();
+    let mut longer = std::fs::read(library.join("c.flac")).unwrap();
+    longer.extend([0xAB; 8]);
+    std::fs::write(library.join("c.flac"), &longer).unwrap();
+    assert_eq!(run(&plain), Some(2));
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let sql = "SELECT count(*) FROM tracks WHERE backing_size = ?1";
+    let size = i64::try_from(longer.len()).unwrap();
+    let refreshed = conn.query_row(sql, [size], |row| row.get::<_, i64>(0));
+    assert_eq!(refreshed.unwrap(), 1);
+    assert_eq!(run(&pruning), Some(2));
+    assert_eq!(titles(), ["Mine", "Other"], "the scan had a failure");
+
+    std::fs::remove_file(library.join("bad.flac")).unwrap();
+    assert_eq!(run(&plain), Some(0));
+    assert_eq!(titles(), ["Mine", "Other"], "nothing is pruned");
+    assert_eq!(run(&pruning), Some(0));
+    assert_eq!(titles(), ["Mine"]);
+}

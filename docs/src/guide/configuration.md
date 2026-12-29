@@ -85,9 +85,9 @@ The configuration surface is identical across all three.
 
 To run musefs on the host at login, drop-in units live in
 [`contrib/systemd/`](../integrations/systemd.md): a `musefs.service` mount daemon, an
-optional `musefs-scan.timer` that periodically runs `musefs revalidate --prune`
-(refreshing changed files and removing tracks whose files are gone; it adds no
-new files), and a commented
+optional `musefs-scan.timer` that runs `musefs scan` and `musefs revalidate` each day
+(adding new files and refreshing changed ones; it deletes no tracks unless you turn that
+on), and a commented
 `musefs.conf.example` holding the common `MUSEFS_*` settings. Copy the units to
 `~/.config/systemd/user/`, copy the config to `~/.config/musefs/musefs.conf`,
 edit `MUSEFS_MOUNTPOINT` and `MUSEFS_DB`, then
