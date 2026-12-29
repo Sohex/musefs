@@ -403,4 +403,4 @@ alternatives = """
   questions, but leaves it to Claude to judge which ones count, and that judgment is what failed.
 - Less: without the last sentence, which names the mistake that was made.
 """
-signed_off = ""
+signed_off = "Conor Futro"
