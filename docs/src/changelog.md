@@ -312,6 +312,13 @@ see the [Release notes](release-notes.md).
 
 ### Changed
 
+- **The systemd timer scans, and no longer prunes**
+  ([#889](https://github.com/Sohex/musefs/issues/889)). `musefs-scan.service` ran
+  `revalidate --prune`, which takes a file that was renamed for a deleted one, and its edited tags
+  with it. It now runs `scan`, which finds such a file, and then `revalidate`. So it also adds new
+  files each day, and makes the store if there is none. Pruning is a line to turn on in the unit.
+  [More in the guide](integrations/systemd.md#install).
+
 - **MP3, WAV and M4A: the album artist ids and the album type have a key of their own.**
   `MusicBrainz Album Artist Id` and `MusicBrainz Album Type` are scanned as
   `musicbrainz_albumartistid` and `releasetype`, as in a FLAC, and those keys are served
