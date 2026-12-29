@@ -243,6 +243,28 @@ fn what_was_read_of_a_file_replaced_since_is_not_stored() {
     }
 }
 
+/// A revalidate decides which files are new versions of their songs before it reads them for
+/// the update. A file that is another one by then was not decided on.
+#[test]
+fn a_file_replaced_since_it_was_decided_on_is_not_stored() {
+    let lib = Library::with(&["a", "b"]);
+    lib.write("b", 7);
+    let (a, b) = (lib.path("a"), lib.path("b"));
+    set_hook(&AFTER_DISTRUST_HOOK, move || {
+        std::fs::copy(&a, &b).unwrap();
+    });
+    let before = lib.db.list_tracks().unwrap();
+    let stats = revalidate(&lib.db, &lib.root).unwrap();
+    clear_hook(&AFTER_DISTRUST_HOOK);
+    assert_eq!((stats.updated, stats.failed, stats.raced), (0, 0, 1));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+
+    // The next pass decides on the one that is there now.
+    let stats = revalidate(&lib.db, &lib.root).unwrap();
+    assert_eq!((stats.updated, stats.failed, stats.raced), (0, 1, 0));
+    assert_eq!(lib.db.list_tracks().unwrap(), before);
+}
+
 /// The file that a track moves to, or that a new track is for, is looked at again as well,
 /// whenever it is that it was replaced. The track of the other file keeps its own tags.
 #[test]

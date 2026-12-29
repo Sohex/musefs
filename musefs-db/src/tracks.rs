@@ -392,6 +392,27 @@ impl<M> Db<M> {
         )
     }
 
+    /// The first track with the fingerprint `fp` that is `wanted`. It reads no further than
+    /// that one: many tracks can have the same fingerprint, and a pass that asks this for each
+    /// of them is not to read them all each time.
+    pub fn track_with_fingerprint(
+        &self,
+        fp: &str,
+        wanted: impl Fn(&Track) -> bool,
+    ) -> Result<Option<Track>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(track_select!("WHERE fingerprint = ?1 ORDER BY id"))?;
+        let mut rows = stmt.query(params![fp])?;
+        while let Some(r) = rows.next()? {
+            let track = row_to_track(r)?;
+            if wanted(&track) {
+                return Ok(Some(track));
+            }
+        }
+        Ok(None)
+    }
+
     /// Begin a deferred (read) transaction: subsequent reads on this connection see
     /// a single consistent snapshot until `end_read`. Used to make a binary-tag
     /// read's content_version check and its blob reads mutually consistent.
@@ -1015,6 +1036,27 @@ mod checksum_tests {
         db.set_track_checksums(id, ChecksumWrite::Clear, ChecksumWrite::Keep)
             .unwrap();
         assert_eq!(db.get_track(id).unwrap().unwrap().fingerprint, None);
+    }
+
+    #[test]
+    fn track_with_fingerprint_is_the_first_that_is_wanted() {
+        let db = Db::open_in_memory().unwrap();
+        let [fp, other] = ["b".repeat(64), "c".repeat(64)];
+        let ids = ["/a.flac", "/b.flac", "/c.flac"].map(|path| {
+            let id = db.upsert_track(&new_track(path)).unwrap();
+            db.set_track_checksums(id, ChecksumWrite::Set(&fp), ChecksumWrite::Keep)
+                .unwrap();
+            id
+        });
+        let find = |fp: &str, wanted: &dyn Fn(&crate::Track) -> bool| {
+            let found = db.track_with_fingerprint(fp, wanted).unwrap();
+            found.map(|track| track.id)
+        };
+        assert_eq!(find(&fp, &|_| true), Some(ids[0]));
+        assert_eq!(find(&fp, &|t| t.id != ids[0]), Some(ids[1]));
+        assert_eq!(find(&fp, &|t| t.id == ids[2]), Some(ids[2]));
+        assert_eq!(find(&fp, &|_| false), None);
+        assert_eq!(find(&other, &|_| true), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use musefs_db::convert::usize_from;
@@ -296,6 +296,9 @@ enum SkipReason {
     /// `--checksum=full` could not hash the file, so the row would have
     /// committed without the identity the tier promises (#690).
     Checksum,
+    /// `revalidate` has evidence that the file is not the song of its track (#890): see
+    /// [`distrust`].
+    Distrusted,
     /// The file changed under the probe, so nothing was committed (#276).
     Raced,
     /// A directory or directory entry the walk could not read or classify.
@@ -312,7 +315,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 12] = [
+    const ALL: [SkipReason; 13] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -320,6 +323,7 @@ impl SkipReason {
         SkipReason::Io,
         SkipReason::Panicked,
         SkipReason::Checksum,
+        SkipReason::Distrusted,
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
@@ -329,7 +333,7 @@ impl SkipReason {
 
     /// The reasons that increment `ScanStats::failed`. They partition it
     /// exactly, which is what makes the `failed N: ...` breakdown trustworthy.
-    const FAILED: [SkipReason; 7] = [
+    const FAILED: [SkipReason; 8] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -337,6 +341,7 @@ impl SkipReason {
         SkipReason::Io,
         SkipReason::Panicked,
         SkipReason::Checksum,
+        SkipReason::Distrusted,
     ];
 
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
@@ -360,6 +365,7 @@ impl SkipReason {
             SkipReason::Io => "io",
             SkipReason::Panicked => "panicked",
             SkipReason::Checksum => "checksum-failed",
+            SkipReason::Distrusted => "another-track",
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
@@ -2013,6 +2019,14 @@ fn effective_jobs(jobs: usize) -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+/// One file for the pipeline to probe.
+struct Queued {
+    path: PathBuf,
+    /// Its stamp when the pass decided to update it. That holds for no other file, so one
+    /// with another stamp by the time it is probed counts as raced (#890).
+    decided_at: Option<BackingStamp>,
+}
+
 /// One probed file ready to write, plus its art-byte weight for backpressure.
 struct Unit {
     abs_path: PathBuf,
@@ -3181,6 +3195,13 @@ fn scan_directory_in(
         });
     }
     db.apply_bulk_pragmas_self()?; // scan-scoped tuning on the caller's connection
+    let files = files
+        .into_iter()
+        .map(|path| Queued {
+            path,
+            decided_at: None,
+        })
+        .collect();
     let mut stats = run_pipeline(
         Some(db),
         root,
@@ -3262,7 +3283,7 @@ pub fn scan_directory(db: &Db, root: &Path) -> Result<ScanStats> {
 fn run_pipeline(
     writer: Option<&Db>,
     root: &Path,
-    files: Vec<PathBuf>,
+    files: Vec<Queued>,
     opts: &ScanOptions,
     policy: WritePolicy,
     failures: &Arc<FailureTally>,
@@ -3304,7 +3325,9 @@ fn run_pipeline(
         workers.push(std::thread::spawn(move || {
             loop {
                 let i = cursor.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = files.get(i) else { break };
+                let Some(Queued { path, decided_at }) = files.get(i) else {
+                    break;
+                };
                 // Every path here is canonical: the root was canonicalized up
                 // front (#440), and the symlink walk resolved each link it
                 // followed once and handed on the resolved path (#766). The probe
@@ -3316,6 +3339,18 @@ fn run_pipeline(
                 #[cfg(test)]
                 fire_after_resolve(path);
                 match probe_file_caught(&abs_path, window, tier, &inodes) {
+                    Ok(ProbeOutcome::Probed(_, stamp, _))
+                        if decided_at.is_some_and(|then| !is_stamp(then, stamp)) =>
+                    {
+                        failures.record(
+                            SkipReason::Raced,
+                            format_args!(
+                                "skipping {}: changed since it was looked at",
+                                path.display()
+                            ),
+                        );
+                        raced.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(ProbeOutcome::Probed(probed, stamp, checksums)) => {
                         // Reject an over-cap file here, before its payload is
                         // charged to the budget and buffered into a batch: a
@@ -3913,7 +3948,8 @@ impl Kept {
 /// the store itself would refuse to write is not foreseen.
 ///
 /// `before` is what the passes over other roots would have done by then. This one is added
-/// to it.
+/// to it. It does not say which fingerprints they would have stored, so a file that is refused
+/// only because it is what one of them has just updated a track to is not foreseen either.
 pub fn preview_prune<M>(
     db: &Db<M>,
     root: &Path,
@@ -3968,6 +4004,176 @@ fn revalidate_in(
     inodes: &Arc<InodeKeeping>,
 ) -> Result<RevalidateStats> {
     revalidate_pass(db, Some(db), root, opts, inodes, &Previewed::default()).map(|(stats, _)| stats)
+}
+
+/// A stored track whose file `revalidate` is about to update.
+struct Changed {
+    path: PathBuf,
+    id: i64,
+    /// The size its row has.
+    stored_size: u64,
+    /// What the file was when the pass looked at it.
+    live: BackingStamp,
+}
+
+/// What [`distrust`] found.
+#[derive(Default)]
+struct Distrusted {
+    /// The files that are not to be accepted for their tracks, and a line on each.
+    refused: HashMap<PathBuf, String>,
+    /// The fingerprint that each of them has now, and which file that is. A prune keeps the
+    /// tracks these belong to: they are the evidence.
+    held: HashMap<String, PathBuf>,
+}
+
+/// Which of the `changed` files there is evidence against: that they are not a new version
+/// of the song of their track, but another song (#890).
+///
+/// The evidence is that a file no longer has the fingerprint its track has, and has that of
+/// another track, or that the file of another track has the one it had.
+/// What happened to the files is not worked out. It takes the store as it is before the
+/// first update, since an update replaces the fingerprint that could be the evidence for
+/// another file.
+///
+/// Most files need no probe for that. A file that was only renamed keeps its size, so only
+/// those are probed whose size, now or in the store, is that of another one, or whose
+/// fingerprint another track has too. `stored_sizes` says how many tracks there are of each
+/// size. Without it, for a target that is a file, there is only one to probe.
+///
+/// `known` says whether a track is still as the store has it: a preview leaves out what the
+/// passes before it would have changed.
+fn distrust<M>(
+    db: &Db<M>,
+    changed: &[Changed],
+    stored_sizes: Option<&HashMap<u64, u64>>,
+    opts: &ScanOptions,
+    inodes: &InodeKeeping,
+    known: &dyn Fn(&Path) -> bool,
+    looked: &dyn Fn(),
+) -> Result<Distrusted> {
+    /// A file to probe, and the fingerprint its track has.
+    struct Suspect<'a> {
+        file: &'a Changed,
+        stored: Option<String>,
+    }
+
+    let other_track = |fp: &str, id: i64, wanted: &dyn Fn(&musefs_db::Track) -> bool| {
+        db.track_with_fingerprint(fp, |t| t.id != id && known(&t.backing_path) && wanted(t))
+    };
+    let mut live_sizes: HashMap<u64, u64> = HashMap::new();
+    for file in changed {
+        *live_sizes.entry(file.live.size).or_default() += 1;
+    }
+    let mut suspects = Vec::new();
+    for file in changed {
+        // Leaving out the file itself, which is among both if its size is what it was.
+        let own = u64::from(file.live.size == file.stored_size);
+        let has_other =
+            |sizes: &HashMap<u64, u64>, size: u64| sizes.get(&size).is_some_and(|n| *n > own);
+        let same_size = stored_sizes.is_none_or(|stored| {
+            has_other(stored, file.live.size) || has_other(&live_sizes, file.stored_size)
+        });
+        let Some(track) = db.get_track(file.id)? else {
+            continue;
+        };
+        let stored = track.fingerprint;
+        let shared = match &stored {
+            Some(fp) if !same_size => other_track(fp, file.id, &|_| true)?.is_some(),
+            _ => false,
+        };
+        if same_size || shared {
+            suspects.push(Suspect { file, stored });
+        }
+    }
+
+    // Only the fingerprint is kept of each probe. One that fails is left to the pipeline,
+    // which fails on it too, or finds that the file has changed.
+    let mut now: Vec<Option<String>> = vec![None; suspects.len()];
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..effective_jobs(opts.jobs).min(suspects.len()) {
+            let (tx, cursor, suspects) = (tx.clone(), &cursor, &suspects);
+            scope.spawn(move || {
+                loop {
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(suspect) = suspects.get(i) else {
+                        break;
+                    };
+                    let probed = probe_file_caught(
+                        &suspect.file.path,
+                        opts.window,
+                        ChecksumTier::Fingerprint,
+                        inodes,
+                    );
+                    let fingerprint = match probed {
+                        Ok(ProbeOutcome::Probed(_, _, checksums)) => checksums.fingerprint,
+                        _ => None,
+                    };
+                    if tx.send((i, fingerprint)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, fingerprint) in rx {
+            looked();
+            now[i] = fingerprint;
+        }
+    });
+
+    // Of several files with one fingerprint any will do: a file that this is asked for does
+    // not have it itself.
+    let holders: HashMap<&str, &Path> = (suspects.iter().zip(&now))
+        .filter_map(|(suspect, now)| Some((now.as_deref()?, suspect.file.path.as_path())))
+        .collect();
+    // A track whose file has changed as well does not show that the song is still there: two
+    // names of one file, or two copies, can have been given the same new tags. One whose file
+    // is missing may have it, on a drive that is away.
+    let may_have_its_file = |track: &musefs_db::Track| {
+        std::fs::metadata(&track.backing_path).map_or(true, |meta| {
+            BackingStamp::from_track(track).matches_live(&BackingStamp::from_metadata(&meta))
+        })
+    };
+    // Asked once for each fingerprint: the answer is the same for all tracks that had it and
+    // whose files do not, and there can be many.
+    let mut elsewhere: HashMap<&String, Option<PathBuf>> = HashMap::new();
+    let mut found = Distrusted::default();
+    for (Suspect { file, stored }, now) in suspects.iter().zip(&now) {
+        let (Some(stored), Some(now)) = (stored, now) else {
+            continue;
+        };
+        if stored == now {
+            continue;
+        }
+        let path = file.path.display();
+        let line = if let Some(other) = other_track(now, file.id, &|_| true)? {
+            format!(
+                "skipping {path}: it is now what the track of {} had",
+                other.backing_path.display()
+            )
+        } else {
+            let holder = match elsewhere.entry(stored) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(match holders.get(stored.as_str()) {
+                    Some(path) => Some(path.to_path_buf()),
+                    None => other_track(stored, file.id, &may_have_its_file)?
+                        .map(|track| track.backing_path),
+                }),
+            };
+            let Some(holder) = holder else {
+                continue;
+            };
+            format!(
+                "skipping {path}: it has changed, and what its track had is now {}",
+                holder.display()
+            )
+        };
+        found.refused.insert(file.path.clone(), line);
+        found.held.insert(now.clone(), file.path.clone());
+    }
+    Ok(found)
 }
 
 /// One revalidate of `root`, writing through `writer`, or a preview of it without one.
@@ -4089,7 +4295,7 @@ fn revalidate_pass<M>(
 
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
-    let mut changed: Vec<PathBuf> = Vec::new();
+    let mut changed: Vec<Changed> = Vec::new();
     let looked = || {
         if let Some(p) = &opts.progress {
             p.emit(ScanProgress::Looked);
@@ -4136,9 +4342,10 @@ fn revalidate_pass<M>(
             // that is slower, never wrong, and only reachable on a filesystem
             // whose stat is malformed.
             let needs_ino = stamp.ino.is_none() && inodes.at_path(&path, &meta);
+            let live = BackingStamp::from_metadata(&meta);
             let needs_bounds = cut_short_at_the_ceiling(row.format, stamp.size, row.audio_end);
             if before.updated.contains(&path)
-                || stamp.matches_live(&crate::freshness::BackingStamp::from_metadata(&meta))
+                || stamp.matches_live(&live)
                     && !needs_backfill
                     && !needs_checksum
                     && !needs_ino
@@ -4147,13 +4354,62 @@ fn revalidate_pass<M>(
                 unchanged += 1;
                 continue;
             }
-            changed.push(path);
+            changed.push(Changed {
+                path,
+                id: row.id,
+                stored_size: stamp.size,
+                live,
+            });
         }
     }
 
+    let distrusted = if changed.is_empty() {
+        Distrusted::default()
+    } else {
+        let stored_sizes = (!single).then(|| {
+            let mut sizes: HashMap<u64, u64> = HashMap::new();
+            for row in existing.values() {
+                *sizes.entry(row.stamp.size).or_default() += 1;
+            }
+            sizes
+        });
+        let known = |path: &Path| !before.pruned.contains(path) && !before.updated.contains(path);
+        distrust(
+            db,
+            &changed,
+            stored_sizes.as_ref(),
+            opts,
+            inodes,
+            &known,
+            &looked,
+        )?
+    };
+    let mut queue = Vec::with_capacity(changed.len());
+    for Changed { path, live, .. } in changed {
+        if let Some(line) = distrusted.refused.get(&path) {
+            failures.record(SkipReason::Distrusted, format_args!("{line}"));
+            skip_failed += 1;
+        } else {
+            queue.push(Queued {
+                path,
+                decided_at: Some(live),
+            });
+        }
+    }
+    if !distrusted.refused.is_empty() {
+        log::warn!(
+            "{} track(s) were not updated, because their files seem to be other songs; put the \
+             files back, or run `musefs scan --force` to take the tags from the files, which \
+             replaces the edited ones",
+            distrusted.refused.len()
+        );
+    }
+    #[cfg(test)]
+    fire_hook(&AFTER_DISTRUST_HOOK);
+
     if let Some(p) = &opts.progress {
         p.emit(ScanProgress::Walked {
-            total: changed.len() as u64,
+            total: queue.len() as u64,
         });
     }
 
@@ -4163,7 +4419,7 @@ fn revalidate_pass<M>(
     let scan = run_pipeline(
         writer,
         root,
-        changed,
+        queue,
         opts,
         WritePolicy::StructuralOnly,
         &failures,
@@ -4301,6 +4557,15 @@ fn revalidate_pass<M>(
                          still: &dyn Fn(&Path) -> bool|
          -> Result<()> {
             let path = &track.backing_path;
+            let holder = (track.fingerprint.as_ref()).and_then(|fp| distrusted.held.get(fp));
+            if let Some(holder) = holder {
+                log::warn!(
+                    "kept {}: what its track had is now {}",
+                    path.display(),
+                    holder.display()
+                );
+                return Ok(());
+            }
             if let Some(writer) = writer {
                 if !writer.delete_track_if(&track, || still(path))? {
                     log::info!(
@@ -4572,7 +4837,12 @@ fn hash_confirm(path: &Path, expect: BackingStamp) -> std::io::Result<Option<Str
 /// none, and a live one would never equal it. Whether it holds one says how
 /// the probe recorded it, so the filesystem need not be asked again.
 fn describes(meta: &std::fs::Metadata, expect: BackingStamp) -> bool {
-    BackingStamp::from_metadata(meta).recordable(expect.ino.is_some()) == expect
+    is_stamp(BackingStamp::from_metadata(meta), expect)
+}
+
+/// [`describes`], of a live stamp that was taken before.
+fn is_stamp(live: BackingStamp, expect: BackingStamp) -> bool {
+    live.recordable(expect.ino.is_some()) == expect
 }
 
 fn still_as_probed(path: &Path, expect: BackingStamp) -> bool {
@@ -4591,6 +4861,8 @@ thread_local! {
     static BEFORE_PRUNE_REFUSED_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// A scan or revalidate has read which tracks there are, and not yet any file.
     static AFTER_KNOWN_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    /// A revalidate has decided which files to update, and probed none for that yet.
+    static AFTER_DISTRUST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked at the row for a file, and is about to write it.
     static DURING_INGEST_HOOK: TestHook = const { std::cell::RefCell::new(None) };
     /// The writer has looked for tracks whose files are gone, and is about to choose one.
