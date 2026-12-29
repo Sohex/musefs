@@ -188,3 +188,20 @@ def test_every_field_with_another_name_in_files_is_known():
             assert id3 in NATIVE_NAMES.get(key, ()), key
         if key not in old and vorbis.lower() != key:
             assert vorbis in VORBIS_NAMES.get(key, ()), key
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "wav", "m4a", "flac"])
+def test_only_the_case_of_ascii_letters_is_ignored(fmt, db_path):
+    """As the mount and SQLite do. The first letter is the sign for kelvin, whose lowercase is
+    a plain ``k``."""
+    conn = connect(db_path)
+    try:
+        tid = insert_track(conn, "/m/a.x", fmt=fmt)
+        replace_tags(conn, tid, [("key", "Am"), ("initialkey", "Am")])
+        merge_tags(conn, tid, [("\u212aey", "mine")], delete_keys=[])
+        there = {"key": ["Am"], "initialkey": ["Am"]}
+        assert text_tags(conn, tid) == there | {"\u212aey": ["mine"]}
+        merge_tags(conn, tid, [], delete_keys=["\u212aEY"])
+        assert text_tags(conn, tid) == there
+    finally:
+        conn.close()
