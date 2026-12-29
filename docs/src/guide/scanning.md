@@ -135,6 +135,10 @@ musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
   path of each link counts as well as where it leads: if you replaced a folder with a link,
   tracks stored from that folder are left out too. If there is nothing at the path, a warning
   says so.
+  Type it in the same upper and lower case as on the disk, also on a filesystem that ignores
+  case, as that of macOS does by default. If the folder is gone by now, or a link has taken its
+  place, nothing else tells musefs how its name was written, and tracks that are stored from it
+  are not left out under another spelling.
 
 You need it mostly when you scan a whole drive, rather than a folder on it. At the top of a
 drive there are often folders that only root, or another user, may read, and
