@@ -454,13 +454,15 @@ change = """
 A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
 the file for that track.
 
-The evidence is the fingerprint. If the content of a track's file has changed, and what the track had is
-now found in another file, or the file now has what another track had, `revalidate` does not update the
+The evidence is the fingerprint. If a track's file no longer has its stored fingerprint, and what the track
+had is now found in another file, or the file now has what another track had, `revalidate` does not update the
 track. The other file can be one that has not changed, such as one that `scan` has just added. It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
-The mount does not serve the track, since the file is not the one it knows. musefs does not try to
-find out what happened.
+The track keeps its old freshness stamp, so the mount's existing freshness checks continue to apply.
+musefs does not try to find out what happened.
 
 - All of this is decided before the first write, so one update cannot remove the evidence for another.
+- The decision holds only for the file as it was then. If its stamp is another one when it is read for
+  the update, it is not updated, and counts as a file that changed during the probe (exit `2`, as now).
 - `--prune` keeps the track of a missing file while another track is refused because it has that file.
 - `scan` does not change. To settle it, put the files back, or run `scan --force`, which takes the tags
   from the files and replaces the edited ones.
@@ -471,7 +473,9 @@ Limits, to be named in the guarantees:
 - A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
   until the first `revalidate`.
 - If the target is a single file, only the store is asked, not the files beside it.
-- If two tracks have identical files and the content of one is changed, that one is refused too. Until
+- If the fingerprint is the same and only the full hash differs, as `--checksum=full` can find, this
+  does not apply, and the track is updated as now.
+- If two tracks have identical files and one no longer has that fingerprint, that one is refused too. Until
   then both are served and updated as now, each with its own tags, also after a `chmod` or a move to
   another drive.
 """
@@ -488,7 +492,7 @@ since musefs is there so that the originals need not be renamed. But what comes 
 and nothing says so.
 """
 cost = """
-Such a track cannot be played, and each `revalidate` exits `2`, the daily one of the timer included,
+Such a track is as a rule not playable, since its file is stale to the mount, and each `revalidate` exits `2`, the daily one of the timer included,
 until someone settles it. `scan --force` settles it at the cost of the edited tags.
 Before it writes, `revalidate` probes some files once more: only those that a match in size, or in the
 stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
