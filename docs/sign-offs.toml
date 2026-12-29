@@ -373,3 +373,34 @@ alternatives = """
 - Nothing: only possible if the tags are dropped, as now.
 """
 signed_off = ""
+
+[[change]]
+id = "options-before-code"
+proposed = 2026-12-29
+change = """
+A new first point in CLAUDE.md, under "Working With the Maintainer":
+
+- Unless given explicit permission to the contrary, when an issue has multiple possible resolutions,
+  ALWAYS raise the options to the maintainer, and break down their relative advantages and
+  disadvantages, costs and benefits. Also note any material changes that each option would bring.
+  ALWAYS do this before any code is written. Being told to do an issue is not a choice between its
+  options.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+#932 listed three options. Told to do the issue, Claude chose one without asking, and wrote and
+committed the code before saying which. The choice came with a new promise and a new reason to refuse
+a file, and neither was raised.
+"""
+cost = """
+One more exchange before the work on such an issue starts. Most issues can be resolved in more than
+one way, so it will come up often. It depends on being followed: no check can see it.
+"""
+alternatives = """
+- Nothing: "Material Changes" covers this case already, but was not followed.
+- Less: only for options that differ in what musefs does, promises or refuses. That means fewer
+  questions, but leaves it to Claude to judge which ones count, and that judgment is what failed.
+- Less: without the last sentence, which names the mistake that was made.
+"""
+signed_off = ""
