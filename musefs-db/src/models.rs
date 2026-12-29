@@ -30,8 +30,11 @@ impl Format {
 
     /// The extension of a served file, without the dot. [`Format::as_str`] will not do for
     /// it: that is the name in the store, and no player looks for a `.vorbis` file.
-    pub fn extension(self) -> &'static str {
+    /// `is_m4b` is whether the original is called `.m4b`, which is all that sets an
+    /// audiobook apart from any other M4A.
+    pub(crate) fn extension(self, is_m4b: bool) -> &'static str {
         match self {
+            Format::M4a if is_m4b => "m4b",
             Format::Vorbis => "ogg",
             Format::OggFlac => "oga",
             Format::Flac | Format::Mp3 | Format::M4a | Format::Opus | Format::Wav => self.as_str(),
@@ -84,7 +87,9 @@ mod tests {
         ];
         assert_eq!(expected.len(), Format::iter().count());
         for (f, s) in expected {
-            assert_eq!(f.extension(), s);
+            assert_eq!(f.extension(false), s);
+            let s = if f == Format::M4a { "m4b" } else { s };
+            assert_eq!(f.extension(true), s);
         }
     }
 }

@@ -30,7 +30,7 @@ pub use models::{
     ArtMeta, BinaryTag, BinaryTagRow, ChecksumWrite, EmbeddedArt, Format, NewArt, NewTrack,
     StructuralBlock, Tag, Track, TrackArt, TrackBounds, TrackIdentity,
 };
-pub use tracks::ChangelogRead;
+pub use tracks::{ChangelogRead, RenderKey};
 
 use rusqlite::Connection;
 use std::marker::PhantomData;

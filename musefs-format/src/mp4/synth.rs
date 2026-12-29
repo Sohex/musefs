@@ -47,7 +47,7 @@ fn number_atom(kind: &[u8; 4], number: u16, total: u16, width: usize) -> Result<
     boxed(kind, &boxed(b"data", &data)?)
 }
 
-/// Emit an iTunes integer atom (`tmpo`/`cpil`/`pgap`): a `data` sub-box of type
+/// Emit an iTunes integer atom (`tmpo`/`cpil`/`pgap`/`stik`): a `data` sub-box of type
 /// code 21 (signed big-endian integer) carrying the low `width` bytes of `n`.
 fn integer_atom(kind: &[u8; 4], n: u64, width: usize) -> Result<Vec<u8>> {
     debug_assert!(

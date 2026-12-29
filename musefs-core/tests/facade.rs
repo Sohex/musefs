@@ -79,6 +79,8 @@ fn each_format_is_served_with_the_extension_that_players_know() {
     common::write_ogg_vorbis(&at("vorbis.oga"), &[], None, &audio);
     common::write_oggflac_with_art(&at("flac.opus"), &[], &picture, &audio);
     common::write_wav(&at("a.wav"), &audio);
+    // An M4A too, and only its name tells it apart (#929).
+    common::write_m4a(&at("book.M4B"), &audio);
 
     // The two ways to render a path.
     for skip_on_missing in [false, true] {
@@ -97,6 +99,7 @@ fn each_format_is_served_with_the_extension_that_players_know() {
             [
                 "song.flac",
                 "song.m4a",
+                "song.m4b",
                 "song.mp3",
                 "song.oga",
                 "song.ogg",
@@ -1529,7 +1532,7 @@ fn reads_m4b_alias() {
     let artist = fs.lookup(VirtualTree::ROOT, "Orig Artist").unwrap();
     let entries = fs.readdir(artist).unwrap();
     let (name, file_inode, _) = entries.into_iter().next().unwrap();
-    assert_eq!(name, "Orig M4A.m4a");
+    assert_eq!(name, "Orig M4A.m4b");
     let attr = fs.getattr(file_inode).unwrap();
     assert!(!attr.is_dir);
     assert!(attr.size > 0);
@@ -1995,6 +1998,36 @@ fn moved_backing_file_does_not_wedge_a_warm_mount() {
     let fh = fs.open_handle(inode).unwrap();
     assert_eq!(fs.read(inode, Some(fh), 0, attr.size).unwrap(), before);
     fs.release_handle(fh);
+}
+
+/// A move leaves `content_version` alone, but it can change the extension, and with it the
+/// path in the mount (#929).
+#[test]
+fn an_m4b_that_is_renamed_to_m4a_is_served_as_m4a_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("store.db");
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    common::write_m4a(&lib.join("book.m4b"), &[0x11; 4096]);
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    scan_directory(&writer, &lib).unwrap();
+    let mut config = config();
+    config.template = "Book".to_string();
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), config).unwrap();
+    let names = || -> Vec<String> {
+        let entries = fs.readdir(VirtualTree::ROOT).unwrap();
+        entries.iter().map(|(name, ..)| name.clone()).collect()
+    };
+    assert_eq!(names(), ["Book.m4b"]);
+    let id = writer.list_tracks().unwrap()[0].id;
+    for (from, to) in [("m4b", "m4a"), ("m4a", "m4b")] {
+        let book = |extension| lib.join("book").with_extension(extension);
+        std::fs::rename(book(from), book(to)).unwrap();
+        scan_directory(&writer, &lib).unwrap();
+        assert_eq!(writer.list_tracks().unwrap()[0].id, id, "the same track");
+        assert!(fs.poll_refresh().unwrap());
+        assert_eq!(names(), [format!("Book.{to}")]);
+    }
 }
 
 // The same move, with a handle opened *before* it: the held fd still points at

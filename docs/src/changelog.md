@@ -1019,6 +1019,11 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **Audiobooks are served as `.m4b`, and keep the mark that says what they are**
+  ([#929](https://github.com/Sohex/musefs/issues/929)). They were served as `.m4a`, and the media type
+  in the file (`stik`) was dropped. It is the tag `itunesmediatype` now. [What to do about files that
+  are in the store already](release-notes.md#upgrading-from-v130). [More in the guide](formats/m4a.md#audiobooks).
+
 - **Ogg Vorbis files are served as `.ogg`, and Ogg FLAC files as `.oga`**
   ([#923](https://github.com/Sohex/musefs/issues/923)). They were `.vorbis` and `.oggflac`, which
   programs that go by the extension do not know. Their paths in the mount change, so

@@ -29,9 +29,9 @@ pub(crate) enum Mp4Slot {
     Text(&'static [u8; 4]),
     /// A binary number atom (`trkn`/`disk`); the `usize` is the `data` body width.
     Number(&'static [u8; 4], usize),
-    /// A binary integer atom (`tmpo`/`cpil`/`pgap`), `data` type code 21; the
-    /// `usize` is the big-endian value width in bytes (2 for `tmpo`, 1 for the
-    /// boolean flags).
+    /// A binary integer atom (`tmpo`/`cpil`/`pgap`/`stik`), `data` type code 21; the
+    /// `usize` is the big-endian value width in bytes (2 for `tmpo`, 1 for
+    /// the others).
     Integer(&'static [u8; 4], usize),
     /// A `----` freeform atom: `(mean, name)`.
     Freeform(&'static str, &'static str),
@@ -207,6 +207,13 @@ const VOCAB: &[Entry] = &[
         mp4: Mp4Slot::Integer(b"pgap", 1),
         vorbis: "GAPLESS",
     },
+    // 2 is an audiobook. The name is the one that Mp3tag has for it.
+    Entry {
+        key: "itunesmediatype",
+        id3: Id3Slot::Txxx("ITUNESMEDIATYPE"),
+        mp4: Mp4Slot::Integer(b"stik", 1),
+        vorbis: "ITUNESMEDIATYPE",
+    },
 ];
 
 /// ID3 text frame id (e.g. "TIT2") -> canonical key, for `Text` slots only.
@@ -241,7 +248,7 @@ pub(crate) fn mp4_atom_to_key(atom: &[u8; 4]) -> Option<&'static str> {
     })
 }
 
-/// MP4 integer atom (`tmpo`/`cpil`/`pgap`) -> canonical key, for `Integer` slots.
+/// MP4 integer atom (`tmpo`/`cpil`/`pgap`/`stik`) -> canonical key, for `Integer` slots.
 pub(crate) fn mp4_integer_atom_to_key(atom: &[u8; 4]) -> Option<&'static str> {
     VOCAB.iter().find_map(|e| match e.mp4 {
         Mp4Slot::Integer(a, _) if a == atom => Some(e.key),

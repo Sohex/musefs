@@ -29,9 +29,11 @@ segment model these layouts plug into, see
   in.
 - **Integer atoms**: `tmpo`/`cpil`/`pgap` map to the canonical `bpm`/
   `compilation`/`gapless` keys (shared with ID3 `TBPM`/`TCMP` and Vorbis) and
-  are rebuilt as type-21 integer atoms.
+  are rebuilt as type-21 integer atoms. So is `stik`, the media type, under the key
+  `itunesmediatype`: `2` is an audiobook. In the other formats that key is a field or a `TXXX`
+  frame named `ITUNESMEDIATYPE`.
 - **Values a number atom cannot hold** go to a `----` freeform under the same key
-  rather than being dropped. `trkn`, `disk`, `tmpo`, `cpil` and `pgap` hold one
+  rather than being dropped. `trkn`, `disk`, `tmpo`, `cpil`, `pgap` and `stik` hold one
   number each: the atom takes the first value that fits, so a second value, a
   `bpm` of `119.98` or a `tracknumber` of `A3` is served as a freeform. The scan
   stores an atom's value ahead of a freeform sharing its key, so both return
@@ -55,6 +57,12 @@ segment model these layouts plug into, see
   ffmpeg writes both by default (`-movflags +disable_chpl` suppresses the
   `chpl`), and players differ on which form they read, so both are preserved.
 
+## Audiobooks
+
+A file called `.m4b` is served as `.m4b`, and any other as `.m4a`. As for every file, the scan goes by
+the extension: the `stik` atom is a tag like the others, and does not change the name. Renaming the
+original from one to the other changes its path in the mount with the next scan.
+
 ## Lossy edges
 
 - A *text* freeform atom under a mean other than `com.apple.iTunes` is
@@ -63,8 +71,9 @@ segment model these layouts plug into, see
   `----:<mean>:<name>` key.
 - `ilst` atoms outside the handled set are dropped at scan time, since they
   are not re-emitted on synthesis: text atoms not in the shared vocabulary, and
-  binary atoms other than `trkn`/`disk`, the `tmpo`/`cpil`/`pgap` integer
-  atoms, and `----` freeform.
+  binary atoms other than `trkn`/`disk`, the `tmpo`/`cpil`/`pgap`/`stik` integer
+  atoms, and `----` freeform. Among them are the narrator (`©nrt`), the publisher (`©pub`) and
+  the descriptions (`desc`, `ldes`) of an audiobook.
 - `covr` ingestion accepts only JPEG (type 13) and PNG (type 14) artwork;
   other type codes, and an image that states no type, are skipped, and the scan
   logs it. MP4 has no picture-type or description fields: scanned art becomes
