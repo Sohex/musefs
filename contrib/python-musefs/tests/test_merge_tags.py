@@ -144,12 +144,12 @@ def test_a_key_replaces_the_other_names_of_the_same_field(fmt, db_path):
         same = there in own.get(written, ()) or written in own.get(there, ())
         for removed in (False, True):
             track = insert_track(conn, f"/m/{at}/{removed}", fmt)
-            replace_tags(conn, track, [(there.upper(), "old"), ("TIT2", "stays")])
+            replace_tags(conn, track, [(there, "old"), ("TIT2", "stays")])
             merge_tags(conn, track, [] if removed else [(written, "new")], [written])
             left = [(tag.key, tag.value) for tag in tags_for_track(conn, track)]
             want = [("TIT2", "stays")] + ([] if removed else [(written, "new")])
             if not same:
-                want.append((there.upper(), "old"))
+                want.append((there, "old"))
             assert sorted(left) == sorted(want), (written, there)
     conn.close()
 

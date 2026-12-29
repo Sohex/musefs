@@ -641,7 +641,6 @@ NATIVE_NAMES = {
     "musicbrainz_albumartistid": ("MusicBrainz Album Artist Id",),
     "musicbrainz_releasegroupid": ("MusicBrainz Release Group Id",),
     "musicbrainz_releasetrackid": ("MusicBrainz Release Track Id",),
-    "musicbrainz_trackid": ("MusicBrainz Track Id",),
     "musicbrainz_workid": ("MusicBrainz Work Id",),
     "originaldate": ("TDOR", "TORY"),
     "releasecountry": ("MusicBrainz Album Release Country",),
@@ -658,16 +657,26 @@ M4A_NAMES = {
 }
 # What a store made before 2.0.0 was finished has.
 M4A_NAMES["encodedby"] = ("mp4:©too",)
+# An MP3 has two places for this one, a `UFID` and a `TXXX`.
+M4A_NAMES["musicbrainz_trackid"] = ("MusicBrainz Track Id",)
 # For FLAC and Ogg:
 VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
 
 
+def _folded(name):
+    """``name`` as the mount takes it, and whether in any case. It takes that of a frame or an
+    atom only as it is: ``tpub`` is a custom tag."""
+    if re.fullmatch("T[A-Z0-9]{3}|mp4:.{4}", name):
+        return name, False
+    return name.lower(), True
+
+
 def _names_by_name(table):
-    """Each name in ``table``, in lowercase -> all the names of its field."""
+    """Each name in ``table``, folded -> all the names of its field, folded."""
     fields = {}
-    for key, names in table.items():
-        for name in (key, *names):
-            fields.setdefault(name.lower(), set()).update((key, *names))
+    for names in ((key, *others) for key, others in table.items()):
+        for name in names:
+            fields.setdefault(_folded(name), set()).update(map(_folded, names))
     return fields
 
 
@@ -676,7 +685,7 @@ _M4A_FIELDS = _names_by_name(M4A_NAMES)
 _VORBIS_FIELDS = _names_by_name(VORBIS_NAMES)
 # This is a place of its own, and does not replace the date. But beets writes the date to both,
 # and reads this one first.
-_M4A_FIELDS["originaldate"] = {"ORIGINAL YEAR"}
+_M4A_FIELDS[_folded("originaldate")] = {_folded("ORIGINAL YEAR")}
 
 
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
@@ -709,7 +718,12 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
     by_format = {"mp3": _ID3_FIELDS, "wav": _ID3_FIELDS, "m4a": _M4A_FIELDS}
     fields = by_format.get(row and row[0], _VORBIS_FIELDS)
-    cleared |= {name for key in cleared for name in fields.get(key.lower(), ())}
+    for name, in_any_case in {name for key in cleared for name in fields.get(_folded(key), ())}:
+        same = "lower(key) = lower(?)" if in_any_case else "key = ?"
+        conn.execute(
+            f"DELETE FROM tags WHERE track_id = ? AND {same} AND value_blob IS NULL",
+            (track_id, name),
+        )
     for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",

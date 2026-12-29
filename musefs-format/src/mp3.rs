@@ -2451,6 +2451,18 @@ mod tests {
     }
 
     #[test]
+    fn a_track_id_in_a_custom_tag_is_not_that_of_the_file() {
+        assert_served(
+            &[
+                ("MusicBrainz Track Id", "custom"),
+                ("musicbrainz_trackid", "id"),
+            ],
+            &[("musicbrainz_trackid", "id")],
+            &[("MusicBrainz Track Id", "custom")],
+        );
+    }
+
+    #[test]
     fn a_total_is_served_in_the_frame_of_its_number() {
         assert_served(
             &[

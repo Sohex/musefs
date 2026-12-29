@@ -400,6 +400,8 @@ all others, whatever is set in the environment.
 
 - `contrib/beets/tests/test_two_taggers.py::test_beets_and_picard_write_the_same_track`: what
   mutagen reads after each of them wrote, in either order.
+- `contrib/beets/tests/test_one_place.py::test_a_sync_replaces_what_is_in_the_same_place_of_the_file`:
+  for each name that the plugins know as another of a field, against where mutagen finds it.
 - `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
   random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
 - `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`

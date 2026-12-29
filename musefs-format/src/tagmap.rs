@@ -343,10 +343,11 @@ const VOCAB: &[Entry] = &[
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Status"),
         vorbis: "RELEASESTATUS",
     },
-    // An MP3 has the first one in a `UFID`.
+    // An MP3 has the first one in a `UFID`. A `TXXX` named `MusicBrainz Track Id` is another
+    // place, and so a tag of its own.
     Entry {
         key: "musicbrainz_trackid",
-        id3: Id3Slot::Txxx("MusicBrainz Track Id"),
+        id3: Id3Slot::Txxx("MUSICBRAINZ_TRACKID"),
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Track Id"),
         vorbis: "MUSICBRAINZ_TRACKID",
     },

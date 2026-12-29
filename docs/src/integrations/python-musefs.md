@@ -162,7 +162,8 @@ lowercase (`label`), rather than leaving the original row behind as a duplicate.
 Two names of the same thing are one field if the file has one place for them, and each then
 also replaces the other: `label` the `TPUB` that a scan before 2.0.0 stored for an MP3, and
 beets' `initialkey` Picard's `key` in an MP3, a WAV or an M4A. Where the file has a place for each,
-as FLAC has for `KEY` and `INITIALKEY`, they are two fields, and leave each other alone. The one
+as FLAC has for `KEY` and `INITIALKEY`, they are two fields, and leave each other alone. The name
+of an ID3 frame counts only in capitals: `tpub` is a custom tag. The one
 exception is `ORIGINAL YEAR` in an M4A, which `originaldate` replaces, since beets writes the date
 to both and reads that one first.
 
