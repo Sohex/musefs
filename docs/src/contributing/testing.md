@@ -164,10 +164,11 @@ kernel holds, and two of the faults it was built for
 off the refresh that way. The header of the file has the rest of the rules. To see that a
 new check works, break the code it covers, and watch it fail.
 
-### Independent-reader interop (mutagen)
+### Independent-reader interop (mutagen and TagLib)
 
-Asserts that an independent ecosystem reader sees the tags musefs
-synthesizes, across all five formats. mutagen refuses big-endian RIFX
+Asserts that independent ecosystem readers see the tags musefs
+synthesizes, across all five formats: mutagen, and TagLib, which many players
+use. mutagen refuses big-endian RIFX
 outright, so the RIFX WAV fixture is read through libsndfile (the
 `soundfile` package) instead, which also decodes its samples against the
 source's:
@@ -178,6 +179,10 @@ MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test interop_emit -- --ign
 MUSEFS_INTEROP_DIR=/tmp/i cargo test -p musefs-core --test composition -- --ignored emit_composition_fixtures
 MUSEFS_INTEROP_DIR=/tmp/i python -m pytest tests/interop
 ```
+
+TagLib does not show everything: it reads no tags from RIFX, lists only the first of several
+values in one comment, and has no value for some tags of an M4A.
+`tests/interop/test_taglib.py` names those, and fails if one is added or goes away.
 
 ### Independent decoders
 
@@ -207,7 +212,7 @@ the store must hold and the values that lose. The shared oracle then edits each
 key and each class of metadata in turn, and after every edit requires that no
 superseded value is left anywhere in the served file, that the file scans back to
 the edited store, and that its audio is untouched. Add a fixture there for any new
-representation. The interop suite above has mutagen read the edited files too.
+representation. The interop suite above has mutagen and TagLib read the edited files too.
 
 ### External-writer contract round trip
 
