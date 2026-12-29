@@ -74,9 +74,10 @@ fn each_format_is_served_with_the_extension_that_players_know() {
         musefs_format::fuzz_check::fixtures::MP3_FIXTURE_AUDIO,
     );
     common::write_m4a(&at("a.m4a"), &audio);
-    common::write_ogg(&at("a.opus"), &audio);
-    common::write_ogg_vorbis(&at("a.ogg"), &[], None, &audio);
-    common::write_oggflac_with_art(&at("a.oga"), &[], &picture, &audio);
+    // Each Ogg file under a name that is right for another codec: the codec decides.
+    common::write_ogg(&at("opus.ogg"), &audio);
+    common::write_ogg_vorbis(&at("vorbis.oga"), &[], None, &audio);
+    common::write_oggflac_with_art(&at("flac.opus"), &[], &picture, &audio);
     common::write_wav(&at("a.wav"), &audio);
 
     // The two ways to render a path.
