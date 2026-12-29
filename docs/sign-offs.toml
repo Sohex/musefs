@@ -825,7 +825,7 @@ alternatives = """
 - Nothing: both are stored, as signed in `standard-tag-keys`.
 - More: a template that can take the year out of a date. That is #938, and can follow.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "names-of-one-field"
@@ -866,4 +866,4 @@ alternatives = """
 - Picard's names only: beets then does not find its key in FLAC and Ogg, or its remixers in an M4A.
 - Nothing: the code does this, and the guarantee does not say so.
 """
-signed_off = ""
+signed_off = "Conor Futro"
