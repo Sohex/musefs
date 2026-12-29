@@ -312,7 +312,8 @@ Sharp edges:
 
   `scripts/mutants.sh` also supports sharding (`MUTANTS_SHARD=i/n`). CI shards
   every crate's scheduled campaign into ~50-mutant shards, and the per-PR
-  in-diff gate the same way (`cargo mutants --shard i/n`), though a sharded
+  in-diff gate the same way (`cargo mutants --shard i/n`) but into at least five if there are
+  more than 5 mutants, though a sharded
   local workflow hasn't been built out.
 - Known-unkillable mutant classes get a *documented* `exclude_re` in
   `.cargo/mutants.toml`, not test contortions. Note that cargo-mutants

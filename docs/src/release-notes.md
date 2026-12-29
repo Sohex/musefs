@@ -399,6 +399,14 @@ the new [`--exclude`](guide/scanning.md#leaving-folders-out):
 musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
 ```
 
+**`revalidate` refuses a file that is another track's** ([#890](https://github.com/Sohex/musefs/issues/890)).
+After files swapped names, or an album was renumbered, it used to accept them, and each title played
+another song. Now it names them and exits `2`, on each run until
+[you settle it](guide/maintenance.md#files-that-took-each-others-names). It goes by the stored
+fingerprints, which the upgrade clears. So it finds nothing wrong with files that were renamed before
+the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
+replaces the tags you edited.
+
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
 That takes a file that was renamed since the last `scan` for a deleted one, and deletes its edited

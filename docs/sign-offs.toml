@@ -446,3 +446,102 @@ alternatives = """
 - Nothing: the promise is not true for such a file.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "revalidate-distrusts-another-tracks-file"
+proposed = 2026-12-29
+change = """
+A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
+the file for that track.
+
+The evidence is the fingerprints in the store. If a track's file no longer has its stored fingerprint,
+`revalidate` does not update the track
+- if the file now has the stored fingerprint of another track, or
+- if another track has the stored fingerprint of this one, or its file turns out to have it now.
+It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
+The track keeps its old freshness stamp, so the mount's existing freshness checks continue to apply.
+musefs does not try to find out what happened.
+
+- All of this is decided before the first write, so one update cannot remove the evidence for another.
+- The decision holds only for the file as it was then. If its stamp is another one when it is read for
+  the update, it is not updated, and counts as a file that changed during the probe (exit `2`, as now).
+- `--prune` keeps the track of a missing file while another track is refused because it has that file.
+- `scan` does not change. To settle it, put the files back, or run `scan --force`, which takes the tags
+  from the files and replaces the edited ones.
+
+Limits, to be named in the guarantees:
+- With no such evidence, a changed file is a new version of the same song, as now. That goes for a file
+  that was renamed and retagged, and for a song replaced by one that musefs has never seen.
+- A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
+  until the first `revalidate`.
+- Only the store and the files that this pass over this target updates are asked. A file that has no
+  track yet is not, so `scan` comes first, as the docs say and the timer does. Nothing is worked out
+  across targets, across runs, or with other programs that write meanwhile.
+- If the fingerprint is the same and only the full hash differs, as `--checksum=full` can find, this
+  does not apply, and the track is updated as now.
+- If two tracks have identical files and one no longer has that fingerprint, that one is refused too. Until
+  then both are served and updated as now, each with its own tags, also after a `chmod` or a move to
+  another drive.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/maintenance.md",
+  "musefs-core/src/scan.rs",
+]
+reason = """
+Who plays a song should get that song. Today, after two files swap names, or an album is renumbered,
+`revalidate` accepts each file under the title of another and reports success (#890). Few will meet it,
+since musefs is there so that the originals need not be renamed. But what comes of it is the wrong song,
+and nothing says so.
+"""
+cost = """
+Such a track is as a rule not playable, since its file is stale to the mount, and each `revalidate` exits `2`, the daily one of the timer included,
+until someone settles it. `scan --force` settles it at the cost of the edited tags.
+Before it writes, `revalidate` probes some changed files once more: only those that a match in size, or in
+the stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
+tags and pictures and up to 24 KiB of audio, never the whole file. At worst, as when a library with two
+copies of each file is moved to another drive, each file is probed twice. Of each probe only the path,
+the stamp and the fingerprint are kept, about 200 bytes and the path.
+"""
+alternatives = """
+- Nothing: keep it as a documented limit, as in 1.3.0.
+- Less: look only at each file as it is written. It finds a swap, but can miss a renumbered album, where
+  the update of one track removes the evidence for the next.
+- More: refuse every file whose content changed. That needs no evidence, but a file that Picard saved, or
+  that was encoded again, would then be refused as well.
+- More: find out where each track went and move it there. That was #902.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "in-diff-at-least-five-shards"
+proposed = 2026-12-29
+change = """
+The mutation tests of a pull request run on at least five runners if there are more than 5 mutants.
+Now it is one runner for each 50, so up to 50 mutants run one after the other.
+
+- Up to 5 mutants: one runner, as now.
+- 6 to 250: five.
+- More than 250: one for each 50, as now.
+
+The same mutants are tested, and one that no test catches still fails the check. The scheduled run over
+all of the code does not change.
+"""
+direction = "loosens"
+where = [".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The 38 mutants of #934 took 35 minutes on one runner, about 55 seconds each, and each push starts them
+again. By those numbers five runners would take about 12 minutes.
+"""
+cost = """
+Each runner first installs cargo-mutants, and builds and tests the code without a mutant: about 4 minutes
+for #934. So four more runners take about 16 minutes more of runner time in all. They also take five
+places in the queue, where other jobs may wait for them.
+"""
+alternatives = """
+- Nothing: up to 50 mutants, and about 45 minutes, on one runner.
+- Less: one runner for each 15 mutants. That is three for #934, and about 16 minutes.
+- Make each mutant cheaper, by how the test builds are optimised. That is #903, and needs measuring.
+"""
+signed_off = "Conor Futro"

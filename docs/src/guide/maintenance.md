@@ -92,6 +92,11 @@ once more, while nothing else can write to the store. It keeps the track if the 
 back, or if the track has been tagged, scanned or given another file since the prune of
 that target began. Without `--confirm` it also keeps it if a folder above the file has become a link.
 
+It also keeps the track of a missing file if another track's file has turned out
+[to be that file](#files-that-took-each-others-names). And it deletes nothing in a run in which another
+file changed while it was read, or could not be read at first: that one may be the missing file. Run it
+again.
+
 It does not look for files that have moved. One that was renamed since the last `scan`
 counts as gone, and its track goes with the tags you gave it, so
 [run `scan` first](#when-to-run-it)
@@ -153,12 +158,38 @@ structural data back in sync without disturbing your curated metadata. To pick
 up newly-added files run `scan` (which is additive); to drop rows for deleted
 files add `--prune`. After moving files, run `scan` first so they retarget, then
 `revalidate --prune` — see [Move re-identification](scanning.md#content-checksums-and-move-re-identification).
-Where a file has taken the name of another, as after renumbering an album, that does not
-help: the tags stay with the name
-([#890](https://github.com/Sohex/musefs/issues/890)). Move such files to a new folder and run
-`scan`, and then to where they belong and run it again.
 
-Run it too after replacing the storage under the backing path — a swapped drive,
+### Files that took each other's names
+
+If two files swap names, or you renumber an album, the tags stay with the names. `revalidate` does not
+accept a file for a track if it can tell that it is another song
+([#890](https://github.com/Sohex/musefs/issues/890)). It names both files, leaves the track
+as it was, and exits `2`:
+
+```text
+skipping /path/to/music/02.flac: it is now what the track of /path/to/music/01.flac had
+```
+
+Such a track does not play, as a rule, until you do one of these:
+
+- Put the files back under the names they had, and run `revalidate`.
+- Run `musefs scan --force` on the folder. It takes the tags from the files, and replaces the ones you
+  edited.
+
+To rename such files and keep your edits, do it in two steps: move them to a new folder and run `scan`,
+and then to where they belong and run it again. That also works after they were renamed, if there has
+been no `scan` since.
+
+musefs can tell only by the fingerprints that it has stored. A file that was also retagged, or a song
+that it has never seen, is a new version of the file that was there. So is anything that was scanned
+with `--checksum=none`. And run `scan` before `revalidate`, so that it knows the files under new names.
+If two tracks have identical files and you replace one of them, that one is refused too. The same goes
+for both, if you change them alike and their files are targets of their own, as when a plugin updates one
+file at a time. A `revalidate` of the folder with both in it then updates them.
+
+### After replacing the storage
+
+Run `revalidate` too after replacing the storage under the backing path — a swapped drive,
 or a network or FUSE mount replaced by another — even when the files look the
 same. musefs recognises a backing file by its path plus its size, modification
 time, change time and inode number, not by the device it is on. Copying a

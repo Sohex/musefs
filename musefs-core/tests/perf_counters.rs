@@ -218,3 +218,46 @@ fn ingest_reads_bounded_prefix_not_whole_file() {
         s.scan_bytes_read,
     );
 }
+
+/// A revalidate probes a changed file twice, once to see whether it is the song of its track
+/// and once for the update, and any other not at all (#890).
+#[test]
+fn a_revalidate_opens_a_file_twice_at_most() {
+    let _guard = METRICS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for song in 0..9u8 {
+        let audio = vec![song; 10_000];
+        common::write_flac(&root.join(format!("{song}.flac")), &["TITLE=T"], &audio);
+    }
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    scan_directory(&db, root).unwrap();
+    let opens = || {
+        metrics::reset();
+        let stats = musefs_core::revalidate(&db, root).unwrap();
+        (
+            (stats.updated, stats.failed),
+            metrics::snapshot().scan_opens,
+        )
+    };
+    assert_eq!(opens(), ((0, 0), 0), "nothing has changed");
+
+    // As if on another drive: the same files, with other inodes and times.
+    let files: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let aside = root.join("aside");
+    for file in &files {
+        std::fs::copy(file, &aside).unwrap();
+        std::fs::rename(&aside, file).unwrap();
+    }
+    assert_eq!(opens(), ((9, 0), 18));
+    assert_eq!(opens(), ((0, 0), 0));
+
+    // A file that is refused is not opened for an update.
+    std::fs::copy(root.join("5.flac"), root.join("4.flac")).unwrap();
+    assert_eq!(opens(), ((0, 1), 1));
+}

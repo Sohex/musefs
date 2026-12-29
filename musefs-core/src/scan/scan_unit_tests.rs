@@ -1835,14 +1835,14 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
         .join("checksum-fault.m4a");
     std::fs::write(&path, mp4_with_covr(13, &[0xFF; 8])).unwrap();
 
-    struct FaultGuard;
-    impl Drop for FaultGuard {
+    struct FaultGuard<'a>(&'a Path);
+    impl Drop for FaultGuard<'_> {
         fn drop(&mut self) {
-            set_checksum_fault(None);
+            set_checksum_fault(self.0, false);
         }
     }
-    set_checksum_fault(Some(path.clone()));
-    let _guard = FaultGuard;
+    set_checksum_fault(&path, true);
+    let _guard = FaultGuard(&path);
 
     match probe_file(&path, WINDOW, ChecksumTier::Full, &InodeKeeping::default()).unwrap() {
         ProbeOutcome::Failed(f) => {
@@ -1867,9 +1867,9 @@ fn a_file_that_parses_and_cannot_be_hashed_fails_the_scan_for_that_file() {
     assert!(db.list_tracks().unwrap().is_empty(), "nothing is stored");
 
     // A preview of a prune fails where the prune does, on a row that lacks its hash.
-    set_checksum_fault(None);
+    set_checksum_fault(&path, false);
     assert_eq!(scan_directory(&db, dir.path()).unwrap().scanned, 1);
-    set_checksum_fault(Some(path.clone()));
+    set_checksum_fault(&path, true);
     let opts = ScanOptions {
         checksum: ChecksumTier::Full,
         prune: true,

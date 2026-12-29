@@ -232,7 +232,7 @@ files move or drives come back.
 - A prune takes a renamed file for a deleted one, if no `scan` has come before it
   ([#889](https://github.com/Sohex/musefs/issues/889)).
 - The tags stay with the name when a file takes the name of another one that has a track, as
-  after renumbering an album ([#890](https://github.com/Sohex/musefs/issues/890)).
+  after renumbering an album. Then [it is refused](#a-track-is-not-given-the-file-of-another).
 - A drive that is offline and has left files in its folder that are not hidden does not
   look offline, unless the folder is a target by itself.
 - A drive that takes its folder with it when it is unplugged looks like a deleted folder
@@ -274,6 +274,46 @@ files move or drives come back.
 - `musefs/tests/cli_process.rs::a_prune_does_nothing_while_a_target_is_missing`
 - `musefs/tests/cli_process.rs::a_prune_does_not_follow_a_target_that_is_led_elsewhere`
 - `musefs/tests/cli_process.rs::a_target_behind_a_folder_that_cannot_be_listed_is_pruned_once`
+
+### A track is not given the file of another
+
+When musefs has evidence that a file is not the song of its track, `revalidate` does not accept
+the file for that track ([#890](https://github.com/Sohex/musefs/issues/890)). The evidence
+is the fingerprints in the store: a track's file no longer has its stored fingerprint, and has that of
+another track, or another track has the one that it had. Both files are logged,
+the track counts as failed, and the rest goes on. The track keeps its old freshness stamp, so
+[the mount's checks](#after-a-refresh-a-read-gets-the-file-as-the-store-now-describes-it-or-fails)
+continue to apply. A prune keeps the track of a missing file while another one is refused for having that
+file. A file that could not be read for this, and then can be, is not accepted either, nor is one that
+changes in between. Nothing is pruned in such a run.
+
+**Limits**
+
+- Without such evidence a changed file is a new version of the same song. That goes for a file
+  that was renamed and retagged, and for a song replaced by one that musefs has never seen.
+- A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or one from
+  1.3.0 until the first `revalidate`.
+- Only the store and the files that one pass over one target updates are asked. A file that has no
+  track yet is not, so `scan` comes first. Nothing is worked out across targets or runs, or with
+  other programs that write meanwhile.
+- If only the full hash differs, and not the fingerprint, the track is updated.
+- If two tracks have identical files and one of the files is replaced, that one is refused too.
+  If both are changed, one pass that reads both updates them, since neither has the song any
+  more. As targets of their own, which is how the plugins name files, each is refused.
+
+**Tests**
+
+- `musefs-core/tests/another_tracks_file.rs::no_title_plays_another_song_whatever_is_renamed`:
+  files are renamed at random between scans, revalidates and prunes. Each track is then played, and
+  the number in its audio has to be that in its title.
+- `musefs-core/tests/another_tracks_file.rs::two_files_that_swapped_names_are_refused_until_they_are_back`
+- `musefs-core/tests/another_tracks_file.rs::a_renumbered_album_does_not_play_under_the_wrong_titles`
+- `musefs-core/tests/another_tracks_file.rs::a_new_song_under_the_name_of_one_that_was_renamed_is_refused`
+- `musefs-core/tests/another_tracks_file.rs::identical_files_are_refused_only_once_one_is_another`
+- `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_decided_on_is_not_stored`
+- `musefs-core/src/scan/second_writer_tests.rs::nothing_is_pruned_if_a_file_changed_since_it_was_decided_on`
+- `musefs-core/src/scan/second_writer_tests.rs::a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned`
+- `musefs/tests/cli_process.rs::a_revalidate_of_swapped_files_names_them_and_exits_2`
 
 ### After `musefs migrate`, there is always a store or a snapshot that opens
 

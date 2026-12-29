@@ -465,8 +465,8 @@ fn a_target_inside_another_is_covered_by_it() {
     let db = dir.path().join("m.db");
     let (outer, inner) = (dir.path().join("p"), dir.path().join("p/child"));
     std::fs::create_dir_all(&inner).unwrap();
-    for file in ["a.flac", "child/b.flac", "child/c.flac"].map(|file| outer.join(file)) {
-        std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+    for (song, file) in [(1, "a.flac"), (2, "child/b.flac"), (3, "child/c.flac")] {
+        std::fs::write(outer.join(file), make_flac(&["TITLE=T"], &[song; 30])).unwrap();
     }
     std::fs::write(inner.join("cover.jpg"), b"jpeg").unwrap();
     let run = |command: &str, targets: &[&PathBuf], extra: &[&str]| {
@@ -703,8 +703,9 @@ fn a_dry_run_over_linked_targets_counts_what_the_prune_does() {
             std::fs::create_dir(root).unwrap();
         }
         let files = ["b/one.flac", "b/two.flac", "b/gone.flac", "a/own.flac"];
-        for file in files.map(|file| dir.path().join(file)) {
-            std::fs::write(file, make_flac(&["TITLE=T"], &[0xAA; 30])).unwrap();
+        for (song, file) in (1..).zip(files) {
+            let bytes = make_flac(&["TITLE=T"], &[song; 30]);
+            std::fs::write(dir.path().join(file), bytes).unwrap();
         }
         // A form that is refused, with a track from before it was.
         let chunk = |id: &[u8], body: &[u8]| {
@@ -928,7 +929,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     let db = dir.path().join("m.db");
     std::fs::create_dir(&root).unwrap();
     let file = |name: &str| root.join(name);
-    for name in ["gone.flac", "kept.flac", "refused.wav"] {
+    for (song, name) in [(1, "gone.flac"), (2, "kept.flac"), (3, "refused.wav")] {
         let bytes = if name.ends_with("wav") {
             let fmt = [1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0];
             let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0".to_vec();
@@ -936,7 +937,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
             wav.extend(b"data\x04\0\0\0abcd");
             wav
         } else {
-            make_flac(&["TITLE=T"], &[0xAA; 30])
+            make_flac(&["TITLE=T"], &[song; 30])
         };
         std::fs::write(file(name), bytes).unwrap();
     }
@@ -1029,6 +1030,44 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     let (code, _, stderr) = run(&missing, &["revalidate", "--prune", "--dry-run"], None);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(!missing.exists());
+}
+
+/// Two files swapped names. Each title would play the other song, and it said nothing (#890).
+#[test]
+fn a_revalidate_of_swapped_files_names_them_and_exits_2() {
+    let (_dir, library, db) = library_with_one_flac();
+    let [a, b, aside] = ["a.flac", "b.flac", "aside"].map(|name| library.join(name));
+    std::fs::write(&b, make_flac(&["TITLE=Other"], &[0xCD; 99])).unwrap();
+    let run = |args: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(args[0]).arg(&library).arg("--db").arg(&db);
+        let out = musefs.args(&args[1..]).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&["scan"]).0, Some(0));
+    for (from, to) in [(&a, &aside), (&b, &a), (&aside, &b)] {
+        std::fs::rename(from, to).unwrap();
+    }
+    for args in [
+        &["revalidate"][..],
+        &["revalidate", "--prune", "--dry-run"],
+        &["revalidate", "--prune"],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(2), "{stderr}");
+        for (file, other) in [(&a, &b), (&b, &a)] {
+            let line = format!(
+                "skipping {}: it is now what the track of {} had",
+                file.canonicalize().unwrap().display(),
+                other.canonicalize().unwrap().display()
+            );
+            assert!(stderr.contains(&line), "{stderr}");
+        }
+        assert!(stderr.contains("musefs scan --force"), "{stderr}");
+        assert!(stderr.contains("failed 2: another-track=2"), "{stderr}");
+    }
+    assert_eq!(run(&["scan", "--force"]).0, Some(0));
+    assert_eq!(run(&["revalidate"]).0, Some(0));
 }
 
 /// A mistyped path made an empty store there, and said that all was well with it.

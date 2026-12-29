@@ -63,10 +63,11 @@ jobs:
   in-diff-plan:
     # Per-PR: validate the exclusion anchors, then size the in-diff campaign.
     # A large refactor can change hundreds of lines, and the serial in-diff gate
-    # is ~one `cargo test` per mutant — so when the diff carries more than 50
-    # mutants we fan them out: this job lists them, sets n = ceil(count / 50),
-    # and emits a matrix of `i/n` shards the `in-diff` job runs in parallel
-    # (n == 1 for <=50, i.e. a single runner identical to the unsharded gate).
+    # is ~one `cargo test` per mutant — so when the diff carries more than 5
+    # mutants we fan them out: this job lists them, sets n = ceil(count / 50) but
+    # at least 5, and emits a matrix of `i/n` shards the `in-diff` job runs in
+    # parallel (n == 1 for <=5, i.e. a single runner identical to the unsharded
+    # gate, since each shard first builds and tests the code without a mutant).
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
@@ -116,7 +117,7 @@ jobs:
           # `shard` is cargo-mutants' 0-indexed `i/n` arg; `label`/`name` are the
           # human-facing 1-indexed forms (so the job list reads "1/n".."n/n", not
           # "0/n".."(n-1)/n", and the artifact suffix carries no illegal slash).
-          matrix="$(python3 -c 'import json,math,sys; n=max(1,math.ceil(int(sys.argv[1])/50)); print(json.dumps([{"shard":f"{i}/{n}","label":f"{i+1}/{n}","name":f"{i+1}-of-{n}"} for i in range(n)],separators=(",",":")))' "$count")"
+          matrix="$(python3 -c 'import json,math,sys; c=int(sys.argv[1]); n=max(math.ceil(c/50),5 if c>5 else 1); print(json.dumps([{"shard":f"{i}/{n}","label":f"{i+1}/{n}","name":f"{i+1}-of-{n}"} for i in range(n)],separators=(",",":")))' "$count")"
           echo "shards: $matrix"
           echo "has_mutants=true" >> "$GITHUB_OUTPUT"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"

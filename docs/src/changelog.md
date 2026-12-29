@@ -1019,6 +1019,14 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **A title no longer plays another song after files took each other's names**
+  ([#890](https://github.com/Sohex/musefs/issues/890)). When two files were swapped, or an album
+  renumbered, `revalidate` accepted each file under the title of another and said nothing. It now
+  leaves such a track as it was, names both files, counts it as failed under `another-track`, and
+  exits `2`. The mount does not serve a track whose file is not the one it knows. `--prune` keeps the
+  track that shows it. A file that is replaced between the look at it and its update is left for the
+  next run. [More in the guide](guide/maintenance.md#files-that-took-each-others-names).
+
 - **An M4A keeps the tags that musefs has no name for**
   ([#932](https://github.com/Sohex/musefs/issues/932)), such as the narrator, the publisher and the
   descriptions of an audiobook. They were dropped. They are kept under the name they have in the
