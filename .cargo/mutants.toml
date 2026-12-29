@@ -144,7 +144,7 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3478:22:',
+'musefs-core/src/scan\.rs:3513:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3608:33:',
     # guard: op="||" fn="run_pipeline" rows=1
@@ -152,7 +152,7 @@ exclude_re = [
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3608:63:',
     # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3587:37:',
+'musefs-core/src/scan\.rs:3622:37:',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3624:41:',
     # guard: op="||" fn="run_pipeline" rows=1
@@ -165,9 +165,9 @@ exclude_re = [
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3574:21:',
+'musefs-core/src/scan\.rs:3609:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3590:29:',
+'musefs-core/src/scan\.rs:3625:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -189,7 +189,7 @@ exclude_re = [
     # the `failed = scan.failed + skip_failed` sum is also insensitive to `+`->`-`
     # (the `+`->`*` variant IS caught, so only `-` is excluded here).
     # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:4107:29:',
+'musefs-core/src/scan\.rs:4313:29:',
     # guard: op="+" fn="revalidate_pass" rows=1
 'musefs-core/src/scan\.rs:4632:29: replace \+ with -',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
