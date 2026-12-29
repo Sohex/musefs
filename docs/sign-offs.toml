@@ -63,4 +63,4 @@ alternatives = """
 - More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
   would be many entries that say little.
 """
-signed_off = ""
+signed_off = "Conor Futro"
