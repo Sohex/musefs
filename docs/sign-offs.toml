@@ -343,7 +343,7 @@ alternatives = """
 - Less: keep the tags, but promise nothing in the guarantees.
 - More: names for the tags to sort by as well. That is #886, for all formats.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "m4a-unknown-tags-oversize"
