@@ -52,6 +52,22 @@ Say when a fix outgrows its problem before building it. Before designing a fix, 
 ## Records & Benchmarks
 Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
 
+## Data Safety
+Fail safe. Where an action could lose data in the store and the evidence is unclear (a drive that is offline, a folder that is missing or empty), keep the data, say so, and require a flag to go on. A warning in the docs is not a safeguard.
+
+## Finishing a Change
+- Docs ship with the change, in the same pull request: the guide, both changelogs, and the upgrade steps in the release notes. Never leave them for a follow-up.
+- Write every missing test that an audit or review finds. If some have to be left out, say which before leaving them out.
+- Commit with a plain `git commit` and let the hook run. Never use `--no-verify`. If `git config core.hooksPath` does not say `.githooks`, the hook is not installed: use `git -c core.hooksPath=.githooks commit`.
+- After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
+
+## Working With the Maintainer
+- Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
+- If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
+- Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
+- Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
+- Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is
