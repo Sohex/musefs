@@ -159,8 +159,8 @@ Merge-mode key matching is **case-insensitive** (`lower(key) = lower(?)`): Vorbi
 keys render case-insensitively, so a scan that seeds a tag in the file's native
 case (e.g. `LABEL`) is correctly replaced when your plugin canonicalizes to
 lowercase (`label`), rather than leaving the original row behind as a duplicate.
-Two names of the same thing are one field if the file has one place for them, and a key then
-also replaces the other name: `label` the `TPUB` that a scan before 2.0.0 stored for an MP3, and
+Two names of the same thing are one field if the file has one place for them, and each then
+also replaces the other: `label` the `TPUB` that a scan before 2.0.0 stored for an MP3, and
 beets' `initialkey` Picard's `key` in an MP3, a WAV or an M4A. Where the file has a place for each,
 as FLAC has for `KEY` and `INITIALKEY`, they are two fields, and leave each other alone. The one
 exception is `ORIGINAL YEAR` in an M4A, which `originaldate` replaces, since beets writes the date

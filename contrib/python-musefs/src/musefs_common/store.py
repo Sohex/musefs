@@ -568,10 +568,14 @@ def _check_opens(conn, track_id):
     # again covers the rest.
     frames = 2048 * (text[0] + binary[0] + art[0])
     if fmt in ("flac", "oggflac") and text[1] + frames > MAX_FLAC_COMMENT_BYTES:
-        # Each comment is a length, the key, "=" and the value. The block starts with the
+        # Each comment is a length, its name, "=" and the value. The block starts with the
         # name of its writer, "musefs", and a count.
         rows = conn.execute(f"SELECT key, length(CAST(value AS BLOB)) {tags} NULL", (track_id,))
-        size = 14 + sum(5 + len(key) + length for key, length in rows if _is_flac_key(key))
+        size = 14 + sum(
+            5 + len(VORBIS_NAMES.get(key.lower(), (key,))[0]) + length
+            for key, length in rows
+            if _is_flac_key(key)
+        )
         limit, room = MAX_FLAC_COMMENT_BYTES, "the tags of a FLAC"
     elif fmt in ("mp3", "wav"):
         size = int(text[1] + binary[1] + art[1]) + frames
@@ -652,10 +656,27 @@ M4A_NAMES = {
     key: tuple(name for name in names if not re.fullmatch("T[A-Z0-9]{3}", name))
     for key, names in NATIVE_NAMES.items()
 }
-# This is a second place. But beets writes the date to both, and reads this one first.
-M4A_NAMES["originaldate"] = ("ORIGINAL YEAR",)
+# What a store made before 2.0.0 was finished has.
+M4A_NAMES["encodedby"] = ("mp4:©too",)
 # For FLAC and Ogg:
 VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
+
+
+def _names_by_name(table):
+    """Each name in ``table``, in lowercase -> all the names of its field."""
+    fields = {}
+    for key, names in table.items():
+        for name in (key, *names):
+            fields.setdefault(name.lower(), set()).update((key, *names))
+    return fields
+
+
+_ID3_FIELDS = _names_by_name(NATIVE_NAMES)
+_M4A_FIELDS = _names_by_name(M4A_NAMES)
+_VORBIS_FIELDS = _names_by_name(VORBIS_NAMES)
+# This is a place of its own, and does not replace the date. But beets writes the date to both,
+# and reads this one first.
+_M4A_FIELDS["originaldate"] = {"ORIGINAL YEAR"}
 
 
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
@@ -686,9 +707,9 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # exact-case delete would leave the scan row and render a duplicate (#407).
     cleared = set(by_key) | set(delete_keys or ())
     row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    by_format = {"mp3": NATIVE_NAMES, "wav": NATIVE_NAMES, "m4a": M4A_NAMES}
-    names = by_format.get(row and row[0], VORBIS_NAMES)
-    cleared |= {name for key in cleared for name in names.get(key.lower(), ())}
+    by_format = {"mp3": _ID3_FIELDS, "wav": _ID3_FIELDS, "m4a": _M4A_FIELDS}
+    fields = by_format.get(row and row[0], _VORBIS_FIELDS)
+    cleared |= {name for key in cleared for name in fields.get(key.lower(), ())}
     for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",

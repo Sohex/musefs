@@ -3840,6 +3840,20 @@ fn a_total_is_served_in_the_atom_of_its_number() {
     assert_eq!(read, tag_pairs(&want));
 }
 
+/// A store that was made before 2.0.0 was finished has it under the name of the atom.
+#[test]
+fn an_encoder_that_was_stored_as_an_atom_is_served_as_that_atom() {
+    let served = |rows: &[(&str, &str)]| {
+        let tags: Vec<_> = rows.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        materialize_udta(&build_udta(&tags, &[], &[], None).unwrap().0)
+    };
+    let old = served(&[("mp4:©too", "Lavf")]);
+    assert_eq!(old, served(&[("encodedby", "Lavf")]));
+    assert!(contains(&old, &bx(b"\xa9too", &data_atom(1, b"Lavf"))));
+    // Others that musefs has a name for stay what they were: custom tags.
+    assert!(contains(&served(&[("mp4:soar", "x")]), b"mp4:soar"));
+}
+
 /// #886: an edited one took the name of a freeform, where players do not look.
 #[test]
 fn the_names_to_sort_by_are_atoms() {

@@ -138,22 +138,36 @@ def test_a_key_replaces_the_other_names_of_the_same_field(fmt, db_path):
     pairs = {
         (k, n) for t in (NATIVE_NAMES, M4A_NAMES, VORBIS_NAMES) for k, v in t.items() for n in v
     }
-    for at, (canonical, native) in enumerate(sorted(pairs)):
+    # Each replaces the other, whichever is written.
+    pairs |= {(native, canonical) for canonical, native in pairs}
+    for at, (written, there) in enumerate(sorted(pairs)):
+        same = there in own.get(written, ()) or written in own.get(there, ())
         for removed in (False, True):
             track = insert_track(conn, f"/m/{at}/{removed}", fmt)
-            replace_tags(conn, track, [(native.upper(), "old"), ("TIT2", "stays")])
-            merge_tags(conn, track, [] if removed else [(canonical, "new")], [canonical])
+            replace_tags(conn, track, [(there.upper(), "old"), ("TIT2", "stays")])
+            merge_tags(conn, track, [] if removed else [(written, "new")], [written])
             left = [(tag.key, tag.value) for tag in tags_for_track(conn, track)]
-            want = [("TIT2", "stays")] + ([] if removed else [(canonical, "new")])
-            if native not in own.get(canonical, ()):
-                want.append((native.upper(), "old"))
-            assert sorted(left) == sorted(want), (canonical, native)
+            want = [("TIT2", "stays")] + ([] if removed else [(written, "new")])
+            if not same:
+                want.append((there.upper(), "old"))
+            assert sorted(left) == sorted(want), (written, there)
     conn.close()
 
 
-def test_a_tag_that_only_looks_like_the_name_of_a_field_stays():
-    assert "ORIGINAL YEAR" not in NATIVE_NAMES["originaldate"]  # a custom tag in an MP3
-    assert M4A_NAMES["originaldate"] == ("ORIGINAL YEAR",)
+@pytest.mark.parametrize("fmt", ["mp3", "wav", "m4a", "flac"])
+def test_the_second_date_of_an_m4a_goes_with_the_first_and_not_the_other_way(fmt, db_path):
+    conn = connect(db_path)
+    track = insert_track(conn, "/m/a", fmt)
+    replace_tags(conn, track, [("ORIGINAL YEAR", "1998")])
+    merge_tags(conn, track, [("originaldate", "1999")], [])
+    second = {} if fmt == "m4a" else {"ORIGINAL YEAR": ["1998"]}
+    assert text_tags(conn, track) == {"originaldate": ["1999"], **second}
+    merge_tags(conn, track, [("ORIGINAL YEAR", "2000")], [])
+    assert text_tags(conn, track) == {"originaldate": ["1999"], "ORIGINAL YEAR": ["2000"]}
+    conn.close()
+
+
+def test_the_names_of_frames_are_not_those_of_an_m4a():
     assert (M4A_NAMES["label"], M4A_NAMES["key"]) == ((), ("initialkey",))
     assert "musicbrainz_workid" in M4A_NAMES
 

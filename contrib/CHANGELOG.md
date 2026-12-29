@@ -79,7 +79,7 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   `original_month` and `original_day`. The next sync removes the old names. A path template with
   one of them [needs the new one](https://sohex.github.io/musefs/release-notes.html#names-of-tags-in-path-templates).
 
-- **`merge_tags` replaces more names of the same field**: `label` also `TPUB`, and so on for
+- **`merge_tags` replaces more names of the same field**: `label` also `TPUB`, and the other way, for
   every field that has a key since 2.0.0
   ([the rule](https://sohex.github.io/musefs/integrations/python-musefs.html)). The values of
   `NATIVE_NAMES` are tuples, and `M4A_NAMES` and `VORBIS_NAMES` are for those files.

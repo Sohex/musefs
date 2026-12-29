@@ -504,6 +504,8 @@ pub(crate) fn mp4_freeform_to_key(mean: &str, name: &str) -> Option<&'static str
         {
             Some(e.key)
         }
+        // The key in stores that were made before 2.0.0 was finished.
+        Mp4Slot::Text(b"\xa9too") if name == "mp4:©too" => Some(e.key),
         _ => None,
     })
 }
