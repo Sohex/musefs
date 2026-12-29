@@ -212,7 +212,7 @@ mod tests {
             pairs(&[
                 ("title", "t"),
                 ("date", "1997-02-03T15:30"),
-                ("TDOR", "1970")
+                ("originaldate", "1970")
             ])
         );
         // Of both, v2.4's; whatever the tag's version, since taggers mix them.
@@ -249,7 +249,7 @@ mod tests {
         .concat();
         let size = crate::mp3::syncsafe(u32::try_from(body.len()).unwrap());
         let tag = [&b"ID3\x02\0\0"[..], &size, &body].concat();
-        let want = pairs(&[("date", "1997-02-03T15:30"), ("TDOR", "1970")]);
+        let want = pairs(&[("date", "1997-02-03T15:30"), ("originaldate", "1970")]);
         assert_eq!(super::super::read_tags(&tag), want);
     }
 
@@ -289,7 +289,7 @@ mod tests {
             ("TORY", "1970"),
             ("TSIZ", "9"),
         ];
-        let new = [("TDOR", "1970"), ("date", "1997-02-03")];
+        let new = [("date", "1997-02-03"), ("originaldate", "1970")];
         assert_eq!(served(&old), pairs(&new));
         // Not beside, or in place of, a date that a user has set.
         for key in ["date", "Date", "TDRC"] {

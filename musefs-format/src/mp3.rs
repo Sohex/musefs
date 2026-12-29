@@ -453,7 +453,8 @@ pub fn build_id3v2_segments(
         tags
     };
 
-    let (promoted, rest) = split_promoted(tags);
+    let tags = crate::tagmap::join_totals(tags, frame_key);
+    let (promoted, rest) = split_promoted(&tags);
     let groups = crate::tagmap::group_by_field(rest, frame_key);
 
     let mut segments: Vec<Segment> = Vec::new();
@@ -1120,7 +1121,7 @@ mod tests {
 
         let mut tag = Tag::new();
         tag.set_text("TIT2", "Song");
-        tag.set_text("TKEY", "120"); // standard frame, not in vocabulary
+        tag.set_text("TMOO", "120"); // standard frame, not in vocabulary
         tag.add_frame(ExtendedText {
             description: "MOOD".into(),
             value: "happy".into(),
@@ -1145,7 +1146,7 @@ mod tests {
 
         let tags = read_tags(&buf);
         assert!(tags.contains(&("title".to_string(), "Song".to_string())));
-        assert!(tags.contains(&("TKEY".to_string(), "120".to_string())));
+        assert!(tags.contains(&("TMOO".to_string(), "120".to_string())));
         assert!(tags.contains(&("MOOD".to_string(), "happy".to_string())));
         assert!(tags.contains(&("replaygain_track_gain".to_string(), "-6.5 dB".to_string())));
         assert!(tags.contains(&("comment".to_string(), "nice".to_string())));
@@ -1156,7 +1157,7 @@ mod tests {
     fn synthesize_round_trips_arbitrary_id3_tags() {
         let tags = vec![
             TagInput::new("title", "Song"),
-            TagInput::new("TKEY", "120"),     // unmapped standard frame
+            TagInput::new("TMOO", "120"),     // unmapped standard frame
             TagInput::new("MyRating", "5"),   // user-defined -> TXXX
             TagInput::new("comment", "nice"), // -> COMM
             TagInput::new("lyrics", "la la"), // -> USLT
@@ -1172,7 +1173,7 @@ mod tests {
         let read = read_tags(&buf);
         for expected in [
             ("title", "Song"),
-            ("TKEY", "120"),
+            ("TMOO", "120"),
             ("MyRating", "5"),
             ("comment", "nice"),
             ("lyrics", "la la"),
@@ -2449,6 +2450,35 @@ mod tests {
         assert_served(&[("RATING", "80")], &[], &[("RATING", "80")]);
     }
 
+    #[test]
+    fn a_total_is_served_in_the_frame_of_its_number() {
+        assert_served(
+            &[
+                ("tracknumber", "3\09"),
+                ("tracktotal", "12"),
+                ("discnumber", "1/2"),
+                ("disctotal", "4"),
+            ],
+            &[],
+            &[
+                ("tracknumber", "3/12"),
+                ("tracknumber", "9"),
+                ("discnumber", "1/2"),
+                ("disctotal", "4"),
+            ],
+        );
+    }
+
+    /// As in a file that beets tagged.
+    #[test]
+    fn a_label_in_two_frames_is_served_once() {
+        assert_served(
+            &[("TPUB", "Sony"), ("LABEL", "Sony")],
+            &[],
+            &[("label", "Sony")],
+        );
+    }
+
     /// Keys written to the same frame share it, the canonical key's values first,
     /// and each is scanned back under that key.
     #[test]
@@ -2527,7 +2557,7 @@ mod tests {
     #[test]
     fn several_values_share_one_frame() {
         for (key, id) in [
-            ("LABEL", b"TXXX"),
+            ("MY LABEL", b"TXXX"),
             ("musicbrainz_artistid", b"TXXX"),
             ("id3:TXXX:", b"TXXX"),
             ("comment", b"COMM"),

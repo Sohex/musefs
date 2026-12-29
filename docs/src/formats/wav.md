@@ -112,7 +112,8 @@ A file fails to parse, and is counted `unparseable`, when:
   `LIST`/`INFO` subchunk for ID3-unaware readers: `title`→`INAM`,
   `artist`→`IART`, `album`→`IPRD`, `date`→`ICRD`, `genre`→`IGNR`,
   `comment`→`ICMT`, `tracknumber`→`ITRK`, `copyright`→`ICOP`. An `IPRT`, which some
-  programs write for the track number, is read where there is no `ITRK`.
+  programs write for the track number, is read where there is no `ITRK`. The total of the tracks
+  is in `ITRK` as it is in `TRCK`: `3/9`.
 - **Binary ID3 frames and promoted tags** (`POPM`→`rating`/`playcount`,
   MusicBrainz `UFID`→`musicbrainz_trackid`, opaque `PRIV`/`GEOB`/… byte-exact)
   — classification identical to MP3, only the chunk extraction differs.

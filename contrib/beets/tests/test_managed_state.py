@@ -33,6 +33,16 @@ def test_read_managed_reads_an_old_list_whole_or_not_at_all():
     assert _core.read_managed(it) == ([], False)
 
 
+def test_an_old_list_is_read_by_the_names_of_its_time():
+    """These have another name today, or none, and are to be deleted by the old one."""
+    fields = "albumstatus catalognum composer_sort country disctitle encoder initial_key"
+    fields += " original_day original_month original_year artists_sort artist_credit"
+    it = _item(_media_tag_fields=set(fields.split()))
+    raw = {*fields.split(), "artistsort"} - {"artists_sort"}
+    it["musefs_managed"] = ",".join(sorted(raw))
+    assert _core.read_managed(it) == (sorted(raw), True)
+
+
 @pytest.mark.parametrize("name", ["year", "month", "day", "genres", "artists", "releasetype"])
 def test_an_old_list_has_no_name_that_the_plugin_never_wrote(name):
     """A part of a key that was mapped once, and that beets has a field of the name of."""

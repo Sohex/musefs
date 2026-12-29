@@ -214,6 +214,239 @@ const VOCAB: &[Entry] = &[
         mp4: Mp4Slot::Integer(b"stik", 1),
         vorbis: "ITUNESMEDIATYPE",
     },
+    Entry {
+        key: "titlesort",
+        id3: Id3Slot::Text(b"TSOT"),
+        mp4: Mp4Slot::Text(b"sonm"),
+        vorbis: "TITLESORT",
+    },
+    Entry {
+        key: "artistsort",
+        id3: Id3Slot::Text(b"TSOP"),
+        mp4: Mp4Slot::Text(b"soar"),
+        vorbis: "ARTISTSORT",
+    },
+    Entry {
+        key: "albumsort",
+        id3: Id3Slot::Text(b"TSOA"),
+        mp4: Mp4Slot::Text(b"soal"),
+        vorbis: "ALBUMSORT",
+    },
+    Entry {
+        key: "albumartistsort",
+        id3: Id3Slot::Text(b"TSO2"),
+        mp4: Mp4Slot::Text(b"soaa"),
+        vorbis: "ALBUMARTISTSORT",
+    },
+    Entry {
+        key: "composersort",
+        id3: Id3Slot::Text(b"TSOC"),
+        mp4: Mp4Slot::Text(b"soco"),
+        vorbis: "COMPOSERSORT",
+    },
+    Entry {
+        key: "subtitle",
+        id3: Id3Slot::Text(b"TIT3"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "SUBTITLE"),
+        vorbis: "SUBTITLE",
+    },
+    Entry {
+        key: "discsubtitle",
+        id3: Id3Slot::Text(b"TSST"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "DISCSUBTITLE"),
+        vorbis: "DISCSUBTITLE",
+    },
+    Entry {
+        key: "remixer",
+        id3: Id3Slot::Text(b"TPE4"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "REMIXER"),
+        vorbis: "REMIXER",
+    },
+    // beets looks for just this spelling in an M4A, and Picard for any. In an MP3 it belongs in
+    // `TIPL` (#937).
+    Entry {
+        key: "arranger",
+        id3: Id3Slot::Txxx("ARRANGER"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "Arranger"),
+        vorbis: "ARRANGER",
+    },
+    Entry {
+        key: "label",
+        id3: Id3Slot::Text(b"TPUB"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "LABEL"),
+        vorbis: "LABEL",
+    },
+    Entry {
+        key: "catalognumber",
+        id3: Id3Slot::Txxx("CATALOGNUMBER"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "CATALOGNUMBER"),
+        vorbis: "CATALOGNUMBER",
+    },
+    Entry {
+        key: "barcode",
+        id3: Id3Slot::Txxx("BARCODE"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "BARCODE"),
+        vorbis: "BARCODE",
+    },
+    Entry {
+        key: "asin",
+        id3: Id3Slot::Txxx("ASIN"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ASIN"),
+        vorbis: "ASIN",
+    },
+    Entry {
+        key: "media",
+        id3: Id3Slot::Text(b"TMED"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MEDIA"),
+        vorbis: "MEDIA",
+    },
+    Entry {
+        key: "script",
+        id3: Id3Slot::Txxx("SCRIPT"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "SCRIPT"),
+        vorbis: "SCRIPT",
+    },
+    Entry {
+        key: "language",
+        id3: Id3Slot::Text(b"TLAN"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "LANGUAGE"),
+        vorbis: "LANGUAGE",
+    },
+    Entry {
+        key: "encodedby",
+        id3: Id3Slot::Text(b"TENC"),
+        mp4: Mp4Slot::Text(b"\xa9too"),
+        vorbis: "ENCODEDBY",
+    },
+    // `initialkey` is read as this in an MP3 and an M4A. In FLAC and Ogg it is a field of its own.
+    Entry {
+        key: "key",
+        id3: Id3Slot::Text(b"TKEY"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "initialkey"),
+        vorbis: "KEY",
+    },
+    Entry {
+        key: "originaldate",
+        id3: Id3Slot::Text(b"TDOR"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ORIGINALDATE"),
+        vorbis: "ORIGINALDATE",
+    },
+    Entry {
+        key: "releasecountry",
+        id3: Id3Slot::Txxx("MusicBrainz Album Release Country"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Release Country"),
+        vorbis: "RELEASECOUNTRY",
+    },
+    Entry {
+        key: "releasestatus",
+        id3: Id3Slot::Txxx("MusicBrainz Album Status"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Status"),
+        vorbis: "RELEASESTATUS",
+    },
+    // An MP3 has the first one in a `UFID`.
+    Entry {
+        key: "musicbrainz_trackid",
+        id3: Id3Slot::Txxx("MusicBrainz Track Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Track Id"),
+        vorbis: "MUSICBRAINZ_TRACKID",
+    },
+    Entry {
+        key: "musicbrainz_releasetrackid",
+        id3: Id3Slot::Txxx("MusicBrainz Release Track Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Release Track Id"),
+        vorbis: "MUSICBRAINZ_RELEASETRACKID",
+    },
+    Entry {
+        key: "musicbrainz_releasegroupid",
+        id3: Id3Slot::Txxx("MusicBrainz Release Group Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Release Group Id"),
+        vorbis: "MUSICBRAINZ_RELEASEGROUPID",
+    },
+    Entry {
+        key: "musicbrainz_workid",
+        id3: Id3Slot::Txxx("MusicBrainz Work Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Work Id"),
+        vorbis: "MUSICBRAINZ_WORKID",
+    },
+    Entry {
+        key: "acoustid_id",
+        id3: Id3Slot::Txxx("Acoustid Id"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "Acoustid Id"),
+        vorbis: "ACOUSTID_ID",
+    },
+    Entry {
+        key: "acoustid_fingerprint",
+        id3: Id3Slot::Txxx("Acoustid Fingerprint"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "Acoustid Fingerprint"),
+        vorbis: "ACOUSTID_FINGERPRINT",
+    },
+    Entry {
+        key: "artists",
+        id3: Id3Slot::Txxx("ARTISTS"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ARTISTS"),
+        vorbis: "ARTISTS",
+    },
+    Entry {
+        key: "albumartists",
+        id3: Id3Slot::Txxx("ALBUMARTISTS"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ALBUMARTISTS"),
+        vorbis: "ALBUMARTISTS",
+    },
+    // The rest are fields that beets alone has.
+    Entry {
+        key: "artists_sort",
+        id3: Id3Slot::Txxx("ARTISTS_SORT"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ARTISTS_SORT"),
+        vorbis: "ARTISTS_SORT",
+    },
+    Entry {
+        key: "albumartists_sort",
+        id3: Id3Slot::Txxx("ALBUMARTISTS_SORT"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ALBUMARTISTS_SORT"),
+        vorbis: "ALBUMARTISTS_SORT",
+    },
+    Entry {
+        key: "artists_credit",
+        id3: Id3Slot::Txxx("ARTISTS_CREDIT"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ARTISTS_CREDIT"),
+        vorbis: "ARTISTS_CREDIT",
+    },
+    Entry {
+        key: "albumartists_credit",
+        id3: Id3Slot::Txxx("ALBUMARTISTS_CREDIT"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "ALBUMARTISTS_CREDIT"),
+        vorbis: "ALBUMARTISTS_CREDIT",
+    },
+    Entry {
+        key: "artist_credit",
+        id3: Id3Slot::Txxx("Artist Credit"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "Artist Credit"),
+        vorbis: "ARTIST_CREDIT",
+    },
+    Entry {
+        key: "albumartist_credit",
+        id3: Id3Slot::Txxx("Album Artist Credit"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "Album Artist Credit"),
+        vorbis: "ALBUMARTIST_CREDIT",
+    },
+    Entry {
+        key: "albumdisambig",
+        id3: Id3Slot::Txxx("MusicBrainz Album Comment"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "MusicBrainz Album Comment"),
+        vorbis: "MUSICBRAINZ_ALBUMCOMMENT",
+    },
+    Entry {
+        key: "r128_track_gain",
+        id3: Id3Slot::Txxx("R128_TRACK_GAIN"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "R128_TRACK_GAIN"),
+        vorbis: "R128_TRACK_GAIN",
+    },
+    Entry {
+        key: "r128_album_gain",
+        id3: Id3Slot::Txxx("R128_ALBUM_GAIN"),
+        mp4: Mp4Slot::Freeform("com.apple.iTunes", "R128_ALBUM_GAIN"),
+        vorbis: "R128_ALBUM_GAIN",
+    },
 ];
 
 /// ID3 text frame id (e.g. "TIT2") -> canonical key, for `Text` slots only.
@@ -228,6 +461,8 @@ pub(crate) fn id3_text_to_key(frame_id: &str) -> Option<&'static str> {
 pub(crate) fn id3_txxx_to_key(description: &str) -> Option<&'static str> {
     VOCAB.iter().find_map(|e| match e.id3 {
         Id3Slot::Txxx(d) if d.eq_ignore_ascii_case(description) => Some(e.key),
+        // What beets calls the key in FLAC and Ogg, and its plugin in every format.
+        Id3Slot::Text(b"TKEY") if description.eq_ignore_ascii_case("initialkey") => Some(e.key),
         _ => None,
     })
 }
@@ -286,6 +521,9 @@ pub(crate) fn key_to_mp4(key: &str) -> Option<Mp4Slot> {
 /// would be two frames where a format allows one. The values under the canonical
 /// spelling come first, since those are the ones read from the built-in field.
 /// Any other key is its own field, exactly as spelled.
+///
+/// A value that two spellings share is there once: beets writes the label of an MP3 to
+/// `TPUB` and to `TXXX:LABEL`, and a player would show it twice.
 pub(crate) fn group_by_field<'a>(
     tags: impl IntoIterator<Item = &'a TagInput>,
     scanned: impl Fn(&'a str) -> Cow<'a, str>,
@@ -304,8 +542,47 @@ pub(crate) fn group_by_field<'a>(
     }
     for (field, tags) in &mut groups {
         tags.sort_by_key(|t| t.key != *field);
+        let mut spelled: HashMap<&str, &str> = HashMap::new();
+        tags.retain(|t| *spelled.entry(&t.value).or_insert(&t.key) == t.key);
     }
     groups
+}
+
+/// The total that ID3 and MP4 have in one field with the number.
+const TOTALS: [(&str, &str); 2] = [("tracknumber", "tracktotal"), ("discnumber", "disctotal")];
+
+/// `tags` with a total joined to its number, `3/9`, for the formats that have one field for
+/// both. `scanned` is as for [`group_by_field`]. The number is the first value of its field.
+/// If that has a total already, or either is not a plain number that fits an MP4 atom, both
+/// stay as they are. A total of 0 says that there is none, and stays too.
+pub(crate) fn join_totals(
+    tags: &[TagInput],
+    scanned: impl for<'k> Fn(&'k str) -> Cow<'k, str>,
+) -> Cow<'_, [TagInput]> {
+    let plain = |s: &str| {
+        let digits = s.bytes().all(|b| b.is_ascii_digit());
+        s.parse::<u16>().ok().filter(|_| digits)
+    };
+    let mut out = Cow::Borrowed(tags);
+    for (key, total_key) in TOTALS {
+        let number = out.iter().position(|t| t.key == key).or_else(|| {
+            let same = |t: &TagInput| scanned(&t.key).eq_ignore_ascii_case(key);
+            out.iter().position(same)
+        });
+        let total = out
+            .iter()
+            .position(|t| t.key.eq_ignore_ascii_case(total_key));
+        if let (Some(number), Some(total)) = (number, total)
+            && plain(&out[number].value).is_some()
+            && plain(&out[total].value).is_some_and(|n| n > 0)
+        {
+            let joined = format!("{}/{}", out[number].value, out[total].value);
+            let out = out.to_mut();
+            out[number].value = joined;
+            out.remove(total);
+        }
+    }
+    out
 }
 
 /// QuickTime keyed-metadata (`mdta` handler) key names that fold onto a
@@ -449,6 +726,79 @@ mod tests {
         assert_eq!(mp4_keyed_to_key("Album_Artist"), Some("albumartist"));
         assert_eq!(mp4_keyed_to_key("com.apple.quicktime.author"), None);
         assert_eq!(mp4_keyed_to_key(MP4_KEYED_ARTWORK), None);
+    }
+
+    fn rows(rows: &[(&str, &str)]) -> Vec<TagInput> {
+        rows.iter().map(|(k, v)| TagInput::new(k, v)).collect()
+    }
+
+    #[test]
+    fn a_value_that_two_spellings_share_is_there_once() {
+        let tags = rows(&[
+            ("LABEL", "Sony"),
+            ("TPUB", "Sony"),
+            ("label", "Other"),
+            ("label", "Other"),
+        ]);
+        let groups = group_by_field(&tags, crate::mp3::frame_key);
+        let values: Vec<_> = groups[0].1.iter().map(|t| t.value.as_str()).collect();
+        assert_eq!((groups.len(), values), (1, vec!["Other", "Other", "Sony"]));
+    }
+
+    #[test]
+    fn a_total_joins_its_number() {
+        let joined = |tags: &[(&str, &str)], want: &[(&str, &str)]| {
+            let tags = rows(tags);
+            let got = join_totals(&tags, crate::mp3::frame_key);
+            assert_eq!(*got, *rows(want), "{tags:?}");
+        };
+        joined(
+            &[
+                ("disctotal", "2"),
+                ("tracktotal", "9"),
+                ("title", "x"),
+                ("tracknumber", "03"),
+                ("discnumber", "1"),
+            ],
+            &[
+                ("title", "x"),
+                ("tracknumber", "03/9"),
+                ("discnumber", "1/2"),
+            ],
+        );
+        // Under other spellings, and to the value that the field has first.
+        joined(&[("TRCK", "3"), ("TRACKTOTAL", "9")], &[("TRCK", "3/9")]);
+        joined(
+            &[("TRCK", "4"), ("tracknumber", "3"), ("tracktotal", "9")],
+            &[("TRCK", "4"), ("tracknumber", "3/9")],
+        );
+        for (number, total) in [
+            ("3/8", "9"),
+            ("A3", "9"),
+            ("", "9"),
+            ("+3", "9"),
+            ("65536", "9"),
+            ("3", "0"),
+            ("3", "nine"),
+            ("3", "+9"),
+            ("3", "65536"),
+        ] {
+            let tags = [("tracknumber", number), ("tracktotal", total)];
+            joined(&tags, &tags);
+        }
+        joined(&[("tracktotal", "9")], &[("tracktotal", "9")]);
+        joined(&[("tracknumber", "3")], &[("tracknumber", "3")]);
+    }
+
+    #[test]
+    fn the_key_of_a_song_has_two_names_but_in_flac() {
+        assert_eq!(id3_txxx_to_key("InitialKey"), Some("key"));
+        assert_eq!(id3_txxx_to_key("key"), None);
+        assert_eq!(
+            mp4_freeform_to_key("com.apple.iTunes", "INITIALKEY"),
+            Some("key")
+        );
+        assert_eq!(vorbis_to_key("INITIALKEY"), None);
     }
 
     #[test]

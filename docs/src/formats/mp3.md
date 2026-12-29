@@ -13,8 +13,11 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `TPE2`, `TDRC`, `TRCK`, …) via the shared vocabulary
   (`musefs-format/src/tagmap.rs`). NUL-separated multi-value frames yield one
   tag row per value and are re-emitted NUL-separated in a single frame.
-- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz album, artist
-  and album artist ids, and `releasetype`, the album type) round-trip through `TXXX` frames with their fixed, exact-case
+- **Totals**: a `tracktotal` or `disctotal`, which the plugins write as a tag of its own, is
+  served with its number, as `3/9` in `TRCK` or `TPOS`, if that has no total yet. Scanned
+  again, it is part of the number.
+- **Vocabulary `TXXX` keys** (ReplayGain fields, MusicBrainz ids, `releasetype`, the album
+  type, `catalognumber`, `barcode` and others) round-trip through `TXXX` frames with their fixed, exact-case
   descriptions (e.g. `MusicBrainz Album Id`).
 - **Unmapped standard text frames** round-trip keyed by their own frame id: a
   `TSSE` comes back as the same frame inside the synthesized tag.
@@ -45,6 +48,8 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   second rating, a `rating` of `5 stars`, or a `playcount` with no rating is
   served as a `TXXX`. The scan stores a built-in frame's value ahead of a `TXXX`
   sharing its key, so both return where they came from.
+- **One value in two frames** of the same field is served once: beets writes the label to
+  `TPUB` and to a `TXXX` named `LABEL`, and both are the `label`.
 - **Comments and lyrics** (`COMM`/`USLT`): one tag row per value. A frame with a
   placeholder language (`XXX`/`und`/blank or NUL) and no descriptor folds to the shared
   `comment`/`lyrics` key; one carrying a real language or descriptor is keyed

@@ -1183,6 +1183,7 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
             ("BPM", "fast"),
             ("compilation", "1"),
             ("itunesmediatype", "2"),
+            ("artistsort", "Atom Sort"),
             ("mp4:©nrt", "Atom Narrator"),
             ("mp4:©pub", "Atom Publisher"),
             ("mp4:desc", "Atom Summary"),
@@ -1198,7 +1199,7 @@ fn mp4_fixture(moov_first: bool) -> Fixture {
             "mp4:©mvi",
         ],
         pictures: vec![(3, "", png("cover one")), (3, "", png("cover two"))],
-        losers: vec!["Keyed Artist", "Atom Sort"],
+        losers: vec!["Keyed Artist"],
     }
 }
 

@@ -409,9 +409,8 @@ in one that beets tagged itself.
 
 **Limits**
 
-- Not yet for the fields in `UNREAD` in the test
-  ([#886](https://github.com/Sohex/musefs/issues/886)). They are in the served file under
-  another name.
+- An arranger in an MP3 or a WAV is in a custom tag, where beets does not look
+  ([#937](https://github.com/Sohex/musefs/issues/937)).
 - Ogg FLAC is not checked, since beets does not read it.
 
 **Tests**
@@ -548,8 +547,6 @@ served as it was in the original until someone edits it.
 
 **Limits**
 
-- The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped
-  ([#886](https://github.com/Sohex/musefs/issues/886)).
 - A plugin that writes the same thing under another name leaves the old tag beside it:
   Picard's name of the movement does not replace `mp4:©mvn`.
 - A custom tag (`----`) whose name is `mp4:` and that of such an atom, such as `mp4:desc`, is

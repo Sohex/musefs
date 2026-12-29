@@ -1,8 +1,11 @@
+import re
+from pathlib import Path
+
 import pytest
 from conftest import insert_track, text_tags
 
 from musefs_common import connect
-from musefs_common.store import NATIVE_NAMES, merge_tags, replace_tags, tags_for_track
+from musefs_common.store import NATIVE_NAMES, VORBIS_NAMES, merge_tags, replace_tags, tags_for_track
 
 
 def test_merge_overwrites_managed_keeps_unmanaged(db_path):
@@ -118,7 +121,10 @@ def test_merge_delete_keys_clears_case_variant(db_path):
 
 
 @pytest.mark.parametrize("fmt", ["flac", "mp3", "m4a", "opus", "vorbis", "oggflac", "wav"])
-@pytest.mark.parametrize("canonical, native", sorted(NATIVE_NAMES.items()))
+@pytest.mark.parametrize(
+    "canonical, native",
+    sorted((key, name) for key, names in NATIVE_NAMES.items() for name in names),
+)
 def test_a_key_replaces_the_name_an_older_scan_gave_the_same_field(canonical, native, fmt, db_path):
     """A store of 1.x has the field of an MP3 or an M4A under its name in the file. The mount
     makes one field of both, which would have the old value beside the new one. In the other
@@ -134,3 +140,31 @@ def test_a_key_replaces_the_name_an_older_scan_gave_the_same_field(canonical, na
             want.append((native.upper(), "old"))
         assert sorted(left) == sorted(want)
     conn.close()
+
+
+@pytest.mark.parametrize("canonical, native", [(k, n) for k, v in VORBIS_NAMES.items() for n in v])
+def test_a_key_replaces_the_name_that_flac_has_for_it(canonical, native, db_path):
+    conn = connect(db_path)
+    track = insert_track(conn, "/m/a", "flac")
+    replace_tags(conn, track, [(native, "old")])
+    merge_tags(conn, track, [(canonical, "new")], [])
+    assert text_tags(conn, track) == {canonical: ["new"]}
+    conn.close()
+
+
+def test_every_field_with_another_name_in_files_is_known():
+    """The table of the mount, against the one here: a field that is missing here is served
+    with its old value beside the new one."""
+    source = Path(__file__).parents[3] / "musefs-format" / "src" / "tagmap.rs"
+    # These had their key in 1.3.0 already, so no store has them under another name.
+    old = """title artist album albumartist genre date composer grouping tracknumber discnumber
+        comment lyrics copyright isrc lyricist conductor musicbrainz_albumid musicbrainz_artistid
+        bpm compilation""".split()
+    entry = r'key: "(\w+)",\s+id3: Id3Slot::(?:Text\(b|Txxx\()"([^"]+)"\),.*?vorbis: "(\w+)"'
+    entries = re.findall(entry, source.read_text(), re.DOTALL)
+    assert len(entries) > 50
+    for key, id3, vorbis in entries:
+        if key not in old and id3.lower() != key:
+            assert id3 in NATIVE_NAMES.get(key, ()), key
+        if key not in old and vorbis.lower() != key:
+            assert vorbis in VORBIS_NAMES.get(key, ()), key

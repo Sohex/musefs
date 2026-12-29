@@ -407,6 +407,45 @@ fingerprints, which the upgrade clears. So it finds nothing wrong with files tha
 the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
 replaces the tags you edited.
 
+#### Names of tags in path templates
+
+Many tags now go where players look for them, and have another name in the store for it
+([#886](https://github.com/Sohex/musefs/issues/886)). **If your `--template` has one of the old names,
+change it**, or its folders become `Unknown`.
+
+From the beets plugin, with the first sync:
+
+| Before | Now |
+| --- | --- |
+| `$albumstatus` | `$releasestatus` |
+| `$albumtype` | `$releasetype` |
+| `$catalognum` | `$catalognumber` |
+| `$composer_sort` | `$composersort` |
+| `$country` | `$releasecountry` |
+| `$disctitle` | `$discsubtitle` |
+| `$encoder` | `$encodedby` |
+| `$initial_key` | `$initialkey` |
+| `$original_month`, `$original_day` | in `$originaldate`; `$original_year` stays |
+
+Or keep an old name beside the new, with `fields: {country: country}` in the beets config.
+
+From the tags of an MP3 or a WAV, for files that are scanned from now on:
+
+| Before | Now |
+| --- | --- |
+| `$TIT3`, `$TSST` | `$subtitle`, `$discsubtitle` |
+| `$TPE4`, `$TPUB` | `$remixer`, `$label` |
+| `$TENC`, `$TKEY`, `$TLAN`, `$TMED` | `$encodedby`, `$key`, `$language`, `$media` |
+| `$TDOR` | `$originaldate` |
+| `$TSOT`, `$TSOP`, `$TSOA`, `$TSO2`, `$TSOC` | `$titlesort`, `$artistsort`, `$albumsort`, `$albumartistsort`, `$composersort` |
+| `MusicBrainz …` and `Acoustid …`, also in an M4A | as in a FLAC, such as `$musicbrainz_releasegroupid` and `$releasecountry` |
+
+Files that are in the store already keep the old name until a sync or a `scan --force`. A template with
+both finds either: `${label|TPUB}`.
+
+An M4A now keeps its names to sort by as well. For one that is in the store already, that takes a
+sync that writes them, or a `scan --force`, which replaces the tags you edited.
+
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
 That takes a file that was renamed since the last `scan` for a deleted one, and deletes its edited
@@ -523,7 +562,12 @@ manage, and that you change in a file, now stays as it was in the store until yo
 run that yourself, or `beet musefs --restore-backing`
 ([details](integrations/beets.md#notes)). Run `beet musefs` once after the upgrade:
 a file with several artist ids or album types then has all of them. The album type is now
-in `releasetype`, where players look for it; change a template that uses `$albumtype`.
+in `releasetype`, where players look for it; [other fields have new names too](#names-of-tags-in-path-templates).
+
+Songs by several artists have the `artist` that beets writes, "A feat. B", and the names one by
+one in `artists`. It used to be the first name in `$artist` and `$albumartist`, so that sync can
+move their folders, with the default template too. A date of which beets knows the month and not
+the day is `1999-04` in `$date`, where it was `1999`.
 
 A sync now skips a track that would hold more tags or pictures than musefs can
 serve, and `musefs scan` refuses such a file. A track like that in your store

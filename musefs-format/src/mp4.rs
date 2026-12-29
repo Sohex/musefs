@@ -778,12 +778,9 @@ fn number_total(value: &[u8]) -> String {
 }
 
 /// The atoms of an `ilst` that have no key in the vocabulary and are not kept as they are:
-/// those that are read in a way of their own, padding, and the names to sort by. A plugin
-/// writes an edited one of those as `artistsort` or the like, which goes to a freeform. The
-/// atom would go on saying what it was before.
-const NOT_KEPT: [&[u8; 4]; 12] = [
-    b"----", b"covr", b"gnre", b"trkn", b"disk", b"free", b"skip", b"soal", b"soar", b"soaa",
-    b"sonm", b"soco",
+/// those that are read in a way of their own, and padding.
+const NOT_KEPT: [&[u8; 4]; 7] = [
+    b"----", b"covr", b"gnre", b"trkn", b"disk", b"free", b"skip",
 ];
 
 /// The key of an atom that musefs has no name for, such as `mp4:©nrt`, as an ID3 frame has

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use std::ops::Range;
 
 use super::{
@@ -81,6 +83,13 @@ fn parse_integer(raw: &str, width: usize) -> Option<u64> {
         .iter()
         .all(|&b| b == 0)
         .then_some(n)
+}
+
+/// The key a scan gives the item that `key` is written to.
+fn item_key(key: &str) -> Cow<'_, str> {
+    crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key)
+        .unwrap_or(key)
+        .into()
 }
 
 /// Emit an atom that holds a single number: `atom` over the first of `tags` whose
@@ -193,11 +202,8 @@ pub(super) fn build_udta(
     arts: &[ArtInput],
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
-    let groups = crate::tagmap::group_by_field(tags, |key| {
-        crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key)
-            .unwrap_or(key)
-            .into()
-    });
+    let tags = crate::tagmap::join_totals(tags, item_key);
+    let groups = crate::tagmap::group_by_field(&*tags, item_key);
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
     // then cover art (streamed). `ilst_inline` accumulates framing until a streamed

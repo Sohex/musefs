@@ -317,6 +317,12 @@ see the [Release notes](release-notes.md).
 
 ### Changed
 
+- **More tags have a key of their own** ([#886](https://github.com/Sohex/musefs/issues/886)), the one that Picard
+  uses: names to sort by, label, catalogue number, original date, release country and status, the
+  other MusicBrainz and AcoustID ids, and more. A scan of an MP3, a WAV or an M4A stores the label as
+  `label`, where it was `TPUB`. A path template with the old name
+  [needs the new one](release-notes.md#names-of-tags-in-path-templates).
+
 - **The systemd timer scans, and no longer prunes**
   ([#889](https://github.com/Sohex/musefs/issues/889)). `musefs-scan.service` ran
   `revalidate --prune`, which takes a file that was renamed for a deleted one, and its edited tags
@@ -1018,6 +1024,14 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **Tags that a plugin writes are where players look for them**
+  ([#886](https://github.com/Sohex/musefs/issues/886)). About 40 fields went to custom tags in an MP3, a WAV or an M4A,
+  such as `artistsort`, `label` and `media`. A total is with its number now, `3/9`.
+
+- **An M4A keeps its names to sort by** ([#886](https://github.com/Sohex/musefs/issues/886)): `soar`, `soaa`, `soal`,
+  `sonm` and `soco`. For a file that is in the store already, that takes a sync that writes them, or a
+  `scan --force`, which replaces the tags you edited.
 
 - **The `._` files that macOS writes beside songs no longer fail a scan**
   ([#892](https://github.com/Sohex/musefs/issues/892)). On exFAT and FAT drives and many network

@@ -610,12 +610,42 @@ def _replace_tags(conn, track_id, pairs):
     )
 
 
-# Key -> what a scan by a release before 2.0.0 called the same field of an MP3, a WAV or an
-# M4A: its name in the file.
+# Key -> what else the same field of an MP3, a WAV or an M4A can be called in the store: mostly
+# its name in the file, which a scan by a release before 2.0.0 took.
 NATIVE_NAMES = {
-    "musicbrainz_albumartistid": "MusicBrainz Album Artist Id",
-    "releasetype": "MusicBrainz Album Type",
+    "acoustid_fingerprint": ("Acoustid Fingerprint",),
+    "acoustid_id": ("Acoustid Id",),
+    "albumartist_credit": ("Album Artist Credit",),
+    "albumartistsort": ("TSO2",),
+    "albumdisambig": ("MusicBrainz Album Comment",),
+    "albumsort": ("TSOA",),
+    "artist_credit": ("Artist Credit",),
+    "artistsort": ("TSOP",),
+    "composersort": ("TSOC",),
+    "discsubtitle": ("TSST",),
+    "encodedby": ("TENC",),
+    # The beets plugin and the Picard plugin each have their own name for it.
+    "initialkey": ("key", "TKEY"),
+    "key": ("initialkey", "TKEY"),
+    "label": ("TPUB",),
+    "language": ("TLAN",),
+    "media": ("TMED",),
+    "musicbrainz_albumartistid": ("MusicBrainz Album Artist Id",),
+    "musicbrainz_releasegroupid": ("MusicBrainz Release Group Id",),
+    "musicbrainz_releasetrackid": ("MusicBrainz Release Track Id",),
+    "musicbrainz_trackid": ("MusicBrainz Track Id",),
+    "musicbrainz_workid": ("MusicBrainz Work Id",),
+    # beets writes the last one beside `ORIGINALDATE` in an M4A, and reads it first.
+    "originaldate": ("TDOR", "TORY", "ORIGINAL YEAR"),
+    "releasecountry": ("MusicBrainz Album Release Country",),
+    "releasestatus": ("MusicBrainz Album Status",),
+    "releasetype": ("MusicBrainz Album Type",),
+    "remixer": ("TPE4",),
+    "subtitle": ("TIT3",),
+    "titlesort": ("TSOT",),
 }
+# The same for the other formats, where only this one has another name.
+VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
 
 
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
@@ -646,8 +676,9 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # exact-case delete would leave the scan row and render a duplicate (#407).
     cleared = set(by_key) | set(delete_keys or ())
     row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    if row and row[0] in ("mp3", "wav", "m4a"):  # elsewhere it is another field
-        cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
+    # A name of one kind of file is another field in the other.
+    names = NATIVE_NAMES if row and row[0] in ("mp3", "wav", "m4a") else VORBIS_NAMES
+    cleared |= {name for key in cleared for name in names.get(key.lower(), ())}
     for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",
