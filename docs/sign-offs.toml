@@ -641,4 +641,4 @@ alternatives = """
 - More: compare without regard to case, by the rules of the filesystem that each path is on. That covers all
   of it, and is a good deal of work. For a drive that is not there, nobody can tell what its rules are.
 """
-signed_off = ""
+signed_off = "Conor Futro"
