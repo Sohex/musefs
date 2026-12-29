@@ -642,3 +642,161 @@ alternatives = """
   of it, and is a good deal of work. For a drive that is not there, nobody can tell what its rules are.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "beets-fields-read-back"
+proposed = 2026-12-29
+change = """
+The guarantee "A player reads what beets would have written" covers nearly all fields. Its limit "Not yet
+for the fields in `UNREAD` in the test" goes, and one takes its place:
+
+- An arranger in an MP3 or a WAV is in a custom tag, where beets does not look (#937).
+
+In `test_read_back.py` the lists of fields that are not read shrink to that one, `arrangers` in MP3 and WAV.
+The test also gets an artist whose text is not the first of the list, and a date with a month and no day,
+which the plugin cuts to the year today.
+"""
+direction = "tightens"
+where = ["docs/src/contributing/guarantees.md", "contrib/beets/tests/test_read_back.py"]
+reason = """
+Some 20 to 40 fields that beets writes, by format, are served under names that players do not look for
+(#886). Whoever uses beets meets it: sort names, label, country, original date and most MusicBrainz ids.
+"""
+cost = """
+About 25 more names to keep right in every format. A folder named by `$date` moves at the next sync if
+beets knows the month and not the day: `1999` becomes `1999-04`, as beets writes it.
+"""
+alternatives = """
+- Nothing: the limit stays as it is.
+- Less: only the fields that players commonly show, and the others stay in the list.
+- More: the arranger too. It is in a frame with other credits, which is an issue of its own (#937).
+"""
+signed_off = ""
+
+[[change]]
+id = "m4a-keeps-sort-names"
+proposed = 2026-12-29
+change = """
+An M4A keeps its names to sort by (`soar`, `soaa`, `soal`, `sonm`, `soco`). They are stored as `artistsort`,
+`albumartistsort`, `albumsort`, `titlesort` and `composersort`, and served as the same atoms, also after an
+edit. The limit that they are dropped goes from the guarantees and the M4A page. This replaces limit 1 of
+`m4a-keeps-unknown-tags`.
+"""
+direction = "removes"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+  "musefs-format/src/tagmap.rs",
+]
+reason = """
+They were dropped only because an edit went to a custom tag, and the atom would have kept the old name. With
+a key for each, the edit goes to the atom. Players sort "The Beatles" under B by these.
+"""
+cost = """
+A file that is in the store already needs a `scan --force`, which replaces edited tags, or a sync that
+writes these fields.
+"""
+alternatives = """
+- Nothing: they stay dropped, and an edited one stays in a custom tag that players do not read.
+"""
+signed_off = ""
+
+[[change]]
+id = "standard-tag-keys"
+proposed = 2026-12-29
+change = """
+Tags are stored under the names that Picard uses, where musefs had none or beets has its own.
+
+  1. A scan of an MP3, a WAV or an M4A stores about 25 more fields by such a name and not by that in the
+     file: `label` and not `TPUB`, `musicbrainz_releasegroupid` and not `MusicBrainz Release Group Id`. What
+     is in a store under the old name is still served in the right place, and a sync replaces it.
+  2. The beets plugin writes `catalognumber` for `catalognum`, `releasecountry` for `country`,
+     `releasestatus` for `albumstatus`, `discsubtitle` for `disctitle`, and `originaldate` for
+     `original_year`, `original_month` and `original_day`. `original_year` is written as well, since a path
+     template cannot take the year from a date.
+  3. Where beets and Picard have two names, each plugin's files get its own: the key in FLAC and Ogg
+     (`INITIALKEY` or `KEY`), and the remixer in an M4A (`REMIXERS` or `REMIXER`).
+
+The release notes have a table of the old and the new names.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/tagmap.rs",
+  "contrib/beets/beetsplug/_core.py",
+  "contrib/python-musefs/src/musefs_common/store.py",
+]
+reason = """
+A field needs one name in the store to get to the right place in each format (#886). 2.0.0 is the release in
+which names can change.
+"""
+cost = """
+A path template with an old name finds nothing, and its folders become `Unknown`: with the plugin's names at
+the next sync, and with those of a file once it is scanned anew. Nothing but the release notes says so. For
+the plugin, `fields: {country: country}` in the beets config brings an old name back.
+`original_year` is one more custom tag in the served file.
+"""
+alternatives = """
+- Nothing: the fields stay where players do not look.
+- Less: without `original_year`. Folders by the original year then need that line in the config.
+- More: all old names beside the new. No template breaks, but each file has the fields twice.
+"""
+signed_off = ""
+
+[[change]]
+id = "join-totals-when-served"
+proposed = 2026-12-29
+change = """
+In an MP3, a WAV or an M4A, `tracktotal` and `disctotal` are served with the number they belong to: `3/9` in
+`TRCK`, and both numbers in `trkn`. The store keeps them apart. If the number has a total of its own, that
+one stays. A total without a number, or one that does not fit, is served as a custom tag, as now.
+FLAC and Ogg have a field for the total, and stay as they are.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/mp3.rs",
+  "musefs-format/src/mp4/synth.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/formats/m4a.md",
+  "docs/src/formats/wav.md",
+]
+reason = """
+Players expect "3 of 9" there. beets and Picard read no total from the custom tag that it is in today, so a
+file that had `3/9` loses its total for them once a plugin has synced it.
+"""
+cost = """
+A served file that is scanned again has `3/9` in `tracknumber` and no `tracktotal`.
+"""
+alternatives = """
+- Nothing: the totals stay in custom tags.
+- In the plugins: they would write `3/9` as the number, and it would be `3_9` in the names of files.
+- More: split `3/9` in the scan as well. `$tracknumber` would be `3` for every file, but the names of files
+  in mounts of today would change.
+"""
+signed_off = ""
+
+[[change]]
+id = "beets-artist-lists"
+proposed = 2026-12-29
+change = """
+The beets plugin writes `artist` and `artists` as beets does: "A feat. B" in the one, and "A" and "B" in the
+other. The same goes for `albumartist`, and for the names to sort by and the credited names of both. Until
+now it wrote the list under `artist`, and no `artists`. This changes the decision in the design of
+2026-06-10 (section 2, the twins), and the tests that check it in `test_map_fields.py`.
+Genres, composers and the like have one field in a file, and stay lists.
+"""
+direction = "removes"
+where = ["contrib/beets/beetsplug/_core.py", "contrib/beets/tests/test_map_fields.py"]
+reason = """
+Who uses beets wants what beets writes. The Picard plugin does it this way already.
+"""
+cost = """
+`$artist` and `$albumartist` change for songs by several artists, from "A" to "A feat. B", so their folders
+move at the next sync, with the default template too. A player that takes several artists only from `ARTIST`,
+and does not read `ARTISTS`, shows them as one.
+"""
+alternatives = """
+- Nothing: `artist` has the list, and beets finds no `artists`.
+- Less: add `artists` and leave `artist` as it is. No folder moves, but `artist` is not what beets writes.
+"""
+signed_off = ""
