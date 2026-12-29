@@ -64,3 +64,54 @@ alternatives = """
   would be many entries that say little.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "sign-off-check-start"
+proposed = 2026-12-28
+change = """
+The check `sign-off-check` passes, and says why, if the branch that the pull request goes to has
+no `docs/sign-offs.toml` yet.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Two pull requests cannot pass otherwise. #925 brings the rules in CLAUDE.md, which came before the
+first signature. #754 brings all of 2.0.0 to `main`: the check finds 122 problems there, nearly
+all from before the rule.
+"""
+cost = """
+Neither of the two is checked. What is on `v2.0.0` from before the rule has to be gone through by
+hand, which #912 asks for already. Until #754 is merged, pull requests to `main` are not checked
+either. After that it has no effect: a pull request that removes the file still fails.
+"""
+alternatives = """
+- Nothing: both stay red, and are merged in spite of it.
+- An entry for each of the 122, which would be signed without a real decision.
+- A commit written in the script, from which on it counts. That checks the part of #754 that is
+  newer, but each of those changes was checked in its own pull request.
+"""
+signed_off = ""
+
+[[change]]
+id = "sign-off-check-action-versions"
+proposed = 2026-12-28
+change = """
+In a workflow, the check `sign-off-check` does not count a line that differs only in the version
+of an action: the part after the `@` in `uses: owner/action@version`, and a comment after it.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Dependabot looks for new versions of actions each week, and its pull requests change the
+workflows. It cannot write an entry, so the maintainer would have to add and sign one, each time.
+"""
+cost = """
+A new version of an action can change what a job does, and this check would not say so. The pull
+request still shows it.
+"""
+alternatives = """
+- Nothing: an entry and a signature for each of those pull requests.
+- Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
+  that is pushed to one of its branches.
+"""
+signed_off = ""
