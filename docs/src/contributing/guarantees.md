@@ -610,6 +610,15 @@ right, it refuses.
 - What `--exclude` names is not read, so nothing in it is a failure.
 - A `scan` counts files that are no audio as `skipped`, and exits with 0. So it does if a
   file is stored without the tags or pictures that could not be read, and says so.
+- One kind of file with the extension of a song is `skipped` as well: the `._01.flac` that
+  macOS writes beside `01.flac` on some drives and shares. This is an exception and no
+  precedent. It is made because the system writes these files, so there is nothing that the
+  user could fix; because the system gives them the extension of music, which is the only reason
+  why a scan takes them for songs at all; because a fixed signature says what they are; and
+  because no real song has both that name and those first bytes. One that is constructed to
+  have them is skipped too. A file that is merely common, a
+  nuisance or probably junk stays a failure. Another exception needs a
+  sign-off of its own, and meeting these four points does not grant it.
 - A refusal is no failure of a plugin's sync as a whole. It says which files it left out.
 - The tests fill the disk by limiting how large a file may grow. A disk that says it has
   written what it has not fools musefs too.
@@ -619,6 +628,8 @@ right, it refuses.
 - `musefs/tests/failures.rs::success_on_a_disk_that_fills_up_means_that_all_was_done`:
   every command that writes, with a little more room each time until all of it fits.
 - `musefs/tests/cli_process.rs::scan_with_a_failing_file_exits_two`
+- `musefs/tests/cli_process.rs::the_files_that_macos_writes_beside_songs_do_not_fail_a_scan`
+- `musefs-core/src/scan/appledouble_tests.rs::a_scan_skips_nothing_that_only_resembles_such_a_file`
 - `musefs/tests/cli_process.rs::a_folder_or_link_that_cannot_be_read_makes_the_exit_code_2`
 - `musefs/tests/cli_process.rs::a_prune_reports_the_folders_it_kept_and_exits_2`
 - `musefs/tests/cli_process.rs::a_current_store_that_cannot_be_opened_is_an_error`

@@ -323,6 +323,14 @@ every read, so that total is checked at scan time too. A supported-extension
 file that fails to parse, or errors mid-probe, is likewise logged with the
 reason and counted `failed`.
 
+There is one exception, `is_appledouble`: the `._01.flac` that macOS writes beside
+`01.flac`, known by its name and its first eight bytes, is `skipped`. A probe worker looks,
+before it probes, and only of files with such a name, so a share with thousands of
+them is still read in parallel. A `revalidate` does not ask: what it probes has a track, and if
+its file is no song any more, that is a failure. [Why this is no
+precedent](../contributing/guarantees.md#a-failure-is-never-reported-as-success) is part of
+the promise that it limits.
+
 `check_storable` covers the caps the scanner knows to look for, and no set of
 pre-checks can cover the rest: `CHECK`, `UNIQUE` and primary-key constraints are
 enforced by SQLite inside the ingest transaction, which is where #659 was

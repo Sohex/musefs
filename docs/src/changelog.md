@@ -1019,6 +1019,12 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **The `._` files that macOS writes beside songs no longer fail a scan**
+  ([#892](https://github.com/Sohex/musefs/issues/892)). On exFAT and FAT drives and many network
+  shares there is a `._01.flac` for each `01.flac`. Every `scan` counted them as failed and exited
+  `2`, so `scan && mount` never got to the mount. They are `skipped` now, by their name and their first
+  bytes. [More in the guide](guide/scanning.md#files-that-macos-writes-beside-songs).
+
 - **A title no longer plays another song after files took each other's names**
   ([#890](https://github.com/Sohex/musefs/issues/890)). When two files were swapped, or an album
   renumbered, `revalidate` accepted each file under the title of another and said nothing. It now

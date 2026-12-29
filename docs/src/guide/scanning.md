@@ -48,7 +48,8 @@ a large `skipped` number (hundreds or thousands on a big library) is expected,
 not an error. A per-extension breakdown of the skip count is logged at end of
 scan at `info` (e.g. `skipped 42: jpg=20, cue=10, log=8, <none>=4`, so it needs
 `-v` or `RUST_LOG=info`), letting you tell expected sidecars from anything
-genuinely unexpected. `failed` is the one to watch: those are audio files musefs
+genuinely unexpected. `appledouble` in it counts [files that macOS wrote beside your
+songs](#files-that-macos-writes-beside-songs). `failed` is the one to watch: those are audio files musefs
 recognised by extension but could not parse, does not serve, or could not store.
 Its own breakdown by reason is logged at end of scan too — `failed 38:
 unparseable=30, io=5, oversize=2, rejected=1` — at `warn`, so it is visible
@@ -91,7 +92,7 @@ Per-file skip messages are capped at ten per reason per scan; the rest drop to
 `debug` (`-vv` / `RUST_LOG=debug`) so an unreadable subtree or a share that
 vanished mid-scan cannot emit one line per file. The end-of-scan breakdowns
 carry the full counts either way. Format dispatch is by **extension only** —
-there is no content sniffing and no fallback to another parser, so a file
+there is no content sniffing to find the format, and no fallback to another parser, so a file
 whose contents don't match its extension (e.g. a FLAC named `.mp3`) is handed
 to the wrong parser, fails, and is counted here rather than retried. Renaming
 files across formats makes them vanish from the mount; fix the extension and
@@ -116,6 +117,21 @@ on stderr. The full exit-code contract, and how to raise log detail on those
 failures, are in
 [Logging & troubleshooting](troubleshooting.md#exit-codes).
 
+### Files that macOS writes beside songs
+
+On drives and shares that have no room for its extra file data (exFAT, FAT, many network
+shares), macOS keeps that in a second file: `._01.flac` beside `01.flac`. `scan` counts these
+as `skipped`, and they do not change the exit code. It goes by the name, which begins with
+`._`, and by the first eight bytes, `00 05 16 07 00 02 00 00`. A song that only has such a
+name is scanned as any other. A `01.flac` with those contents still fails, since a song was
+lost there.
+
+This is the only kind of file that is treated so. Everything else that has the extension of
+a song and does not parse is a failure, also if it is junk. These files are different: the
+system writes them and not you, so there is nothing to fix. It gives them the extension of
+music, which is the only reason why a scan takes them for songs. And no real song has
+both that name and those bytes, though one could be constructed. To leave out others, use `--exclude`.
+
 ### Leaving folders out
 
 `--exclude` leaves a folder or a file alone, with all that is in it. Repeat it for more:
@@ -135,6 +151,10 @@ musefs scan /mnt/music --db library.db --exclude /mnt/music/incoming
   path of each link counts as well as where it leads: if you replaced a folder with a link,
   tracks stored from that folder are left out too. If there is nothing at the path, a warning
   says so.
+  Type it in the same upper and lower case as on the disk, also on a filesystem that ignores
+  case, as that of macOS does by default. If the folder is gone by now, or a link has taken its
+  place, nothing else tells musefs how its name was written, and tracks that are stored from it
+  are not left out under another spelling.
 
 You need it mostly when you scan a whole drive, rather than a folder on it. At the top of a
 drive there are often folders that only root, or another user, may read, and

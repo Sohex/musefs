@@ -545,3 +545,100 @@ alternatives = """
 - Make each mutant cheaper, by how the test builds are optimised. That is #903, and needs measuring.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "scan-skips-appledouble"
+proposed = 2026-12-29
+change = """
+`scan` counts a file as `skipped`, no longer as `failed`, if both are so:
+
+- its name begins with `._`, and
+- its first eight bytes are `00 05 16 07 00 02 00 00`: the number of AppleDouble, and its version 2.
+
+So it does not make the exit code 2. The breakdown of the skipped files names them `appledouble`, not by
+their extension. This holds too for such a file that is given to `scan` by name. One that cannot be read
+still fails, and so does any other file that does not parse, whatever its name. `revalidate` does not change.
+
+This is an exception for one kind of file, and no precedent. It is made because all of this is true of it:
+
+1. The system writes it, not the user, and beside each song. There is nothing wrong that the user could fix,
+   and one that is deleted can come back.
+2. The system gives it the extension of music, since it takes the whole name of the song: `._01.flac` for
+   `01.flac`. That is the only reason why `scan` takes it for a song at all. Other files that are no music,
+   such as covers and `.cue` sheets, have extensions of their own, and are `skipped` by the usual rule.
+3. It is known for what it is by a fixed signature, not guessed to be no music because it did not parse.
+4. No song is lost by it: a file with that name and those bytes is not one in any format that musefs serves.
+
+That a file is common, a nuisance or probably junk is not enough. `scan` gets no list of junk to ignore, a
+name alone never makes a file `skipped`, and the contents still do not choose the parser: that goes by the
+extension. Another exception needs an entry of its own here, and meeting these four points does not grant it.
+The reason and this limit are also written where the exception is: in the code, the guarantee and the guide.
+"""
+direction = "loosens"
+where = [
+  "docs/src/architecture/tree-scanning.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/scanning.md",
+  "musefs-core/src/scan.rs",
+]
+reason = """
+On drives and shares that have no room for its extra file data (exFAT, FAT, many SMB shares), macOS keeps
+that in `._01.flac` beside `01.flac`. None of these parses, so each `scan` of such a library fails for every
+one of them and exits with 2, and `musefs scan … && musefs mount …` never gets to the mount (#892). Real
+failures are hidden among them. A NAS that a Mac has written to is enough.
+"""
+cost = """
+An exception to a simple rule: that a file with the extension of a song is one, or a failure. It has to be
+explained, and others may be asked for because of it.
+Each `scan` opens every such file and reads its first bytes. That is less than now, when it is probed.
+The number alone would not do, which is why the version is asked for as well: an M4A whose first box is
+333,319 bytes long begins with those four bytes, and plays. With the version, that box would have to have
+the name `00 02 00 00`, which no real one has. A file can be constructed that way, and would be skipped if
+its name begins with `._` too.
+"""
+alternatives = """
+- Nothing in the code: point to `--exclude '._*'` in the guide. The first scan still fails, the option has
+  to be given each time, and it leaves out a real song with such a name.
+- By the name alone: nothing to read, but a real song with such a name is left out, and nothing fails.
+- By the content alone: it would also pass over a `01.flac` that such a file has overwritten. That song is
+  lost, and has to stay a failure.
+- More: a general list of files to ignore. That is the precedent that this is not to set.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "exclude-path-case-limit"
+proposed = 2026-12-29
+change = """
+The guide names a case that `--exclude` with a path does not cover. The code stays as it is. In
+"Leaving folders out", at the end of what it says of a path:
+
+Type it in the same upper and lower case as on the disk, also on a filesystem that ignores case, as that
+of macOS does by default. If the folder is gone by now, or a link has taken its place, nothing else tells
+musefs how its name was written, and tracks that are stored from it are not left out under another spelling.
+"""
+direction = "adds"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+`--exclude` promises that tracks stored from a folder that a link has replaced are left alone. With the
+name typed in another case they are not (#888). It takes a filesystem that ignores case, a folder that is
+gone or replaced by a link, and a name in another case. Nobody has reported it: it was found by reading.
+"""
+cost = """
+A known way to lose edited tags stays, with only a line in the guide against it, and "Data Safety" in
+CLAUDE.md says that a warning is not a safeguard. But there is a safeguard by now, which the issue does
+not know of: `revalidate --prune` keeps such tracks, says so and exits with 2. They go only with
+`--confirm`, for a folder that is a link, or with `--recursive`, for one that is gone. `--exclude` also
+warns that there is nothing at the path if the folder is gone.
+This was tried on Linux, with a name in another case that is not there. It was not tried on macOS, where
+the name in another case does lead to the link, so that `--exclude` has nothing to warn of.
+"""
+alternatives = """
+- Nothing: it stays unsaid, and #888 is closed for what the prune keeps.
+- A fix for the link alone: take its name from the folder that it is in, by device and inode. It is small,
+  but does not cover what comes after the link (`usb/PRIVATE`), nor a folder that is gone. The test needs a
+  filesystem that ignores case, so it would run in the macOS job only.
+- More: compare without regard to case, by the rules of the filesystem that each path is on. That covers all
+  of it, and is a good deal of work. For a drive that is not there, nobody can tell what its rules are.
+"""
+signed_off = "Conor Futro"

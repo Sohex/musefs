@@ -140,6 +140,32 @@ fn scan_with_a_failing_file_exits_two() {
     );
 }
 
+/// #892: `scan && mount` has to get to the mount in a library that a Mac has written to.
+#[test]
+fn the_files_that_macos_writes_beside_songs_do_not_fail_a_scan() {
+    let (_dir, target, db) = library_with_one_flac();
+    let mut sidecar = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ".to_vec();
+    sidecar.resize(4096, 0);
+    let scan = || {
+        let mut command = musefs();
+        command.arg("scan").arg(&target).arg("--db").arg(&db);
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.code(), said)
+    };
+    std::fs::write(target.join("._song.flac"), &sidecar).unwrap();
+    for _ in 0..2 {
+        let (code, said) = scan();
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("skipped 1, failed 0"), "{said}");
+    }
+    // The same contents under the name of a song are a song that was lost.
+    std::fs::write(target.join("lost.flac"), &sidecar).unwrap();
+    let (code, said) = scan();
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("skipped 1, failed 1"), "{said}");
+}
+
 #[test]
 fn scan_with_checksum_full_exits_zero() {
     let (_dir, target, db) = library_with_one_flac();
