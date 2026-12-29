@@ -31,7 +31,12 @@ A script, run by CI on each pull request, that fails if
   3. one of these files changed and no entry that is new in the pull request names it in
      `where`: `CLAUDE.md`, the guarantees page, the CI workflows and the commit hook, or the
      flags of the command line (`musefs-cli/src/lib.rs`, only their names, defaults and help);
-  4. a test was newly ignored, or a lint newly allowed, without such an entry.
+  4. a test was newly ignored, or a lint newly allowed, without such an entry;
+  5. a commit of the pull request that changes a file in the `where` of one of its new entries
+     does not come after the commit that signed that entry;
+  6. an entry is not word for word what it was in the commit that signed it, or is gone.
+For 5 and 6 it finds the signature in the history: the first commit in which `signed_off` of that
+entry is not empty. Nobody has to write down a commit.
 It also lists each assertion that was changed or removed in an existing test, and does not
 fail for those.
 """
@@ -45,11 +50,16 @@ cost = """
 A change of wording in one of those files needs an entry too, since a script cannot tell it from
 a change of meaning. The check cannot prove who signed: it stops oversights, not intent. Changed
 assertions are only listed, so someone has to read the list.
+It needs pull requests to be merged with a merge commit, as they are now: squashed, the signature
+and the work would be one commit. It goes by file, so a commit that changes the same file for
+another reason has to come after the signature too, or go into another pull request.
 """
 alternatives = """
 - Nothing: the rule in CLAUDE.md alone.
 - Less: points 1 and 2 only, so a proposal cannot be merged unsigned, but a change that nobody
   proposed is not noticed.
+- Without points 5 and 6: a change could be made first and signed afterwards, or its entry
+  rewritten once it is signed.
 - More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
   would be many entries that say little.
 """
