@@ -278,6 +278,8 @@ jobs:
         run: python -m pytest scripts/test_check_mutant_anchors.py -v
       - name: Test guarantees check
         run: python -m pytest scripts/test_check_guarantees.py -v
+      - name: Test sign-offs check
+        run: python -m pytest scripts/test_check_sign_offs.py -v
       - name: Test release gate
         run: python -m pytest scripts/test_release_gate.py -v
       - name: Test crates-index probe
@@ -602,6 +604,20 @@ jobs:
       - name: Every guarantee names a test that some job runs
         run: python3 scripts/check_guarantees.py
 
+  # Also for a docs-only change: the guarantees and CLAUDE.md are what it watches.
+  sign-offs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          # It looks for the commit of each signature.
+          fetch-depth: 0
+      - name: Material changes were signed off before work on them began
+        # HEAD is GitHub's merge of the pull request: its parents are the base and the branch.
+        run: python3 scripts/check_sign_offs.py HEAD^1 HEAD^2
+
   # `check` runs this with the rest of the tests, but not for a docs-only change, and that is
   # what it is about.
   docs-commands:
@@ -623,7 +639,7 @@ jobs:
   # if any failed or was cancelled.
   ci-ok:
     if: always()
-    needs: [changes, guarantees, docs-commands, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, macos, freebsd, asan, msrv]
+    needs: [changes, guarantees, sign-offs, docs-commands, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, macos, freebsd, asan, msrv]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate required-job results

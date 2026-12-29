@@ -1,0 +1,232 @@
+# Material changes, and the maintainer's sign-off for each. What counts as one, and how to
+# raise it, is in CLAUDE.md under "Material Changes".
+#
+# How it goes:
+#   1. Whoever wants the change adds an entry here with `signed_off = ""`, and nothing else.
+#   2. The maintainer fills in `signed_off`, or removes the entry, and commits that.
+#   3. Only then does work on the change begin.
+#
+# Only the maintainer writes in `signed_off`. Nobody adds an entry to make a check pass.
+# An entry that was signed stays as it is. If the decision changes, that is a new entry.
+#
+# Fields of each [[change]], all required:
+#   id            a short name, used once
+#   proposed      the date
+#   change        what changes
+#   direction     "removes", "loosens", "adds" or "tightens"
+#   where         the files that it is in
+#   reason        why, and who has the problem in actual use
+#   cost          what it costs, or what is lost
+#   alternatives  what else could be done, doing less or nothing included
+#   signed_off    the date, and the maintainer's words
+
+[[change]]
+id = "sign-off-check"
+proposed = 2026-12-28
+change = """
+A script, run by CI on each pull request, that fails if
+  1. an entry in this file lacks a field, has an unknown one, or is not signed off;
+  2. a signature did not come in a commit of its own, that changes only this file and has no
+     `Co-Authored-By: Claude` line;
+  3. one of these files changed and no entry that is new in the pull request names it in
+     `where`: `CLAUDE.md`, the guarantees page, the CI workflows and the commit hook, or the
+     flags of the command line (`musefs-cli/src/lib.rs`, only their names, defaults and help);
+  4. a test was newly ignored, or a lint newly allowed, without such an entry;
+  5. a commit of the pull request that changes a file in the `where` of one of its new entries
+     does not come after the commit that signed that entry;
+  6. an entry is not word for word what it was in the commit that signed it, or is gone.
+For 5 and 6 it finds the signature in the history: the first commit in which `signed_off` of that
+entry is not empty. Nobody has to write down a commit.
+It also lists each assertion that was changed or removed in an existing test, and does not
+fail for those.
+"""
+direction = "adds"
+where = ["scripts/check_sign_offs.py", ".github/workflows/ci.yml"]
+reason = """
+A limit was removed from the docs (a54837c), and an exception added to a test (46a5c0f), without
+the maintainer being asked. The rule alone depends on being remembered.
+"""
+cost = """
+A change of wording in one of those files needs an entry too, since a script cannot tell it from
+a change of meaning. The check cannot prove who signed: it stops oversights, not intent. Changed
+assertions are only listed, so someone has to read the list.
+It needs pull requests to be merged with a merge commit, as they are now: squashed, the signature
+and the work would be one commit. It goes by file, so a commit that changes the same file for
+another reason has to come after the signature too, or go into another pull request.
+"""
+alternatives = """
+- Nothing: the rule in CLAUDE.md alone.
+- Less: points 1 and 2 only, so a proposal cannot be merged unsigned, but a change that nobody
+  proposed is not noticed.
+- Without points 5 and 6: a change could be made first and signed afterwards, or its entry
+  rewritten once it is signed.
+- More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
+  would be many entries that say little.
+"""
+signed_off = "Conor Futro 12-28-2026"
+
+[[change]]
+id = "sign-off-check-start"
+proposed = 2026-12-28
+change = """
+The check `sign-off-check` passes, and says why, if the branch that the pull request goes to has
+no `docs/sign-offs.toml` yet.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Two pull requests cannot pass otherwise. #925 brings the rules in CLAUDE.md, which came before the
+first signature. #754 brings all of 2.0.0 to `main`: the check finds 122 problems there, nearly
+all from before the rule.
+"""
+cost = """
+Neither of the two is checked. What is on `v2.0.0` from before the rule has to be gone through by
+hand, which #912 asks for already. Until #754 is merged, pull requests to `main` are not checked
+either. After that it has no effect: a pull request that removes the file still fails.
+"""
+alternatives = """
+- Nothing: both stay red, and are merged in spite of it.
+- An entry for each of the 122, which would be signed without a real decision.
+- A commit written in the script, from which on it counts. That checks the part of #754 that is
+  newer, but each of those changes was checked in its own pull request.
+"""
+signed_off = "Conor Futro 12-28-2026"
+
+[[change]]
+id = "sign-off-check-versions"
+proposed = 2026-12-28
+change = """
+The check `sign-off-check` needs no entry for a workflow or the commit hook if only versions in it
+changed: of an action, a tool, a language, a runner or a download. A version is
+  - a number with a dot in it, such as `0.19`, `v1.14.3` or `24.04`;
+  - `v` and a number, such as `v4`;
+  - the id of a commit (40 hex digits) or a SHA-256 (64).
+The glibc of a build target, such as `gnu.2.17`, does not count as one: it is the oldest that a
+release runs on. If anything else in the file changed too, it needs an entry as before.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Versions are raised all the time, and Dependabot looks for new ones of actions each week. It cannot
+write an entry, so the maintainer would have to add and sign one, each time.
+"""
+cost = """
+A new version of an action or a tool can change what a job checks, and an older one can be put
+back, and this check would not say so. The pull request still shows it. A limit written with a dot,
+such as `0.15`, looks like a version: there is none in those files now.
+It does not cover the guarantees, CLAUDE.md or the flags: a version there, such as the oldest kernel
+that something works on, is a limit of a promise.
+"""
+alternatives = """
+- Nothing: an entry and a signature for each of those pull requests.
+- Less: only the versions of actions, which is what Dependabot changes there.
+- More: versions in the guarantees, CLAUDE.md and the flags too.
+- Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
+  that is pushed to one of its branches.
+"""
+signed_off = "Conor Futro 12-28-2026"
+
+[[change]]
+id = "v2-before-the-rule"
+proposed = 2026-12-28
+change = """
+Every material change that is on `v2.0.0` and not on `main`, up to and including commit
+d04bdadd6d6b63e880982fd76cbf81e751f7c589: 446 commits, taken as a whole. It covers nothing after that commit.
+"""
+direction = "adds"
+where = ["*"]
+reason = """
+They were made, reviewed and merged before the rule. To go through them again one by one would
+decide little.
+"""
+cost = """
+It holds all four directions, whatever `direction` says. It also accepts changes that were never
+raised with the maintainer. One is known: the 15% limit for the cost of the fingerprint was taken
+out of the docs (a54837c; #909 is still to settle that). Nobody has looked for others, so there may
+be some.
+"""
+alternatives = """
+- A list of all of them, each with its own decision.
+- A list of only those that were never raised.
+- Nothing: they are merged to `main` with no record of a decision.
+"""
+signed_off = "Conor Futro 12-28-2026"
+
+[[change]]
+id = "material-change-rules"
+proposed = 2026-12-28
+change = """
+The maintainer's own rules go into `CLAUDE.md`, word for word, with the path of this file filled in:
+
+## Material Changes
+Material changes need the maintainer's explicit permission first. A change is material if it removes, loosens, adds, or tightens:
+- a promise, limit, threshold, default, or the meaning of a flag
+- an existing test's condition, or an exception to one
+- a check or what it skips
+- a recorded decision or its reason
+
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+
+## Mutation Exclusions
+Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
+
+## Scope Discipline
+Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
+
+## Records & Benchmarks
+Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+Material changes were made without asking the maintainer, and fixes outgrew their problems. No rule
+in the repository said not to.
+"""
+cost = """
+Work on a material change waits for a signature. The text was put into `CLAUDE.md` (e32e74a) before
+this entry was there to sign, since the maintainer had already approved it.
+"""
+alternatives = """
+- Nothing: the rules are not written down in the repository.
+"""
+signed_off = "Conor Futro 12-28-2026"
+
+[[change]]
+id = "working-rules"
+proposed = 2026-12-28
+change = """
+This text goes into `CLAUDE.md`, after "Records & Benchmarks":
+
+## Data Safety
+Fail safe. Where an action could lose data in the store and the evidence is unclear (a drive that is offline, a folder that is missing or empty), keep the data, say so, and require a flag to go on. A warning in the docs is not a safeguard.
+
+## Finishing a Change
+- Docs ship with the change, in the same pull request: the guide, both changelogs, and the upgrade steps in the release notes. Never leave them for a follow-up.
+- Write every missing test that an audit or review finds. If some have to be left out, say which before leaving them out.
+- Commit with a plain `git commit` and let the hook run. Never use `--no-verify`. If `git config core.hooksPath` does not say `.githooks`, the hook is not installed: use `git -c core.hooksPath=.githooks commit`.
+- After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
+
+## Working With the Maintainer
+- Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
+- If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
+- Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
+- Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
+- Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+The maintainer gave these rules over time, and they were only in an assistant's own notes. Nobody
+else sees those, and nothing checks them.
+"""
+cost = """
+CLAUDE.md gets about 20 lines longer, and all of it is read in each session. The rules bind every
+assistant that works here, and a change to one needs a sign-off.
+"""
+alternatives = """
+- Nothing: they stay in the notes.
+- Less: strike what should not be a rule, or edit the text above, before signing.
+- The contributor docs in place of CLAUDE.md. People see them there, but an assistant reads them
+  only when it looks.
+"""
+signed_off = "Conor Futro 12-28-2026"

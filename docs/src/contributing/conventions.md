@@ -114,3 +114,12 @@ Most of what the reviews before 2.0.0 found broke one of these
 5. Write `docs/src/formats/<fmt>.md` (follow the shape of the existing five),
    and add it to `docs/src/SUMMARY.md` and the table in
    `docs/src/formats/overview.md`.
+
+## Changes that need the maintainer's sign-off
+
+A change to a promise, a limit, a default, a flag, a check or the condition of a test is
+decided by the maintainer before work on it begins. `CLAUDE.md` says what counts, under
+"Material Changes", and [`docs/sign-offs.toml`](https://github.com/Sohex/musefs/blob/main/docs/sign-offs.toml)
+says how to propose one. In CI, `scripts/check_sign_offs.py` fails a pull request that
+changes one of the files it watches without a signed entry. If it fails for yours, say in
+the pull request what you want to change and why.

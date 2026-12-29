@@ -34,6 +34,40 @@ help, gets an entry there and a test whose judge shares no code with what it che
 [conventions for data](docs/src/contributing/conventions.md#conventions-for-data) are what
 broke most often.
 
+## Material Changes
+Material changes need the maintainer's explicit permission first. A change is material if it removes, loosens, adds, or tightens:
+- a promise, limit, threshold, default, or the meaning of a flag
+- an existing test's condition, or an exception to one
+- a check or what it skips
+- a recorded decision or its reason
+
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+
+## Mutation Exclusions
+Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
+
+## Scope Discipline
+Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
+
+## Records & Benchmarks
+Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
+
+## Data Safety
+Fail safe. Where an action could lose data in the store and the evidence is unclear (a drive that is offline, a folder that is missing or empty), keep the data, say so, and require a flag to go on. A warning in the docs is not a safeguard.
+
+## Finishing a Change
+- Docs ship with the change, in the same pull request: the guide, both changelogs, and the upgrade steps in the release notes. Never leave them for a follow-up.
+- Write every missing test that an audit or review finds. If some have to be left out, say which before leaving them out.
+- Commit with a plain `git commit` and let the hook run. Never use `--no-verify`. If `git config core.hooksPath` does not say `.githooks`, the hook is not installed: use `git -c core.hooksPath=.githooks commit`.
+- After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
+
+## Working With the Maintainer
+- Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
+- If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
+- Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
+- Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
+- Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is
