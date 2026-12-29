@@ -671,7 +671,7 @@ alternatives = """
 - Less: only the fields that players commonly show, and the others stay in the list.
 - More: the arranger too. It is in a frame with other credits, which is an issue of its own (#937).
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "m4a-keeps-sort-names"
@@ -700,7 +700,7 @@ writes these fields.
 alternatives = """
 - Nothing: they stay dropped, and an edited one stays in a custom tag that players do not read.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "standard-tag-keys"
@@ -741,7 +741,7 @@ alternatives = """
 - Less: without `original_year`. Folders by the original year then need that line in the config.
 - More: all old names beside the new. No template breaks, but each file has the fields twice.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "join-totals-when-served"
@@ -773,7 +773,7 @@ alternatives = """
 - More: split `3/9` in the scan as well. `$tracknumber` would be `3` for every file, but the names of files
   in mounts of today would change.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "beets-artist-lists"
@@ -799,4 +799,4 @@ alternatives = """
 - Nothing: `artist` has the list, and beets finds no `artists`.
 - Less: add `artists` and leave `artist` as it is. No folder moves, but `artist` is not what beets writes.
 """
-signed_off = ""
+signed_off = "Conor Futro"
