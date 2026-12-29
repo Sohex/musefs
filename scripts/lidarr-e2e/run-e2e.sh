@@ -288,10 +288,20 @@ remount(){
   for _ in $(seq 1 30); do mountpoint -q "$W/mnt" && return; sleep 1; done
   fail "no mount"
 }
+# Two failed reads are not the same audio.
+same_audio(){
+  local a b
+  a="$(audio "$1")" && b="$(audio "$2")" && [ -n "$a" ] && [ "$a" = "$b" ]
+}
+# -ef holds for either kind of link.
+linked_as_set(){
+  if [ "$LINK_MODE" = symlink ]; then [ -L "$1" ]; else [ ! -L "$1" ]; fi || fail "$1 is not a $LINK_MODE: $(ls -l "$1")"
+}
 # The store and the mount have the one file $1, with Lidarr's tags, and it is download $2.
 only_serves(){
   [ -e "$1" ] || fail "Lidarr's file is not there: '$1'"
   [ "$1" -ef "$2" ] || fail "$1 is not $2"
+  linked_as_set "$1"
   python3 - "$W/store/store.db" "$1" <<'PY' || fail "the store does not have $1, and only it"
 import os,sqlite3,sys
 rows=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT backing_path FROM tracks")]
@@ -299,10 +309,10 @@ rows=[r if isinstance(r,bytes) else os.fsencode(r) for r in rows]
 assert rows==[os.fsencode(os.path.realpath(sys.argv[2]))], rows
 PY
   remount
-  local served; served="$(find "$W/mnt" -type f)"
+  local served; served="$(find "$W/mnt" -type f)" || fail "cannot list the mount"
   [ "$(printf '%s\n' "$served" | grep -c .)" = 1 ] || fail "expected one served file: $served"
   [ "${served##*.}" = "${2##*.}" ] || fail "$served is served for $2"
-  [ "$(audio "$served")" = "$(audio "$2")" ] || fail "the mount does not serve the audio of $2"
+  same_audio "$served" "$2" || fail "the mount does not serve the audio of $2"
   ffprobe -hide_banner -loglevel error -show_format -of json "$served" | python3 -c '
 import json,sys
 t={k.lower():v for k,v in json.load(sys.stdin)["format"].get("tags",{}).items()}
@@ -310,9 +320,12 @@ got=(t.get("artist"),t.get("album_artist") or t.get("albumartist"),t.get("title"
 assert got==("Komiku","Komiku","The calling","2020-05-03"), got' || fail "the mount does not serve Lidarr's tags"
 }
 serves_nothing(){
-  [ -z "$(store_rows)" ] || fail "the store still has: $(store_rows)"
+  local left
+  left="$(store_rows)" || fail "cannot read the store"
+  [ -z "$left" ] || fail "the store still has: $left"
   remount
-  [ -z "$(find "$W/mnt" -type f)" ] || fail "the mount still has: $(find "$W/mnt" -type f)"
+  left="$(find "$W/mnt" -type f)" || fail "cannot list the mount"
+  [ -z "$left" ] || fail "the mount still has: $left"
 }
 downloads_untouched(){ sha256sum --quiet -c "$W/downloads.sha256" || fail "a download was changed or deleted"; }
 wait_album(){
@@ -372,10 +385,12 @@ wait_album
 # The MP3, since Lidarr keeps the record of the deleted FLAC for a while, and refuses
 # another file at the same path until then.
 SEEN=$(events); manual_import "$(dirname "$MP3")"; wait_sync AlbumDownload "$SEEN"
-NOW="$(library_file)"; only_serves "$NOW" "$MP3"; BEFORE="$(store_rows)"
+NOW="$(library_file)"; only_serves "$NOW" "$MP3"; BEFORE="$(store_rows)" || fail "cannot read the store"
 SEEN=$(events); api -X DELETE "$B/album/$ALBID?deleteFiles=false&addImportListExclusion=false" >/dev/null; wait_sync AlbumDeleted "$SEEN"
-[ -z "$(album_id)" ] || fail "Lidarr still has the album"
-[ "$(store_rows)" = "$BEFORE" ] || fail "the track changed: $(store_rows)"
+LEFT="$(album_id)" || fail "Lidarr does not say which albums it has"
+[ -z "$LEFT" ] || fail "Lidarr still has the album"
+AFTER="$(store_rows)" || fail "cannot read the store"
+[ "$AFTER" = "$BEFORE" ] || fail "the track changed: $AFTER"
 only_serves "$NOW" "$MP3"; downloads_untouched
 echo "  [ok] its track is still served, with Lidarr's tags"
 
