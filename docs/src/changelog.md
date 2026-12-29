@@ -2466,6 +2466,10 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **The test with a real Lidarr covers renames, deletes and an upgrade from MP3 to FLAC**
+  ([#918](https://github.com/Sohex/musefs/issues/918)), in both link modes. Only an import
+  and an upgrade of the same name were tested with the real one before.
+
 - The Rust tests are built with `opt-level = 1`, so that they run faster
   ([#915](https://github.com/Sohex/musefs/issues/915)). Overflow checks and debug assertions stay on.
 

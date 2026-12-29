@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import stat
+import string
 import struct
 from dataclasses import dataclass
 
@@ -663,12 +664,16 @@ M4A_NAMES["musicbrainz_trackid"] = ("MusicBrainz Track Id",)
 VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
 
 
+# `str.lower` would also make a plain `k` of the sign for kelvin.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
 def _folded(name):
     """``name`` as the mount takes it, and whether in any case. It takes that of a frame or an
     atom only as it is: ``tpub`` is a custom tag."""
     if re.fullmatch("T[A-Z0-9]{3}|mp4:.{4}", name):
         return name, False
-    return name.lower(), True
+    return name.translate(_ASCII_LOWER), True
 
 
 def _names_by_name(table):

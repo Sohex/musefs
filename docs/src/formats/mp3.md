@@ -60,7 +60,11 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   `rating` (the raw 0–255 byte) and `playcount` (omitted when 0) text tags,
   and rebuilt as a `POPM` frame on synthesis.
 - **MusicBrainz track id**: a `UFID` frame with the `http://musicbrainz.org`
-  owner is promoted to `musicbrainz_trackid` and rebuilt with the same owner.
+  owner is promoted to `musicbrainz_trackid` and rebuilt with the same owner. A `TXXX`
+  named `MUSICBRAINZ_TRACKID`, which ffmpeg writes when it converts a FLAC, stays the
+  custom tag it is: beets and Picard do not take the id from there, in the original or in
+  the mount. If you would rather have musefs serve it as the `UFID`,
+  [open an issue](https://github.com/Sohex/musefs/issues), and this will be looked at again.
 - **Opaque binary frames, byte-exact**: `PRIV`, `GEOB`, `SYLT`, `MCDI`,
   URL (`W***`) frames, non-MusicBrainz `UFID`s, and unknown frames are
   captured verbatim (frame id + raw body) and re-emitted streamed from the DB

@@ -254,6 +254,11 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Fixed
 
+- **The Lidarr guide says what an upgrade to another format does with hard links**
+  (musefs #918): the file's name changes, so it gets a track of its own, and the old one is
+  removed. The guide said that the new file always takes the old one's name. That, renames
+  and deletes are now tested with a real Lidarr.
+
 - **R128 gains from beets are in 256ths of a decibel** (musefs #886), as beets writes them.
 
 - **A part of a date that beets does not know is not written as `0`** (musefs #886), if `fields:`

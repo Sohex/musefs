@@ -355,8 +355,9 @@ binary are importable/on `PATH`.
   files, and their rows in the store have to be of those tracks: an upgrade to one that
   musefs refuses leaves the old track. The download itself is not touched, but a later
   `musefs scan` over the downloads directory adds it back as a
-  track of its own if it is still there. With hardlinks the new file takes the old
-  one's name, and its track.
+  track of its own if it is still there. With hardlinks an upgrade that keeps the file's
+  name also keeps its track. One that changes it, as from MP3 to FLAC, gets a track of
+  its own, and the old one is removed as above.
 - **A download that several albums use keeps its track** until none of them does. That can
   happen with symlinks. The store has one track for it, with the tags of the album that was
   synced last, or those another tool gave it. Each track notes which albums use its file.
