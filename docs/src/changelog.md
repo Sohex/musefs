@@ -2466,6 +2466,10 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **TagLib reads the served files too** ([#919](https://github.com/Sohex/musefs/issues/919)),
+  and its tags and pictures are compared with what the store has. Only mutagen did before, and
+  many players use TagLib. It found no fault.
+
 - **The test with a real Lidarr covers renames, deletes and an upgrade from MP3 to FLAC**
   ([#918](https://github.com/Sohex/musefs/issues/918)), in both link modes. Only an import
   and an upgrade of the same name were tested with the real one before.
