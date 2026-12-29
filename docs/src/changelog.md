@@ -310,6 +310,11 @@ see the [Release notes](release-notes.md).
   while those gauges barely moved, and the metrics surface could not say how
   much memory the daemon was using.
 
+- **How to copy the store before a prune or a `scan --force`**
+  ([#909](https://github.com/Sohex/musefs/issues/909)): the guide says it, and `musefs-scan.service`
+  has a line to turn on that does it before each run.
+  [More in the guide](guide/maintenance.md#copying-the-store-first).
+
 ### Changed
 
 - **The systemd timer scans, and no longer prunes**

@@ -6,6 +6,10 @@ Documentation=https://github.com/Sohex/musefs
 Type=oneshot
 EnvironmentFile=-%h/.config/musefs/musefs.conf
 Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin
+
+# Copy the database first. Needs sqlite3, installed and on the PATH that this unit runs with.
+#ExecStartPre=sqlite3 %h/.local/share/musefs/library.db ".backup %h/.local/share/musefs/library.db.bak"
+
 # Set your library path at the end of the line; it can be several. So can a folder to leave
 # out, such as one this user may not read, which makes the unit fail: --exclude lost+found
 #
