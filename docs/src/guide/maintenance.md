@@ -176,14 +176,18 @@ The tags you edited are only in the store, and `revalidate --prune` and `scan --
 them. To be able to go back, make a copy first, with the `sqlite3` program:
 
 ```bash
-sqlite3 library.db ".backup library.db.bak"
+sqlite3 -readonly library.db ".backup 'library.db.bak'"
 ```
 
 This is safe while musefs or a plugin uses the store, and it replaces an older copy of that name.
+Leave `-readonly` in: without it, if there is no store at that path, `sqlite3` makes an empty one and
+puts that in place of your copy.
 A plain `cp` is not safe then: the last changes can be in `library.db-wal`, and are missing from
 the copy.
 
-To go back, unmount and stop whatever uses the store, delete `library.db-wal` and `library.db-shm`
+To go back, unmount and stop whatever uses the store, the timer of the daily scan too
+(`systemctl --user stop musefs-scan.timer musefs-scan.service`), since its next run can replace the
+copy. Then delete `library.db-wal` and `library.db-shm`
 if they are there, and copy `library.db.bak` over `library.db`.
 
 [`migrate`](#the-snapshot) makes a copy by itself. The systemd unit for the daily scan has
