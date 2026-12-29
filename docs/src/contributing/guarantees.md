@@ -390,11 +390,18 @@ all others, whatever is set in the environment.
   in them. That is what it is for.
 - `--revalidate` removes the tracks of files that are gone, as `musefs revalidate --prune`
   does.
-- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it.
+- A tag of the same name as a field that beets manages is the plugin's, whoever wrote it. So is
+  one with another name for the same place in the file: the `key` that Picard wrote to an MP3,
+  where beets has `initialkey`. In an M4A, `ORIGINAL YEAR` goes with the original date, since
+  beets writes both.
 - beets art replaces a track's pictures, when the album has any.
 
 **Tests**
 
+- `contrib/beets/tests/test_two_taggers.py::test_beets_and_picard_write_the_same_track`: what
+  mutagen reads after each of them wrote, in either order.
+- `contrib/beets/tests/test_one_place.py::test_a_sync_replaces_what_is_in_the_same_place_of_the_file`:
+  for each name that the plugins know as another of a field, against where mutagen finds it.
 - `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
   random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
 - `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`
@@ -409,9 +416,8 @@ in one that beets tagged itself.
 
 **Limits**
 
-- Not yet for the fields in `UNREAD` in the test
-  ([#886](https://github.com/Sohex/musefs/issues/886)). They are in the served file under
-  another name.
+- An arranger in an MP3 or a WAV is in a custom tag, where beets does not look
+  ([#937](https://github.com/Sohex/musefs/issues/937)).
 - Ogg FLAC is not checked, since beets does not read it.
 
 **Tests**
@@ -548,8 +554,6 @@ served as it was in the original until someone edits it.
 
 **Limits**
 
-- The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped
-  ([#886](https://github.com/Sohex/musefs/issues/886)).
 - A plugin that writes the same thing under another name leaves the old tag beside it:
   Picard's name of the movement does not replace `mp4:©mvn`.
 - A custom tag (`----`) whose name is `mp4:` and that of such an atom, such as `mp4:desc`, is

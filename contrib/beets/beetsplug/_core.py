@@ -65,14 +65,15 @@ def _split_old_list(raw, own, mapped):
 
 
 def _old_keys(item):
-    """Every key that a release before 2.0.0 wrote for a beets field, and no other."""
+    """Every key that a release before 2.0.0 wrote for a beets field, and no other. By the
+    tables of that time: what they say must not change with those of today."""
     fields = set(getattr(item, "_media_tag_fields", ())) | set(FALLBACK_TAG_FIELDS)
     # Beets of that time had some that it now has only as a list, or not at all.
-    fields |= set(TWINS.values()) | set(RENAME)
-    fields -= set(_DATE_PARTS)
+    fields |= set(_OLD_TWINS.values()) | set(_OLD_RENAME)
+    fields -= {"year", "month", "day"}
     # A list went under the name of its singular, but for these three.
-    fields -= {field for field in TWINS if field not in _LISTS_BY_THEIR_OWN_NAME}
-    keys = {RENAME.get(field, field.lower()) for field in fields - {"albumtype"}}
+    fields -= set(_OLD_TWINS)
+    keys = {_OLD_RENAME.get(field, field.lower()) for field in fields - {"albumtype"}}
     # 1.0.0 did not rename the first three. `albumtype` got its name with 2.0.0.
     return keys | {"artist_sort", "albumartist_sort", "comp", "albumtype", "date", "beets_path"}
 
@@ -113,12 +114,63 @@ RENAME = {
     "albumartist_sort": "albumartistsort",
     "comp": "compilation",
     "albumtype": "releasetype",
+    "albumstatus": "releasestatus",
+    "catalognum": "catalognumber",
+    "composer_sort": "composersort",
+    "country": "releasecountry",
+    "disctitle": "discsubtitle",
+    "encoder": "encodedby",
+    "initial_key": "initialkey",
 }
 
-# plural beets list field -> the singular beets field it collapses onto. The
-# plural wins when present; both resolve to one output key (via RENAME below) and
+# plural beets list field -> the singular beets field it shares a tag with. The
+# plural wins when present; both resolve to one output key (via RENAME above) and
 # are emitted once so a value is never written twice.
 TWINS = {
+    "genres": "genre",
+    "composers": "composer",
+    "lyricists": "lyricist",
+    "arrangers": "arranger",
+    "remixers": "remixer",
+    "mb_artistids": "mb_artistid",
+    "mb_albumartistids": "mb_albumartistid",
+    "albumtypes": "albumtype",
+}
+
+# Lists with a tag of their own. The singular is another tag, with all of them in one text:
+# "A feat. B".
+OWN_LISTS = {
+    "artists",
+    "albumartists",
+    "artists_sort",
+    "albumartists_sort",
+    "artists_credit",
+    "albumartists_credit",
+}
+
+# RENAME and TWINS as the releases before 2.0.0 had them, to read the lists of keys that they
+# left. These are a record, and do not change.
+_OLD_RENAME = {
+    "track": "tracknumber",
+    "disc": "discnumber",
+    "comments": "comment",
+    "rg_track_gain": "replaygain_track_gain",
+    "rg_album_gain": "replaygain_album_gain",
+    "rg_track_peak": "replaygain_track_peak",
+    "rg_album_peak": "replaygain_album_peak",
+    "mb_trackid": "musicbrainz_trackid",
+    "mb_albumid": "musicbrainz_albumid",
+    "mb_artistid": "musicbrainz_artistid",
+    "mb_albumartistid": "musicbrainz_albumartistid",
+    "mb_releasegroupid": "musicbrainz_releasegroupid",
+    "mb_releasetrackid": "musicbrainz_releasetrackid",
+    "mb_workid": "musicbrainz_workid",
+    "artist_sort": "artistsort",
+    "albumartist_sort": "albumartistsort",
+    "comp": "compilation",
+    "albumtype": "releasetype",
+}
+_OLD_TWINS = {
     "artists": "artist",
     "albumartists": "albumartist",
     "genres": "genre",
@@ -130,16 +182,10 @@ TWINS = {
     "albumartists_sort": "albumartist_sort",
     "artists_credit": "artist_credit",
     "albumartists_credit": "albumartist_credit",
-    "mb_artistids": "mb_artistid",
-    "mb_albumartistids": "mb_albumartistid",
-    "albumtypes": "albumtype",
 }
 
-# Those that the releases before 2.0.0 did not know as the plural of another.
-_LISTS_BY_THEIR_OWN_NAME = ("mb_artistids", "mb_albumartistids", "albumtypes")
-
-# Assembled into `date`; never emitted under their own names.
-_DATE_PARTS = ("year", "month", "day")
+# Assembled into `date` and `originaldate`; emitted under their own names only by `fields:`.
+_DATE_PARTS = ("year", "month", "day", "original_year", "original_month", "original_day")
 
 # Output keys dropped when their numeric value is zero, because beets uses 0 as
 # the "unset" sentinel for these integer fields, so a stored 0 is noise rather
@@ -153,9 +199,6 @@ _DROP_IF_ZERO = {
     "disctotal",
     "compilation",
     "bpm",
-    "original_year",
-    "original_month",
-    "original_day",
 }
 
 # Used when an item has no _media_tag_fields (older beets / non-beets test stubs).
@@ -186,12 +229,19 @@ def _fmt_peak(value):
     return f"{float(value):.6f}"
 
 
+def _fmt_r128(value):
+    # As beets writes it: in 256ths of a decibel.
+    return str(round(float(value) * 256))
+
+
 # Per-output-key value formatters: the explicit exceptions to default stringify.
 FORMATTERS = {
     "replaygain_track_gain": _fmt_db,
     "replaygain_album_gain": _fmt_db,
     "replaygain_track_peak": _fmt_peak,
     "replaygain_album_peak": _fmt_peak,
+    "r128_track_gain": _fmt_r128,
+    "r128_album_gain": _fmt_r128,
 }
 
 
@@ -240,15 +290,21 @@ def _to_int(value):
         return 0
 
 
-def _format_date(item):
-    year = _to_int(getattr(item, "year", 0))
+def _format_date(item, prefix=""):
+    """The date in ``year``, ``month`` and ``day``, as far as it is known."""
+    year, month, day = (
+        _to_int(getattr(item, prefix + part, 0)) for part in ("year", "month", "day")
+    )
     if not year:
         return None
-    month = _to_int(getattr(item, "month", 0))
-    day = _to_int(getattr(item, "day", 0))
-    if month and day:
-        return f"{year:04d}-{month:02d}-{day:02d}"
-    return f"{year:04d}"
+    if not month:
+        return f"{year:04d}"
+    return f"{year:04d}-{month:02d}" + (f"-{day:02d}" if day else "")
+
+
+def _is_mp4(item):
+    path = os.fsdecode(getattr(item, "path", None) or "")
+    return path.lower().endswith((".m4a", ".m4b", ".mp4"))
 
 
 def map_fields(item, extra_fields=None):
@@ -285,9 +341,14 @@ def map_fields(item, extra_fields=None):
         if values:
             emitted[key] = values
 
-    date = _format_date(item)
-    if date:
-        emitted.setdefault("date", [date])
+    for key, prefix in (("date", ""), ("originaldate", "original_")):
+        date = _format_date(item, prefix)
+        if date:
+            emitted.setdefault(key, [date])
+
+    # The one tag for which beets has another name in an M4A than elsewhere.
+    if "remixer" in emitted and _is_mp4(item):
+        emitted["REMIXERS"] = emitted.pop("remixer")
 
     if extra_fields:
         for beets_field, store_key in extra_fields.items():
@@ -295,6 +356,8 @@ def map_fields(item, extra_fields=None):
             for raw in _iter_values(getattr(item, beets_field, None)):
                 if raw is None or (isinstance(raw, str) and not raw.strip()):
                     continue
+                if beets_field in _DATE_PARTS and not _to_int(raw):
+                    continue  # not known
                 values.append(_stringify(raw, store_key))
             if values:
                 for key in [k for k in emitted if _fold(k) == _fold(store_key)]:

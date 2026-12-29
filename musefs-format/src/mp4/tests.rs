@@ -3811,6 +3811,70 @@ fn copyright_is_an_atom_and_is_read_from_either() {
     assert_eq!(read_tags(&bx(b"moov", &udta)), one);
 }
 
+#[test]
+fn a_total_is_served_in_the_atom_of_its_number() {
+    let served = |tags: &[(&str, &str)]| {
+        let tags: Vec<_> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        let (segments, _) = build_udta(&tags, &[], &[], None).unwrap();
+        materialize_udta(&segments)
+    };
+    let udta = served(&[
+        ("tracktotal", "9"),
+        ("tracknumber", "3"),
+        ("discnumber", "1"),
+        ("disctotal", "2"),
+    ]);
+    for atom in [
+        bx(b"trkn", &data_atom(0, &[0, 0, 0, 3, 0, 9, 0, 0])),
+        bx(b"disk", &data_atom(0, &[0, 0, 0, 1, 0, 2])),
+    ] {
+        assert!(contains(&udta, &atom));
+    }
+    assert!(!contains(&udta, b"----"));
+    // One that does not fit leaves the number in its atom.
+    let read = read_tags(&bx(
+        b"moov",
+        &served(&[("tracknumber", "3"), ("tracktotal", "65536")]),
+    ));
+    let want = [("tracknumber", "3"), ("tracktotal", "65536")];
+    assert_eq!(read, tag_pairs(&want));
+}
+
+/// A store that was made before 2.0.0 was finished has it under the name of the atom.
+#[test]
+fn an_encoder_that_was_stored_as_an_atom_is_served_as_that_atom() {
+    let served = |rows: &[(&str, &str)]| {
+        let tags: Vec<_> = rows.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        materialize_udta(&build_udta(&tags, &[], &[], None).unwrap().0)
+    };
+    let old = served(&[("mp4:©too", "Lavf")]);
+    assert_eq!(old, served(&[("encodedby", "Lavf")]));
+    assert!(contains(&old, &bx(b"\xa9too", &data_atom(1, b"Lavf"))));
+    // Others that musefs has a name for stay what they were: custom tags.
+    assert!(contains(&served(&[("mp4:soar", "x")]), b"mp4:soar"));
+}
+
+/// #886: an edited one took the name of a freeform, where players do not look.
+#[test]
+fn the_names_to_sort_by_are_atoms() {
+    for (key, kind) in [
+        ("titlesort", b"sonm"),
+        ("artistsort", b"soar"),
+        ("albumsort", b"soal"),
+        ("albumartistsort", b"soaa"),
+        ("composersort", b"soco"),
+    ] {
+        let (segments, _) = build_udta(&[TagInput::new(key, "B, The")], &[], &[], None).unwrap();
+        let udta = materialize_udta(&segments);
+        assert!(contains(&udta, &bx(kind, &data_atom(1, b"B, The"))));
+        assert!(!contains(&udta, b"----"));
+        assert_eq!(
+            read_tags(&bx(b"moov", &udta)),
+            tag_pairs(&[(key, "B, The")])
+        );
+    }
+}
+
 /// A classic `QuickTime` text atom, of `(language, text)` entries.
 fn classic(kind: &[u8; 4], entries: &[(u16, &[u8])]) -> Vec<u8> {
     let entry = |&(lang, text): &(u16, &[u8])| {

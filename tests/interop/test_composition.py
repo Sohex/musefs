@@ -69,13 +69,10 @@ def test_an_m4a_is_served_with_the_tags_that_musefs_has_no_name_for():
     for original in originals:
         before = mutagen.mp4.MP4(original).tags
         after = mutagen.mp4.MP4(original.replace(".original.", ".unedited.")).tags
-        for atom in ("\xa9nrt", "\xa9pub", "desc", "ldes", "\xa9mvn", "\xa9mvi", "rtng"):
+        for atom in ("\xa9nrt", "\xa9pub", "desc", "ldes", "\xa9mvn", "\xa9mvi", "rtng", "soar"):
             assert before[atom], atom
             assert after.get(atom) == before[atom], atom
         # mutagen does not show the codes that say which language each text is in.
         texts = _raw(original, b"sdes")
         assert b"\x15\xc7In English" in texts and b"\x1a\x41En fran" in texts
         assert _raw(original.replace(".original.", ".unedited."), b"sdes") == texts
-        # The limit: the names to sort by are left out.
-        assert before["soar"]
-        assert "soar" not in after

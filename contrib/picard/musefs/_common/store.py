@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import os
+import re
 import sqlite3
 import stat
 import struct
@@ -570,10 +571,14 @@ def _check_opens(conn, track_id):
     # again covers the rest.
     frames = 2048 * (text[0] + binary[0] + art[0])
     if fmt in ("flac", "oggflac") and text[1] + frames > MAX_FLAC_COMMENT_BYTES:
-        # Each comment is a length, the key, "=" and the value. The block starts with the
+        # Each comment is a length, its name, "=" and the value. The block starts with the
         # name of its writer, "musefs", and a count.
         rows = conn.execute(f"SELECT key, length(CAST(value AS BLOB)) {tags} NULL", (track_id,))
-        size = 14 + sum(5 + len(key) + length for key, length in rows if _is_flac_key(key))
+        size = 14 + sum(
+            5 + len(VORBIS_NAMES.get(key.lower(), (key,))[0]) + length
+            for key, length in rows
+            if _is_flac_key(key)
+        )
         limit, room = MAX_FLAC_COMMENT_BYTES, "the tags of a FLAC"
     elif fmt in ("mp3", "wav"):
         size = int(text[1] + binary[1] + art[1]) + frames
@@ -613,12 +618,77 @@ def _replace_tags(conn, track_id, pairs):
     )
 
 
-# Key -> what a scan by a release before 2.0.0 called the same field of an MP3, a WAV or an
-# M4A: its name in the file.
+# Two names are one field if a file has one place for them, and else two, which leave each
+# other alone. These are the other names of a key, by kind of file: mostly its name in the
+# file, which a scan by a release before 2.0.0 took.
+#
+# For an MP3 and a WAV:
 NATIVE_NAMES = {
-    "musicbrainz_albumartistid": "MusicBrainz Album Artist Id",
-    "releasetype": "MusicBrainz Album Type",
+    "acoustid_fingerprint": ("Acoustid Fingerprint",),
+    "acoustid_id": ("Acoustid Id",),
+    "albumartist_credit": ("Album Artist Credit",),
+    "albumartistsort": ("TSO2",),
+    "albumdisambig": ("MusicBrainz Album Comment",),
+    "albumsort": ("TSOA",),
+    "artist_credit": ("Artist Credit",),
+    "artistsort": ("TSOP",),
+    "composersort": ("TSOC",),
+    "discsubtitle": ("TSST",),
+    "encodedby": ("TENC",),
+    # The beets plugin and the Picard plugin each have their own name for it.
+    "initialkey": ("key", "TKEY"),
+    "key": ("initialkey", "TKEY"),
+    "label": ("TPUB",),
+    "language": ("TLAN",),
+    "media": ("TMED",),
+    "musicbrainz_albumartistid": ("MusicBrainz Album Artist Id",),
+    "musicbrainz_releasegroupid": ("MusicBrainz Release Group Id",),
+    "musicbrainz_releasetrackid": ("MusicBrainz Release Track Id",),
+    "musicbrainz_workid": ("MusicBrainz Work Id",),
+    "originaldate": ("TDOR", "TORY"),
+    "releasecountry": ("MusicBrainz Album Release Country",),
+    "releasestatus": ("MusicBrainz Album Status",),
+    "releasetype": ("MusicBrainz Album Type",),
+    "remixer": ("TPE4",),
+    "subtitle": ("TIT3",),
+    "titlesort": ("TSOT",),
 }
+# For an M4A: the same, without the names of frames.
+M4A_NAMES = {
+    key: tuple(name for name in names if not re.fullmatch("T[A-Z0-9]{3}", name))
+    for key, names in NATIVE_NAMES.items()
+}
+# What a store made before 2.0.0 was finished has.
+M4A_NAMES["encodedby"] = ("mp4:©too",)
+# An MP3 has two places for this one, a `UFID` and a `TXXX`.
+M4A_NAMES["musicbrainz_trackid"] = ("MusicBrainz Track Id",)
+# For FLAC and Ogg:
+VORBIS_NAMES = {"albumdisambig": ("MUSICBRAINZ_ALBUMCOMMENT",)}
+
+
+def _folded(name):
+    """``name`` as the mount takes it, and whether in any case. It takes that of a frame or an
+    atom only as it is: ``tpub`` is a custom tag."""
+    if re.fullmatch("T[A-Z0-9]{3}|mp4:.{4}", name):
+        return name, False
+    return name.lower(), True
+
+
+def _names_by_name(table):
+    """Each name in ``table``, folded -> all the names of its field, folded."""
+    fields = {}
+    for names in ((key, *others) for key, others in table.items()):
+        for name in names:
+            fields.setdefault(_folded(name), set()).update(map(_folded, names))
+    return fields
+
+
+_ID3_FIELDS = _names_by_name(NATIVE_NAMES)
+_M4A_FIELDS = _names_by_name(M4A_NAMES)
+_VORBIS_FIELDS = _names_by_name(VORBIS_NAMES)
+# This is a place of its own, and does not replace the date. But beets writes the date to both,
+# and reads this one first.
+_M4A_FIELDS[_folded("originaldate")] = {_folded("ORIGINAL YEAR")}
 
 
 def merge_tags(conn, track_id, managed_pairs, delete_keys):
@@ -649,8 +719,14 @@ def _merge_tags(conn, track_id, managed_pairs, delete_keys):
     # exact-case delete would leave the scan row and render a duplicate (#407).
     cleared = set(by_key) | set(delete_keys or ())
     row = conn.execute("SELECT format FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    if row and row[0] in ("mp3", "wav", "m4a"):  # elsewhere it is another field
-        cleared |= {NATIVE_NAMES[key.lower()] for key in cleared if key.lower() in NATIVE_NAMES}
+    by_format = {"mp3": _ID3_FIELDS, "wav": _ID3_FIELDS, "m4a": _M4A_FIELDS}
+    fields = by_format.get(row and row[0], _VORBIS_FIELDS)
+    for name, in_any_case in {name for key in cleared for name in fields.get(_folded(key), ())}:
+        same = "lower(key) = lower(?)" if in_any_case else "key = ?"
+        conn.execute(
+            f"DELETE FROM tags WHERE track_id = ? AND {same} AND value_blob IS NULL",
+            (track_id, name),
+        )
     for key in cleared:
         conn.execute(
             "DELETE FROM tags WHERE track_id = ? AND lower(key) = lower(?) AND value_blob IS NULL",

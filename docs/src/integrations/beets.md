@@ -126,11 +126,18 @@ A few plugins ignore that gate or are redundant in this mode:
 
 - **Field coverage:** every tag beets writes to a file (its `_media_tag_fields`)
   is synced — ReplayGain, MusicBrainz IDs, comment, lyrics, grouping, isrc,
-  multi-valued artists, and any custom field — under canonical musefs keys. The album type
-  goes under `releasetype`, the name that Picard and other readers use. Some fields are
-  served under a name that players do not look for
-  ([#886](https://github.com/Sohex/musefs/issues/886)).
+  multi-valued artists, and any custom field — where beets itself would write it. An arranger
+  in an MP3 or a WAV is not there yet
+  ([#937](https://github.com/Sohex/musefs/issues/937)).
   Read-only file facts (bitrate, length, …) are never written as tags.
+- **Names in path templates:** some fields go under the name that they have in files, and not
+  the one in beets: `albumstatus` is `$releasestatus`, `albumtype` `$releasetype`, `catalognum`
+  `$catalognumber`, `country` `$releasecountry`, `disctitle` `$discsubtitle`, `encoder`
+  `$encodedby`, and `initial_key` `$initialkey`. The original date is `$originaldate`. To have
+  one under the name in beets as well, add it to `fields:`, as in `country: country`. With
+  `original_year: original_year` a template can use the year alone.
+- **Artists** are as beets has them: `artist` is one text, "A feat. B", and `artists` has "A"
+  and "B".
 - **Merge, not replace:** beets' values win for the fields it manages; any other
   tag in the store is preserved in the view. Those come from the file when it is first
   scanned, or from another tool.

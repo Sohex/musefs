@@ -67,6 +67,23 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ### Changed
 
+- **The beets plugin writes `artist` and `artists` as beets does** (musefs #886): "A feat. B" in
+  the one, and "A" and "B" in the other, where `artist` had the list. The same goes for
+  `albumartist`, and the names to sort by and credited names of both. Folders of songs by several
+  artists can move at the next sync.
+
+- **The beets plugin uses the names that fields have in files** (musefs #886), so that players find
+  them: `releasestatus` for `albumstatus`, `catalognumber` for `catalognum`, `releasecountry` for
+  `country`, `discsubtitle` for `disctitle`, `composersort` for `composer_sort`, `encodedby` for
+  `encoder`, `initialkey` for `initial_key`, and `originaldate` for `original_year`,
+  `original_month` and `original_day`. The next sync removes the old names. A path template with
+  one of them [needs the new one](https://sohex.github.io/musefs/release-notes.html#names-of-tags-in-path-templates).
+
+- **`merge_tags` replaces more names of the same field**: `label` also `TPUB`, and the other way, for
+  every field that has a key since 2.0.0
+  ([the rule](https://sohex.github.io/musefs/integrations/python-musefs.html)). The values of
+  `NATIVE_NAMES` are tuples, and `M4A_NAMES` and `VORBIS_NAMES` are for those files.
+
 - **Lidarr: a sync leaves a track alone once another tool has changed it** (musefs #856),
   and says how many it left. An upgrade or a rename takes the changed tags and pictures
   along. Before, every sync wrote Lidarr's tags over them, and
@@ -236,6 +253,14 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   record the mime must pass one to `replace_track_art`.
 
 ### Fixed
+
+- **R128 gains from beets are in 256ths of a decibel** (musefs #886), as beets writes them.
+
+- **A part of a date that beets does not know is not written as `0`** (musefs #886), if `fields:`
+  maps it.
+
+- **A date from beets keeps its month when the day is not known** (musefs #886): `1999-04`, where
+  it was `1999`.
 
 - **Lidarr: a rename no longer deletes a track that the plugin did not write** (musefs
   #845), or one whose file has no track under its new name yet, or has another one there.

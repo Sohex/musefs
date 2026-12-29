@@ -433,8 +433,10 @@ fn info_fourcc(key: &str) -> Option<&'static [u8; 4]> {
 /// written in `order`. Returns `None` when no tag maps to an INFO field (so the
 /// chunk is omitted entirely).
 fn build_info_payload(tags: &[TagInput], order: ByteOrder) -> Result<Option<Vec<u8>>> {
+    let tags = crate::mp3::split_rows(tags);
+    let tags = crate::tagmap::join_totals(&tags, crate::mp3::frame_key);
     let entries: Vec<(&'static [u8; 4], &str)> =
-        crate::tagmap::group_by_field(tags, crate::mp3::frame_key)
+        crate::tagmap::group_by_field(&*tags, crate::mp3::frame_key)
             .into_iter()
             .filter_map(|(key, tags)| Some((info_fourcc(&key)?, tags[0].value.as_str())))
             .collect();
@@ -1236,6 +1238,19 @@ mod tests {
                 &mut vec![],
             );
             assert_eq!(read, [("title".to_string(), value.to_string())]);
+        }
+    }
+
+    #[test]
+    fn info_has_the_total_as_the_id3_chunk_has() {
+        // The second as a store of an old scan can have it, with two values in one row.
+        for number in ["3", "3\x004"] {
+            let tags = [
+                TagInput::new("tracknumber", number),
+                TagInput::new("tracktotal", "9"),
+            ];
+            let info = build_info_payload(&tags, ByteOrder::Little).unwrap();
+            assert_eq!(info.unwrap(), b"INFOITRK\x04\0\0\x003/9\0");
         }
     }
 

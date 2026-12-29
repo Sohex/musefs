@@ -26,7 +26,10 @@ segment model these layouts plug into, see
 - **Track and disc numbers, with totals**: the binary `trkn`/`disk` atoms are
   decoded to `tracknumber`/`discnumber` as `"N"` or `"N/M"` (the "N of M" total,
   matching ID3 `TRCK`/`TPOS`) and rebuilt as binary atoms with the total filled
-  in.
+  in. A `tracktotal` or `disctotal`, which the plugins write as a tag of its own, goes into
+  the atom of its number if that has no total yet. Scanned again, it is part of the number.
+- **Names to sort by**: `sonm`, `soar`, `soal`, `soaa` and `soco` are `titlesort`,
+  `artistsort`, `albumsort`, `albumartistsort` and `composersort`.
 - **Integer atoms**: `tmpo`/`cpil`/`pgap` map to the canonical `bpm`/
   `compilation`/`gapless` keys (shared with ID3 `TBPM`/`TCMP` and Vorbis) and
   are rebuilt as type-21 integer atoms. So is `stik`, the media type, under the key
@@ -37,7 +40,7 @@ segment model these layouts plug into, see
   (`mp4:©pub`) and the descriptions (`mp4:desc`, `mp4:ldes`). Text can be edited like any other
   tag, and used in a [path template](../guide/mounting.md#path-templates) with one more colon:
   `${mp4:©nrt:}`. An atom that is not all text, such as the mark for explicit songs (`rtng`), is a binary
-  tag, and is served as it was. The sort names are left out, see below.
+  tag, and is served as it was.
 - **Such an atom with a language code** (a locale other than 0) on any of its values is kept whole as
   a binary tag, also if it is text. It is served as it was, with its codes, but cannot be edited as
   text or used in a path template. If you want to use such a tag in a path template,
@@ -79,9 +82,6 @@ original from one to the other changes its path in the mount with the next scan.
   re-emitted with the `com.apple.iTunes` mean (the scan keys text freeform
   by name only). Binary freeform atoms keep their mean via the
   `----:<mean>:<name>` key.
-- The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are dropped at scan time. A plugin
-  writes an edited one under another name (`artistsort`), and the atom would still have the old
-  one ([#886](https://github.com/Sohex/musefs/issues/886)).
 - The title, the artist and the other tags that musefs has a name for keep their text, and can be
   edited and used in path templates, but lose the code that says which language the text is in.
 - A tag that a plugin writes under a name of its own does not replace the atom for the same thing:
