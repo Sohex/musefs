@@ -230,3 +230,73 @@ alternatives = """
   only when it looks.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-limit-history"
+proposed = 2026-12-28
+change = """
+The benchmarks page says again that the fingerprint had a limit, and what came of it. It is told as
+history: no limit is in force. After the "Interpretation" of "Scan fingerprint overhead (#464)":
+
+**The limit of 15% (June 2026).** When this was measured, the fingerprint was meant to add at most
+15% to a scan, or SHA-256 would be looked at again. This run, at 129%, is over that. SHA-256 was
+kept all the same, since most of the cost is the database write and not the hash, and since
+303 µs per file is little next to reading from a disk. The run with the latency of an SSD, below,
+came to 8.6%, which is within it. Where the 15% came from is not known: the plan for #464 only says
+"negligible". It is not a limit that later changes are held to.
+"""
+direction = "adds"
+where = ["docs/src/benchmarks.md"]
+reason = """
+a54837c took the limit and the decision out of the page and left the numbers, without asking. A
+reader cannot see that 129% was over a limit, or why SHA-256 stayed. Nobody who runs musefs is
+affected. It is for whoever changes the fingerprint next.
+"""
+cost = """
+Seven lines. The last sentence settles that 15% is not a limit from now on, which no one has decided
+until now. Both numbers are from before #691, which made the fingerprint read more, so nobody knows
+if the SSD run would still be within 15%.
+"""
+alternatives = """
+- Nothing: the numbers stay with no limit and no decision.
+- The old sentences back, word for word. They point to "plan Task E2 step 3" and to a "controller",
+  which mean nothing to a reader.
+- More: keep 15% as a limit for the SSD run. Then it has to be measured again now, and by someone
+  after each change to the fingerprint.
+"""
+signed_off = ""
+
+[[change]]
+id = "exclude-links-limit"
+proposed = 2026-12-28
+change = """
+The guide names a case that `--exclude` does not cover. The code stays as it is. At the end of
+"Leaving folders out":
+
+With `--follow-symlinks`, a link can lead to another link that is in a folder you left out. What
+that second link leads to, if it is outside the folder, is scanned as if the folder were not
+there. With `--force` too, that replaces the tags you edited. Files that are in the folder itself
+are left alone. To leave out such a song as well, name the first link, or the place where the
+song is.
+"""
+direction = "adds"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+The help of the flag says that a folder left out is not read. Here a link in it is. Nobody has
+reported it: it takes a link to a link in the excluded folder, `--follow-symlinks`, and for edited
+tags to be lost, `--force`.
+"""
+cost = """
+A known way to lose edited tags stays, with only a line in the guide against it, and "Data Safety" in
+CLAUDE.md says that a warning is not a safeguard. The tags go only with `--force`, which asks for that
+of every other song in the library. The guide gets a paragraph that hardly anyone needs.
+"""
+alternatives = """
+- Nothing: it stays unsaid.
+- A fix: leave out a link by each path on the way to where it leads, not only by its own name and
+  its end. The code does that already for the paths given to `--exclude`. It would cost a look at
+  each step of every link that a scan follows, and tests, for a case that nobody has reported.
+- More: say it on the guarantees page as well, as a limit of "Curated tags and tracks go only when
+  someone asked for that".
+"""
+signed_off = ""
