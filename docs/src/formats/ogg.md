@@ -8,6 +8,9 @@ model these layouts plug into, see
 [the segment model](../architecture/serving.md#the-segment-model). Native FLAC files
 are covered by [FLAC](flac.md).
 
+The mount goes by the codec for the extension, whatever the original is called: `.opus` for Opus,
+`.ogg` for Vorbis and `.oga` for FLAC.
+
 ## The Ogg invariant
 
 Original Ogg **packet payload bytes are preserved** during synthesis; page

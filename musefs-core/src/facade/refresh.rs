@@ -117,13 +117,13 @@ impl Musefs {
     ) -> Option<String> {
         let fields = tags_to_fields(tags);
         if config.skip_on_missing {
-            template.render_checked(&fields, &config.fallbacks, format.as_str())
+            template.render_checked(&fields, &config.fallbacks, format.extension())
         } else {
             Some(template.render(
                 &fields,
                 &config.fallbacks,
                 &config.default_fallback,
-                format.as_str(),
+                format.extension(),
             ))
         }
     }

@@ -84,14 +84,14 @@ PLAYBACK_FORMATS = [
         "freq": 770,
         "title": "PCM Vorbis",
         "query": "title:PCM Vorbis",
-        "served_ext": "vorbis",
+        "served_ext": "ogg",
     },
     {
         "filename": "f.oga",
         "freq": 880,
         "title": "PCM OggFLAC",
         "query": "title:PCM OggFLAC",
-        "served_ext": "oggflac",
+        "served_ext": "oga",
     },
     {
         "filename": "g.wav",

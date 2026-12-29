@@ -1019,6 +1019,11 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **Ogg Vorbis files are served as `.ogg`, and Ogg FLAC files as `.oga`**
+  ([#923](https://github.com/Sohex/musefs/issues/923)). They were `.vorbis` and `.oggflac`, which
+  programs that go by the extension do not know. Their paths in the mount change, so
+  [playlists and media libraries need an update](release-notes.md#upgrading-from-v130). [More in the guide](guide/mounting.md#path-templates).
+
 - **Songs that are hard links where SQLite writes are no longer destroyed.** SQLite keeps
   files called `library.db-wal`, `-shm` and `-journal` beside the store, and goes by their
   names alone. If one was a hard link to a song, any command wrote over the song, `mount`
