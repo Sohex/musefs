@@ -445,4 +445,4 @@ alternatives = """
   be edited, but it is a new kind of key to support for good.
 - Nothing: the promise is not true for such a file.
 """
-signed_off = ""
+signed_off = "Conor Futro"
