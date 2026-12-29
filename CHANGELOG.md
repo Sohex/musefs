@@ -538,6 +538,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scan library favorites --exclude incoming`, where `favorites` leads into
   `library/incoming`. It scanned that after all, and with `--force` replaced the tags there.
 
+- **musefs no longer crashes on FreeBSD when it starts a thread**
+  ([#914](https://github.com/Sohex/musefs/issues/914)). It brought an allocator of its own,
+  jemalloc, which got in the way of the system's, also jemalloc. Any command could end with a
+  segmentation fault. It now uses the system's, so `.musefs-metrics` has no `musefs_alloc_*`
+  values there.
+
 - **`migrate` says so if the store is an empty file**, where it stopped with
   `no such table: main.art`.
 

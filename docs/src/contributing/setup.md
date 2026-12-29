@@ -88,7 +88,8 @@ cargo fmt                                # format
 ```
 
 The `musefs` binary enables the default-on `jemalloc` feature (jemalloc global
-allocator + background purge thread). Build the system-allocator variant with
+allocator + background purge thread). It does nothing on FreeBSD, whose own allocator is jemalloc: with
+a second one in the program, threads crash as they start. Build the system-allocator variant with
 `cargo build -p musefs --no-default-features` — used for the RSS comparison
 (`scripts/rss-churn-bench.sh`) and by packagers that forbid vendored C libs.
 
@@ -123,14 +124,14 @@ truth — CI and local runs invoke the same scripts, so they can't drift:
 - `run-local.sh` — host-side orchestrator: creates and boots a FreeBSD VM under
   qemu/KVM and runs the suite in it. All artifacts go under the gitignored
   `.scratch/freebsd/`.
-- `provision.sh` — in-guest: installs `git`, `ffmpeg`, `gmake` (the default
-  `jemalloc` feature's `tikv-jemalloc-sys` build invokes `gmake`, not base
-  `make`), and the current stable Rust toolchain via `rustup` (FreeBSD's
+- `provision.sh` — in-guest: installs `git`, `ffmpeg`, and the current stable Rust toolchain via `rustup` (FreeBSD's
   packaged `rust` lags and is too old for some deps), and loads the `fusefs`
   kernel module. Run by `run-local.sh` and CI.
 - `run-e2e.sh` — in-guest: `cargo test --workspace` then the `--ignored` FUSE
   e2e suite (guards that `ffmpeg` is present so the decode/encode tests don't
-  silently skip).
+  silently skip). It turns off `fuser`'s debug assertions, one of which is wrong on
+  FreeBSD and ends the refresh thread. If you run the e2e tests there by hand, pass
+  `--config profile.dev.package.fuser.debug-assertions=false` to `cargo test` too.
 - `serial-run.py` — drives the VM over its serial console (the console driver
   used by `run-local.sh`).
 

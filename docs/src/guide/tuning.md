@@ -134,7 +134,7 @@ raise the log level to `debug` to see the individual failures behind it.
 `--expose-metrics` (default off) is a **runtime** flag that gates the virtual
 file; it is unrelated to the compile-time `metrics` cargo feature, which adds
 syscall counters (opens, preads, etc.) to the output. The jemalloc allocator
-stats require a build with the `jemalloc` feature, which is the default.
+stats require a build with the `jemalloc` feature, which is the default, and are not there on FreeBSD.
 
 The `metrics` file advertises `st_size == 0` (like `/proc`), so use an
 EOF-aware reader — `cat`, `head -c`, or the Prometheus textfile collector —
