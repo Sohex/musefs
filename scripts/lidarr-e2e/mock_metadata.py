@@ -25,14 +25,15 @@ COVER_PNG = base64.b64decode(
 )
 
 
-def _load(name):
+def _load(name, port):
     with open(os.path.join(FIXTURES_DIR, name)) as fh:
-        return json.load(fh)
+        # The fixtures have the cover at the default port of this mock.
+        return json.loads(fh.read().replace(":9701/", f":{port}/"))
 
 
-def make_handler():
-    artist = _load("artist.json")
-    album = _load("album.json")
+def make_handler(port):
+    artist = _load("artist.json", port)
+    album = _load("album.json", port)
 
     class Handler(BaseHTTPRequestHandler):
         # Lidarr's MediaCoverService issues a HEAD before downloading cover art;
@@ -91,7 +92,7 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, required=True)
     a = p.parse_args(argv)
-    ThreadingHTTPServer(("0.0.0.0", a.port), make_handler()).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", a.port), make_handler(a.port)).serve_forever()
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -18,11 +18,17 @@
 # once, with the new audio. LINK_MODE=hardlink runs the other link mode, and goes
 # on to delete the finished download, which the mount must keep serving.
 #
+# Then come the other events: a rename, an upgrade from MP3 to FLAC, an album and an
+# artist deleted with their files, and an album deleted whose files are kept.
+#
+# Two runs can go side by side, with a LIDARR_HOST_PORT and a MOCK_PORT for each.
+#
 # Usage: [LINK_MODE=symlink|hardlink] scripts/lidarr-e2e/run-e2e.sh /path/to/musefs
 set -uo pipefail
 MUSEFS="${1:?usage: run-e2e.sh /path/to/musefs}"
 : "${DOCKER:=docker}"
 : "${LIDARR_HOST_PORT:=8686}"
+: "${MOCK_PORT:=9701}"   # and the two after it
 : "${LINK_MODE:=symlink}"
 : "${LIDARR_IMAGE:?set LIDARR_IMAGE to a pinned linuxserver/lidarr@sha256:... digest}"
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/../.." && pwd)"
@@ -35,7 +41,9 @@ cleanup(){ for p in $M1 $M2 $M3; do kill "$p" 2>/dev/null||true; done
   [ -n "${MOUNT_PID:-}" ] && kill "$MOUNT_PID" 2>/dev/null||true; fusermount3 -u "$W/mnt" 2>/dev/null||true
   "$DOCKER" rm -f "$CID" >/dev/null 2>&1||true; reown "$W"; rm -rf "$W"; }
 trap cleanup EXIT
-fail(){ echo "FAIL: $*" >&2; exit 1; }
+fail(){ echo "FAIL: $*" >&2
+  [ -f "$W/store/sync.log" ] && { echo "--- syncs ---"; tail -n 60 "$W/store/sync.log"
+    echo "--- lidarr log ---"; "$DOCKER" exec "$CID" sh -c 'tail -n 40 /config/logs/lidarr.txt'; } >&2; exit 1; }
 # Rootful Docker writes bind-mounted files as real root; chown them back to the
 # runner so the host can edit/read/delete them. No-op under rootless podman
 # (already mapped to the host user) and where passwordless sudo is unavailable.
@@ -74,9 +82,9 @@ chmod +x "$W/bin/musefs"
 
 # One mount holds the downloads and the library: a hard link cannot cross two.
 echo "=== mocks ==="
-python3 "$HERE/mock_metadata.py" --port 9701 >/tmp/m1.log 2>&1 & M1=$!
-python3 "$HERE/mock_indexer.py"  --port 9702 >/tmp/m2.log 2>&1 & M2=$!
-python3 "$HERE/mock_qbit.py" --port 9703 --hash $BTIH --category music --save-path "$W/downloads" --content-path "$DL" >/tmp/m3.log 2>&1 & M3=$!
+python3 "$HERE/mock_metadata.py" --port "$MOCK_PORT" >"$W/m1.log" 2>&1 & M1=$!
+python3 "$HERE/mock_indexer.py"  --port $((MOCK_PORT + 1)) >"$W/m2.log" 2>&1 & M2=$!
+python3 "$HERE/mock_qbit.py" --port $((MOCK_PORT + 2)) --hash $BTIH --category music --save-path "$W/downloads" --content-path "$DL" >"$W/m3.log" 2>&1 & M3=$!
 sleep 1
 
 echo "=== boot Lidarr ==="
@@ -91,7 +99,7 @@ for _ in $(seq 1 90); do curl -fsS -H "X-Api-Key: $KEY" "$B/system/status" >/dev
 DB=$(find "$W/config" -name lidarr.db|head -1)
 "$DOCKER" stop -t 20 "$CID" >/dev/null
 reown "$W/config"   # lidarr.db is root-owned under rootful Docker; make it host-writable
-python3 -c "import sqlite3;c=sqlite3.connect('$DB');c.execute(\"INSERT OR REPLACE INTO Config (Key,Value) VALUES ('metadatasource',?)\",('http://$HC:9701/api/v0.4',));c.commit();c.close()" || fail "metadatasource"
+python3 -c "import sqlite3;c=sqlite3.connect('$DB');c.execute(\"INSERT OR REPLACE INTO Config (Key,Value) VALUES ('metadatasource',?)\",('http://$HC:$MOCK_PORT/api/v0.4',));c.commit();c.close()" || fail "metadatasource"
 "$DOCKER" start "$CID" >/dev/null
 for _ in $(seq 1 90); do curl -fsS -H "X-Api-Key: $KEY" "$B/system/status" >/dev/null 2>&1 && break; sleep 2; done
 
@@ -99,9 +107,9 @@ echo "=== configure ==="
 api -X POST "$B/rootfolder" -d "{\"name\":\"library\",\"path\":\"$LIB\",\"defaultQualityProfileId\":1,\"defaultMetadataProfileId\":1}" >/dev/null
 MM=$(api "$B/config/mediamanagement"|jq1 "json.dumps({**d,'allowFingerprinting':'never','useScriptImport':True,'scriptImportPath':'/musefs/bin/import_wrapper.sh'})")
 api -X PUT "$B/config/mediamanagement" -d "$MM" >/dev/null
-api -X POST "$B/downloadclient?forceSave=true" -d "{\"enable\":true,\"protocol\":\"torrent\",\"priority\":1,\"name\":\"qb\",\"implementation\":\"QBittorrent\",\"configContract\":\"QBittorrentSettings\",\"fields\":[{\"name\":\"host\",\"value\":\"$HC\"},{\"name\":\"port\",\"value\":9703},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"username\",\"value\":\"x\"},{\"name\":\"password\",\"value\":\"x\"},{\"name\":\"musicCategory\",\"value\":\"music\"}]}" >/dev/null
-api -X POST "$B/indexer?forceSave=true" -d "{\"enable\":true,\"enableRss\":false,\"enableAutomaticSearch\":true,\"enableInteractiveSearch\":true,\"protocol\":\"torrent\",\"priority\":25,\"name\":\"idx\",\"implementation\":\"Torznab\",\"configContract\":\"TorznabSettings\",\"fields\":[{\"name\":\"baseUrl\",\"value\":\"http://$HC:9702\"},{\"name\":\"apiPath\",\"value\":\"/api\"},{\"name\":\"categories\",\"value\":[3040]},{\"name\":\"minimumSeeders\",\"value\":1}]}" >/dev/null
-api -X POST "$B/notification?forceSave=true" -d '{"onReleaseImport":true,"name":"musefs","implementation":"CustomScript","configContract":"CustomScriptSettings","fields":[{"name":"path","value":"/musefs/bin/sync_wrapper.sh"}]}' >/dev/null
+api -X POST "$B/downloadclient?forceSave=true" -d "{\"enable\":true,\"protocol\":\"torrent\",\"priority\":1,\"name\":\"qb\",\"implementation\":\"QBittorrent\",\"configContract\":\"QBittorrentSettings\",\"fields\":[{\"name\":\"host\",\"value\":\"$HC\"},{\"name\":\"port\",\"value\":$((MOCK_PORT + 2))},{\"name\":\"useSsl\",\"value\":false},{\"name\":\"username\",\"value\":\"x\"},{\"name\":\"password\",\"value\":\"x\"},{\"name\":\"musicCategory\",\"value\":\"music\"}]}" >/dev/null
+api -X POST "$B/indexer?forceSave=true" -d "{\"enable\":true,\"enableRss\":false,\"enableAutomaticSearch\":true,\"enableInteractiveSearch\":true,\"protocol\":\"torrent\",\"priority\":25,\"name\":\"idx\",\"implementation\":\"Torznab\",\"configContract\":\"TorznabSettings\",\"fields\":[{\"name\":\"baseUrl\",\"value\":\"http://$HC:$((MOCK_PORT + 1))\"},{\"name\":\"apiPath\",\"value\":\"/api\"},{\"name\":\"categories\",\"value\":[3040]},{\"name\":\"minimumSeeders\",\"value\":1}]}" >/dev/null
+api -X POST "$B/notification?forceSave=true" -d '{"onReleaseImport":true,"onRename":true,"onAlbumDelete":true,"onArtistDelete":true,"name":"musefs","implementation":"CustomScript","configContract":"CustomScriptSettings","fields":[{"name":"path","value":"/musefs/bin/sync_wrapper.sh"}]}' >/dev/null
 
 echo "=== add Komiku ==="
 LK=$(api "$B/artist/lookup?term=lidarr:$MBID")
@@ -197,6 +205,25 @@ assert any(s.get("disposition",{}).get("attached_pic") for s in streams), "no at
 print("  [ok] served file carries embedded cover art")
 PY
 echo "=== upgrade ==="
+# Have Lidarr carry out the command $1, and wait for it to be done.
+lidarr_command(){
+  local id state=""
+  id=$(api -X POST "$B/command" -d "$1" | jq1 "d['id']") || fail "Lidarr does not take the command $1"
+  for _ in $(seq 1 120); do
+    state=$(api "$B/command/$id" | jq1 "d['status']")
+    case $state in completed) return;; queued|started) sleep 0.5;; *) break;; esac
+  done
+  fail "Lidarr's command is $state: $1"
+}
+# Import what is in the folder, in place of what the album has.
+manual_import(){
+  local cmd
+  cmd=$(curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$1" \
+    --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" |
+    jq1 "json.dumps({'name':'ManualImport','importMode':'copy','replaceExistingFiles':True,'files':[{'path':x['path'],'artistId':x['artist']['id'],'albumId':x['album']['id'],'albumReleaseId':x['albumReleaseId'],'trackIds':[t['id'] for t in x['tracks']],'quality':x['quality']} for x in d]})") ||
+    fail "Lidarr cannot import $1"
+  lidarr_command "$cmd"
+}
 audio(){ ffmpeg -hide_banner -loglevel error -i "$1" -map 0:a -f md5 -; }
 fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""
 # The same track with different audio, imported over the first the way Lidarr's
@@ -204,11 +231,8 @@ fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""
 NEW="$W/downloads/Komiku-upgrade/01 - The calling.flac"; mkdir -p "$(dirname "$NEW")"
 ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af volume=0.5 -map_metadata 0 "$NEW" || fail "ffmpeg upgrade"
 [ "$(audio "$BACKING")" != "$(audio "$NEW")" ] || fail "the upgrade has the same audio"
-CMD=$(curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$(dirname "$NEW")" \
-  --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" |
-  jq1 "json.dumps({'name':'ManualImport','importMode':'copy','replaceExistingFiles':True,'files':[{'path':x['path'],'artistId':x['artist']['id'],'albumId':x['album']['id'],'albumReleaseId':x['albumReleaseId'],'trackIds':[t['id'] for t in x['tracks']],'quality':x['quality']} for x in d]})")
 STAMP="$(stat -L -c %i "$LIBFILE")"
-api -X POST "$B/command" -d "$CMD" >/dev/null
+manual_import "$(dirname "$NEW")"
 synced(){ python3 - "$W/store/store.db" "$LIBFILE" <<'PY'
 import os,sqlite3,sys
 rows=sqlite3.connect(sys.argv[1]).execute("SELECT backing_ino FROM tracks").fetchall()
@@ -231,4 +255,129 @@ if [ "$LINK_MODE" = hardlink ]; then
   [ "$(audio "$SERVED")" = "$(audio "$LIBFILE")" ] || fail "the mount stopped serving the file when its download was deleted"
   echo "  [ok] still served once the download is deleted"
 fi
+
+# From here on Lidarr says itself where a file is, and the wrapper when a sync is done.
+events(){ wc -l < "$W/store/events.log"; }
+# Wait for the sync of event $1 that comes after the first $2 syncs.
+wait_sync(){
+  local new
+  for _ in $(seq 1 60); do
+    new="$(tail -n "+$(($2 + 1))" "$W/store/events.log" | grep "^$1 ")" && break; sleep 1
+  done
+  [ "$new" = "$1 0" ] || fail "expected one $1 sync that succeeds, got: '$new'"
+}
+library_file(){ api "$B/trackfile?artistId=$ART_ID" | jq1 "d[0]['path'] if len(d)==1 else ''"; }
+album_id(){ api "$B/album?artistId=$ART_ID" | jq1 "d[0]['id'] if d else ''"; }
+stage(){ # a new download $1, of the first one's audio at volume $2
+  mkdir -p "$(dirname "$1")"
+  ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af "volume=$2" -map_metadata 0 "$1" || fail "ffmpeg $1"
+  sha256sum "$1" >> "$W/downloads.sha256"
+}
+store_rows(){ python3 - "$W/store/store.db" <<'PY'
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+for row in c.execute("SELECT id, backing_path FROM tracks ORDER BY id").fetchall():
+    print(row, c.execute("SELECT key, value, value_blob FROM tags WHERE track_id=? ORDER BY 1,2,3", row[:1]).fetchall(),
+          c.execute("SELECT count(*) FROM track_art WHERE track_id=?", row[:1]).fetchone())
+PY
+}
+remount(){
+  if [ -n "$MOUNT_PID" ]; then fusermount3 -u "$W/mnt"; wait "$MOUNT_PID" 2>/dev/null; fi
+  reown "$W/store"
+  "$MUSEFS" mount "$W/mnt" --db "$W/store/store.db" & MOUNT_PID=$!
+  for _ in $(seq 1 30); do mountpoint -q "$W/mnt" && return; sleep 1; done
+  fail "no mount"
+}
+# The store and the mount have the one file $1, with Lidarr's tags, and it is download $2.
+only_serves(){
+  [ -e "$1" ] || fail "Lidarr's file is not there: '$1'"
+  [ "$1" -ef "$2" ] || fail "$1 is not $2"
+  python3 - "$W/store/store.db" "$1" <<'PY' || fail "the store does not have $1, and only it"
+import os,sqlite3,sys
+rows=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT backing_path FROM tracks")]
+rows=[r if isinstance(r,bytes) else os.fsencode(r) for r in rows]
+assert rows==[os.fsencode(os.path.realpath(sys.argv[2]))], rows
+PY
+  remount
+  local served; served="$(find "$W/mnt" -type f)"
+  [ "$(printf '%s\n' "$served" | grep -c .)" = 1 ] || fail "expected one served file: $served"
+  [ "${served##*.}" = "${2##*.}" ] || fail "$served is served for $2"
+  [ "$(audio "$served")" = "$(audio "$2")" ] || fail "the mount does not serve the audio of $2"
+  ffprobe -hide_banner -loglevel error -show_format -of json "$served" | python3 -c '
+import json,sys
+t={k.lower():v for k,v in json.load(sys.stdin)["format"].get("tags",{}).items()}
+got=(t.get("artist"),t.get("album_artist") or t.get("albumartist"),t.get("title"),(t.get("date") or "")[:10])
+assert got==("Komiku","Komiku","The calling","2020-05-03"), got' || fail "the mount does not serve Lidarr's tags"
+}
+serves_nothing(){
+  [ -z "$(store_rows)" ] || fail "the store still has: $(store_rows)"
+  remount
+  [ -z "$(find "$W/mnt" -type f)" ] || fail "the mount still has: $(find "$W/mnt" -type f)"
+}
+downloads_untouched(){ sha256sum --quiet -c "$W/downloads.sha256" || fail "a download was changed or deleted"; }
+wait_album(){
+  ALBID=""; for _ in $(seq 1 40); do ALBID="$(album_id 2>/dev/null)"; [ -n "$ALBID" ] && break; sleep 2; done
+  [ -n "$ALBID" ] || fail "Lidarr has no album"
+  # It can still be at the refresh that brought the album, and the scan after that.
+  for _ in $(seq 1 60); do
+    [ "$(api "$B/command" | jq1 "sum(c['status'] in ('queued','started') for c in d)")" = 0 ] && return; sleep 1
+  done
+  fail "Lidarr does not get done with its commands"
+}
+sha256sum "$BACKING" > "$W/downloads.sha256"
+[ "$LINK_MODE" = symlink ] && sha256sum "$NEW" >> "$W/downloads.sha256"
+
+echo "=== rename ==="
+NOW="$(library_file)"; CONTENT="$W/content.flac"; cp "$NOW" "$CONTENT"; INO="$(stat -L -c %i "$NOW")"
+NAMING=$(api "$B/config/naming" | jq1 "json.dumps({**d,'renameTracks':True,'standardTrackFormat':'Renamed {track:00} - {Track Title}'})")
+api -X PUT "$B/config/naming" -d "$NAMING" >/dev/null
+RENAME=$(api "$B/rename?artistId=$ART_ID" | jq1 "json.dumps({'name':'RenameFiles','artistId':$ART_ID,'files':[x['trackFileId'] for x in d]})")
+SEEN=$(events); lidarr_command "$RENAME"; wait_sync Rename "$SEEN"
+RENAMED="$(library_file)"
+[ "$RENAMED" != "$NOW" ] && [ ! -e "$NOW" ] && [ ! -L "$NOW" ] || fail "Lidarr did not rename $NOW: $RENAMED"
+[ "$(stat -L -c %i "$RENAMED")" = "$INO" ] || fail "$RENAMED is another file"
+if [ "$LINK_MODE" = symlink ]; then only_serves "$RENAMED" "$NEW"; else only_serves "$RENAMED" "$RENAMED"; fi
+cmp "$RENAMED" "$CONTENT" || fail "the rename changed the file"
+downloads_untouched
+echo "  [ok] the mount serves the renamed file, and only it: $(basename "$RENAMED")"
+
+echo "=== delete an album with its files ==="
+wait_album
+SEEN=$(events); api -X DELETE "$B/album/$ALBID?deleteFiles=true&addImportListExclusion=false" >/dev/null; wait_sync AlbumDeleted "$SEEN"
+[ ! -e "$RENAMED" ] && [ ! -L "$RENAMED" ] || fail "Lidarr did not delete $RENAMED"
+serves_nothing; downloads_untouched
+echo "  [ok] its track is gone, and the downloads are not"
+
+echo "=== upgrade from MP3 to FLAC ==="
+lidarr_command "{\"name\":\"RefreshArtist\",\"artistId\":$ART_ID}"; wait_album
+MP3="$W/downloads/Komiku-mp3/01 - The calling.mp3"; stage "$MP3" 0.8
+SEEN=$(events); manual_import "$(dirname "$MP3")"; wait_sync AlbumDownload "$SEEN"
+OLD="$(library_file)"; only_serves "$OLD" "$MP3"
+FLAC="$W/downloads/Komiku-flac/01 - The calling.flac"; stage "$FLAC" 0.6
+SEEN=$(events); manual_import "$(dirname "$FLAC")"; wait_sync AlbumDownload "$SEEN"
+NOW="$(library_file)"
+[ ! -e "$OLD" ] && [ ! -L "$OLD" ] || fail "Lidarr did not replace $OLD"
+only_serves "$NOW" "$FLAC"; downloads_untouched
+echo "  [ok] the mount serves the FLAC, and no longer the MP3"
+
+echo "=== delete an artist with the files ==="
+SEEN=$(events); api -X DELETE "$B/artist/$ART_ID?deleteFiles=true&addImportListExclusion=false" >/dev/null; wait_sync ArtistDeleted "$SEEN"
+[ ! -e "$NOW" ] && [ ! -L "$NOW" ] || fail "Lidarr did not delete $NOW"
+serves_nothing; downloads_untouched
+echo "  [ok] the artist's track is gone, and the downloads are not"
+
+echo "=== delete an album and keep its files ==="
+ART_ID=$(api -X POST "$B/artist" -d "$ADD" | jq1 "d['id']") || fail "artist not added again"
+wait_album
+# The MP3, since Lidarr keeps the record of the deleted FLAC for a while, and refuses
+# another file at the same path until then.
+SEEN=$(events); manual_import "$(dirname "$MP3")"; wait_sync AlbumDownload "$SEEN"
+NOW="$(library_file)"; only_serves "$NOW" "$MP3"; BEFORE="$(store_rows)"
+SEEN=$(events); api -X DELETE "$B/album/$ALBID?deleteFiles=false&addImportListExclusion=false" >/dev/null; wait_sync AlbumDeleted "$SEEN"
+[ -z "$(album_id)" ] || fail "Lidarr still has the album"
+[ "$(store_rows)" = "$BEFORE" ] || fail "the track changed: $(store_rows)"
+only_serves "$NOW" "$MP3"; downloads_untouched
+echo "  [ok] its track is still served, with Lidarr's tags"
+
+grep -v ' 0$' "$W/store/events.log" && fail "a sync failed"
 echo "lidarr-e2e ($LINK_MODE): PASS"
