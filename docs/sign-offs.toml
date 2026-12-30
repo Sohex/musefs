@@ -2148,3 +2148,26 @@ alternatives = """
 - Nothing: half of the mutants are tested only when a pull request changes their lines.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "the-mutant-entries-corrected"
+proposed = 2026-12-30
+change = """
+Three corrections of the entries of today on the mutation tests.
+- `mutants-of-the-mount-code` describes a test in `musefs-fuse/tests/closing.rs`, that a program that asks whether it may read a file is told yes. It
+  does not name that file in `where`. The test needs a mount, so it is run with `--ignored`, like the others there.
+- `the-weekly-mutants-are-of-all-files` skips three mutants that hang and says that they are of the size `WINDOW_FLOOR`. They are of `WINDOW_ABS_CAP`,
+  the constant after it.
+- `more-core-and-format-mutants-are-tested` does away with 8 mutants by rewriting. Four of them stay on the list: two capacities and the count of candidates in
+  `ingest_unit` are clearer as they are. So 22 leave the list, not 26.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/closing.rs", ".cargo/mutants.toml"]
+reason = """
+The first two are mistakes in the entries. The third is the maintainer's word: no contrived changes only to have a mutant tested.
+"""
+cost = "One more test that does not run without `--ignored`. CI runs it."
+alternatives = """
+- Without the test: the mutant of `access` goes on the list, though a program that asks would get an I/O error if it were real.
+"""
+signed_off = ""
