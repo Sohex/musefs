@@ -1,0 +1,16 @@
+{
+  "flac-short.flac": "f4e7fe9cc614a8915076f3a36a5ef3d4e796c17cae6547b0e6919ee9451513a6",
+  "flac-long.flac": "2f2a78e5ed9a3276ff0a9abc9b757847e5b4d59a21a9e6b5376d5d4dd86cc425",
+  "mp3-short.mp3": "7721d9ec925f80e7d81ff322b1a2e00c164c9a0fbedb90c09ed3ebd4398c8652",
+  "mp3-long.mp3": "1eb58b67167d82e0bc9e8bd107cd98e830667712b6efcb3d1a6993e292cac0f3",
+  "wav-short.wav": "50bfffdc965089f71a256c85ca2598ec2efa336bac334157b42e1317660b6501",
+  "wav-long.wav": "8adc4ec00e6fd89935c34c4e39b9fc19955fe43b8ec2c4c4804feecfa7b9fbf5",
+  "m4a-short.m4a": "369e0d42b043f05b0a9b358f82351a94274866fa3b93a01fdc0f5032888b2228",
+  "m4a-long.m4a": "2f47eed02c820caf2a2f0beeabe59daa38390aca321e0f92f055a3608ab9c588",
+  "opus-short.opus": "345057c0f2add92f68aa3b8aaa7de288844a92939b04f5a95fdd17f9688d17a1",
+  "opus-long.opus": "2778bcd69c307c7f709fa2e2484442f0ebf07c212a80b730baabaa2cc97c0403",
+  "vorbis-short.ogg": "3ecb377ddca91a91d022b529d8e1b0ece9b6ead53c918d1e4faadb01a030c8f1",
+  "vorbis-long.ogg": "3c53cbc36deded757058fc332a911ee08b23f5018ba20b13e47faa003aebfeb9",
+  "oggflac-short.oga": "28bd36e5de584b6542e8784b790d9d9de1eccdf216e14abd8459d67f0ba089c2",
+  "oggflac-long.oga": "5eb30f5e8b6ff235997a5a685acb40c01d642444612bc988568988c47e2d9ffd"
+}

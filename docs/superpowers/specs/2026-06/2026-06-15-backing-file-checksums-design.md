@@ -126,6 +126,12 @@ probe/parse logic or the canonical encoding invalidates stored fingerprints (the
 them is cheap — a metadata-only reprobe (bounded reads), not a whole-library
 read.
 
+> **Note, 2026-12-29 (#949):** this no longer holds. The fingerprint is now a hash of the bytes
+> that the tags are in, cut at the places the probe finds, which do not vary with the window
+> either. Nothing had the fingerprints of unchanged files computed again, and the mount (#830) and
+> `revalidate` (#890) have come to rely on them too. See `fingerprint-of-file-bytes` in
+> `docs/sign-offs.toml`, and `docs/src/architecture/store.md` for what is hashed.
+
 ### Full hash — authoritative arbiter
 
 SHA-256 of the entire backing file, stored as 64-char hex (matching the existing

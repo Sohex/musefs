@@ -144,15 +144,44 @@ storage class so the two spellings cannot become two rows for one file. The
 read-only-derived columns — like `structural_blocks`, they are never part of
 the editable tag contract and external tools never write them.
 
-`fingerprint` is a SHA-256 over the probe's parsed output — format, audio
-bounds, text tags, art, binary tags, structural blocks — plus the file's own header
-where a served one is made from it, plus three bounded
-windows of sampled audio, taken at the start, midpoint and end of the audio
-region. The header is what stands before the audio of a WAV or an Ogg, and an M4A's
-`ftyp` and `moov`. Without it, a WAV given another sample rate kept its fingerprint
-([#837](https://github.com/Sohex/musefs/issues/837)). It is deterministic per file and excludes every filesystem stamp such
+`fingerprint` is a SHA-256 of bytes of the file, and not of the tags that are read from
+them. So a version of musefs that reads some tag in another way still finds the
+fingerprint that a file had ([#949](https://github.com/Sohex/musefs/issues/949)). Each
+field is hashed after its length, and every number is 8 bytes, little-endian:
+
+1. `musefs-fingerprint-v3`;
+2. the format, as in `tracks.format`;
+3. where the audio starts, and 4. how long it is;
+5. the SHA-256 of the parts outside the audio, each after its length;
+6. the audio, if it is no longer than 24 KiB, or else 8 KiB each from its start, middle
+   and end.
+
+The parts outside the audio are:
+
+| Format | Parts |
+| ------ | ----- |
+| FLAC, Ogg | all that comes before the audio |
+| MP3 | all that comes before the audio; each ID3v2 tag after it |
+| WAV | all that comes before the audio; each `id3 `, `ID3 `, `CSET` and `LIST`/`INFO` chunk after it, with its header and without the byte that pads an odd length |
+| M4A | `ftyp`; `moov` |
+
+What musefs makes nothing of is not covered, such as an ID3v1 tag that it takes off the
+end, a `free` box or a `bext` chunk after the audio. The parts also hold what a served
+header copies from the file's own, such as a WAV's sample rate
+([#837](https://github.com/Sohex/musefs/issues/837)).
+
+`musefs-core/tests/fingerprints.rs` has the fingerprints of some files written down,
+which a script computed that shares no code with musefs. Nothing computes a stored
+fingerprint again while its file does not change, so once a release has a definition,
+another one takes a migration that clears them. A version that finds the audio of some
+files at another place gives those files another fingerprint too.
+
+A file that is written anew with the same tags in other bytes has another fingerprint,
+even if its audio stays in its place.
+
+The fingerprint is deterministic per file and excludes every filesystem stamp such
 as `mtime`/`ctime`. The audio windows are what make it content-discriminating
-outside FLAC: the parsed output alone carries no audio bytes for MP3, M4A, Ogg
+outside FLAC: without them it had no audio bytes for MP3, M4A, Ogg
 or WAV, so two different files with the same tags, the same art and an equal
 audio length used to share one fingerprint, and a move could retarget the wrong
 one. Sampling adds at most 24 KiB of positioned reads per file, against the

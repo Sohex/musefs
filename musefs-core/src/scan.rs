@@ -1075,19 +1075,17 @@ pub(crate) struct Probed {
     structural_blocks: Vec<(String, Vec<u8>)>,
     /// The tags and pictures that could not be read, and so are not among these.
     skipped: Skipped,
-    /// A digest of the file's own header, where serving copies from it; see
-    /// [`own_header`].
-    own_header: Option<[u8; 32]>,
+    /// A digest of the file's bytes that are not audio; see [`digest_of_parts`].
+    outside_audio: [u8; 32],
 }
 
-/// The digest of what a served header copies from the file's own: a WAV's `fmt ` and
-/// `fact`, an Ogg's stream headers, an M4A's `ftyp` and `moov`. None of it is a tag, and
-/// none of it is audio, so without this the fingerprint said nothing about it: a WAV
-/// given another sample rate kept the one it had (#837).
+/// The digest of the `parts` of a file outside its audio, as they are in the file: all that
+/// comes before the audio, or an M4A's `ftyp` and `moov`, and the tags after it.
 ///
-/// FLAC's equivalent is among the structural blocks, and an MP3 has none, since its
-/// first frame counts as audio.
-fn own_header(parts: &[&[u8]]) -> [u8; 32] {
+/// It is what the fingerprint knows of the tags, so that it does not depend on how they are
+/// read (#949), and of what a served header copies from the file's own (#837). So which
+/// parts there are may not depend on it either, nor on how much of the file was read.
+fn digest_of_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for part in parts {
@@ -1123,6 +1121,7 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         let absent = id3.binary_tags.into_iter();
         binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
     }
+    let after = wav::tag_chunks_after_audio(metadata);
     Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,
@@ -1132,7 +1131,7 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         binary_tags,
         structural_blocks: Vec::new(),
         skipped,
-        own_header: Some(own_header(&[front])),
+        outside_audio: digest_of_parts([front].into_iter().chain(after)),
     }
 }
 
@@ -1171,6 +1170,14 @@ fn with_credits_as_text(mut probed: Probed) -> Probed {
 /// Shared by the bounded and full-buffer probe paths.
 fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds) -> Probed {
     let metadata = mp3::read_metadata(front, tail, file_len, bounds);
+    let tail_start = file_len - tail.len() as u64;
+    // Found from the end of the file, so `tail` has them whole.
+    let after = bounds
+        .id3v2_tags
+        .iter()
+        .filter(|tag| tag.start >= bounds.audio_offset)
+        .map(|tag| &tail[usize_from(tag.start - tail_start)..usize_from(tag.end - tail_start)]);
+    let before = before_audio(front, bounds.audio_offset);
     Probed {
         format: Format::Mp3,
         audio_offset: bounds.audio_offset,
@@ -1180,7 +1187,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         binary_tags: metadata.binary_tags,
         structural_blocks: Vec::new(),
         skipped: metadata.skipped,
-        own_header: None,
+        outside_audio: digest_of_parts([before].into_iter().chain(after)),
     }
 }
 
@@ -1215,7 +1222,7 @@ fn flac_probed(prefix: &[u8], scan: &flac::FlacScan) -> Probed {
         binary_tags,
         structural_blocks,
         skipped,
-        own_header: None,
+        outside_audio: digest_of_parts([before_audio(prefix, scan.audio_offset)]),
     }
 }
 
@@ -1243,7 +1250,7 @@ fn ogg_probed(prefix: &[u8], codec: ogg::Codec, audio_offset: u64, audio_length:
         binary_tags: Vec::new(),
         structural_blocks: Vec::new(),
         skipped,
-        own_header: Some(own_header(&[before_audio(prefix, audio_offset)])),
+        outside_audio: digest_of_parts([before_audio(prefix, audio_offset)]),
     }
 }
 
@@ -1322,7 +1329,7 @@ pub(crate) fn probe_full(path: &Path, bytes: &[u8]) -> Option<Probed> {
             binary_tags,
             structural_blocks: Vec::new(),
             skipped,
-            own_header: Some(own_header(&[&scan.ftyp, &scan.moov])),
+            outside_audio: digest_of_parts([&*scan.ftyp, &*scan.moov]),
         })
     } else if has_ogg_ext(path) {
         let scan = ogg::locate_audio(bytes).ok()?;
@@ -1596,11 +1603,11 @@ fn checksums_of(
     Ok(match tier {
         ChecksumTier::None => Checksums::default(),
         ChecksumTier::Fingerprint => Checksums {
-            fingerprint: Some(fingerprint_of(p, &audio_sample(file, p)?)),
+            fingerprint: Some(fingerprint_of(p.identity(), &audio_sample(file, p)?)),
             content_hash: None,
         },
         ChecksumTier::Full => Checksums {
-            fingerprint: Some(fingerprint_of(p, &audio_sample(file, p)?)),
+            fingerprint: Some(fingerprint_of(p.identity(), &audio_sample(file, p)?)),
             content_hash: Some(full_file_hash(file)?),
         },
     })
@@ -1647,8 +1654,8 @@ fn probe_file_caught(
 /// scanned, or `None` when the file is no longer the one the row describes.
 ///
 /// The proof is the one `revalidate` goes by when it keeps `content_version`
-/// across such a change: the fingerprint covers the audio bounds, the tags, the
-/// art and samples of the audio, so an equal one means the stored layout still
+/// across such a change: the fingerprint covers the audio bounds, the bytes
+/// with the tags and the art, and samples of the audio, so an equal one means the stored layout still
 /// fits the file. A rewrite between the samples, at the same size and with its
 /// mtime put back, passes here. That is so for a row with a full hash as well, which a
 /// revalidate would hold to it: this runs while something waits to open or list the
@@ -1731,7 +1738,7 @@ fn probe_body(
             binary_tags,
             structural_blocks: Vec::new(),
             skipped,
-            own_header: Some(own_header(&[&scan.ftyp, &scan.moov])),
+            outside_audio: digest_of_parts([&*scan.ftyp, &*scan.moov]),
         }));
     }
 
@@ -4152,7 +4159,7 @@ struct Distrusted {
 /// replaces the fingerprint that could be the evidence for another file.
 ///
 /// Every changed file is probed for this. Its size does not tell which of them need not be:
-/// a tag after the audio changes the size and not the fingerprint.
+/// an ID3v1 tag after the audio changes the size and not the fingerprint.
 ///
 /// `known` says whether a track is still as the store has it: a preview leaves out what the
 /// passes before it would have changed.
@@ -4747,7 +4754,7 @@ const AUDIO_SAMPLE_BYTES: u64 = 8 << 10;
 /// the file's audio region, concatenated.
 ///
 /// This is what makes a non-FLAC fingerprint content-discriminating (#691).
-/// Before it, the fingerprint hashed only the probe's *parsed* output — tags,
+/// Before it, the fingerprint hashed only what the probe *parsed* — tags,
 /// art, audio bounds — plus structural blocks, which are FLAC-only and carry
 /// STREAMINFO's MD5 of the unencoded audio. Every other format therefore
 /// contributed no audio bytes at all, so two different MP3/M4A/Ogg/WAV files
@@ -4789,55 +4796,53 @@ fn audio_sample(file: &std::fs::File, p: &Probed) -> std::io::Result<Vec<u8>> {
 /// domain changes, so a value computed under an older definition is
 /// structurally distinct rather than silently reinterpreted. `MIGRATION_V4`
 /// retired the v1 values this way (audio sampling made every one of them stale).
-const FINGERPRINT_DOMAIN: &[u8] = b"musefs-fingerprint-v2";
+/// No release had v2, which hashed the tags as they were read (#949).
+///
+/// Once a release has a version, a new one takes a migration that clears the stored
+/// values: nothing else has them computed again for files that did not change.
+const FINGERPRINT_DOMAIN: &[u8] = b"musefs-fingerprint-v3";
 
-/// SHA-256 of the probe's parsed output plus `audio_sample`'s bytes,
-/// hex-encoded. This is the cheap content fingerprint: deterministic per file
-/// (the parsed `Probed` is window- and format-independent, and the sample
-/// offsets are derived from the audio bounds), and excludes every
-/// filesystem-stamp field. Length-prefix every variable-length field so
-/// concatenation can't alias.
-pub(crate) fn fingerprint_of(p: &Probed, audio_sample: &[u8]) -> String {
+/// What a fingerprint is of, but for the samples of the audio. The tags are not in it as
+/// they were read, only as the bytes they are in, so that a file keeps its fingerprint when
+/// a later version reads them in another way (#949).
+#[derive(Clone, Copy)]
+struct Identity {
+    format: Format,
+    audio_offset: u64,
+    audio_length: u64,
+    outside_audio: [u8; 32],
+}
+
+impl Probed {
+    fn identity(&self) -> Identity {
+        Identity {
+            format: self.format,
+            audio_offset: self.audio_offset,
+            audio_length: self.audio_length,
+            outside_audio: self.outside_audio,
+        }
+    }
+}
+
+/// SHA-256 of `file` and of `audio_sample`'s bytes, hex-encoded. This is the cheap content
+/// fingerprint: deterministic per file (none of it depends on how much the probe read at
+/// once), and without any filesystem-stamp field. Each field of variable length has its
+/// length in front of it, so concatenation can't alias.
+///
+/// `tests/fingerprints.rs` has values of it written down, and how they are computed.
+fn fingerprint_of(file: Identity, audio_sample: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    // Inner fn (not a closure) so it doesn't hold a borrow of `h` across the
-    // direct `h.update(...)` calls below.
-    fn feed(h: &mut Sha256, bytes: &[u8]) {
+    let mut h = Sha256::new();
+    let mut feed = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
-    }
-    let mut h = Sha256::new();
-    feed(&mut h, FINGERPRINT_DOMAIN);
-    feed(&mut h, p.format.as_str().as_bytes());
-    h.update(p.audio_offset.to_le_bytes());
-    h.update(p.audio_length.to_le_bytes());
-    h.update((p.tags.len() as u64).to_le_bytes());
-    for (k, v) in &p.tags {
-        feed(&mut h, k.as_bytes());
-        feed(&mut h, v.as_bytes());
-    }
-    h.update((p.pictures.len() as u64).to_le_bytes());
-    for pic in &p.pictures {
-        feed(&mut h, pic.mime.as_bytes());
-        h.update(u64::from(pic.picture_type.get()).to_le_bytes());
-        feed(&mut h, pic.description.as_bytes());
-        h.update(u64::from(pic.width).to_le_bytes());
-        h.update(u64::from(pic.height).to_le_bytes());
-        feed(&mut h, &pic.data);
-    }
-    h.update((p.binary_tags.len() as u64).to_le_bytes());
-    for bt in &p.binary_tags {
-        feed(&mut h, bt.key.as_bytes());
-        feed(&mut h, &bt.payload);
-    }
-    h.update((p.structural_blocks.len() as u64).to_le_bytes());
-    for (kind, body) in &p.structural_blocks {
-        feed(&mut h, kind.as_bytes());
-        feed(&mut h, body);
-    }
-    if let Some(digest) = &p.own_header {
-        feed(&mut h, digest);
-    }
-    feed(&mut h, audio_sample);
+    };
+    feed(FINGERPRINT_DOMAIN);
+    feed(file.format.as_str().as_bytes());
+    feed(&file.audio_offset.to_le_bytes());
+    feed(&file.audio_length.to_le_bytes());
+    feed(&file.outside_audio);
+    feed(audio_sample);
     format!("{:x}", base16ct::HexDisplay(&h.finalize()))
 }
 

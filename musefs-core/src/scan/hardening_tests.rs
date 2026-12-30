@@ -1400,7 +1400,7 @@ fn scan_ingests_binary_tags_and_promotes() {
 fn probed_with_mixed_binary_tags() -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1574,7 +1574,7 @@ fn picture_of_len(len: usize) -> EmbeddedPicture {
 fn probed_with_pictures(pictures: Vec<EmbeddedPicture>) -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1846,7 +1846,7 @@ fn check_storable_rejects_flac_tags_that_cannot_fit_a_comment_block() {
 fn probed_with_text_tags(tags: &[(&str, &str)]) -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Mp3,
         audio_offset: 0,
         audio_length: 0,
@@ -1936,7 +1936,7 @@ fn ingest_bulk_skips_empty_and_cleans_control_char_keys() {
 fn probed_with_duplicate_structural_kind() -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1981,7 +1981,7 @@ fn ingest_assigns_sequential_structural_ordinals_per_kind() {
 fn probed_with_duplicate_tag_key() -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -2053,7 +2053,7 @@ fn ingest_bulk_assigns_sequential_structural_ordinals_per_kind() {
 fn probed_with_key_in_both_tag_classes() -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: musefs_db::Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -2142,7 +2142,7 @@ fn ingest_numbers_binary_tags_per_key() {
             },
             Probed {
                 skipped: Skipped::default(),
-                own_header: None,
+                outside_audio: [0; 32],
                 format: musefs_db::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,

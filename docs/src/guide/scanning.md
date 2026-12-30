@@ -221,11 +221,10 @@ as unchanged and stays. Leave the option out to find it.
 `fingerprint`) controls what content checksums `scan` computes and stores.
 
 - **`none`** — no checksums (legacy behavior).
-- **`fingerprint`** — compute a cheap fingerprint for each file, derived from
-  the probe's parsed output (tags, audio bounds, embedded art) plus three
+- **`fingerprint`** — compute a cheap fingerprint for each file, from the bytes that
+  its tags and art are in, where its audio is, and three
   bounded windows of audio sampled at the start, midpoint and end of the audio
-  region, and the file's own header where a served one is made from it (WAV, Ogg and
-  M4A). This is the default: it rides the existing probe, adding at most
+  region ([exactly what](../architecture/store.md#the-external-writer-contract)). This is the default: it rides the existing probe, adding at most
   24 KiB of positioned reads per file and no whole-file pass, and it is
   sufficient for routine move detection. The audio windows are what make it so
   for every format — without them, two different MP3, M4A, Ogg or WAV files
@@ -279,6 +278,10 @@ fingerprint, and once their files move nothing can give them one: `revalidate`
 ignores files at new paths, and the old ones are gone. Run a fingerprint-tier
 `musefs revalidate` over them *before* moving the files, while each row still
 points at its file.
+
+Scan between moving files and saving them in a tagger. A file that was moved and also
+rewritten is not recognised, even if the tagger wrote the same tags, only in other bytes: it
+gets a new track without the tags you edited, and a prune deletes the old one.
 
 A `content_hash` only ever describes the file a row currently points at. A pass
 that computes no full hash — a `fingerprint`-tier revalidate of a rewritten file,

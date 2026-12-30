@@ -282,6 +282,10 @@ files move or drives come back.
   takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
 - A prune takes a renamed file for a deleted one, if no `scan` has come before it
   ([#889](https://github.com/Sohex/musefs/issues/889)).
+- A file that was moved, and rewritten before the next scan, gets a new track, also if it was
+  rewritten with the same tags in other bytes. A prune then deletes the old one.
+- A later version that finds the start or the end of the audio elsewhere does not recognise the files
+  concerned if they were moved since their last scan. If it only reads their tags in another way, it does.
 - The tags stay with the name when a file takes the name of another one that has a track, as
   after renumbering an album. Then [it is refused](#a-track-is-not-given-the-file-of-another).
 - A drive that is offline and has left files in its folder that are not hidden does not
@@ -297,6 +301,8 @@ files move or drives come back.
 
 **Tests**
 
+- `musefs-core/tests/fingerprints.rs::a_file_has_the_fingerprint_that_is_written_down`: moved files are
+  recognised by it. The values are from a script that shares no code with musefs.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
@@ -342,6 +348,9 @@ changes in between. Nothing is pruned in such a run.
 
 - Without such evidence a changed file is a new version of the same song. That goes for a file
   that was renamed and retagged, and for a song replaced by one that musefs has never seen.
+- It goes too for two files that swapped names and were both rewritten with the same tags in other
+  bytes. If only one was, both are refused if one pass checks both. As targets of their own, which is how
+  the plugins name files, the rewritten one is accepted if it comes first, and then the other one as well.
 - A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or one from
   1.3.0 until the first `revalidate`.
 - Only the store and the files that one pass over one target updates are asked. A file that has no

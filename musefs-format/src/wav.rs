@@ -337,11 +337,7 @@ pub fn read_without_audio<R: Read + Seek>(
     }
 
     // One that begins in the form counts, though it may run past a size that is too small.
-    let trailing: Vec<_> = chunks
-        .iter()
-        .skip_while(|chunk| &chunk.id != b"data")
-        .filter(|chunk| chunk.offset + chunk.len <= file_len && has_tags(chunk))
-        .collect();
+    let trailing: Vec<_> = tags_after_audio(&chunks, file_len).collect();
     let padded = |chunk: &&Chunk| 8 + chunk.len + chunk.len % 2;
     let size = bounds.audio_offset + trailing.iter().map(padded).sum::<u64>();
     if size > cap {
@@ -380,7 +376,25 @@ fn append_region<R: Read + Seek>(
     r.read_exact(&mut out[from..])
 }
 
-/// Is it a chunk that [`read_metadata`] reads?
+/// Those of `chunks` that come after the audio, are whole in a file `file_len` long, and
+/// can say something of tags.
+fn tags_after_audio(chunks: &[Chunk], file_len: u64) -> impl Iterator<Item = &Chunk> {
+    chunks
+        .iter()
+        .skip_while(|chunk| &chunk.id != b"data")
+        .filter(move |chunk| chunk.offset + chunk.len <= file_len && has_tags(chunk))
+}
+
+/// The chunks with tags after the audio of `buf`, which is a file or
+/// [`WavFront::metadata`]. Each has its header, and not the byte that pads an odd length.
+pub fn tag_chunks_after_audio(buf: &[u8]) -> Vec<&[u8]> {
+    tags_after_audio(&walk_chunks(buf), buf.len() as u64)
+        .map(|chunk| &buf[usize_from(chunk.offset) - 8..usize_from(chunk.offset + chunk.len)])
+        .collect()
+}
+
+/// Is it a chunk that [`read_metadata`] reads? The fingerprint of a file covers these, so one
+/// more here gives the files that have it another fingerprint.
 fn has_tags(chunk: &Chunk) -> bool {
     matches!(&chunk.id, b"id3 " | b"ID3 " | b"CSET") || chunk.list == Some(*b"INFO")
 }
@@ -742,6 +756,35 @@ mod tests {
     /// declaring size 0xF6000000 (~4.1 GiB).  id3::Tag::read_from2 scans
     /// forward and would OOM on the huge frame, so the chunk body (which does not
     /// start with "ID3") must never reach it.
+    /// Each as it is in the file, with its header and not its pad byte. Only those with tags,
+    /// whole ones, and none from before the audio.
+    #[test]
+    fn the_chunks_with_tags_after_the_audio_are_taken_as_they_are() {
+        let chunk =
+            |id: &[u8; 4], len: u32, body: &[u8]| [&id[..], &len.to_le_bytes(), body].concat();
+        let (info, id3) = (chunk(b"LIST", 4, b"INFO"), chunk(b"id3 ", 3, b"odd"));
+        let body = [
+            chunk(b"fmt ", 16, &[0; 16]),
+            chunk(b"CSET", 2, b"in"),
+            chunk(b"data", 2, b"au"),
+            info.clone(),
+            chunk(b"bext", 2, b"no"),
+            chunk(b"LIST", 4, b"adtl"),
+            id3.clone(),
+            vec![0],
+            chunk(b"CSET", 9, b"cut"),
+        ]
+        .concat();
+        let form = u32::try_from(body.len() + 4).unwrap();
+        let file = [b"RIFF", &form.to_le_bytes()[..], b"WAVE", &body].concat();
+        assert_eq!(tag_chunks_after_audio(&file), [&info[..], &id3]);
+        assert!(tag_chunks_after_audio(b"no WAV").is_empty());
+
+        let len = file.len() as u64;
+        let read = read_without_audio(&mut io::Cursor::new(&file), len, len).unwrap();
+        assert_eq!(tag_chunks_after_audio(&read.metadata), [&info[..], &id3]);
+    }
+
     #[test]
     fn wav_oom_crash_artifact_is_safe() {
         // Full 181-byte crash artifact.
