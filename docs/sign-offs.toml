@@ -1629,13 +1629,13 @@ id = "template-year-and-cut"
 proposed = 2026-12-29
 change = """
 A field in braces in a path template can take three more specs, where today only `0<width>` is allowed (#938):
-  - `${date:year}` gives the year: the first four characters, if they are ASCII digits, no fifth one follows, and they
-    are not `0000`. So `1999`, `1999-04-05` and `1999-12-25T15:30` give `1999`. Whether the rest is a date is not
-    checked: `1999foo` gives `1999` too.
+  - `${date:year}` gives the year: four ASCII digits that are not `0000`, at the start of the value with no fifth digit
+    after them, or else at its end with no fifth digit before them. So `1999`, `1999-04-05`, `1999-12-25T15:30` and
+    `05.04.1999` give `1999`. Whether the rest is a date is not checked: `1999foo` gives `1999` too.
   - `${field:.4}` gives the first four characters, and all of a value that is shorter.
   - `${field:-.4}` gives the last four characters, in the same way.
 A character is a Unicode scalar value.
-A value without a year, such as `05.04.1999` or `19990405`, counts as missing for `year`. What follows is the order that
+A value without a year, such as `05.04.99` or `19990405`, counts as missing for `year`. What follows is the order that
 there is today: for each field of a chain its value and then its own `--fallback`, before the next field, and
 `--default-fallback` at the end. So with `${originaldate|date:year}`, an `originaldate` without a year, a `date` of 2001
 and `--fallback originaldate=1990`, it is 1990. A `--fallback` without a year is passed over as well. If nothing in the
@@ -1655,8 +1655,8 @@ where = [
 reason = """
 Who sorts albums by year and has whole dates in the tags cannot do it with a template. With beets there is a way round
 it: a line under `fields:` in its config stores either year as a tag of its own, such as `year: release_year` or
-`original_year: original_year`. For files that beets has not synced there is none. The cut is for what `year` does not
-cover: folders by the first letter (`${albumartist:.1}`), or the year of a date that ends in it (`${date:-.4}`).
+`original_year: original_year`. For files that beets has not synced there is none. The cut is for other
+fields: folders by the first letter (`${albumartist:.1}`), or by the end of a value, such as a catalog number.
 """
 cost = """
 - A tag key that ends in `:year`, or in `:.` or `:-.` and a number from 1 to 255, is looked up without that end if it is
@@ -1667,16 +1667,20 @@ cost = """
   in their `--fallback`, though there is a date. The guide has to say so.
 - A cut can leave out a folder. `${albumartist:.1}/$album/$title` gives `.` for `.38 Special`, and a folder called `.` or
   `..` is dropped, as it is today. So the album stands beside the letters. The guide has to say so.
+- `year` takes four digits at either end of any text for a year: `Live at 1200` gives `1200`. Of `1999-2001` it gives
+  the first.
 - A cut does not know what it cuts: `${date:.4}` of `05.04.1999` is `05.0`. An accent that is stored as a character of its
   own can be cut off, and a space can be left at the end of a name. `a` and `A` are two folders, but for a mount that
   does not tell them apart (`--case-insensitive`, the default on macOS).
 """
 alternatives = """
 - Nothing: who uses beets can store either year a second time, with a line in its config, and all others have no way.
-- Only `year`: less to explain, but no folders by letter, and nothing for a date that ends in the year.
+- Only `year`: less to explain, but no folders by letter.
 - Only the cut: `${date:.4}` gives nonsense for a date written another way, and does not go on to the next field.
-- `year` finds four digits anywhere: it reads `05.04.1999`, but also finds a year in other text.
-- A value without a year stays as it is: nothing is hidden, but `05.04.1999 - Album` stands among the years.
+- `year` looks only at the start: simpler, but a date that ends in the year, such as `05.04.1999`, has none.
+- `year` finds four digits anywhere: it also reads a year in the middle, as in `Apr 1999 (UK)`, but finds more that is
+  no year.
+- A value without a year stays as it is: nothing is hidden, but `05.04.99 - Album` stands among the years.
 - `year` looks at the values of all fields before any `--fallback`: 2001 in the example above. What is in the tags goes
   first, but `year` would then have another order than the rest of the template.
 - Another character in place of a `.` that a cut leaves: the folder stays, but that is a rule of its own.
