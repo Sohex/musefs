@@ -1830,7 +1830,7 @@ alternatives = """
 - Turn `FUSE_ASYNC_DIO` off: nothing new to test, but one large direct read at a time is then about a third slower (2.9
   against 4.4 GB/s with 4 MiB at once).
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "deny-drops-bsd-3-clause"
@@ -1851,4 +1851,4 @@ alternatives = """
 - Keep the line and let the check pass over licences that no package has: nothing to put back later, but old approvals pile up
   unseen.
 """
-signed_off = ""
+signed_off = "Conor Futro"
