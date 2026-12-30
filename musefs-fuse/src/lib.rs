@@ -3343,6 +3343,24 @@ mod tests {
         );
     }
 
+    /// #867: whoever unmounts may use the store next, so a refresh ends first.
+    #[test]
+    fn an_unmount_waits_for_a_refresh() {
+        let (_d, fs) = test_fs();
+        let pending = Arc::clone(&fs.poll_pending);
+        pending.store(true, Ordering::SeqCst);
+        let refresh = {
+            let pending = Arc::clone(&pending);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                pending.store(false, Ordering::SeqCst);
+            })
+        };
+        drop(fs);
+        assert!(!pending.load(Ordering::SeqCst), "it did not wait");
+        refresh.join().unwrap();
+    }
+
     #[test]
     fn fire_poll_refresh_clears_gate_after_task() {
         let (_d, fs) = test_fs();

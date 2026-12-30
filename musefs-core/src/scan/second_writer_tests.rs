@@ -1286,6 +1286,18 @@ fn a_file_that_goes_during_a_revalidate_is_missing() {
     }
 }
 
+/// One that goes before it is looked at was in the walk, so the revalidate says it failed.
+#[test]
+fn a_file_that_goes_before_it_is_looked_at_is_a_failure_too() {
+    let lib = Library::with(&["a", "b"]);
+    let a = lib.path("a");
+    set_hook(&AFTER_KNOWN_HOOK, move || std::fs::remove_file(&a).unwrap());
+    let stats = revalidate(&lib.db, &lib.root);
+    clear_hook(&AFTER_KNOWN_HOOK);
+    assert_eq!(stats.unwrap().failed, 1);
+    assert_eq!(revalidate(&lib.db, &lib.root).unwrap().failed, 0);
+}
+
 /// #954: a file that comes back to its empty folder during a prune was not kept for that.
 #[test]
 fn a_track_whose_file_is_back_is_not_counted_as_kept() {

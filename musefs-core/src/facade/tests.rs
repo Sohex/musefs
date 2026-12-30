@@ -2497,6 +2497,18 @@ fn refresh(dir: &tempfile::TempDir, fs: &Musefs, way: Way) -> Way {
     if full { Way::Full } else { way }
 }
 
+/// Without it the tests of the fallback would be tests of the ordinary way, and pass.
+#[test]
+fn the_failure_that_tests_ask_for_is_met_once() {
+    let (_dir, db, fs) = mount_of(&[("A", "One")], false);
+    let waits = || fs.force_apply_fail.load(Ordering::Acquire);
+    fs.force_apply_failure_for_test(true);
+    assert!(waits());
+    add_song(&db, 1, "A", "Two");
+    assert!(fs.poll_refresh().unwrap());
+    assert!(!waits(), "the refresh did not meet it");
+}
+
 /// Nothing is gone then, so the old tree has no sign of it (#944).
 #[test]
 fn a_song_that_is_only_added_moves_the_time_of_its_folder() {

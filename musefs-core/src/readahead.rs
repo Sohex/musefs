@@ -1116,6 +1116,22 @@ mod eviction_tests {
         assert_eq!(cold.lock().unwrap().len(), 0, "coldest stream was evicted");
     }
 
+    /// A stream that holds nothing has nothing to give, so the next one is asked.
+    #[test]
+    fn eviction_passes_over_a_stream_that_holds_nothing() {
+        let pool = ReadAheadPool::new(4 * 1024 * 1024);
+        let mib = 1024 * 1024usize;
+        pool.register(
+            1,
+            Arc::new(Mutex::new(ReadAhead::new(pool.per_stream_cap()))),
+        );
+        let holds = register_filled(&pool, 2, mib);
+        assert_eq!(pool.evict_one_coldest(3), Some(mib as u64));
+        assert_eq!(holds.lock().unwrap().len(), 0);
+        assert_eq!(pool.charged(), 0);
+        assert_eq!(pool.evict_one_coldest(3), None, "both are empty now");
+    }
+
     #[test]
     fn locked_victim_is_skipped_not_blocked() {
         let pool = ReadAheadPool::new(4 * 1024 * 1024);
@@ -1151,6 +1167,22 @@ mod eviction_tests {
                 .unwrap();
             let f = std::fs::File::open(&path).unwrap();
             (dir, f, data)
+        }
+
+        /// The ring holds the window that is read and all that are fetched ahead of it.
+        #[test]
+        fn a_planned_read_makes_room_for_its_window_and_those_ahead() {
+            let (_d, file, data) = temp_file(1024 * 1024);
+            let pool = ReadAheadPool::new(64 * 1024 * 1024);
+            let buf = Arc::new(Mutex::new(ReadAhead::new(pool.per_stream_cap())));
+            pool.register(1, Arc::clone(&buf));
+            let epoch = std::sync::atomic::AtomicU64::new(0);
+            let br = BackingReader::new(&file, &buf, &pool, 1, data.len() as u64, &epoch)
+                .with_prefetch_planning();
+            br.read_exact_at(&mut vec![0u8; 4096], 0).unwrap();
+            let (_, window) = br.prefetch_plan();
+            assert_eq!(prefetch_depth(pool.per_stream_cap(), window), 4);
+            assert_eq!(buf.lock().unwrap().max_windows, 5);
         }
 
         #[test]

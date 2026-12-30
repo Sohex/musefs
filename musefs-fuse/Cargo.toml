@@ -40,7 +40,7 @@ musefs-fuse = { path = ".", features = ["test-support"] }
 # the backing-read fault seam the `metrics`-gated fault-injection e2e sets.
 musefs-core = { path = "../musefs-core", features = ["test-support"] }
 tempfile = "3"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "thread"] }
 metaflac = "0.2"
 musefs-db = { path = "../musefs-db", features = ["test-support"] }
 musefs-format = { path = "../musefs-format", features = ["fuzzing"] }

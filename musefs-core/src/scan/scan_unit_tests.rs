@@ -2043,3 +2043,56 @@ fn ingest_unit_db_path_keeps_the_hash_of_unchanged_bytes() {
         "an unchanged file's hash is still true of it"
     );
 }
+
+/// The message names the ceiling only for a file that has more than was looked at.
+#[test]
+fn a_file_with_no_metadata_is_told_why() {
+    let why = |len| unparseable(Path::new("/m/a.mp3"), len).message;
+    let all_read = "skipping /m/a.mp3: no parseable audio metadata";
+    assert_eq!(why(10), all_read);
+    assert_eq!(why(MAX_PROBE_BYTES), all_read);
+    assert_eq!(
+        why(MAX_PROBE_BYTES + 1),
+        format!("skipping /m/a.mp3: no parseable metadata within first {MAX_PROBE_BYTES} bytes")
+    );
+}
+
+/// A file that could be either of two that are gone is a new one, and the log says why.
+/// A file that is like none that is gone says nothing.
+#[test]
+fn an_ambiguous_match_is_logged() {
+    crate::warn_limit::log_capture::install();
+    let db = Db::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fp = "e".repeat(64);
+    let ingest = |name: &str| {
+        let path = dir.path().join(name);
+        let unit = unit_of(&path, Some(fp.clone()));
+        ingest_unit(&db, unit, MatchStrictness::Auto, WritePolicy::Full, &|_| {
+            false
+        })
+        .unwrap();
+        let about = format!("ambiguous fingerprint match for {} ", path.display());
+        crate::warn_limit::log_capture::messages_containing(&about)
+    };
+    assert_eq!(ingest("first.flac"), Vec::<String>::new());
+    for gone in ["/gone/ambiguous-1.flac", "/gone/ambiguous-2.flac"] {
+        let id = db
+            .upsert_track(&NewTrack {
+                backing_path: std::path::PathBuf::from(gone),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 10,
+                backing_size: 10,
+                backing_mtime_ns: 0,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        db.set_track_checksums(id, ChecksumWrite::Set(&fp), ChecksumWrite::Keep)
+            .unwrap();
+    }
+    let said = ingest("second.flac");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("(2 missing candidates)"), "{said:?}");
+}
