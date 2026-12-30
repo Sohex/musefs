@@ -1745,38 +1745,42 @@ alternatives = """
 signed_off = "Conor Futro"
 
 [[change]]
-id = "macos-mounts-with-macfuse"
+id = "macos-does-not-mount"
 proposed = 2026-12-30
 change = """
-musefs can mount on macOS, untested. It comes with fuser 0.23, up from 0.19.
-  1. Now every mount on macOS fails with "Mount is not enabled; this is test-only configuration", since fuser is built with
-     `macos-no-mount`. fuser 0.23 has no such switch, and mounts with macFUSE.
-  2. The docs say what it needs: macFUSE 5.5 or newer, and macOS 27 or newer unless `--allow-other` is given. They no longer
-     name FUSE-T, which fuser does not support. macOS stays "best-effort", and they say that nobody has tried a mount there.
-  3. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
-     fuser asked for that by itself until now.
-  4. On macOS root can read a mount that is without `--allow-other` as well. fuser cannot tell root from macFUSE there.
-Nothing is promised that was not before for Linux and FreeBSD.
+musefs says that it does not mount on macOS, in the program and in the docs. It comes with fuser 0.23, up from 0.19.
+  1. `musefs mount` on macOS ends with an error that says so. It fails today as well, but with "Mount is not enabled; this is
+     test-only configuration", since fuser is built with `macos-no-mount`. fuser 0.23 has no such switch, and would mount with
+     macFUSE, so musefs refuses by itself.
+  2. The docs no longer call macOS "best-effort", name FUSE-T, or list macOS among the systems to mount on. They say that
+     musefs compiles there and passes its unit tests, and does not mount.
+  3. The guarantees page says that nothing is mounted on macOS, in place of "On macOS nothing tests it on a real mount".
+The other commands work on macOS as before. Nothing changes in what is promised for Linux and FreeBSD.
 """
-direction = "loosens"
+direction = "removes"
 where = [
-  "musefs-fuse/Cargo.toml",
   "musefs-fuse/src/lib.rs",
-  "musefs-fuse/src/platform/mount.rs",
   "README.md",
+  "docs/src/introduction.md",
   "docs/src/guide/installation.md",
+  "docs/src/guide/quick-start.md",
+  "docs/src/guide/mounting.md",
+  "docs/src/contributing/setup.md",
+  "docs/src/contributing/guarantees.md",
 ]
 reason = """
-Who installs musefs on a Mac cannot mount at all, and the docs do not say so: they call it "best-effort" and "not yet
-validated". With the new fuser it may work, and those who try it can report what does not.
+The docs let Mac users think that a mount may work. It never does. With fuser 0.23 it could, but not with what musefs
+promises: by fuser's own account macFUSE keeps no other account out, answers from its caches without asking, ignores owners
+and groups, and cannot be told to drop what it has cached. So other accounts could read a mount without `--allow-other`, and
+an edit could stay unseen. Nobody here has a Mac to work on that.
 """
 cost = """
-Nobody here has a Mac, and CI does not mount on macOS. So whoever tries it first finds what is wrong. A Mac with an older
-macOS can mount only with `--allow-other`, and one without macFUSE 5.5 not at all.
+None for how musefs works: no mount on macOS works today. Whoever hoped for one learns that there is none.
 """
 alternatives = """
-- Let musefs refuse to mount on macOS, with a clear message: honest, but code against something that may work.
-- Stay on fuser 0.19 for 2.0.0: no new dependency before the release, but no mount on macOS either, and the docs have to say so.
-- Mount through the NFS client of macOS (`experimental-macos-nfs`): it needs no macFUSE, but fuser calls it experimental.
+- Mount with macFUSE and list what does not hold there: something for Mac users, but untested, and weaker on who can read it.
+- Mount with macFUSE and add safeguards, such as a private folder and no cache: better, but new checks for one system that
+  cannot be tested here.
+- Stay on fuser 0.19 and correct only the docs: the same for Mac users, without the fixes in fuser for the others.
 """
 signed_off = ""
