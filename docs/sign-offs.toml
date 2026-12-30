@@ -1550,7 +1550,7 @@ alternatives = """
   file a new one, also for an Ogg, where it does not today.
 - Leave where the audio is out of the hash as well: the samples depend on it all the same, so it would gain nothing.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "fingerprint-tests-on-files"
@@ -1592,7 +1592,7 @@ alternatives = """
   the wrong reason.
 - Remove the one on credits: `fingerprint-written-down` would notice the same, if one of its files has credits.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "fingerprint-written-down"
@@ -1622,4 +1622,4 @@ alternatives = """
   its other input or to the order of it.
 - Values that musefs computed itself: no script, but a mistake in the first version would be written down as right.
 """
-signed_off = ""
+signed_off = "Conor Futro"
