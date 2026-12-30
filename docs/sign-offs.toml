@@ -1272,3 +1272,140 @@ alternatives = """
 - Report such a folder as a file: no new variant, but the tests change all the same, and the name would be wrong.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "credits-read-back"
+proposed = 2026-12-29
+change = """
+The guarantee "A player reads what beets would have written" covers the arranger in an MP3 and a WAV. Its limit
+"An arranger in an MP3 or a WAV is in a custom tag, where beets does not look" goes, and one takes its place:
+
+- In an MP3 or a WAV whose credits are stored whole (`credits-kept-whole`, `credits-before-a-rescan`), an
+  edited one is in a custom tag, where beets does not look.
+
+In `test_read_back.py`, `UNREAD` is empty, so no field may be unread any more.
+"""
+direction = "tightens"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/integrations/beets.md",
+  "contrib/beets/tests/test_read_back.py",
+]
+reason = """
+Whoever corrects an arranger in beets, or any credit in Picard, and plays an MP3 or a WAV: the old name stays
+where players look, or there is none (#937).
+"""
+cost = """
+A promise to keep for one more field, with a limit that takes some explaining.
+"""
+alternatives = """
+- Nothing: the limit stays as it is.
+- Fix it, and leave the limit in the guarantees: nothing then says that it has to stay fixed.
+"""
+signed_off = ""
+
+[[change]]
+id = "credits-as-text"
+proposed = 2026-12-29
+change = """
+A scan of an MP3 or a WAV stores the credits in `TIPL` (v2.3's `IPLS`) and `TMCL` as text tags, and the frames
+are built from those when the file is served. This replaces what #817 settled, that both are kept whole.
+  1. Five roles of `TIPL`, in upper or lower case, get the keys that Picard has for them: `arranger`,
+     `producer`, `engineer`, `mixer` (`mix`) and `djmixer` (`DJ-mix`). They are served in `TIPL`.
+  2. Every other credit is a `performer`, as `Name (Role)`, or as the name alone if it has no role. It is served
+     in `TMCL`. The Picard plugin writes performers so already, and Picard reads a role that it does not know in
+     `TIPL` as one.
+  3. These keys go to the frames whoever wrote them, and no longer to a `TXXX`. In an M4A they get the names that
+     Picard writes, as in `PRODUCER`. FLAC and Ogg stay as they are.
+The tests in `mp3.rs` and `mp3/merge.rs` that want the frames whole will want their pairs instead.
+"""
+direction = "loosens"
+where = [
+  "musefs-format/src/mp3.rs",
+  "musefs-format/src/mp3/merge.rs",
+  "musefs-format/src/tagmap.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/integrations/picard.md",
+]
+reason = """
+A sync writes text tags and leaves binary ones alone, so an edited credit cannot replace one in a frame that is
+kept whole (#937). As text it can be edited and removed, and used in a path template.
+"""
+cost = """
+- The order of the credits is kept within a role, and not between roles.
+- A role that is not one of the five moves from `TIPL` to `TMCL`. A player that shows only `TIPL` loses it.
+- The five roles are written as Picard spells them: `Producer` comes back as `producer`.
+- A plugin can write a performer without a role whose name ends in brackets, as `Foo (UK)`. It is served with the
+  role `UK`. Picard reads its own FLAC files that way too.
+- A path template that uses one of these keys finds it in more files, and those move to other folders.
+"""
+alternatives = """
+- Nothing: the old names stay where players look.
+- Less: keep the frames, and replace the edited roles when the file is served. Needs no new scan, but a credit
+  that was removed comes back, and path templates do not see the credits.
+- Less: have a sync delete `TIPL`. Its other credits are lost, and beets still finds no arranger.
+- A key of its own for each other role, as `id3:TIPL:<role>`. It stays in `TIPL`, but no other tool knows the
+  key, so an edit in Picard does not replace it.
+"""
+signed_off = ""
+
+[[change]]
+id = "credits-kept-whole"
+proposed = 2026-12-29
+change = """
+If the credits of a file would not come back from text with the same roles and names, a scan keeps `TIPL` and
+`TMCL` whole, as now. The order, the case of the five roles, and which of the two frames a credit is in do not
+count. This concerns a credit with an empty name, a performer without a role whose name ends in brackets, and a
+frame that cannot be read as pairs. It goes for both frames of the file together, since a credit can move from
+one to the other. The MP3 page says so.
+"""
+direction = "adds"
+where = ["musefs-format/src/mp3.rs", "docs/src/formats/mp3.md"]
+reason = """
+#817 promised that the pairs survive, those with an empty name included. This keeps that for a file that nobody
+edits. No such file has been reported: it is there so that a scan loses nothing silently.
+"""
+cost = """
+In such a file an edited credit still does not take effect, and its credits are not in path templates. Nothing
+but the docs says so. It is a second way to store credits, which the code needs for older stores anyway.
+"""
+alternatives = """
+- Drop what does not fit: simpler, and edits work in every file. But an empty name is lost, and `Foo (UK)` gets
+  the role `UK`, without a word.
+- Keep only the credits that do not fit in a frame, and the rest as text: edits work for the rest, but the frame
+  has to be put together from both.
+"""
+signed_off = ""
+
+[[change]]
+id = "credits-before-a-rescan"
+proposed = 2026-12-29
+change = """
+A track with a whole `TIPL` or `TMCL` in the store is served as it is today: the frame as it is, and a text tag
+of one of its credits as a `TXXX`. That is so for a file that was scanned before this change, until a
+`scan --force`, and for one that falls under `credits-kept-whole`. The release notes give the steps: `scan --force`
+on the MP3 and WAV files, then a sync from beets or Picard.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/mp3.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/release-notes.md",
+  "docs/src/changelog.md",
+]
+reason = """
+A file may have only one of each frame, so either the stored one or the one built from text is served. The
+stored one can have credits that are nowhere else in the store.
+"""
+cost = """
+After the upgrade nothing changes for such a file until it is scanned again. `scan --force` replaces the tags and
+the art that were edited in the store. A sync brings back what beets or Picard has, and other edits are lost
+unless the store is copied first, as the guide describes.
+"""
+alternatives = """
+- Let the text win: an edit takes effect at once, but the other credits in the stored frame are gone from the
+  served file until a rescan.
+- Split the stored frames in a migration of the store: no rescan, and no edits lost. More work, and a step of the
+  upgrade that changes tags. Files whose `TIPL` a release before 2.0.0 dropped need the rescan all the same.
+"""
+signed_off = ""
