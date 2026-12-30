@@ -14,7 +14,7 @@
 | dependencies | [advisories and licenses](#dependency-advisories--licenses) |
 
 CI runs these on a pull request, some only if it touches what they are about. Once a week, it runs the harnesses that
-take a seed on random ones ([`harnesses.yml`](../../../.github/workflows/harnesses.yml)).
+take a seed on random ones ([`harnesses.yml`](https://github.com/Sohex/musefs/blob/main/.github/workflows/harnesses.yml)).
 
 ## What a test has to be
 

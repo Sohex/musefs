@@ -55,7 +55,7 @@ with `MUSEFS_` in front and `_` for each dash:
 
 It makes no difference whether they are exported in a shell, set by systemd (`EnvironmentFile=` or
 `Environment=`), or passed to a container with `-e` or `--env-file`. The
-[example file](../../../contrib/systemd/musefs.conf.example) for systemd has the common ones, with comments.
+[example file](https://github.com/Sohex/musefs/blob/main/contrib/systemd/musefs.conf.example) for systemd has the common ones, with comments.
 
 **Only on the command line:**
 

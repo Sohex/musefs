@@ -57,7 +57,14 @@ The copy, `library.db.v2.bak`, is your store as it was. To go back to the older 
 `library.db` away along with `library.db-wal` and `library.db-shm` if they are there, and copy the `.bak` file
 to `library.db`.
 
-If the upgrade fails or is interrupted, the store is as it was, and the older musefs still opens it.
+**If `migrate` fails or is interrupted**, the store is whole, and either still the old one or already upgraded:
+
+- **Before the upgrade is written**, nothing has changed, and the older musefs still opens the store.
+- **After it**, as while it compacts the store or revalidates, the store is upgraded, and the older musefs refuses it. To
+  go back, put the copy in its place as above. **With `--no-snapshot` there is no copy, and no way back.**
+
+To see which it is, run `musefs migrate --db library.db` again. It says that the store is up to date, or asks before it
+upgrades.
 
 ## In scripts
 

@@ -17,4 +17,4 @@ Lidarr's syncs treat what others wrote. To write from another language, see the
 
 <a id="contrib-changelog"></a>
 The plugin packages have their own changelog at
-[`contrib/CHANGELOG.md`](../../../contrib/CHANGELOG.md).
+[`contrib/CHANGELOG.md`](https://github.com/Sohex/musefs/blob/main/contrib/CHANGELOG.md).

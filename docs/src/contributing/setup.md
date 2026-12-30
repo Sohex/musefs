@@ -49,7 +49,7 @@ The hook (`.githooks/pre-commit`) runs, in order: `cargo fmt --all --check`,
 suite** (`cargo test --workspace`), a conditional cargo-mutants anchor-drift
 guard (only when `.cargo/mutants.toml`, `scripts/check_mutant_anchors.py`, or
 a `musefs-core`/`musefs-format` source file is staged), `shellcheck` over
-every tracked shell script, `yamllint` (relaxed [`.yamllint`](../../../.yamllint)) over
+every tracked shell script, `yamllint` (relaxed [`.yamllint`](https://github.com/Sohex/musefs/blob/main/.yamllint)) over
 every tracked YAML file, and `ruff check` + `ruff format --check` over
 `contrib/beets/`, `contrib/picard/`, `contrib/lidarr/`,
 `contrib/python-musefs/`, `scripts/`, and `tests/interop/`. A few consequences
@@ -132,7 +132,7 @@ truth — CI and local runs invoke the same scripts, so they can't drift:
 - `serial-run.py` — drives the VM over its serial console (the console driver
   used by `run-local.sh`).
 
-**CI.** The `freebsd` job in [`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml)
+**CI.** The `freebsd` job in [`.github/workflows/ci.yml`](https://github.com/Sohex/musefs/blob/main/.github/workflows/ci.yml)
 runs these in a `vmactions/freebsd-vm` VM. It is expensive (a full in-VM build),
 so it does **not** run on every PR — only when the FUSE/mount surface or its
 harness changed (`musefs/`, `musefs-fuse/`, `scripts/freebsd-vm/`, `Cargo.lock`,

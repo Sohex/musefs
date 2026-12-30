@@ -636,7 +636,7 @@ cargo bench -p musefs-core --bench read_throughput
 ### #112 — StructureOnly kernel passthrough
 
 `0881b31` → `faec017`. Bespoke `dd` harness (committed:
-[`benches/passthrough_dd.sh`](../../benches/passthrough_dd.sh)), `sudo` (passthrough
+[`benches/passthrough_dd.sh`](https://github.com/Sohex/musefs/blob/main/benches/passthrough_dd.sh)), `sudo` (passthrough
 needs `CAP_SYS_ADMIN`).
 
 **What changed:** the backing fd is registered at open (FUSE passthrough, kernel

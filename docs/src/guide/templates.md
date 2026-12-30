@@ -23,7 +23,7 @@ musefs mount --db library.db --dry-run \
 | ----- | ------ | ------- |
 | `$field`, `${field}` | The value of a tag | `$artist`, `$album`, `$title`, `$genre` |
 | `${a\|b}` | The first of these that the song has | `${albumartist\|artist}` |
-| `[ … ]` | The text in it, only if a field in it is there | `$album[ - CD $disc]` gives `Album - CD 2`, or `Album` |
+| `[ … ]` | The text in it, only if a field in it is there | `$album[ - CD $discnumber]` gives `Album - CD 2`, or `Album` |
 | `${field:02}` | A number padded with zeros | `${tracknumber:02}` gives `03` |
 | `${field:year}` | The year of a date | `${date:year}` gives `1999` for `1999-04-05` |
 | `${field:.1}` | The first characters | `${albumartist:.1}` gives `A` for ABBA |
@@ -40,7 +40,7 @@ Any tag in the store works as a field, in upper or lower case. Everything else i
 | `$albumartist/$album/${tracknumber:02} $title` | `ABBA/Arrival/02 Dancing Queen.flac` |
 | `$albumartist/[${date:year} - ]$album/$title` | `ABBA/1976 - Arrival/Dancing Queen.flac` |
 | `${albumartist:.1}/$albumartist/$album/$title` | `A/ABBA/Arrival/Dancing Queen.flac` |
-| `$albumartist/$album[/CD $disc]/$title` | `ABBA/Arrival/CD 1/Dancing Queen.flac` |
+| `$albumartist/$album[/CD $discnumber]/$title` | `ABBA/Arrival/CD 1/Dancing Queen.flac` |
 
 ## When a tag is missing
 

@@ -382,7 +382,7 @@ footprint, refresh health, suppressed serve-path warnings), `FuseTelemetry`
 (uptime, read/dir-handle gates,
 worker pool, passthrough state), and optional jemalloc/syscall counters
 (including read-ahead hit/miss) — see
-[`musefs-core/src/telemetry.rs`](../../../musefs-core/src/telemetry.rs) for the full
+[`musefs-core/src/telemetry.rs`](https://github.com/Sohex/musefs/blob/main/musefs-core/src/telemetry.rs) for the full
 metric list. This namespace deliberately bypasses the virtual tree
 (`VirtualTree`) and the `RegionLayout` / segment model: it is injected into
 root-directory `readdir` and resolved by direct inode checks, so the cardinal

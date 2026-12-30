@@ -1,7 +1,7 @@
 # Running musefs as a systemd user service
 
 These units mount your library when you log in, and scan it once a day. They run under your own account, without root.
-They are in [`contrib/systemd/`](../../../contrib/systemd/):
+They are in [`contrib/systemd/`](https://github.com/Sohex/musefs/tree/main/contrib/systemd):
 
 - `musefs.service` mounts.
 - `musefs-scan.service` and `musefs-scan.timer` run `musefs scan` and `musefs revalidate` every day. You can leave
@@ -24,6 +24,7 @@ cp musefs.conf.example ~/.config/musefs/musefs.conf
 **3. Scan once.** The mount does not start without a store:
 
 ```bash
+mkdir -p ~/.local/share/musefs                              # the folder of your MUSEFS_DB
 musefs scan ~/Music --db ~/.local/share/musefs/library.db   # your MUSEFS_DB
 ```
 
