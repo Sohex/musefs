@@ -1309,7 +1309,7 @@ alternatives = """
 - Nothing: the limit stays as it is.
 - Fix it, and leave the limit in the guarantees: nothing then says that it has to stay fixed.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "credits-as-text"
@@ -1377,7 +1377,7 @@ alternatives = """
 - For a `TXXX` beside the frame: join it to the frame, so that all is in one place. An unedited file then gets a
   credit in `TIPL` that was not there. Or let the frame win, and lose what is in the `TXXX`.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "credits-kept-whole"
@@ -1421,7 +1421,7 @@ alternatives = """
   has to be put together from both.
 - Without 2: a file with thousands of credits is refused, and the scan says so.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "credits-before-a-rescan"
@@ -1473,4 +1473,4 @@ alternatives = """
   name is back. It is more work, and a step of the upgrade that changes tags. Credits that a release before 2.0.0
   dropped need the rescan all the same.
 """
-signed_off = ""
+signed_off = "Conor Futro"
