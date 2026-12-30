@@ -482,8 +482,10 @@ tag, and path templates do not see them. To convert them:
 2. Scan those, and not the whole library:
 
    ```bash
-   xargs -0 musefs scan --force --db library.db -- < credits.list
+   perl -0ne 'chomp; print "$_\0" if -f' credits.list | xargs -0 musefs scan --force --db library.db --
    ```
+
+   This looks again whether each is a file, in case one has become a folder since you made the list.
 
 3. Sync them from beets or Picard. Tags that you edited in another way have to be edited again, or put the copy
    back.

@@ -54,7 +54,7 @@ fn the_steps_for_old_credits_reach_only_the_files_that_have_them() {
     let dir = tempfile::tempdir().unwrap();
     let music = dir.path().canonicalize().unwrap().join("music");
     // The first line of the MP3's name is a folder, and so is the path of a song that was there.
-    for folder in ["album", "song.mp3"] {
+    for folder in ["album", "song.mp3", "later.mp3"] {
         std::fs::create_dir_all(music.join(folder)).unwrap();
         let name = music.join(folder).join("in it.flac");
         std::fs::write(name, make_flac(&["TITLE=t"], &[1; 64])).unwrap();
@@ -68,6 +68,18 @@ fn the_steps_for_old_credits_reach_only_the_files_that_have_them() {
         .args(["scan", "--db"])
         .arg(&db)
         .arg(&music)
+        .output()
+        .unwrap();
+    assert!(scan.status.success(), "{scan:?}");
+
+    // This one is a song when the list is made, and a folder again after that.
+    let (later, aside) = (music.join("later.mp3"), dir.path().join("aside"));
+    std::fs::rename(&later, &aside).unwrap();
+    std::fs::write(&later, mp3()).unwrap();
+    let scan = musefs()
+        .args(["scan", "--db"])
+        .arg(&db)
+        .arg(&later)
         .output()
         .unwrap();
     assert!(scan.status.success(), "{scan:?}");
@@ -107,7 +119,11 @@ fn the_steps_for_old_credits_reach_only_the_files_that_have_them() {
     assert_eq!(commands.len(), 3, "{commands:?}");
     let bin = Path::new(env!("CARGO_BIN_EXE_musefs")).parent().unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    for command in &commands {
+    for (at, command) in commands.iter().enumerate() {
+        if at == 2 {
+            std::fs::remove_file(&later).unwrap();
+            std::fs::rename(&aside, &later).unwrap();
+        }
         let out = Command::new("sh")
             .args(["-c", command])
             .current_dir(dir.path())
@@ -115,6 +131,11 @@ fn the_steps_for_old_credits_reach_only_the_files_that_have_them() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{command}: {out:?}");
+        if at == 1 {
+            let listed = String::from_utf8(out.stdout).unwrap();
+            assert!(listed.contains("later.mp3\n"), "{listed}");
+            assert!(!listed.contains("song.mp3"), "{listed}");
+        }
     }
 
     let names = |sql: &str| -> Vec<String> {
@@ -130,6 +151,8 @@ fn the_steps_for_old_credits_reach_only_the_files_that_have_them() {
         ),
         [
             "album/in it.flac",
+            "later.mp3",
+            "later.mp3/in it.flac",
             "new.mp3",
             "other.flac",
             "song.mp3/in it.flac"
