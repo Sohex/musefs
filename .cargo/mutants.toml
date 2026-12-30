@@ -96,6 +96,8 @@ exclude_re = [
     # run_pipeline (e.g. the killable `*scanned += 1` at 2230), so these cannot be
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
+    # guard: op="+=" fn="run_pipeline" rows=1
+'musefs-core/src/scan\.rs:3785:29: replace \+= with \*=',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3787:33:',
     # guard: op="||" fn="run_pipeline" rows=1
