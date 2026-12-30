@@ -169,6 +169,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **More tags have a key of their own** ([#886](https://github.com/Sohex/musefs/issues/886)), such as names to sort by and the label.
+  A path template with an old name
+  [needs the new one](docs/src/release-notes.md#names-of-tags-in-path-templates).
+
 - **The systemd timer scans, and no longer prunes**
   ([#889](https://github.com/Sohex/musefs/issues/889)). `musefs-scan.service` ran
   `revalidate --prune`, which takes a file that was renamed for a deleted one, and its edited tags
@@ -531,6 +535,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nothing outside the test suites called them.
 
 ### Fixed
+
+- **`--allow-other` lets other accounts in** ([#943](https://github.com/Sohex/musefs/pull/943)). With it, and with
+  `--owner` or `--group`, every account but the one that mounted still got "Permission denied". With the
+  default modes, [every account on the machine can now read such a mount](docs/src/release-notes.md#upgrading-from-v130),
+  and root can whatever the modes are. [More in the guide](docs/src/guide/configuration.md#ownership-and-permissions).
+
+- **Tags that a plugin writes are where players look for them**, and an M4A keeps its names to sort
+  by ([#886](https://github.com/Sohex/musefs/issues/886)).
+
+- **A title no longer plays another song after files took each other's names**
+  ([#890](https://github.com/Sohex/musefs/issues/890)). `revalidate` now leaves such a track as it was, names both files and exits
+  `2`. [More in the guide](docs/src/guide/maintenance.md#files-that-took-each-others-names).
 
 - **The `._` files that macOS writes beside songs no longer fail a scan**
   ([#892](https://github.com/Sohex/musefs/issues/892)). On exFAT and FAT drives and many network

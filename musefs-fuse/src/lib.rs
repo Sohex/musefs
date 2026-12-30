@@ -15,10 +15,10 @@ use crate::convert::{assemble_dir_listing, make_attr, to_file_attr};
 #[cfg(any(test, feature = "test-support"))]
 use fuser::BackgroundSession;
 use fuser::{
-    AccessFlags, Config, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, ReplyAttr,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyStatx, ReplyXattr, Request, Session, StatxMask,
+    AccessFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx,
+    ReplyXattr, Request, Session, StatxMask,
 };
 use jobs::JobPool;
 use musefs_core::CoreError;
@@ -2709,13 +2709,6 @@ impl Filesystem for MusefsFs {
     }
 }
 
-/// Read-only mount options tagged with the filesystem name, plus per-OS extras.
-fn mount_config(fs_name: &str, allow_other: bool) -> Config {
-    let mut cfg = Config::default();
-    cfg.mount_options = platform::mount::options(fs_name, allow_other);
-    cfg
-}
-
 /// Serializes the fusermount3 mount handshake (`Session::new`). That handshake
 /// forks/execs `fusermount3` and passes the `/dev/fuse` fd back over a socket;
 /// fork and the file-descriptor table are process-global, so two mounts running
@@ -2742,7 +2735,11 @@ fn new_session(
     let _guard = MOUNT_SETUP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Session::new(fs, mountpoint, &mount_config(fs_name, allow_other))
+    Session::new(
+        fs,
+        mountpoint,
+        &platform::mount::config(fs_name, allow_other),
+    )
 }
 
 /// Mount `core` at `mountpoint` with default fuse tuning, blocking until unmounted.

@@ -192,6 +192,24 @@ wait for the files that a scan is reading.
 - `musefs-fuse/tests/slow_disks.rs::closing_a_file_on_a_slow_disk_does_not_hold_up_the_mount`
 - `musefs-fuse/tests/slow_disks.rs::confirming_moved_files_on_a_slow_disk_does_not_lock_the_store`
 
+### With `--allow-other`, other accounts can use the mount, as far as its modes let them
+
+With `--allow-other`, `--owner` or `--group`, every account of the machine can list and read
+what the owner and mode bits that the mount shows allow it. Without them, only the account that
+mounted can.
+
+**Limits**
+
+- Root can read everything on such a mount, whatever the modes are.
+- The default modes let everyone read. `--file-mode` and `--dir-mode` restrict that.
+- An account other than root can only mount so if `/etc/fuse.conf` has `user_allow_other`.
+- The test runs on Linux only.
+
+**Tests**
+
+- `musefs/tests/shared_mount.rs::other_accounts_get_in_as_far_as_the_modes_let_them`: an ordinary
+  account mounts, and `cat` reads the song as that account, as root and as `nobody`.
+
 ### Memory does not grow with how long the mount runs
 
 What musefs keeps depends on how large the library is, and on what is open right now. What

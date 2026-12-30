@@ -454,6 +454,12 @@ both finds either: `${label|TPUB}`.
 An M4A now keeps its names to sort by as well. For one that is in the store already, that takes a
 sync that writes them, or a `scan --force`, which replaces the tags you edited.
 
+**A mount with `--allow-other`, `--owner` or `--group` opens up** ([#943](https://github.com/Sohex/musefs/pull/943)).
+In 1.3.0 these flags let nobody in but the account that mounted. Now they do what they say, and with
+the default modes every account on the machine can read the music, and the metrics file if you use
+`--expose-metrics`. To keep it to an owner and a group, add `--file-mode 440 --dir-mode 550`. Root can
+always read it.
+
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
 That takes a file that was renamed since the last `scan` for a deleted one, and deletes its edited

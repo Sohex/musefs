@@ -916,3 +916,122 @@ alternatives = """
 - Nothing: mutagen, TagLib and the decoders go on reading the files, and they are not strict.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "library-filesystems"
+proposed = 2026-12-29
+change = """
+A new test (#921) runs musefs on libraries on FAT32, exFAT, NFS (versions 4 and 3) and SMB (with `serverino`
+and `noserverino`), each mounted by the kernel. On each it scans, edits tags, mounts, plays, remounts the
+library, changes files (another size, the same size, in place, another name), remounts, and runs `scan` and
+`revalidate`. It fails if
+  - a file that nobody touched does not play after a remount;
+  - a changed file is served with its old layout: it is refused until `revalidate`, and then plays;
+  - an edited tag is gone, or a track is there twice.
+It runs on each pull request, in the `e2e` job, which installs Samba, the NFS server and the tools for exFAT.
+Something missing fails the test.
+It needs `sudo` to mount, so `cargo test -p musefs -- --ignored` does not run it: it has to be named. It starts
+a Samba of its own on a spare port, and takes back its mounts and its NFS export when it is done.
+On FAT it waits out the two seconds that a time there is coarse by. That gap is documented, and stays.
+No existing test changes what it checks, and the guarantees get no new promise.
+"""
+direction = "adds"
+where = [
+  ".github/workflows/ci.yml",
+  "musefs/Cargo.toml",
+  "musefs/tests/library_filesystems.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+Many libraries are on a NAS or on a drive that is plugged in. There, inode numbers can change with a remount,
+and once that would have made every file fail (#757). The tests only ever ran on the disk of the CI machine.
+A trial by hand, in a VM with the kernel of the runners, found that all of the above holds today.
+"""
+cost = """
+Two servers to install on each pull request, and about a minute or two. If a runner's kernel comes without one
+of the modules, the job fails and blocks merging until that is dealt with. It has not been tried on a runner.
+The servers are Samba and Linux on the same machine. What a NAS of another make does is not covered, nor are
+the clients of macOS and FreeBSD.
+"""
+alternatives = """
+- Weekly, in `harnesses.yml`: never blocks a pull request, but a break is found up to a week late.
+- FAT and exFAT only: no servers to install, but it leaves out the NAS, probably the more common case.
+- Nothing: only the unit tests of the list of filesystems, which no real mount has confirmed.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fat-time-zone"
+proposed = 2026-12-29
+change = """
+The installation guide says one more limit of FAT, found in the trial for #921: it keeps local time, so all its
+file times shift when the kernel's time zone does, and musefs then refuses every file on the drive until
+`musefs revalidate`. It names what sets that off, and that mounting the drive with `tz=UTC` avoids it.
+The code stays as it is.
+"""
+direction = "adds"
+where = ["docs/src/guide/installation.md"]
+reason = """
+Whoever has a library on a FAT drive finds all of it refused, with nothing to say why. Seen in a VM: on the
+first boot after the time zone was changed, and between a boot in winter and one in summer if the hardware
+clock keeps local time, as is common beside Windows. With `tz=UTC` it played each time.
+"""
+cost = """
+People have to find it in the guide. A drive that the desktop mounts by itself needs the option set there.
+"""
+alternatives = """
+- Accept a shift by whole hours on FAT: nobody has to do anything, but it loosens the check where it is
+  weakest already, and is a special case to keep.
+- Nothing: the library fails, and the docs do not say why.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "allow-other"
+proposed = 2026-12-29
+change = """
+`--allow-other`, and so `--owner` and `--group`, does what its help says: accounts other than the one that
+mounted can use the mount, as far as the owner and mode bits let them. Today nobody else can. musefs asks the
+kernel for `allow_other`, but leaves fuser, its FUSE library, on its default, which turns away everyone but the
+account that mounted. The fix tells fuser to let everyone in, and leaves the bits to the kernel, which already
+enforces them (`default_permissions`). Without these flags nothing changes.
+  - Root gets in too. The guide says that it does not (#382), and why. That part goes.
+  - The unit test `allow_other_adds_allow_other_and_default_permissions` looks for `allow_other` among the
+    options that musefs passes. fuser adds it now, so the test looks at what fuser is told instead.
+  - A new test, `musefs/tests/shared_mount.rs`, mounts as an ordinary account and reads as root and as
+    `nobody`: with `--allow-other` both can, with `--file-mode 440 --dir-mode 550` `nobody` cannot, and
+    without the flag neither can. It needs `sudo`, so it has to be named, like `library_filesystems`, and
+    runs in the same step of the `e2e` job. It leaves `/etc/fuse.conf` alone.
+  - The guarantees get this promise, with that test.
+"""
+direction = "adds"
+where = [
+  "musefs-fuse/src/lib.rs",
+  "musefs-fuse/src/platform/mount.rs",
+  "musefs/tests/shared_mount.rs",
+  "musefs/Cargo.toml",
+  ".github/workflows/ci.yml",
+  "docs/src/guide/configuration.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever runs musefs as one account and the media server as another gets "Permission denied", with the flag that
+is there for it. Neither NFS nor Samba can share the mount either. Found in the trial for #921, on Linux, with
+this branch and with 1.3.0. With the fix in a trial build, NFS and Samba could share it.
+"""
+cost = """
+A mount made with these flags opens up on upgrade: with the default modes (444 and 555) every account on the
+machine can read the music, and the metrics file if `--expose-metrics` is on. That is what the guide says
+already, but it was not so. The release notes will say it. Root reads whatever the modes are.
+macOS and FreeBSD get the same fix, but the new test runs only on Linux.
+"""
+alternatives = """
+- Let everyone in but root, as the guide has it: fuser has no such setting, so musefs would have to check each
+  request itself, and root could become the other account anyway.
+- Let in only root and the owner: fuser can do that, but the media server stays out.
+- Only correct the docs: then the flag has no use.
+"""
+signed_off = "Conor Futro"

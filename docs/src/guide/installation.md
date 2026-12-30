@@ -63,6 +63,14 @@ plus a coarse modification time: a same-size replacement or rewrite inside that
 window goes undetected, and the file is served with metadata laid out for its
 old content.
 
+FAT also keeps its times in local time. On Linux, all of them shift when the
+kernel's time zone does: at the next boot after you change the time zone, or
+between winter and summer if the hardware clock keeps local time, as is common
+beside Windows. musefs then refuses every file on the drive, until you run
+[`musefs revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) on
+it. Mount the drive with the option `tz=UTC` to avoid that. If it already has a
+library that you scanned, revalidate once after you add the option.
+
 musefs records an inode only on filesystems it knows keep their inode numbers
 across a remount, such as ext4, btrfs, XFS, ZFS, APFS and NFS. Network shares
 over SMB, FUSE mounts (sshfs, rclone, s3fs) and overlayfs record none either,
