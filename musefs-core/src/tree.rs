@@ -2671,6 +2671,17 @@ mod tests {
         assert_apply_matches_build(&before, &after, &[], &[2], &[], 1);
     }
 
+    /// A name that is the new one without its extension, as a folder would be shortened, is
+    /// not in the way of it, and nothing is rebuilt.
+    #[test]
+    fn an_over_long_file_is_looked_for_by_the_name_that_it_gets() {
+        let entries: Vec<(i64, RenderedPath)> = vec![
+            (1, "x".repeat(255).into()),
+            (2, format!("{}.flac", "x".repeat(300)).into()),
+        ];
+        assert_apply_matches_build(&entries[..1], &entries, &[], &[2], &[], 0);
+    }
+
     #[test]
     fn apply_changes_dir_reclaims_base_name_when_colliding_file_removed() {
         // File id 1 rendered "X" owns the base; the dir for id 2's "X/a.flac" was
