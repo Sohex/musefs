@@ -48,7 +48,11 @@ RA="$ROOT/musefs-core/src/readahead.rs"
 NFSMNT=/tmp/sp-nfsmnt
 MMNT=/tmp/sp-musefs-mnt
 DB=/tmp/sp-tunables.db
-MP=""; NETEM=0; NFS_EXP=""; NFS_STARTED=0
+MP=""; NETEM=0; NFS_EXP=""
+# The server and what systemd starts along with it, which does not stop with it:
+# rpcbind would go on listening on every interface. The sockets come before their services.
+NFS_UNITS=(nfs-server.service nfsdcld.service rpc-statd.service rpcbind.socket rpcbind.service gssproxy.service)
+NFS_STARTED=() # those of them that were not running before
 # Linux 6.12+ negotiates NFS LOCALIO: when client and server are the same host
 # the client bypasses the RPC transport and does local I/O, so `tc netem` on `lo`
 # never touches the data path and every "NFS" row silently measures local disk.
@@ -67,7 +71,7 @@ cleanup() {
   if [ -n "$NFS_EXP" ]; then
     mountpoint -q "$NFSMNT" && umount -l "$NFSMNT" 2>/dev/null || true
     exportfs -u localhost:"$NFS_EXP" 2>/dev/null || true
-    [ "$NFS_STARTED" = 1 ] && systemctl stop nfs-server 2>/dev/null || true
+    [ "${#NFS_STARTED[@]}" -eq 0 ] || systemctl stop "${NFS_STARTED[@]}" 2>/dev/null || true
   fi
   if [ -n "$LOCALIO_SAVED" ]; then echo "$LOCALIO_SAVED" > "$LOCALIO" 2>/dev/null || true; fi
   # window-cap patches WINDOW_ABS_CAP in-place to build each variant; always
@@ -140,8 +144,8 @@ case "$MODE" in
     NFS_EXP="${2:?need export dir}"; NETEM_MS="${3:?need netem ms/way}"; SIZE="${4:-96}"; STREAMS="${5:-16}"
     gen_corpus "$NFS_EXP/backing" "$SIZE" "$STREAMS"
     mkdir -p "$NFSMNT"
-    # Stopped again on exit, but only if it was not running before.
-    systemctl is-active --quiet nfs-server || { systemctl start nfs-server && NFS_STARTED=1; }
+    for u in "${NFS_UNITS[@]}"; do systemctl is-active --quiet "$u" || NFS_STARTED+=("$u"); done
+    systemctl start nfs-server
     # Must happen BEFORE the mount: LOCALIO is negotiated at mount time. The switch
     # is there only once the module is loaded, which the first mount would do.
     modprobe nfs 2>/dev/null || true
