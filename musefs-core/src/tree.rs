@@ -2800,6 +2800,36 @@ mod tests {
             "X/Y/Z (2)",
             "X/Y (2)",
         ];
+        assert_edits_match_a_new_tree(&PATHS);
+    }
+
+    /// The same with names over 255 bytes. A file keeps its extension when its name is
+    /// shortened, and a folder does not, so what is one name for files is two for folders.
+    #[test]
+    fn edits_among_over_long_names_match_a_new_tree() {
+        let (l, d) = ("l".repeat(300), "d".repeat(250));
+        let paths = [
+            format!("{l}.flac"),
+            format!("{l}l.flac"),
+            format!("{}.flac", &l[..250]),
+            format!("{} (2).flac", &l[..246]),
+            l[..255].to_string(),
+            l.clone(),
+            format!("{l}/Y"),
+            format!("{l}.flac/Y"),
+            format!("{} (2)", &l[..251]),
+            format!("{} (2)/Y", &l[..251]),
+            format!("{d}.verylong"),
+            format!("{d}.verylong/Y"),
+            format!("{d}.very/Y"),
+            format!("X/{l}.flac"),
+            format!("X/{l}l.flac"),
+            format!("X/{l}.flac/Z"),
+        ];
+        assert_edits_match_a_new_tree(&paths.each_ref().map(String::as_str));
+    }
+
+    fn assert_edits_match_a_new_tree(names: &[&str]) {
         let mut seed = 1u64;
         let mut below = |n: u64| {
             // An LCG: its high bits are the random ones.
@@ -2815,7 +2845,7 @@ mod tests {
                 if below(3) > 0 {
                     continue;
                 }
-                let path = PATHS[usize::try_from(below(PATHS.len() as u64)).unwrap()];
+                let path = names[usize::try_from(below(names.len() as u64)).unwrap()];
                 if below(5) == 0 {
                     if paths.remove(&id).is_some() {
                         removed.push(id);
