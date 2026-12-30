@@ -364,6 +364,10 @@ see the [Release notes](release-notes.md).
   nothing. Those crates now exclude `tests/` (and `musefs-core` its `benches/`),
   with the reason in each manifest; `musefs` keeps its tests, which build.
 
+- **The help of `--max-readahead-kib` no longer says that a larger value helps**
+  ([#952](https://github.com/Sohex/musefs/issues/952)). No measurement showed it, and the
+  kernel uses its own maximum for anything larger. The flag works as before.
+
 - **A scan compiles its SQL statements once**
   ([#957](https://github.com/Sohex/musefs/issues/957)). The savepoint around each file, and the
   statements that write a track, its tags, its art and its structural blocks, were compiled
