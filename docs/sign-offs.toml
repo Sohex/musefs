@@ -1743,3 +1743,40 @@ alternatives = """
 - Nothing: the help goes on contradicting the tuning guide.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "macos-mounts-with-macfuse"
+proposed = 2026-12-30
+change = """
+musefs can mount on macOS, untested. It comes with fuser 0.23, up from 0.19.
+  1. Now every mount on macOS fails with "Mount is not enabled; this is test-only configuration", since fuser is built with
+     `macos-no-mount`. fuser 0.23 has no such switch, and mounts with macFUSE.
+  2. The docs say what it needs: macFUSE 5.5 or newer, and macOS 27 or newer unless `--allow-other` is given. They no longer
+     name FUSE-T, which fuser does not support. macOS stays "best-effort", and they say that nobody has tried a mount there.
+  3. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
+     fuser asked for that by itself until now.
+  4. On macOS root can read a mount that is without `--allow-other` as well. fuser cannot tell root from macFUSE there.
+Nothing is promised that was not before for Linux and FreeBSD.
+"""
+direction = "loosens"
+where = [
+  "musefs-fuse/Cargo.toml",
+  "musefs-fuse/src/lib.rs",
+  "musefs-fuse/src/platform/mount.rs",
+  "README.md",
+  "docs/src/guide/installation.md",
+]
+reason = """
+Who installs musefs on a Mac cannot mount at all, and the docs do not say so: they call it "best-effort" and "not yet
+validated". With the new fuser it may work, and those who try it can report what does not.
+"""
+cost = """
+Nobody here has a Mac, and CI does not mount on macOS. So whoever tries it first finds what is wrong. A Mac with an older
+macOS can mount only with `--allow-other`, and one without macFUSE 5.5 not at all.
+"""
+alternatives = """
+- Let musefs refuse to mount on macOS, with a clear message: honest, but code against something that may work.
+- Stay on fuser 0.19 for 2.0.0: no new dependency before the release, but no mount on macOS either, and the docs have to say so.
+- Mount through the NFS client of macOS (`experimental-macos-nfs`): it needs no macFUSE, but fuser calls it experimental.
+"""
+signed_off = ""
