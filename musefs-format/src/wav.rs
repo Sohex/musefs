@@ -98,7 +98,7 @@ struct Chunk {
     id: [u8; 4],
     offset: u64,
     len: u64,
-    /// The type of a `LIST`, where the file is long enough to hold it.
+    /// The type of a `LIST`, where it and the file are long enough to hold it.
     list: Option<[u8; 4]>,
 }
 
@@ -137,7 +137,7 @@ fn chunks_from<R: Read + Seek>(
             id,
             offset: pos + 8,
             len: size,
-            list: (&id == b"LIST" && len == 12).then_some(list),
+            list: (&id == b"LIST" && size >= 4 && len == 12).then_some(list),
         });
         pos += 8 + size + (size & 1); // word-align: pad odd payloads
     }
@@ -776,6 +776,25 @@ mod tests {
         let len = file.len() as u64;
         let read = read_without_audio(&mut io::Cursor::new(&file), len, len).unwrap();
         assert_eq!(tag_chunks_after_audio(&read.metadata), [&info[..], &id3]);
+    }
+
+    /// One too short to have a type is not given that of the bytes behind it, which are of
+    /// the next chunk.
+    #[test]
+    fn a_list_too_short_for_a_type_has_none() {
+        // The payload, and the name of the chunk after it: together they read `INFO`.
+        for (payload, next) in [(&b""[..], b"INFO"), (b"IN", b"FO  ")] {
+            let file = wav(&[
+                (b"fmt ", fmt_pcm()),
+                (b"data", vec![1; 8]),
+                (b"LIST", payload.to_vec()),
+                (next, vec![2; 4]),
+            ]);
+            assert!(tag_chunks_after_audio(&file).is_empty(), "{next:?}");
+            let len = file.len() as u64;
+            let read = read_without_audio(&mut io::Cursor::new(&file), len, len).unwrap();
+            assert_eq!(read.metadata.len(), read.front.len(), "{next:?}");
+        }
     }
 
     /// Regression for the fuzz-discovered WAV OOM vector
