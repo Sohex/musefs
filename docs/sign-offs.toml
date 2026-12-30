@@ -1712,4 +1712,4 @@ Nothing is lost. The old places stay, since links from elsewhere can go to them.
 alternatives = """
 - Nothing: both links work, with one more click.
 """
-signed_off = ""
+signed_off = "Conor Futro"
