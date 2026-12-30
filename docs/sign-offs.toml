@@ -1325,11 +1325,18 @@ are built from those when the file is served. This replaces what #817 settled, t
   3. These six keys go to the frames whoever wrote them, if they are spelled just so, in lower case.
   4. A `TXXX` with one of these names in another spelling, as the `PRODUCER` that ffmpeg writes, is a custom tag of
      its own and goes back to a `TXXX`, as `MUSICBRAINZ_TRACKID` does. So `TIPL` with the producer Alice and
-     `TXXX:PRODUCER` with Bob are served as they were, and `TIPL` does not get two producers. `TXXX:ARRANGER`,
-     which is read as `arranger` since #939, is treated like the others.
+     `TXXX:PRODUCER` with Bob are served as they were, and `TIPL` does not get two producers.
+     `TXXX:ARRANGER` is no exception. Since #939 it is read as `arranger`, in any case. A scan now stores it as
+     `ARRANGER`, and it goes back to a `TXXX`.
   5. If a file has `TIPL` or `TMCL` and also a `TXXX` spelled just as one of the keys, the store cannot tell the
      two apart. Its frames are then kept whole (`credits-kept-whole`), and all is served as it was.
-M4A, FLAC and Ogg stay as they are. The arranger in an M4A keeps the spelling `Arranger`, which beets needs.
+  6. What is in a store already goes by its key alone, without a rescan. An `arranger` in lower case goes to `TIPL`
+     from the upgrade on, if the track has no whole frame (`credits-before-a-rescan`), also if a scan since #939
+     made it of a `TXXX:ARRANGER`. An `ARRANGER`, as releases before 2.0.0 stored that, stays a `TXXX`.
+A test has a store with an `arranger` from a `TXXX:ARRANGER`, with and without a whole frame, and one with
+`ARRANGER`.
+M4A, FLAC and Ogg stay as they are. The credits in an ID3 tag in front of a FLAC are passed over, as now.
+The arranger in an M4A keeps the spelling `Arranger`, which beets needs.
 In `mp3.rs`, the test `a_people_list_is_kept_whole_and_served_as_v2_4_names_it` will want the pairs, not the frame.
 No other test changes what it expects.
 """
@@ -1353,6 +1360,9 @@ cost = """
   role `UK`. Picard reads its own FLAC files that way too.
 - A file without the frames, but with a `TXXX` spelled just as one of the keys, gets it in the frame and not in the
   `TXXX`. musefs itself served credits in such a `TXXX` until now, so files copied out of a mount have them.
+- The upgrade alone changes where such a credit is served, as 6 says. For one that a plugin wrote that is the fix.
+  For one from a `TXXX:ARRANGER` it is not where the file has it, until a `scan --force`. Only stores scanned with
+  the `v2.0.0` branch have those.
 - With Alice and Bob as in 4, a path template with `$producer` sees both, since it takes a name in any case. A sync
   that writes `producer` replaces both, since the store compares keys so. Both are so for any tag today.
 - A path template that uses one of these keys finds it in more files, and those move to other folders.
@@ -1381,7 +1391,11 @@ A scan keeps `TIPL` and `TMCL` whole, as now, if
   2. the credits as text would put the file over a limit of the store that it keeps with the frames whole, such as
      the 4,096 text tags of a track. So no file that can be scanned today is refused for its credits.
 It goes for both frames of the file together, since a credit can move from one to the other. It is decided once
-all ID3 tags of the file are merged. The MP3 page says so.
+all ID3 tags of the file are merged, and they are merged frame by frame, as now. In a WAV, the `TIPL` of the `id3 `
+chunk replaces that of an ID3 tag in front of the file, and is not mixed with it, and the same for `TMCL`. If one of
+the two tags has the `TIPL` and the other the `TMCL`, and either does not fit as text, both stay whole. A test has
+that WAV, both ways round, and one where the frame that does not fit is replaced and so does not count.
+The MP3 and WAV pages say so.
 The test in `mp3/merge.rs` with an `IPLS` that is not made of pairs (`old people`, `new people`) stays as it is: it
 is a case of 1.
 """
@@ -1390,6 +1404,7 @@ where = [
   "musefs-format/src/mp3.rs",
   "musefs-core/src/scan.rs",
   "docs/src/formats/mp3.md",
+  "docs/src/formats/wav.md",
 ]
 reason = """
 #817 promised that the pairs survive, those with an empty name included. This keeps that for a file that nobody
