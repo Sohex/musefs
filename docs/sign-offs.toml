@@ -1231,3 +1231,44 @@ alternatives = """
 - Recommend an older version of NFS: that avoids it, but gives up the rest of 4.2.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "folder-times-cached"
+proposed = 2026-12-30
+change = """
+After a refresh, musefs has the kernel drop the attributes that it keeps of each folder whose entries changed
+and that was there before. So the new time of the folder can be seen as soon as the refresh is done, and not
+only once `--attr-ttl-ms` has passed. This belongs to `folder-times`, which promised the time without a word
+about the kernel's cache.
+  - A refresh reports these folders as it reports files and names, with a new kind of `Invalidation`.
+  - Tests in `musefs-core/tests/facade.rs` compare everything that a refresh reports with an exact list. Where a
+    folder changes, that list gets the folder as well. Nothing is taken off a list, and they stay exact.
+  - A new test mounts with an attribute lifetime of a minute, looks at a folder, adds a song, and wants the
+    folder's new time once the song is listed. It needs `/dev/fuse`, like the others beside it.
+The code and the docs that change along with it are in files that `folder-times` names. They are left out of
+`where` here, because they changed in this pull request before this entry was signed, for that one.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/tests/facade.rs",
+  "musefs-fuse/tests/folder_times.rs",
+]
+reason = """
+Whoever raises `--attr-ttl-ms`, which the guide suggests for library scanners on slow storage, and shares the
+mount over NFS: a song that is added takes no name away, so nothing told the kernel to ask for the folder's time
+again. Found in the review of #947. On a real mount, with a lifetime of a minute, the new song was listed after
+0.05 seconds, and the folder's time was still the old one after 4 seconds, when the trial ended. With the default
+of a second it took 0.94 seconds. After a retag the time was right at once, since dropping the old name drops the
+folder's attributes too.
+"""
+cost = """
+One more message to the kernel for each folder that changed. A refresh that changes every folder sends as many as
+there are folders, beside those that it sends for files and names today.
+`Invalidation` gets another variant, which programs that use `musefs-core` can ignore: it is `non_exhaustive`.
+"""
+alternatives = """
+- Only document that the time can be late by `--attr-ttl-ms`: no code, but new songs come late over NFS for those
+  who raised it, and the promise gets weaker.
+- Report such a folder as a file: no new variant, but the tests change all the same, and the name would be wrong.
+"""
+signed_off = ""
