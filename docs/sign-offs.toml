@@ -1502,8 +1502,10 @@ Limits, to be named in the docs:
   it for a FLAC, an MP3 and the tags after the audio of a WAV, where the audio stays in its place.
 - The guarantee "A track is not given the file of another" goes by the fingerprints too. If two files swapped names, and
   both were then rewritten with the same tags in other bytes, nothing shows the swap, and `revalidate` accepts each for
-  the track of the other. With one of them as it was, both are still refused. It is new for the same files as above. The
-  guarantee has this limit already for a file that was renamed and given other tags, and now names this case as well.
+  the track of the other. With one of them as it was, both are still refused if one pass checks both. As targets of their
+  own, which is how the plugins name files, the rewritten one is accepted if it comes first, and then the other one too.
+  It is new for the same files as above. The guarantee has this limit already for a file that was renamed and
+  given other tags, and now names this case as well.
 - A later version that finds the start or the end of the audio elsewhere still changes the fingerprints of the files
   concerned.
 - What musefs makes nothing of is not covered, as now: an `ID3v1` tag that it takes off the end, a `free` box of an M4A,
@@ -1525,8 +1527,8 @@ the tags that were edited. If only its ctime changed, the mount refuses it until
 It does not pass by itself: `revalidate` does not read an unchanged file again that has a fingerprint, so the old one
 stays until the file changes, and a move years later still fails.
 
-The design chose the parsed tags over the raw read buffer because that buffer varies with `--window`, so one file could
-have had two fingerprints. The bytes named above do not vary with it. It also held that new fingerprints are cheap to
+The design chose the parsed tags over the raw read buffer because that buffer varies with `ScanOptions::window`, so
+one file could have had two fingerprints. The bytes named above do not vary with it. It also held that new fingerprints are cheap to
 compute, but nothing has them computed. And since then the mount (#830) and `revalidate` (#890) go by them too.
 """
 cost = """
@@ -1600,8 +1602,8 @@ A new test scans files of each format and compares their fingerprints with those
 tags, a picture, credits in the MP3 and the WAV, and tags after the audio where musefs reads or drops them.
   - Of each format one file has more than 24 KiB of audio, which differs at the start, in the middle and at the end, so
     that the three samples are taken. One file has less, of which all the audio is hashed.
-  - Each is scanned with the smallest `--window`, the default, and one larger than the file, and has to have the same
-    fingerprint each time.
+  - Each is scanned with the smallest `ScanOptions::window`, the default, and one larger than the file, and has
+    to have the same fingerprint each time.
 The expected values come from a Python script beside the test, which shares no code with musefs and is given the
 places of the bytes by hand.
 A value that is written down may change only with a sign-off, and once 2.0.0 is out only along with a migration that
