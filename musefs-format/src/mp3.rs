@@ -1130,6 +1130,17 @@ mod tests {
         ids
     }
 
+    #[test]
+    fn frames_of_credits_count_towards_the_length_of_the_tag() {
+        let tags = ["producer", "performer", "title"].map(|key| TagInput::new(key, "Ann"));
+        let (segments, len) = build_id3v2_segments(&tags, &[], &[]).unwrap();
+        let [Segment::Inline(header), Segment::Inline(frames)] = &segments[..] else {
+            panic!("{segments:?}");
+        };
+        assert_eq!(len, (header.len() + frames.len()) as u64);
+        assert_eq!(header[6..], syncsafe(u32::try_from(frames.len()).unwrap()));
+    }
+
     /// #817: rows an older version stored, which cannot go into a v2.4 tag as they are.
     #[test]
     fn frames_v2_4_cannot_hold_are_not_served() {

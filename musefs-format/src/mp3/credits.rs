@@ -35,12 +35,13 @@ fn role_of(key: &str) -> Option<&'static str> {
 
 /// The frames of credits among `binary_tags` as text tags. `None` if there are none, or if
 /// the frames are to stay whole: they would not come back with the same roles and names, or
-/// `tags` has a custom tag that could not be told from a credit, or there are more than `room`.
+/// one of the `keys` of the text tags is that of a credit, which could not be told from these, or
+/// that of a frame, or there are more than `room`.
 ///
 /// For the tags of a whole file, when all of them are merged. A tag that a later one replaces
 /// has no say, and `TIPL` and `TMCL` can come from two.
 pub fn credits_as_text(
-    tags: &[(String, String)],
+    keys: &[Cow<str>],
     binary_tags: &[EmbeddedBinaryTag],
     room: usize,
 ) -> Option<Vec<(String, String)>> {
@@ -49,7 +50,10 @@ pub fn credits_as_text(
         .filter(|b| is_credits_frame(&b.key))
         .peekable();
     frames.peek()?;
-    if tags.iter().any(|(key, _)| is_credit(key)) {
+    if keys
+        .iter()
+        .any(|key| is_credit(key) || is_credits_frame(key))
+    {
         return None;
     }
     let mut credits = Vec::new();
@@ -326,11 +330,12 @@ mod tests {
     #[test]
     fn a_custom_tag_named_as_a_credit_keeps_the_frames_whole() {
         let frames = [frame("TIPL", b"\0producer\0Ann\0")];
-        for key in ["producer", "performer", "djmixer"] {
-            assert_eq!(credits_as_text(&owned(&[(key, "x")]), &frames, 9), None);
+        // The last ones are of a `TXXX` too. A frame in the store is one that is whole.
+        for key in ["producer", "performer", "djmixer", "TIPL", "IPLS", "TMCL"] {
+            assert_eq!(credits_as_text(&[key.into()], &frames, 9), None);
         }
         for key in ["PRODUCER", "Performer", "title"] {
-            assert!(credits_as_text(&owned(&[(key, "x")]), &frames, 9).is_some());
+            assert!(credits_as_text(&[key.into()], &frames, 9).is_some());
         }
     }
 

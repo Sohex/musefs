@@ -48,7 +48,7 @@ fn wav_with(front: &[(&str, &[u8])], chunk: &[(&str, &[u8])]) -> Vec<u8> {
 struct Scanned {
     db: Db,
     track: i64,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn scanned(name: &str, bytes: &[u8]) -> Scanned {
@@ -58,11 +58,7 @@ fn scanned(name: &str, bytes: &[u8]) -> Scanned {
     let stats = crate::scan_directory(&db, dir.path()).unwrap();
     assert_eq!((stats.scanned, stats.failed), (1, 0));
     let track = db.list_tracks().unwrap().remove(0).id;
-    Scanned {
-        db,
-        track,
-        _dir: dir,
-    }
+    Scanned { db, track, dir }
 }
 
 impl Scanned {
@@ -190,17 +186,41 @@ fn a_frame_in_the_chunk_of_a_wav_replaces_the_one_in_front() {
 #[test]
 fn an_id3_tag_in_front_of_a_flac_gives_no_credits() {
     let tag = id3(&[("TIT2", b"\0title"), ("TIPL", SPLIT), ("TMCL", MUSICIANS)]);
-    let probed = probe_full(
-        Path::new("a.flac"),
-        &[tag, fixtures::flac(&[7; 64])].concat(),
-    )
-    .unwrap();
-    let keys: Vec<_> = probed.tags.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(keys.contains(&"title"), "{keys:?}");
+    let s = scanned("a.flac", &[tag, fixtures::flac(&[7; 64])].concat());
+    let keys: Vec<_> = s.text().into_iter().map(|(k, _)| k).collect();
+    assert!(keys.contains(&"title".to_string()), "{keys:?}");
     assert!(
-        !keys.contains(&"producer") && !keys.contains(&"performer"),
+        !keys.iter().any(|k| k == "producer" || k == "performer"),
         "{keys:?}"
     );
+}
+
+/// A name that the store makes one of a credit's, and one that it takes for a whole frame.
+#[test]
+fn a_custom_tag_that_is_stored_under_a_name_of_the_credits_keeps_them_whole() {
+    for (name, key) in [("producer\n", "producer"), ("TMCL", "TMCL")] {
+        let custom = [b"\x03", name.as_bytes(), b"\0Bob"].concat();
+        let s = scanned("a.mp3", &mp3_with(&[("TIPL", SPLIT), ("TXXX", &custom)]));
+        assert_eq!(s.text(), pairs(&[(key, "Bob")]));
+        assert!(
+            s.served().contains(&("TIPL".to_string(), SPLIT.to_vec())),
+            "{name:?}"
+        );
+    }
+}
+
+/// It is of what the file has. A store from before has it so, and would lose the edited tags
+/// of a file that was moved since if it were another.
+#[test]
+fn the_fingerprint_of_a_file_is_not_changed_by_what_is_made_of_its_credits() {
+    let bytes = mp3_with(&[("TIPL", SPLIT), ("TMCL", MUSICIANS)]);
+    let s = scanned("a.mp3", &bytes);
+    let probed = probe_full(Path::new("a.mp3"), &bytes).unwrap();
+    assert_eq!(probed.binary_tags.len(), 2, "whole");
+    let file = std::fs::File::open(s.dir.path().join("a.mp3")).unwrap();
+    let of_the_file = fingerprint_of(&probed, &audio_sample(&file, &probed).unwrap());
+    let stored = s.db.list_tracks().unwrap().remove(0).fingerprint;
+    assert_eq!(stored, Some(of_the_file));
 }
 
 /// A file that can be scanned is not refused for its credits.

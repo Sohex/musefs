@@ -92,7 +92,8 @@ Both frames are kept whole, byte for byte, if
 
 - text cannot hold them: a credit has no name, a performer without a role has a name that ends in brackets, or
   the frame is not a list of pairs;
-- the file also has a `TXXX` with one of the six names in lower case, since the store could not tell the two apart;
+- the file also has a `TXXX` with one of the six names in lower case, or with the name of one of the frames,
+  since the store could not tell the two apart;
 - the credits as text would take the file over [a limit](../architecture/store.md#what-one-track-can-hold).
 
 They are also whole in a store that an earlier version scanned, until a `scan --force`, which replaces the

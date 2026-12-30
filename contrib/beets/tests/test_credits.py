@@ -93,6 +93,15 @@ def ext(request, monkeypatch):
     return request.param
 
 
+def _arrangers(*names):
+    """The field for them. A beets before 2.0 may have the singular alone, with one name."""
+    from beets.library import Item
+
+    if "arrangers" in Item._media_tag_fields:
+        return {"arrangers": list(names)}
+    return {"arranger": names[0] if names else ""}
+
+
 SCANNED = {
     "TIPL": [["arranger", "Old"], ["producer", "Ann"]],
     "TMCL": [["guitar", "Bo"], ["lighting", "Lee"], ["performer", "Cy"]],
@@ -104,11 +113,12 @@ def test_beets_replaces_and_removes_the_arranger_and_leaves_the_rest(ext, tmp_pa
 
     library = Library(tmp_path, ext, INVOLVED)
     assert library.served() == SCANNED
-    item = Item(path=os.fsencode(library.song), title="song", arrangers=["New", "Newer"])
+    item = Item(path=os.fsencode(library.song), title="song", **_arrangers("New", "Newer"))
     library.beets(item)
-    by_beets = [["arranger", "New"], ["arranger", "Newer"], ["producer", "Ann"]]
+    names = ["New", "Newer"] if "arrangers" in _arrangers() else ["New"]
+    by_beets = [*(["arranger", name] for name in names), ["producer", "Ann"]]
     assert library.served() == {**SCANNED, "TIPL": by_beets}
-    item["arrangers"] = []
+    item.update(_arrangers())
     library.beets(item)
     assert library.served() == {**SCANNED, "TIPL": [["producer", "Ann"]]}
 
@@ -145,7 +155,7 @@ def test_credits_that_are_stored_whole_are_served_as_they_were(ext, tmp_path):
     library = Library(tmp_path, ext, involved)
     whole = {"TIPL": involved, "TMCL": MUSICIANS}
     assert library.served() == whole
-    library.beets(Item(path=os.fsencode(library.song), title="song", arrangers=["New"]))
+    library.beets(Item(path=os.fsencode(library.song), title="song", **_arrangers("New")))
     assert library.served() == {**whole, "arranger": ["New"]}
     library.picard(title=["song"], producer=["B"])
     assert library.served() == {**whole, "producer": ["B"]}

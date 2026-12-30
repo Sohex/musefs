@@ -1123,7 +1123,7 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         let absent = id3.binary_tags.into_iter();
         binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
     }
-    with_credits_as_text(Probed {
+    Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
@@ -1133,15 +1133,21 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         structural_blocks: Vec::new(),
         skipped,
         own_header: Some(own_header(&[front])),
-    })
+    }
 }
 
-/// `probed`, all of whose tags are merged, with its credits as text, so that an edit can
-/// replace one (#937). They stay the frames they are if text cannot hold them, or if the file
-/// would be over a limit with them as text and is not without.
+/// `probed`, all of whose tags are merged, with the credits of an MP3 or a WAV as text, so that
+/// an edit can replace one (#937). They stay the frames they are if text cannot hold them, or if
+/// the file would be over a limit with them as text and is not without.
+///
+/// For after the fingerprint: that is of the file, and a store has it from before.
 fn with_credits_as_text(mut probed: Probed) -> Probed {
-    let room = musefs_db::limits::MAX_TAGS_PER_TRACK.saturating_sub(stored_text(&probed).count());
-    let Some(credits) = mp3::credits_as_text(&probed.tags, &probed.binary_tags, room) else {
+    if !matches!(probed.format, Format::Mp3 | Format::Wav) {
+        return probed;
+    }
+    let keys: Vec<_> = stored_text(&probed).map(|(key, _)| key).collect();
+    let room = musefs_db::limits::MAX_TAGS_PER_TRACK.saturating_sub(keys.len());
+    let Some(credits) = mp3::credits_as_text(&keys, &probed.binary_tags, room) else {
         return probed;
     };
     let before = probed.tags.len();
@@ -1165,7 +1171,7 @@ fn with_credits_as_text(mut probed: Probed) -> Probed {
 /// Shared by the bounded and full-buffer probe paths.
 fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds) -> Probed {
     let metadata = mp3::read_metadata(front, tail, file_len, bounds);
-    with_credits_as_text(Probed {
+    Probed {
         format: Format::Mp3,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
@@ -1175,7 +1181,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         structural_blocks: Vec::new(),
         skipped: metadata.skipped,
         own_header: None,
-    })
+    }
 }
 
 /// Assemble the FLAC `Probed` for an already-located audio region, reading tags
@@ -1561,7 +1567,7 @@ fn probe_file(
         return Ok(ProbeOutcome::Raced);
     }
     Ok(match settled {
-        Ok((p, c)) => ProbeOutcome::Probed(p, s1, c),
+        Ok((p, c)) => ProbeOutcome::Probed(with_credits_as_text(p), s1, c),
         Err(f) => ProbeOutcome::Failed(Failure {
             stamp: Some(s1),
             ..f
