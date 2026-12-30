@@ -2074,7 +2074,7 @@ alternatives = """
 - Only the 18: no code changes, and 8 mutants stay on the list that need not be there.
 - Nothing: 26 mutants are skipped for reasons that do not hold.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "mutants-of-the-mount-code"
@@ -2119,7 +2119,7 @@ alternatives = """
 - Count a mutant that hangs as caught: 21 fewer on the list, but then a slow machine looks like a caught mutant, as it did in this audit.
 - Nothing: the tests stay, and nothing notices if they stop testing anything.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "the-weekly-mutants-are-of-all-files"
@@ -2147,4 +2147,4 @@ alternatives = """
 - Add the 48 files to the lists: the same cost, and the next new file is left out again.
 - Nothing: half of the mutants are tested only when a pull request changes their lines.
 """
-signed_off = ""
+signed_off = "Conor Futro"
