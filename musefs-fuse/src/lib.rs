@@ -3172,6 +3172,15 @@ mod tests {
         assert!(text.contains(" 12345\n"), "{text}");
     }
 
+    /// They count only in a build with the `metrics` feature, and are left out otherwise.
+    #[test]
+    fn the_metrics_count_syscalls_if_they_are_built_to() {
+        musefs_core::metrics::on_open();
+        let (_dir, fs) = test_fs();
+        let counted = metric(&fs, "musefs_backing_opens_total").map(|opens| opens > 0);
+        assert_eq!(counted, cfg!(feature = "metrics").then_some(true));
+    }
+
     #[test]
     fn a_map_shrinks_only_if_it_is_large_and_mostly_empty() {
         assert_eq!(SENT_ATTRS_KEPT, 1024);
