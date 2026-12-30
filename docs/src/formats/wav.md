@@ -1,5 +1,9 @@
 # WAV
 
+**In short:** tags are written twice, once for simple players (`INFO`) and once in full (ID3v2), in front of the audio as it
+is. RF64 and BW64, the kinds for more than 4 GiB, [are not served](#rf64-and-bw64), whatever their size. Nor is a WAV
+that would be [too large with its new tags](#riff-form-size-enforcement).
+
 How musefs scans and synthesizes RIFF/WAVE files (`.wav`), including their
 big-endian RIFX twin. WAV has no single
 native tag standard, so musefs writes metadata twice: a broad-compatibility

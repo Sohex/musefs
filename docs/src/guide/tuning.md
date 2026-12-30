@@ -2,112 +2,131 @@
 
 ## Tuning
 
-The defaults are sensible for most setups, including the two measured storage wins —
-daemon-level backing read-ahead (`--read-ahead-budget-mib`, the single biggest win for
-NFS/remote) and keeping the kernel page cache across opens (`--keep-cache`, on by
-default [except on FreeBSD](installation.md#freebsd), ~3× faster reopen on HDD/NFS). The *kernel*-level read-ahead / background knobs have little
-measurable effect (see [the storage-tunables benchmarks](../benchmarks.md#storage-tunables) for the methodology
-and numbers).
+**Most people need to change nothing.** The two settings that help most with slow storage are on by default:
+read-ahead, and keeping files in the kernel's cache ([not on FreeBSD](installation.md#freebsd)).
+
+| If | Try |
+| -- | --- |
+| Your library is on a NAS far away, with a long round trip | `--read-ahead-prefetch` |
+| Listing folders wakes a sleeping disk, or is slow over NFS or SMB | `--trust-backing-mtime`, or a higher `--attr-ttl-ms` |
+| musefs takes too much memory | A lower `--workers`, such as `8` ([Memory footprint](#memory-footprint)) |
+| The kernel's cache is short of memory | `--keep-cache false` |
+| Edits should show up sooner | A lower `--poll-interval-ms` and `--attr-ttl-ms` |
+
+All the flags:
 
 | Flag | Default | What it does |
 | ---- | ------- | ------------ |
-| `--poll-interval-ms` | `1000` | Debounce window for detecting external DB edits. |
-| `--read-ahead-budget-mib` | `64` | Per-mount RAM budget (MiB) for **backing read-ahead**: the daemon coalesces a stream's small FUSE reads into one large positioned read, so the backing client can pipeline/parallelize them. **The biggest lever for slow/high-latency backing** — ~5–6× single-stream throughput over a 200 ms-RTT NFS mount; neutral on local disk. Shared across all active streams with LRU eviction; `0` disables it. |
-| `--read-ahead-prefetch` | disabled | Advanced: add background prefetch threads on top of read amplification. Worth enabling on **high-latency network backing** — over NFS at 200 ms round-trip it reads a single stream ~30% faster than amplification alone (6.3 → 8.2 MB/s) and finishes four concurrent streams ~5% sooner. Off by default because that is the only backing where it pays: on local disk and low-latency storage it reads the stream a second time speculatively (about 2x the backing bytes) for no gain. |
-| `--keep-cache <true\|false>` | `true` (FreeBSD: `false`) | Keep the kernel page cache across opens. **On by default, [except on FreeBSD](installation.md#freebsd)** — it is the one measured storage win: repeat opens of a file are served from cache instead of re-read over slow storage (~3× faster reopen on HDD/NFS in our benches). A re-tag recorded in the store drops the affected files' cached pages at the mount's next refresh, whichever way this is set. An in-place rewrite of a *backing* file writes nothing to the store, so a file that is already open can keep serving its cached bytes; the next open fails with `EIO` if the rewrite changed the file's size, mtime, ctime or inode (a same-size rewrite in place on a filesystem with coarse timestamps can change none of them). Disable with `--keep-cache false` (e.g. on a memory-constrained host where the page cache is contended). |
-| `--attr-ttl-ms` | `1000` | How long the kernel may trust cached entry/attr lookups. Higher cuts `lookup`/`getattr` traffic — useful for metadata-heavy clients (library scanners) over high-latency backing — but bounds how fast external edits become visible. |
-| `--trust-backing-mtime` | disabled | Serve `getattr` from the metadata cache without re-statting the backing file. Worth setting only where a `stat` is expensive — NFS, SMB, a spun-down array — since the cache hit otherwise pays one synchronous round trip per track on every traversal after the first. `open` and every read that reaches musefs keep validating, so the flag lets no byte of a changed backing file through musefs; what goes stale is the size/mtime a `stat` reports for a backing file changed without a corresponding store update, until the next `open`. It has no bearing on pages the kernel already cached under `--keep-cache` (see that row). See [freshness](../architecture/tree-scanning.md#freshness-two-version-counters). |
-| `--max-readahead-kib` | `512` | *Kernel* read-ahead window (clamped to the kernel maximum). Distinct from `--read-ahead-budget-mib` (the daemon-level read-ahead, which is the effective one): this kernel knob does **not** speed up musefs streaming, since reads reach the daemon in fixed FUSE-sized chunks regardless. On HDD, values well above the default can even hurt. Leave at the default unless your own profiling shows otherwise. |
-| `--max-background` | `64` | Max outstanding background (read-ahead/async) requests the kernel keeps in flight. Does **not** bound foreground reads (those scale with client concurrency), so it has little effect on read throughput; left for completeness. |
-| `--workers` | `0` (auto: 2× CPUs) | Worker threads for offloaded FUSE ops (reads, metadata synthesis). The auto default oversizes the pool because the work is I/O-bound. Each worker lazily opens its own read-only SQLite connection, so **steady-state memory scales with this** (see [Memory footprint](#memory-footprint)); lower it on memory-constrained or many-core hosts. With two or more, one worker is always left for reads; with `1`, a file that takes long to open holds up playback. A saturated pool slows metadata ops rather than failing them: over the 4096-job admission cap a `lookup`, `getattr` or `open` runs on the thread that submitted it, and `musefs_pool_over_cap_total` counts the jobs that met the cap. Reads are gated separately and are refused with `EAGAIN` once 1024 are in flight (see [Admission to the worker pool](../architecture/serving.md#admission-to-the-worker-pool)). |
+| [`--read-ahead-budget-mib`](#read-ahead) | `64` | Memory for reading ahead, in MiB, for all open files together. `0` turns it off. |
+| [`--read-ahead-prefetch`](#read-ahead) | off | Reads further ahead in the background. |
+| [`--keep-cache <true\|false>`](#the-kernels-cache) | `true` (FreeBSD: `false`) | Keeps files in the kernel's cache after they are closed. |
+| [`--attr-ttl-ms`](#names-sizes-and-times) | `1000` | How long the kernel may go by a name, size or time that it knows. |
+| [`--trust-backing-mtime`](#names-sizes-and-times) | off | Answers `stat` without asking the disk again. |
+| `--poll-interval-ms` | `1000` | How long musefs waits before it looks for edits in the store again. |
+| [`--workers`](#workers) | `0` (two for each CPU) | How many things musefs does at once. |
+| [`--max-readahead-kib`](#two-that-seldom-help) | `512` | How far the kernel reads ahead. |
+| [`--max-background`](#two-that-seldom-help) | `64` | How many requests the kernel sends in the background. |
 
-Filename case-folding (`--case-insensitive`) is platform behaviour rather than
-a performance knob — see [Platform support](installation.md#platform-support).
+The [benchmarks](../benchmarks.md#storage-tunables) have the measurements behind this page.
+
+### Read-ahead
+
+A player asks for a file in small pieces, and over a network each costs a round trip. So musefs reads one large
+piece ahead. Over NFS with a round trip of 200 ms that made a single stream five to six times as fast. On a local
+disk it makes no difference. The memory is shared by all open files, and those that were read longest ago give
+theirs up first.
+
+`--read-ahead-prefetch` adds threads that read further ahead. **It is worth it only on a network with a long round
+trip**: at 200 ms, one stream was about 30% faster again (6.3 to 8.2 MB/s), and four at once were done about 5%
+sooner. On a local disk or a fast network it reads each stream twice, for no gain.
+
+### The kernel's cache
+
+With `--keep-cache`, a file that is opened again comes from memory. That was about three times as fast from a hard
+disk or NFS.
+
+- **After an edit in the store**, the mount's next refresh drops what is cached of the files concerned, with this
+  setting on or off. On FreeBSD, with this setting on, the kernel can go on serving the old contents
+  ([what to do](installation.md#freebsd)).
+- **If an original is rewritten in place**, the store does not know. A file that is open can go on being served from
+  the cache. The next time it is opened, that fails with an I/O error (`EIO`) if the file's size, times or inode
+  changed. On a filesystem with coarse times, a rewrite of the same size can change none of them.
+
+### Names, sizes and times
+
+- **`--attr-ttl-ms`**: a higher value saves requests, which helps programs that go through the whole library over a
+  slow network. Edits take as long as that to show up.
+- **`--trust-backing-mtime`** saves one look at the original for each file that is listed. Use it only where that is
+  slow: NFS, SMB, or disks that spin down. If an original changes without the store knowing, its size and time can
+  be out of date until it is opened. Every open, and every read that reaches musefs, still checks the file's size, times and
+  inode, and refuses it if one changed. A rewrite that changes none of them is not noticed, nor is what the kernel has
+  cached checked ([above](#the-kernels-cache)).
+
+### Workers
+
+Files are read and prepared by a pool of workers. There are more of them than CPUs, since they mostly wait for the
+disk. Each keeps a connection to the store, so **memory grows with their number**.
+
+With two or more, one is always left for reads. **With `1`, a file that takes long to open holds up playback.**
+
+If there is more to do than the pool can take, things get slower and do not fail, apart from reads: those are refused
+with `EAGAIN` once 1024 are under way
+([details](../architecture/serving.md#admission-to-the-worker-pool)). `musefs_pool_over_cap_total` counts how often
+the pool was full.
+
+### Two that seldom help
+
+- **`--max-readahead-kib`** does not make musefs faster, since the kernel asks for a file in pieces of a fixed size
+  whatever this is. On a hard disk, much higher values can make it slower.
+- **`--max-background`** does not limit the reads that a program waits for, so it makes little difference.
 
 ## Memory footprint
 
-`--read-ahead-budget-mib` is the only direct byte-budget knob, but on a sizeable
-library it is not the biggest number. Two other components dominate, and they grow
-at different moments:
+**Reckon with about 3 KB for each track**, and the read-ahead budget (64 MiB) on top: about 310 MB for 100,000 tracks
+and 3.1 GB for a million. That is with 64 workers, on a machine with 32 CPUs. musefs reaches it once something has
+gone through the whole library, as a media server does first.
 
-- **The virtual tree** — one node per rendered file and directory, plus the paths of the
-  directories — is built at mount, held resident for the lifetime of the
-  mount, and scales with the **track count**, not with I/O.
-- **Per-worker SQLite read connections.** Metadata ops run on a worker pool
-  (2× the CPU count by default; see `--workers`), and each worker lazily opens
-  its own read-only connection the first time it serves a query. A full library
-  enumeration — the first thing any media indexer does — touches every worker,
-  so the daemon reaches its true steady state only *after* that first walk. This
-  scales with the **worker count**, not the track count (bounded: each connection
-  carries a 512 KiB page-cache cap plus roughly as much again in per-connection
-  state). `--workers` is the lever: on a many-core host that serves few
-  concurrent readers, `--workers 8` keeps the read path fully concurrent while
-  capping this component at 8 connections. The cap is real: pool tasks run
-  behind a panic boundary, so a worker is never retired and replaced by one
-  that would open a connection of its own.
+Two things take most of it:
 
-Measured on Linux, release build, 64 workers (32 CPUs):
+- **The tree of names**, one entry for each file and folder, from the moment it is mounted. It grows with the number
+  of tracks. Deep templates and long names take more.
+- **The workers' connections to the store**, each about 1 MiB. A connection is made when a worker first needs it.
+  `--workers 8` is still plenty if few people play at once.
 
-| Library | RSS at mount | After full enumeration | Per track |
-| ------- | ------------ | ---------------------- | --------- |
-| 200,000 tracks / 22,000 directories (v1.3.0) | 451 MB steady / 475 MB peak | not measured | ~2.4 KB |
-| same corpus, 2.0.0 | 376 MB | 621 MB | ~3.1 KB |
+Measured on Linux with 64 workers:
 
-Size a host against the **post-enumeration steady state** — **~3 KB of RAM per
-track** at this worker count, so ~310 MB at 100,000 tracks and ~3.1 GB at a
-million — on top of the read-ahead budget (64 MiB by default). The peak
-while the tree is built is no higher than the steady state after it, so the
-plateau after the first full walk is the figure that matters.
-The tree's own cost is dominated by rendered names and paths rather than by
-audio, so a deeply nested `--template` (more path components, longer names)
-raises it and a flatter one lowers it.
+| Library | After mounting | After going through all of it | Per track |
+| ------- | -------------- | ----------------------------- | --------- |
+| 200,000 tracks in 22,000 folders, 1.3.0 | 451 MB (475 MB at most) | not measured | ~2.4 KB |
+| the same, 2.0.0 | 376 MB | 621 MB | ~3.1 KB |
 
-The 2.0.0 row was measured on a host with transparent hugepages set to
-`always`, which inflates it: khugepaged collapses the allocator's sparsely-used
-ranges into fully-resident 2 MB pages, worth about **+130 MB** on this corpus.
-On such a host (check `/sys/kernel/mm/transparent_hugepage/enabled`), starting
-the daemon with `_RJEM_MALLOC_CONF=thp:never` in the environment — or setting
-the system policy to `madvise` — brought the post-enumeration figure down to
-**477 MB (~2.4 KB per track)** with no measured cost.
+- **Huge pages make it larger.** The 2.0.0 row is from a machine where they are set to `always`, which adds about
+  130 MB here. See `/sys/kernel/mm/transparent_hugepage/enabled`. With `_RJEM_MALLOC_CONF=thp:never` in the
+  environment of musefs, or the system set to `madvise`, it came to **477 MB (~2.4 KB per track)**, at no cost that we
+  could measure.
+- **The tree has become smaller since that measurement.** By itself it now takes 0.97 KB per track with short names, and
+  took 1.71 KB in 1.3.0.
 
-From 2.0.0 the tree stores each name once and shares that one allocation with every
-index keyed on it, which cut the tree's own resident cost from 1.71 KB to 1.28 KB per
-track (−25%) on a 200,000-track build. A file's inode is now made from its track's id, so
-the tree no longer keeps the path of every file to find its inode by. Only the
-directories need one. With that, the same build takes 0.97 KB per track with short names,
-and more is saved the deeper the template and the longer the names. (The table above was
-measured before this.)
+### Watching it
 
-`musefs-core/tests/tree_footprint.rs` re-measures the per-track cost on every
-`cargo test` run and fails above a ceiling, so a regression surfaces without a
-full-mount run; set `MUSEFS_TREE_FOOTPRINT_TRACKS` to re-measure at library scale.
+With [metrics](#metrics) on:
 
-Gauges in the metrics surface below size a live mount:
-
-- `musefs_process_resident_bytes` (Linux) is the whole-process RSS as the OS
-  charges it — **the number to size against**, and the only one that sees every
-  allocator in the process.
-- `musefs_sqlite_memory_bytes` is what SQLite holds across all connections.
-  SQLite is C and allocates through libc, so on a `jemalloc` build the
-  `musefs_alloc_*` gauges **exclude it entirely** — `musefs_alloc_resident_bytes`
-  is the Rust heap only, not an RSS proxy. Watch the process gauge for capacity
-  and the difference between it and the allocator gauges for C-side growth.
-- `musefs_tree_nodes` (live virtual-tree inodes: files plus directories) and
-  `musefs_inode_paths` (directory paths kept for their inodes; those of directories that
-  are gone stay until they outnumber the live ones) track the tree's share.
-
-- `musefs_trees` is the number of those trees: 1, but for the moments when a refresh has
-  just replaced one.
-- `musefs_header_bytes_held` is what the headers of files take, those in the header cache
-  (`musefs_cache_header_bytes`, up to 64 MiB) and those that only open files still hold.
+| Gauge | What it says |
+| ----- | ------------ |
+| `musefs_process_resident_bytes` | All the memory of the process (Linux). **Go by this one.** |
+| `musefs_sqlite_memory_bytes` | What SQLite holds. The `musefs_alloc_*` gauges do not count that. |
+| `musefs_alloc_resident_bytes` | What the Rust side holds |
+| `musefs_tree_nodes` | Files and folders in the tree |
+| `musefs_inode_paths` | Paths of folders. Those of folders that are gone stay until they outnumber the others. |
+| `musefs_trees` | 1, but for the moments when a refresh has just replaced a tree |
+| `musefs_header_bytes_held` | The made-up starts of files: those in the cache (`musefs_cache_header_bytes`, up to 64 MiB) and those of open files |
 
 ## Metrics
 
-`musefs mount` optionally exposes runtime telemetry through a synthetic
-`.musefs-metrics/` directory at the mount root:
+With `--expose-metrics` (or `MUSEFS_EXPOSE_METRICS=1`), the mount has a file with counters in the format of Prometheus:
 
 ```bash
-musefs mount /mnt/music --db library.db --expose-metrics   # or: MUSEFS_EXPOSE_METRICS=1
+musefs mount /mnt/music --db library.db --expose-metrics
 cat /mnt/music/.musefs-metrics/metrics
 ```
 
@@ -123,19 +142,13 @@ musefs_handles_open 3
 musefs_cache_header_hits_total 100
 ```
 
-Serve-path failure warnings are rate-limited (a burst of 10 per 30-second
-window; the rest drop to `debug`), so a mount that is failing fast logs far less
-than it fails. `musefs_serve_warns_suppressed_total` counts what the limiter
-dropped, which is the signal that separates "the serve path is quiet" from "the
-serve path is failing faster than it can log". Suppression is bursty by
-construction, so watch the counter's rate rather than any single sample, and
-raise the log level to `debug` to see the individual failures behind it.
+**The file shows a size of 0**, like those in `/proc`. Read it with something that reads to the end, such as `cat` or the
+textfile collector of Prometheus.
 
-`--expose-metrics` (default off) is a **runtime** flag that gates the virtual
-file; it is unrelated to the compile-time `metrics` cargo feature, which adds
-syscall counters (opens, preads, etc.) to the output. The jemalloc allocator
-stats require a build with the `jemalloc` feature, which is the default, and are not there on FreeBSD.
+`musefs_serve_warns_suppressed_total` is worth watching. The log has at most
+[10 warnings in 30 seconds](troubleshooting.md#the-serve-path-warn-limiter), and this counts those that were left out. If
+it rises, more is failing than the log shows.
 
-The `metrics` file advertises `st_size == 0` (like `/proc`), so use an
-EOF-aware reader — `cat`, `head -c`, or the Prometheus textfile collector —
-not a stat-and-`read`-by-size approach.
+- The figures on memory from jemalloc are there unless musefs was built without it, and not on FreeBSD.
+- A build with the cargo feature `metrics` adds counters for system calls. That feature and this flag have nothing else
+  to do with each other.

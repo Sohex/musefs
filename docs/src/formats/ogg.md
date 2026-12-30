@@ -1,5 +1,8 @@
 # Ogg (Opus / Vorbis / FLAC-in-Ogg)
 
+**In short:** tags and pictures are kept, but for damaged ones and tags whose name is not a valid one
+([the exceptions](#lossy-edges)). The audio is served as it is, but for page numbers and checksums. A file with several streams, one after the other or mixed, [is not served](#one-bitstream-per-file).
+
 How musefs scans and synthesizes Ogg files (`.ogg`, `.oga`, `.opus`) carrying
 an Opus, Vorbis, or FLAC logical bitstream. musefs serves exactly one logical
 bitstream per file; multiplexed and chained Ogg are detected at scan time and

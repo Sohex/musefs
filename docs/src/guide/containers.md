@@ -1,5 +1,9 @@
 # Running in containers
 
+**Running musefs on the host is simpler**, and needs no special privileges. The images are mainly for putting musefs
+beside a media manager that is in a container, such as Lidarr. If only the *player* is in a container, mount on the host
+and [share that](#sharing-a-host-mount-into-a-container).
+
 ## Container images
 
 Each tagged release also publishes multi-arch images to the GitHub Container
@@ -15,34 +19,18 @@ Registry:
 (glibc) tags suit everything else. Floating `:latest` / `:musl` track the most
 recent stable release only — prereleases publish only version-pinned tags.
 
-**Upgrading from 1.x.** The floating tags now pull 2.0.0, which refuses a store
-written by 1.x until `musefs migrate` has upgraded it: `mount`, `scan`,
-`revalidate` and `vacuum` exit with an error naming the command. Stop the musefs container
-first, since `migrate` refuses a store another container still has open, then
-run it once against the store volume (the image's entrypoint is `musefs`):
+### Scan
+
+This makes the store. Nothing is mounted, so no special flags are needed:
 
 ```bash
 docker run --rm \
   -v /path/to/library:/library:ro \
   -v /path/to/store:/store \
-  ghcr.io/sohex/musefs:latest migrate --db /store/musefs.db --yes --revalidate
+  ghcr.io/sohex/musefs:latest scan /library --db /store/musefs.db
 ```
 
-Without `-it` there is no terminal, so `migrate` needs `--yes` to upgrade, and
-its vacuum and revalidate offers decline unless `--vacuum` or `--revalidate`
-asks for them. No FUSE flags are needed; nothing is mounted. `--revalidate`
-walks the directory the stored tracks share, at the paths they were scanned
-from, so mount the library read-only at that same path, as above. If the
-library is not mounted in that container, pass `--revalidate=false` (or leave
-it off) and run `revalidate /library --db /store/musefs.db` afterwards from a
-container that has it. The
-[release notes](../release-notes.md#upgrading-from-v130) list what else the
-upgrade changes.
-
-**Running musefs on the host is the simplest, best-supported option** — it is an
-ordinary FUSE daemon and the image exists mainly to colocate musefs with
-containerized media managers (e.g. Lidarr). If you do containerize, mind the
-gotchas below.
+The folder for the store has to be [writable by the image's user](#runs-as-a-non-root-user).
 
 ### Required flags
 
@@ -161,3 +149,23 @@ podman run -d \
 `rslave` is what keeps this working across restarts: a plain bind only captures
 whatever is mounted when the container starts, so it shows an empty directory if
 musefs mounts later and a stale view after a musefs restart.
+
+## Upgrading from 1.x
+
+`:latest` and `:musl` now pull 2.0.0, which refuses a store from 1.x until it has been
+[upgraded](upgrading.md). Stop the musefs container, and then run `migrate` once:
+
+```bash
+docker run --rm \
+  -v /path/to/library:/library:ro \
+  -v /path/to/store:/store \
+  ghcr.io/sohex/musefs:latest migrate --db /store/musefs.db --yes --revalidate
+```
+
+- `--yes` is needed because there is no terminal without `-it`.
+- `--revalidate` reads your files at the paths that they were scanned from, so **mount the library at the same path as
+  before**. If it is not in that container, leave the flag out, and run
+  `revalidate /library --db /store/musefs.db` later from one that has it.
+- The store is not compacted unless you add `--vacuum`.
+
+The [release notes](../release-notes.md#upgrading-from-v130) list what else changes.

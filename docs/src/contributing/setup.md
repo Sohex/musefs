@@ -1,30 +1,25 @@
 # Getting set up
 
-The working manual for building, testing, and landing a change. For what the
-pieces *are*, read [the architecture overview](../architecture/overview.md) first; for per-format
-behavior, the [format docs](../formats/overview.md).
+How to build musefs, test it and send a change. For how it works, read the
+[architecture overview](../architecture/overview.md) first.
 
-Map of this document:
+**In short:** install the [prerequisites](#prerequisites), turn on the [commit hook](#the-pre-commit-hook), and:
 
-- [Getting set up](#getting-set-up) — prerequisites and the pre-commit hook.
-- [Build & test](#build--test) — everyday commands, the FUSE e2e suite, the
-  [FreeBSD VM harness](#freebsd-e2e).
-- [Test tiers beyond `cargo test`](testing.md#test-tiers-beyond-cargo-test) — property
-  tests, fuzzing, interop, the contract round trip, fault injection, mutation
-  testing, sanitizers, coverage.
-- [Code conventions](conventions.md#code-conventions) — errors, integer casts, lints,
-  `unsafe`, layering.
-- [Adding a format](conventions.md#adding-a-format) — the five-step recipe.
-- [Python plugins (contrib)](plugins.md#python-plugins-contrib) — per-suite commands and
-  the gotchas.
-- [Releasing](releasing.md#releasing-the-python-packages) — the Python (`py-v*`) and
-  [Rust (`v*`)](releasing.md#releasing-the-rust-crates-and-binaries) release flows.
-- [PRs & commits](releasing.md#prs--commits) — conventions and the
-  [before-you-push checklist](releasing.md#before-you-push).
+```bash
+cargo build
+cargo test
+```
 
-## Getting set up
+| For | Read |
+| --- | ---- |
+| What a change may not break | [Guarantees](guarantees.md) |
+| How code is written here, and how to add a format | [Conventions](conventions.md) |
+| Which tests to run beyond `cargo test` | [Test tiers](testing.md) |
+| The Python packages in `contrib/` | [Python plugins](plugins.md) |
+| Commits, pull requests, and what to run before you push | [PRs & commits](releasing.md#prs--commits) |
+| Making a release | [Releasing](releasing.md) |
 
-Prerequisites:
+## Prerequisites
 
 - **Rust** — stable (edition 2024) with `rustfmt` and `clippy`.
 - **A C compiler and `make`** — rusqlite's bundled SQLite and the default
@@ -41,7 +36,9 @@ Prerequisites:
 - **`shellcheck` and `yamllint`** — optional; the pre-commit hook's shell and
   YAML lint legs each skip with a notice if not installed.
 
-Enable the repo's pre-commit hook once per clone:
+## The pre-commit hook
+
+Enable it once per clone:
 
 ```bash
 git config core.hooksPath .githooks
@@ -52,7 +49,7 @@ The hook (`.githooks/pre-commit`) runs, in order: `cargo fmt --all --check`,
 suite** (`cargo test --workspace`), a conditional cargo-mutants anchor-drift
 guard (only when `.cargo/mutants.toml`, `scripts/check_mutant_anchors.py`, or
 a `musefs-core`/`musefs-format` source file is staged), `shellcheck` over
-every tracked shell script, `yamllint` (relaxed [`.yamllint`](../../../.yamllint)) over
+every tracked shell script, `yamllint` (relaxed [`.yamllint`](https://github.com/Sohex/musefs/blob/main/.yamllint)) over
 every tracked YAML file, and `ruff check` + `ruff format --check` over
 `contrib/beets/`, `contrib/picard/`, `contrib/lidarr/`,
 `contrib/python-musefs/`, `scripts/`, and `tests/interop/`. A few consequences
@@ -108,12 +105,12 @@ cargo test -p musefs-fuse --no-run
 sudo target/debug/deps/<e2e_test_binary> --ignored <passthrough_test_name>
 ```
 
-- **Read-consistency harness** (`musefs-fuse/tests/read_consistency.rs`): a seeded,
-  reproducible randomized `pread`/`mmap` sweep compares live-mount reads against an
-  in-memory oracle (the seed is printed on failure to reproduce). The hermetic FLAC
-  tests — whole-file mmap fidelity and the read-only write-refusal matrix — always
-  run; the multi-format breadth sweep generates fixtures with ffmpeg and skips any
-  format whose codec is unavailable.
+**Read-consistency harness** (`musefs-fuse/tests/read_consistency.rs`): a seeded,
+reproducible randomized `pread`/`mmap` sweep compares live-mount reads against an
+in-memory oracle (the seed is printed on failure to reproduce). The hermetic FLAC
+tests — whole-file mmap fidelity and the read-only write-refusal matrix — always
+run; the multi-format breadth sweep generates fixtures with ffmpeg and skips any
+format whose codec is unavailable.
 
 ### FreeBSD e2e
 
@@ -135,7 +132,7 @@ truth — CI and local runs invoke the same scripts, so they can't drift:
 - `serial-run.py` — drives the VM over its serial console (the console driver
   used by `run-local.sh`).
 
-**CI.** The `freebsd` job in [`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml)
+**CI.** The `freebsd` job in [`.github/workflows/ci.yml`](https://github.com/Sohex/musefs/blob/main/.github/workflows/ci.yml)
 runs these in a `vmactions/freebsd-vm` VM. It is expensive (a full in-VM build),
 so it does **not** run on every PR — only when the FUSE/mount surface or its
 harness changed (`musefs/`, `musefs-fuse/`, `scripts/freebsd-vm/`, `Cargo.lock`,

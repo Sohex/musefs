@@ -1,5 +1,22 @@
 # Test tiers
 
+`cargo test` is enough for most changes. Which other tests to run:
+
+| If you change | Run |
+| ------------- | --- |
+| anything in Rust | `cargo test`, and the [in-diff mutation gate](#mutation-testing) for logic |
+| the mount, or what is cached | `cargo test -p musefs-fuse -- --ignored`, [coherence](#cache-coherence-on-a-real-mount) and [slow disks](#slow-disks-and-long-runs) |
+| how a format is read or written | [interop](#independent-reader-interop-mutagen-and-taglib), [decoders](#independent-decoders), [validators](#validators) and [fuzzing](#coverage-guided-fuzzing) |
+| the API of `musefs-format`, `-core` or `-db` | [the fuzz build](#coverage-guided-fuzzing) |
+| the store or its schema | the [contract round trip](#external-writer-contract-round-trip) and the [plugins' tests](plugins.md) |
+| a command, or how long it takes | [commands at size](#commands-at-size) |
+| how changed files are noticed | [other filesystems](#libraries-on-other-filesystems) |
+| dependencies | [advisories and licenses](#dependency-advisories--licenses) |
+
+CI runs these on a pull request, some only if it touches what they are about. The fuzz build is one: it runs for
+`musefs-format/` and `fuzz/`, so after a change to the API of `musefs-core` or `musefs-db`, run it yourself. Once a week, it runs the harnesses that
+take a seed on random ones ([`harnesses.yml`](https://github.com/Sohex/musefs/blob/main/.github/workflows/harnesses.yml)).
+
 ## What a test has to be
 
 The suite had thousands of tests, mutation testing and fuzzing when seven reviews found 36
@@ -37,6 +54,10 @@ A new feature goes into the harness that checks its promise:
 [Guarantees](guarantees.md) says what each of them shows.
 
 ## Test tiers beyond `cargo test`
+
+In the order of: the mount and the library, files and formats, the store and the plugins, and then mutation testing,
+performance, sanitizers, dependencies and coverage. `musefs-core/tests/tree_footprint.rs` runs with `cargo test`: it
+fails if the tree takes more memory per track, and `MUSEFS_TREE_FOOTPRINT_TRACKS` sets how large a library it builds.
 
 `cargo test` builds with `opt-level = 1`, which makes the tests faster. Overflow checks and debug
 assertions stay on. If a debugger shows variables as optimised out, or a backtrace lacks functions,
@@ -106,7 +127,7 @@ When you fix a fuzz-found crash:
    behavioral test documents and locks in the fix. They are not interchangeable.
 
 Coverage notes: the per-format targets also drive the bounded/ceiling probers
-(`*_bounded`, `locate_audio_at_ceiling`, `read_structure_from`) and assert a
+(`*_bounded`, `read_structure_from`) and assert a
 differential oracle against the full-buffer parse. The `serve` target fuzzes the
 read-time serve path (`read_at_with_file` over adversarial layouts, including
 `serve_ogg_window`/`OggArtSlice`); it builds a DB + temp backing file per
@@ -155,6 +176,11 @@ It has to be named: `cargo test -p musefs -- --ignored` leaves it out, and so do
 `cargo clippy --all-targets`, so CI lints it by itself. It starts a Samba of its own, and takes
 back its mounts and its NFS export at the end.
 
+What it does not see: a NAS of another make, the clients of macOS and FreeBSD, and files that
+are written through the mount. With NFS 4.2 and Linux 7.0 on both sides, such a file can get
+another time when the client is done with it, after it was scanned
+([more in the guide](../guide/storage.md#songs-copied-to-a-nas-over-nfs-42)).
+
 ### A mount that is shared
 
 `musefs/tests/network_share.rs` shares a mount over NFS 4.2, NFS 3 and SMB, each with a client that
@@ -178,11 +204,6 @@ its own over it, which only its own processes see.
 ```bash
 cargo test -p musefs --test shared_mount -- --ignored
 ```
-
-What it does not see: a NAS of another make, the clients of macOS and FreeBSD, and files that
-are written through the mount. With NFS 4.2 and Linux 7.0 on both sides, such a file can get
-another time when the client is done with it, after it was scanned
-([more in the guide](../guide/installation.md#songs-copied-to-a-nas-over-nfs-42)).
 
 ### Cache coherence on a real mount
 
@@ -346,26 +367,14 @@ concerns and are out of scope for the read-time suite.
 
 ### Mutation testing
 
-`scripts/mutants.sh` wraps `cargo-mutants` for the logic-bearing crates;
-the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
-`musefs-format`, `musefs-fuse` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
-`exclude_globs` permanently exclude `musefs-cli/**`, `musefs/**`, the
-feature-gated `musefs-core/src/metrics.rs`, and, in `musefs-fuse`,
-`src/lib.rs` and `src/platform/**`. The rest of `musefs-fuse` —
-`src/convert.rs`'s pure helpers — is mutated. `musefs-latencyfs` carries real
-logic and needs `/dev/fuse` to kill its mutants, so its leg installs `fuse3` and
-runs the mounted `#[ignore]`d tests.
-
-The CI parity check for a branch is the **in-diff gate** — mutate only the
-lines your branch changed:
+cargo-mutants changes the code in small ways and looks whether a test fails for each. Before you push a change to logic,
+run the **in-diff gate**, as CI does. It mutates only the lines your branch changed:
 
 ```bash
 git diff "$(git merge-base main HEAD)...HEAD" -- '*.rs' > mutants.diff
 grep -q '^@@ ' mutants.diff   # IMPORTANT: an empty diff mutates nothing and exits 0 — a silent false pass
 cargo mutants --in-diff mutants.diff -j2 --exclude 'musefs-latencyfs/**' --output /tmp/mutants-out/in-diff
 ```
-
-Sharp edges:
 
 - **Check the exit status directly.** Don't pipe the run through
   `tail`/`grep` — that masks the exit code.
@@ -389,57 +398,77 @@ Sharp edges:
   in-diff gate the same way (`cargo mutants --shard i/n`) but into at least five if there are
   more than 5 mutants, though a sharded
   local workflow hasn't been built out.
+#### Which crates are mutated
+
+`scripts/mutants.sh` wraps `cargo-mutants` for the logic-bearing crates;
+the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
+`musefs-format`, `musefs-fuse` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
+`exclude_globs` permanently exclude `musefs-cli/**`, `musefs/**`, the
+feature-gated `musefs-core/src/metrics.rs`, and, in `musefs-fuse`,
+`src/lib.rs` and `src/platform/**`. The rest of `musefs-fuse` —
+`src/convert.rs`'s pure helpers — is mutated. `musefs-latencyfs` carries real
+logic and needs `/dev/fuse` to kill its mutants, so its leg installs `fuse3` and
+runs the mounted `#[ignore]`d tests.
+
+#### Leaving a mutant out
+
 - Known-unkillable mutant classes get a *documented* `exclude_re` in
   `.cargo/mutants.toml`, not test contortions. Note that cargo-mutants
   mutates `const` initializer expressions too — a constant is not a hiding
   place for arithmetic the gate flags.
-- **`exclude_re` entries are guarded against drift.** A few exclusions must
-  pin a specific `file:line:col:` (the operator+function alone isn't unique in
-  the function); those coordinates rot silently when `cargo fmt` shifts the
-  code, and a stale anchor can re-point onto a *killable* mutant — a silent
-  false pass. `scripts/check_mutant_anchors.py` prevents that: it lists the
-  full unfiltered mutant set (`cargo mutants --no-config --list --json`) and
-  re-validates every `exclude_re` entry. It runs in the per-PR `in-diff-plan` job
-  (`.github/workflows/mutants.yml`) and its unit tests run in CI's
-  `python-musefs` job. Run it locally with:
+- **`exclude_re` entries are guarded against drift**, as follows.
 
-  ```bash
-  cargo mutants --no-config --list --json > /tmp/mutants-list.json
-  python3 scripts/check_mutant_anchors.py --mutants-json /tmp/mutants-list.json
-  ```
+#### The guard on exclusions
 
-  Each entry carries a machine-checked `# guard:` comment on the line directly
-  above it:
-  - **`file:line:col` anchors** — `# guard: op="<" fn="probe_file" rows=3`. The
-    guard asserts the matched mutants all share that operator and function,
-    occupy one site, and number exactly `rows` (use `fn=""` for a const-level
-    site with no enclosing function). A *narrowing* entry (one that embeds a
-    replacement to leave same-site siblings killable) sets `rows` to that
-    subset's size.
-  - **description anchors** — `# guard: count=N` (default 1) asserts the entry
-    matches mutants spanning exactly `N` distinct sites; this is what catches a
-    newly-added killable sibling silently joining the match set. A bare
-    single-site description entry needs no tag.
+A few exclusions must
+pin a specific `file:line:col:` (the operator+function alone isn't unique in
+the function); those coordinates rot silently when `cargo fmt` shifts the
+code, and a stale anchor can re-point onto a *killable* mutant — a silent
+false pass. `scripts/check_mutant_anchors.py` prevents that: it lists the
+full unfiltered mutant set (`cargo mutants --no-config --list --json`) and
+re-validates every `exclude_re` entry. It runs in the per-PR `in-diff-plan` job
+(`.github/workflows/mutants.yml`) and its unit tests run in CI's
+`python-musefs` job. Run it locally with:
 
-  When the guard fails: a `found none` message means a line:col anchor drifted
-  — re-anchor it to the current coordinates from the listing **and re-confirm
-  the mutant there is still genuinely equivalent** (a reformat can change
-  surrounding logic, not just line numbers). A `count`/`rows` mismatch means a
-  sibling appeared or disappeared — investigate before bumping the number.
-  Pure `cargo fmt`/line-shift drift can often be repaired automatically with
-  `python3 scripts/check_mutant_anchors.py --fix`, which re-points an anchor to
-  its current coordinates by operator+function. It only does so when the mapping
-  is unambiguous — every same-operator site in the function is anchored, so the
-  positional match is exact. An anchor that pins one of several same-operator
-  sites (the usual reason it is a `file:line:col` anchor rather than a
-  description) cannot be derived from the tag alone, so `--fix` leaves it for
-  manual re-anchoring and reports `can't auto-derive the coordinate`; it also
-  declines when a site was added or removed. Always eyeball the resulting diff
-  before committing.
-  Every new `file:line:col` exclusion needs a `# guard:` tag (the guard rejects
-  an untagged one), and `exclude_re` patterns must stay within the
-  Rust-regex/Python-`re` shared subset the guard allows (`\. \d + | ^ ( ) *`,
-  no inline `(?...)` groups).
+```bash
+cargo mutants --no-config --list --json > /tmp/mutants-list.json
+python3 scripts/check_mutant_anchors.py --mutants-json /tmp/mutants-list.json
+```
+
+Each entry carries a machine-checked `# guard:` comment on the line directly
+above it:
+- **`file:line:col` anchors** — `# guard: op="<" fn="probe_file" rows=3`. The
+  guard asserts the matched mutants all share that operator and function,
+  occupy one site, and number exactly `rows` (use `fn=""` for a const-level
+  site with no enclosing function). A *narrowing* entry (one that embeds a
+  replacement to leave same-site siblings killable) sets `rows` to that
+  subset's size.
+- **description anchors** — `# guard: count=N` (default 1) asserts the entry
+  matches mutants spanning exactly `N` distinct sites; this is what catches a
+  newly-added killable sibling silently joining the match set. A bare
+  single-site description entry needs no tag.
+
+**When the guard fails:** a `found none` message means a line:col anchor drifted
+— re-anchor it to the current coordinates from the listing **and re-confirm
+the mutant there is still genuinely equivalent** (a reformat can change
+surrounding logic, not just line numbers). A `count`/`rows` mismatch means a
+sibling appeared or disappeared — investigate before bumping the number.
+
+Pure `cargo fmt`/line-shift drift can often be repaired automatically with
+`python3 scripts/check_mutant_anchors.py --fix`, which re-points an anchor to
+its current coordinates by operator+function. It only does so when the mapping
+is unambiguous — every same-operator site in the function is anchored, so the
+positional match is exact. An anchor that pins one of several same-operator
+sites (the usual reason it is a `file:line:col` anchor rather than a
+description) cannot be derived from the tag alone, so `--fix` leaves it for
+manual re-anchoring and reports `can't auto-derive the coordinate`; it also
+declines when a site was added or removed. Always eyeball the resulting diff
+before committing.
+
+Every new `file:line:col` exclusion needs a `# guard:` tag (the guard rejects
+an untagged one), and `exclude_re` patterns must stay within the
+Rust-regex/Python-`re` shared subset the guard allows (`\. \d + | ^ ( ) *`,
+no inline `(?...)` groups).
 
 ### Performance regression gating
 

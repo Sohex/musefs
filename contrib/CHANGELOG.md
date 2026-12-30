@@ -10,7 +10,7 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-09-14
+## [2.0.0] - 2026-12-30
 
 ### Added
 

@@ -1,10 +1,20 @@
 # Freshness, tree & scanning
 
+How musefs notices changes, how it lays out the tree of the mount, and how a scan fills the store.
+
 ## Freshness: two version counters
 
-Two distinct counters drive correctness; they answer different questions.
+In short:
 
-**`content_version`** (per-track column) answers *"did this track's served
+- **An edit in the store** raises the track's `content_version`. The mount sees that something was committed by
+  `PRAGMA data_version`, reads which tracks changed, renders those again, and tells the kernel what to drop.
+- **A change of the original on disk** is not in the store. musefs notices it by the file's *stamp*, which is its
+  size, mtime, ctime and inode. It compares that on every open and every read that reaches it, and refuses the file
+  until a `revalidate`.
+
+### `content_version`: did this track change?
+
+This column of `tracks` answers *"did this track's served
 bytes change?"*. The DB triggers increment it on any input the database can see that changes
 synthesized bytes: tag and `track_art` edits, `art`-row deletes that orphan a
 reference, scanner-owned geometry changes (`format`, audio bounds, backing
@@ -14,7 +24,11 @@ kind), and FLAC structural-block changes. It is
 therefore a superset key — the one input it cannot cover is an on-disk backing
 change with no DB write, which `resolve` (and, since #279, a size-cache
 `getattr` hit) catches by re-statting the backing file and degrading to
-`BackingChanged`. The scanner stamps the backing file's `(size, mtime_ns,
+`BackingChanged`.
+
+### The stamp of a file
+
+The scanner stamps the backing file's `(size, mtime_ns,
 ctime_ns, ino)` tuple from the **probed file descriptor** using a pre/post
 `fstat` sandwich: if the file's metadata changes between the two stats, the
 entry is dropped. `ctime` defeats an mtime-forging writer (e.g. `touch -m`),
@@ -25,6 +39,8 @@ granularity window leaves all three identical. It does not help against a true
 in-place rewrite, which is a POSIX timestamp limit rather than something musefs
 can fix; it catches the shape almost every tagger actually produces, writing a
 temporary file and renaming over the original.
+
+### Where the inode is recorded
 
 The inode is recorded only where musefs knows the filesystem's inode numbers
 survive a remount ([#757](https://github.com/Sohex/musefs/issues/757)). The
@@ -56,10 +72,11 @@ every pass. The answer belongs to the filesystem, so it is asked, not stored.
 Where no inode is recorded the stamp is size, mtime and ctime; on FAT and exFAT
 that is size plus a coarse mtime — two-second steps on FAT, 10 ms on exFAT, with
 ctime reported as mtime on both — which is why the
-[installation guide](../guide/installation.md) recommends against them as
-backing storage.
+[guide to storage](../guide/storage.md#fat-and-exfat) recommends against them for the library.
 
-The stamp does not include the device number either. An inode is unique only
+### Why not the device number
+
+The stamp does not include the device number. An inode is unique only
 within one filesystem, so a different filesystem appearing at the backing path —
 a swapped drive, a replaced network or FUSE mount — could hold a file agreeing
 on all four fields, and musefs would serve it as the original. `st_dev` would
@@ -70,7 +87,9 @@ once, while a swapped drive at the same mount point often gets the same number.
 The coincidence also needs ctime to agree, which the kernel sets when a file is
 written and nothing can set backward, so on filesystems with real timestamps a
 copy onto new storage never matches: every file reads as changed until
-[`musefs revalidate`](../guide/maintenance.md#when-to-run-it) re-probes it.
+[`musefs revalidate`](../guide/storage.md#after-replacing-the-storage) re-probes it.
+
+### Rows without an inode
 
 A stored inode of zero means "not recorded" — every row a store migrated into
 v4 carries, until `musefs revalidate` (or a `scan --force` of the file) fills it
@@ -85,7 +104,11 @@ stat that cannot produce an inode fails closed against a row that has one,
 rather than being excused in turn. This comparison is therefore deliberately
 *not* equality — a stamp with no recorded inode matches two live files that do
 not match each other — so it is a named, asymmetric check rather than an `==`
-that would not be transitive. The
+that would not be transitive.
+
+### The header cache
+
+The
 `HeaderCache` (`reader.rs`) — a byte-budgeted concurrent cache (64 MiB
 default) of resolved layouts — keys each entry on it *and* on the
 **backing-source identity** the entry was built from: the row's
@@ -98,15 +121,21 @@ either axis rebuilds. The `getattr` size cache compares `content_version` and
 the stamp for the same reason; it needs no path comparison of its own, because
 it re-stats the live path and holds no locator anything opens
 ([#679](https://github.com/Sohex/musefs/issues/679)).
+
 The cache is in four parts, each with a quarter of the budget, on any number of CPUs. A
 layout larger than that is built for each `open`. The largest are those of long M4As: the
 index of ten hours takes about 6 MiB, of the 16 that a part has by default. If several programs open a file at
 once, its layout is built once, and the others wait for it
 ([#865](https://github.com/Sohex/musefs/issues/865)). If that fails, each tries for itself.
+
+### When the file is checked
+
 Independently of the cache, **every**
 resolve re-stats the backing file and errors with `BackingChanged` if its
 size, mtime, ctime, or inode drifted from the scanned values, so a silently replaced
-backing file is never spliced at stale offsets. ctime alone gets a second look:
+backing file is never spliced at stale offsets.
+
+**A ctime that moved alone gets a second look.** ctime alone gets a second look:
 removing the file's other hard link, or a `chmod`, moves it and leaves the bytes,
 so where size, mtime and inode still agree the resolve probes the file once and
 serves it if its fingerprint is the stored one
@@ -117,7 +146,9 @@ passes. A row that has a full hash is still checked by its fingerprint here, bec
 check runs while something waits to open or list the file: after a `chmod -R`, one
 listing would otherwise read the whole library. `revalidate --checksum full` does hold
 the file to its full hash. The answer is held in the cached entry and the row is not written. A row
-with no fingerprint (`--checksum=none`) is refused. The per-handle read path
+with no fingerprint (`--checksum=none`) is refused.
+
+**Every read is checked too.** The per-handle read path
 re-stats the held descriptor on every read it serves too — after acquiring the
 bytes, so a rewrite that lands mid-read fails that read — and this guarantee
 holds on the hot path and not only through `resolve()`.
@@ -151,7 +182,9 @@ default. `musefs_trust_backing_mtime` in `.musefs-metrics` reports the flag
 state, which is what tells a quiet `musefs_backing_stats_total` from a disabled
 counter.
 
-**`data_version`** (`PRAGMA data_version`, whole-DB) answers *"did anyone
+### `data_version`: did anything change?
+
+`PRAGMA data_version`, which is of the whole database, answers *"did anyone
 commit anything?"*. `Musefs::poll_refresh` compares it to the last seen
 value; on a change it consults the `track_changes` ring and applies an
 **incremental, O(changed)** rebuild: only the affected tracks' tree entries
@@ -166,6 +199,8 @@ layer is told what a kernel may have cached that is no longer true (`Invalidatio
 - a **folder** that was there before and whose entries changed, since it has
   [a new time](serving.md#what-a-folders-timestamp-promises).
 
+### Finding what changed
+
 The incremental rebuild finds the names and folders by checking only the tracks it re-inserted into
 the tree, the changed ones and every member of a collision group it rebuilt, so it stays
 O(changed); a full rebuild checks every track. Whether a track has moved goes by its
@@ -175,6 +210,8 @@ with it. A track that `skip_on_missing` hides is
 reported too when it changes or is deleted, since it may be open from before it was
 hidden. Such a file can still be read, and `getattr` answers for its inode, which names
 the track, although no name leads there.
+
+### Files that are open during a refresh
 
 An open handle caches its resolved layout, backing path and stamp included, until the
 layout generation moves, which any poll whose changelog names a track makes it do — not
@@ -193,6 +230,8 @@ half of each. The stamp alone cannot tell that where no inode is recorded, but t
 files can be told apart on any filesystem. The generation in
 `musefs_refresh_generation` is another counter, which moves when the refresh is over.
 
+### Reports, and refreshes that fail
+
 Everything a refresh has to report goes into a queue before the new tree is published, and
 leaves it when the FUSE layer has passed it on. A refresh that is cut short in between by a
 panic has changed the tree already, so the next one would find nothing to compare. It
@@ -206,6 +245,8 @@ falls back to a full tree rebuild — correct by construction, and a bulk
 change wants one anyway. The new version stamp is committed **only after** a
 successful rebuild; failures arm a retry backoff.
 
+### What the kernel is told
+
 The FUSE layer fires `poll_refresh` on metadata ops (`lookup`, `readdir`,
 …) off the dispatch thread, so external edits appear **without remounting**.
 Polling is debounced (`--poll-interval-ms`) and rebuilds are single-flighted:
@@ -216,19 +257,19 @@ is passed on to the kernel, which drops the cached attributes and pages of a fil
 pages whatever that flag says. So a re-tagged file, or a name another track has taken,
 never serves the previous bytes or size, and a name that is gone does not linger.
 
-FreeBSD's kernel finds the inode of an `inval_inode` through its entry, and ignores the
+**On FreeBSD.** The kernel finds the inode of an `inval_inode` through its entry, and ignores the
 notification once the lifetime of that has passed. So there, unless `--keep-cache` is
 given, files are opened with `FOPEN_DIRECT_IO`, a `getattr` reply has no lifetime, and on a
 mount that folds case neither has an entry. It also gives a process that opens a folder
 twice the same handle both times, so a folder is listed there without one, by cookies that
 carry the tree's generation.
 
-No two entries of the tree ever have one inode. The allocator sees to that, and the tree
+**One inode, one entry.** No two entries of the tree ever have one inode. The allocator sees to that, and the tree
 checks it for each file and folder it adds: a track that would need an inode in use is left
 out with an `error` in the log. So a mistake there costs a track, and cannot
 put a folder below itself, where every walk up to the root would go on for ever.
 
-Two kinds of entry get no lifetime in the kernel at all, because no notification would
+**What the kernel may not keep.** Two kinds of entry get no lifetime in the kernel at all, because no notification would
 name them. One is a name looked up in another case than it is listed in, on a
 case-insensitive mount. The other comes from a folder that was opened before a refresh
 and is still being listed: each `readdirplus` entry is checked against the current tree,
@@ -242,7 +283,11 @@ place writes nothing to the store and raises no notification (see
 ## Virtual tree
 
 `VirtualTree::build` (`musefs-core/src/tree.rs`) materializes an inode → node
-mapping from rendered paths. Paths come from beets-style templates
+mapping from rendered paths.
+
+### From tags to paths
+
+Paths come from [templates](../guide/templates.md)
 (`template.rs`): `$field` / `${field}` substitutions (with `${a|b}` fallback
 chains) over the track's tag fields, each resolving through per-field fallbacks
 and then a global `default_fallback`; a spec such as `${date:year}` formats the
@@ -258,7 +303,14 @@ components equal to `.` or `..` are dropped, and any component is truncated to
 255 bytes on a UTF-8 boundary so it stays within NAME_MAX),
 while a `$!{field}` path field keeps '/' as directory separators (sanitizing
 each segment and dropping empty/`.`/`..` segments) so a precomputed multi-level
-path expands into real directories. Path collisions are resolved
+path expands into real directories.
+
+`mapping.rs` bridges DB tag rows to the format layer's inputs and to template
+fields — ordering and multi-value semantics live there.
+
+### Names that collide
+
+Path collisions are resolved
 deterministically by appending ` (k)` before the extension
 (`disambiguate`). A node therefore carries two names: the `rendered_name` it
 came from and the possibly-ranked `name` it is served under. Which directory a
@@ -268,7 +320,7 @@ directory even when that directory was ranked away from its base name, and a
 directory whose rendered name is literally someone else's rank stays a separate
 directory.
 
-The names the FUSE layer injects at the mount root — `.musefs-metrics` and
+**Reserved names.** The names the FUSE layer injects at the mount root — `.musefs-metrics` and
 `.metadata_never_index`, listed in `RESERVED_ROOT_NAMES` — are reserved in that
 namespace. The synthetic entry holds the base key the way a sibling node would
 (`taken`), so a rendered root component landing on one is ranked to ` (2)` by
@@ -277,8 +329,7 @@ will not return (#681). The reservation is unconditional — independent of
 `--expose-metrics` and of the host OS — so a library mounts to the same paths
 and inodes however the flag is set and wherever it runs.
 
-`mapping.rs` bridges DB tag rows to the format layer's inputs and to template
-fields — ordering and multi-value semantics live there.
+### Inodes
 
 Inodes are **stable across rebuilds**, and across remounts for files. A file's inode is
 made from its track's id (`2 × id + 1`), and track ids are never reused, so a file keeps
@@ -299,7 +350,11 @@ inode.
 `scan_directory_with` (`musefs-core/src/scan.rs`) ingests a backing directory:
 collect supported audio files, probe each (format detection → audio
 offset/length, tags, pictures, structural blocks) on a parallel probe
-pipeline feeding a single DB writer, committing in batches. Probing reads
+pipeline feeding a single DB writer, committing in batches.
+
+### Probing
+
+Probing reads
 are bounded — the scanner never slurps whole files. A probe reads a 64 KiB
 window from the front of the file and, while the format needs more, widens it
 to what the format asks for but at least double, up to a 64 MiB ceiling; each
@@ -310,7 +365,11 @@ of the file the probe read. A probe that needed many widening steps, such as a
 FLAC with several large cover scans, used to fall back to parsing its 64 MiB
 buffer as though it were the whole file: a larger file was stored with its
 audio cut short at the ceiling, and a chained Ogg was judged from a page in the
-middle of the file. Ingestion caps
+middle of the file.
+
+### Files that fail
+
+Ingestion caps
 per-item sizes (`MAX_ART_BYTES`, `MAX_BINARY_TAG_BYTES`, and the store's
 `tags.key`/`tags.value`/`track_art.mime`/`track_art.description` limits) so a crafted
 file cannot balloon the store.
@@ -327,7 +386,7 @@ every read, so that total is checked at scan time too. A supported-extension
 file that fails to parse, or errors mid-probe, is likewise logged with the
 reason and counted `failed`.
 
-There is one exception, `is_appledouble`: the `._01.flac` that macOS writes beside
+**One kind of file is skipped instead**, by `is_appledouble`: the `._01.flac` that macOS writes beside
 `01.flac`, known by its name and its first eight bytes, is `skipped`. A probe worker looks,
 before it probes, and only of files with such a name, so a share with thousands of
 them is still read in parallel. A `revalidate` does not ask: what it probes has a track, and if
@@ -362,6 +421,8 @@ data behind a `warn` that is easy to lose in a scan of ten thousand files, and
 it did not cover text tags at all — an over-cap `tags.value` reached the DB
 `CHECK` and aborted the entire scan with an error naming neither the file nor
 the limit (#644).
+
+### Folders left out, and symlinks
 
 What `--exclude` names is left out before anything else is asked of it (`exclude.rs`), so a
 folder that cannot be read raises no error. A followed link is left out by its own name and by
@@ -400,6 +461,8 @@ one target's geometry with another's path
 yields paths under the canonicalized root that are canonical by construction,
 and nothing is resolved at all.
 
+### `revalidate`
+
 `revalidate` is the maintenance pass: it re-probes only files whose `(size,
 mtime_ns, ctime_ns, ino)` freshness stamp changed — a ctime-only move (e.g. a
 forged-mtime in-place rewrite) is still re-probed — and it preserves any
@@ -425,6 +488,8 @@ the fingerprint of a changed file takes a probe, so each changed file is probed 
 for the update. Its size cannot stand in for that: a tag after the audio changes the size and not the
 fingerprint. The stamp that a file had then goes into the pipeline with it: one with
 another stamp when it is probed for the update counts as changed while being read.
+
+### `--prune`
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned
 root whose backing file is gone, or is present but refused as unsupported (a
@@ -466,5 +531,5 @@ content-addressing, the `musefs scan` shell-out); the
 [Lidarr integration](../integrations/lidarr.md) (a Custom Script workflow)
 build host-specific tag mapping on top of it. Each one's page covers its own
 setup and behavior;
-[CONTRIBUTING](../contributing/setup.md) covers their test suites and the
-generated-schema/vendoring mechanics.
+[Python plugins](../contributing/plugins.md) covers their test suites and how the
+schema and the library are copied into them.

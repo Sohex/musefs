@@ -1688,3 +1688,28 @@ alternatives = """
 - Month and day as well: nobody has asked for them, and they can follow.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "guarantees-links"
+proposed = 2026-12-29
+change = """
+Two links on the guarantees page go to the pages that the guide has now. Nothing else on the page changes: no promise, no
+limit and no test.
+  1. Under "Limits", at "A copy that is scanned while the original's drive is offline", "Copies" goes to
+     `../guide/moving-files.md#copies`. It is `../guide/scanning.md#content-checksums-and-move-re-identification`.
+  2. Under "Limits", at "`--repair` deletes one row of a path stored twice", "rows the new schema refuses" goes to
+     `../guide/upgrading.md#rows-the-new-schema-refuses`. It is `../guide/maintenance.md#rows-the-new-schema-refuses`.
+"""
+direction = "adds"
+where = ["docs/src/contributing/guarantees.md"]
+reason = """
+The guide was arranged anew for 2.0.0, and what these two links are about has moved to pages of its own. Who follows them
+comes to a short summary that points on to the right page.
+"""
+cost = """
+Nothing is lost. The old places stay, since links from elsewhere can go to them.
+"""
+alternatives = """
+- Nothing: both links work, with one more click.
+"""
+signed_off = "Conor Futro"

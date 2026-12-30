@@ -1,5 +1,8 @@
 # FLAC
 
+**In short:** tags and pictures are kept, but for damaged ones, tags whose name a FLAC cannot have, and an ID3v1 tag at the
+end ([the exceptions](#lossy-edges)). The audio is served as it is.
+
 How musefs scans and synthesizes native FLAC files (`.flac`). FLAC inside an
 Ogg container is a different beast — see [Ogg](ogg.md). For the segment
 model these layouts plug into, see

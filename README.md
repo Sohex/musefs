@@ -41,13 +41,15 @@ musefs mount ~/mnt/music --db library.db \
 
 Mounting needs the `fuse3` runtime installed (`apt install fuse3` /
 `apk add fuse3` / `dnf install fuse3`) and `/dev/fuse` present — see
-[Installation](https://sohex.github.io/musefs/guide/installation.html).
+[Installation](https://sohex.github.io/musefs/guide/installation.html), which also has
+prebuilt binaries and container images.
 
 `~/mnt/music` now serves your library as
 `Album Artist/Album/Title.flac` — with each file's metadata generated fresh
 from the database, spliced in front of your original, untouched audio.
 
-See [Installation](https://sohex.github.io/musefs/guide/installation.html) for prebuilt binaries, container images, and platform notes.
+To edit the tags, use [beets, Picard or Lidarr](https://sohex.github.io/musefs/integrations/overview.html), or
+write to the database yourself.
 
 **Upgrading from 1.x?** 2.0.0 changes the store's schema: run
 `musefs migrate --db library.db` before anything else. The
@@ -60,9 +62,11 @@ Full documentation lives at **<https://sohex.github.io/musefs/>**:
 
 - [Installation](https://sohex.github.io/musefs/guide/installation.html) ·
   [Scanning](https://sohex.github.io/musefs/guide/scanning.html) ·
-  [Mounting & path templates](https://sohex.github.io/musefs/guide/mounting.html) ·
+  [Mounting](https://sohex.github.io/musefs/guide/mounting.html) ·
+  [Path templates](https://sohex.github.io/musefs/guide/templates.html) ·
   [Tuning](https://sohex.github.io/musefs/guide/tuning.html) ·
   [Maintenance](https://sohex.github.io/musefs/guide/maintenance.html) ·
+  [Troubleshooting](https://sohex.github.io/musefs/guide/troubleshooting.html) ·
   [FAQ](https://sohex.github.io/musefs/guide/faq.html)
 - [Supported formats](https://sohex.github.io/musefs/formats/overview.html)
 - [Integrations](https://sohex.github.io/musefs/integrations/overview.html):

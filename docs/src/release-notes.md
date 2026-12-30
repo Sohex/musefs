@@ -7,291 +7,187 @@ per-change list see the [Changelog](changelog.md); for the external-writer
 
 ## v2.0.0
 
-The first major release. At its centre is the store: one schema migration, to
-version 4, that makes a track's identity, its backing path and its picture
-metadata mean what they say. It is applied by an explicit `musefs migrate`
-rather than silently on open. Around it ride the breaking cleanups a major
-version allows, and everything merged since v1.3.0. There is no 1.4.0: the
-features built during 1.x ship here, so the highlights below include them. Read
-[Upgrading from v1.3.0](#upgrading-from-v130) before installing it, because the
-store upgrade is one-way without the snapshot `migrate` takes.
+The first major release. Your songs are served with more of their tags, a mount shows nothing old after an edit, and
+the store has a new form that keeps tracks, paths and pictures apart where 1.3.0 could mix them up.
+
+**Before you install it, read [Upgrading from v1.3.0](#upgrading-from-v130).** The store needs a one-time upgrade with
+`musefs migrate`, which older versions cannot read afterwards. There was no 1.4.0: what was built since 1.3.0 is all in
+here.
 
 ### Highlights
 
-- **`musefs migrate`** ([#705], [#706], [#749]). A store change too invasive to
-  apply on open — one that rewrites data, needs the store's size again in free
-  disk, or locks older builds out — now happens only when you ask. `migrate`
-  reports what it will do, checks every row against the new schema, snapshots
-  the store, then upgrades it. Until it has run, every other command refuses
-  the store without changing its data or schema version, so the previous
-  release still opens it.
-- **A store that means what it says** ([#674], [#678], [#680], [#693], [#716],
-  [#717], [#718]):
-  - track ids are never reused, so a deleted track's id cannot bless another;
-  - backing paths are the filesystem's bytes, so two non-UTF-8 names no longer
-    collapse into one track;
-  - the freshness stamp carries the inode, wherever the filesystem keeps one;
-  - picture metadata belongs to each file rather than the shared image;
-  - tag and art rows cannot move between tracks;
-  - every column's storage class is enforced.
-- **Modification times that move with the bytes** ([#725], [#696]). A tag edit
-  is visible to anything comparing size and mtime, and a pre-1970 backing file
-  is stored instead of refused.
-- **`readdirplus`** ([#667]). A client that stats what it lists — `ls -l`, every
-  media scanner — spends one round trip on the directory instead of one per
-  entry.
-- **Chaptered `.m4b` audiobooks scan** ([#672]) instead of counting as
-  unparseable.
-- **`--trust-backing-mtime`** ([#668]) skips the backing `stat` on a metadata
-  cache hit, for network or spun-down backings.
-- **A scan survives a rejected file** ([#662]). A row the store refuses fails
-  that one file, and the scan runs to completion and exits `2`.
-- **Hardening across the serve path and the store**:
-  - backing changes are validated after the read, not before ([#682]), and an
-    open file drops the read-ahead it cached before a backing rewrite once the
-    row is restamped to match;
-  - an over-cap directory listing stays stable across a refresh ([#695]);
-  - metadata work on the worker pool is admission-controlled ([#694]);
-  - a slow disk no longer holds up files on other disks, or programs that write to the store
-    during a scan ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount));
-  - thousands of tracks that render to one name, as untagged ones do, mount in a second
-    where 20,000 took 40 ([#884]);
-  - a song that is a hard link with the name of one of SQLite's files beside the store,
-    such as `library.db-shm`, is no longer overwritten: the store is not opened;
-  - content-addressed art is verified ([#724]);
-  - under `--follow-symlinks`, a link is scanned by its target's format, not
-    its own name, whether the walk reaches it or it is the scan root ([#766]);
-  - a FLAC or Ogg file over 64 MiB is no longer stored with its audio cut
-    short, and a row stored that way is corrected by a revalidate;
-  - after a refresh nothing old is left: a file that is open stays the track it was
-    opened as, even if two tracks trade names, and what the kernel had cached of the old
-    version is dropped with and without `--keep-cache` ([#778], [#836], [#838], [#839],
-    [#866]);
-  - a file that is open while its original is replaced never gives the old audio behind the
-    new tags: reading it fails until it is opened again, now on every filesystem;
-  - on FreeBSD, `--keep-cache` is off by default, because the kernel there can go on
-    serving a changed file's old bytes. That makes repeated and small reads slower
-    ([FreeBSD](guide/installation.md#freebsd));
-  - a scan that finds changed bytes always makes the mount drop the old ones ([#837]);
-  - an inode is recorded only where the filesystem keeps its numbers across a
-    remount, so a library on an SMB share or a FUSE mount does not go dark
-    after one ([#757]);
-  - chained Ogg is refused, and an old row for one is removable ([#722],
-    [#747]);
-  - a seek in an Ogg file whose audio holds a whole Ogg page serves that page
-    unchanged ([#812]).
-- **Directory handles share one listing** ([#675]). Handles open on the same
-  directory at the same tree generation share a listing instead of each copying
-  it, so a client holding many handles on a wide directory no longer pins memory
-  in proportion to the handle count. `musefs_dir_listings` reports how many
-  distinct listings are held.
-- **Wider tag and description caps.** A `tags.value` may hold up to
-  16 MiB − 1 bytes (was 256 KiB) and a `track_art.description` up to 8,192
-  characters (was 1,024). This is schema version 3, which only widens
-  constraints and carries every row across; `musefs migrate` applies it together
-  with version 4.
-- **Big-endian RIFX WAVs** ([#770]) scan and are served as RIFX; a
-  `LIST('wavl')` WAV is refused as unsupported rather than unparseable ([#769]).
-- **QuickTime keyed metadata** ([#771]) in M4A files is ingested, and no longer
-  served beside the store's tags.
-- **MP3s with several values in one custom tag can be read**: Picard writes a
-  track with two artists so, and every read of one failed with an I/O error. No
-  rescan is needed.
-- **No tag value is dropped for not fitting its built-in field** ([#774], [#776]).
-  A second rating, or an M4A `bpm` of `119.98`, is served as a custom tag of the
-  same name.
-- **Every format checked against its specification.** Dates in ID3v2.3 tags fill
-  `$date` ([#814]), numbered genres get their names ([#824]), ID3 tags that were passed
-  over whole are read ([#815]), and one bad tag or picture no longer costs a file the
-  rest ([#816]). A scan logs what it could not read, and refuses by name the files it
-  does not serve. [What to do about files already scanned](#upgrading-from-v130) is
-  below.
-- **The Picard plugin works, on Picard 3 as well** ([#833]). No earlier release of it
-  loaded in Picard at all. Picard 2 is deprecated.
-  [Installing it](integrations/picard.md#install).
+**For everyone**
 
-See the [Changelog](changelog.md#200---2026-09-14) for the full list.
+- **`musefs migrate`** upgrades the store when you say so, checks it first, and keeps a copy of the old one ([#705],
+  [#706], [#749]).
+- **More of your tags.** Dates in ID3v2.3 tags fill `$date` ([#814]), numbered genres get their names ([#824]), and ID3
+  tags that were passed over whole are read ([#815]). QuickTime metadata in M4A files is taken in ([#771]). One bad tag or
+  picture no longer costs a file the rest ([#816]). A value that does not fit its usual field is served as a custom tag
+  ([#774], [#776]). A tag can be up to 16 MiB, where it was 256 KiB.
+- **More files.** Audiobooks with chapters ([#672]), big-endian WAVs ([#770]), and MP3s with several values in one custom
+  tag, as Picard writes them, which could not be read before.
+- **Path templates** take the year out of a date, as `${date:year}`, and cut a value, as `${albumartist:.1}`
+  ([Path templates](guide/templates.md)).
+- **`--exclude`** [leaves folders out](guide/scanning.md#leaving-folders-out) of a scan.
+- **One bad file no longer stops a scan** ([#662]). It is named, everything else is stored, and the scan exits with `2`.
+- **The Picard plugin works, on Picard 3 as well** ([#833]). No earlier release of it loaded in Picard at all. Picard 2 is
+  deprecated. [Installing it](integrations/picard.md#install).
+
+**In the mount**
+
+- **Nothing old is left after a refresh.** A file that is open stays the song it was opened as, even if two trade names,
+  and what the kernel had of the old version is dropped ([#778], [#836], [#838], [#839], [#866], [#837]).
+- **A file that is replaced while it is open never gives the old audio behind the new tags.** Reading it fails until it is
+  opened again ([#682]).
+- **Modification times move with the bytes** ([#725], [#696]), so rsync and the like see an edit.
+- **A slow disk no longer holds up files on other disks**, or programs that write to the store during a scan
+  ([what is promised](contributing/guarantees.md#a-slow-disk-does-not-hold-up-the-rest-of-the-mount)).
+- **Listing is faster**: one round trip for a folder with all its files' sizes and times ([#667]). `--trust-backing-mtime`
+  saves a look at the disk where that is slow ([#668]). Many open folders take less memory ([#675]), and a very large one is
+  listed right even if the library changes meanwhile ([#695]).
+- **Thousands of songs of one name**, as untagged ones have, mount in a second, where 20,000 took 40 ([#884]).
+- **Libraries on SMB shares and FUSE mounts** still play after a remount ([#757]).
+- **On FreeBSD**, `--keep-cache` is off by default, since the kernel there can go on serving old bytes. Repeated and small
+  reads are slower for it ([FreeBSD](guide/installation.md#freebsd)).
+
+**In the store and the scan**
+
+- Ids of tracks are never used again ([#678]). Paths are the bytes of the filesystem, so two names that are not UTF-8 no
+  longer become one track ([#680]). The inode helps to notice a replaced file ([#674]). What a file says of its picture
+  belongs to that file ([#716]). Tags cannot move between tracks ([#717]), every value has to be of the right type
+  ([#718], [#693]), and pictures are checked against their digest ([#724]).
+- A FLAC or Ogg file over 64 MiB is no longer stored with its audio cut short.
+- A song that is a hard link with the name of one of SQLite's files beside the store, such as `library.db-shm`, is no
+  longer overwritten: the store is not opened.
+- With `--follow-symlinks`, a link is scanned by the format of its target, not its own name ([#766]).
+- Chained Ogg is refused ([#722], [#747]), and so is a `LIST('wavl')` WAV, as unsupported ([#769]). A seek in an Ogg file
+  whose audio holds a whole Ogg page serves that page unchanged ([#812]).
+- Work in the mount is limited before it can pile up ([#694]).
+
+See the [Changelog](changelog.md#200---2026-12-30) for the full list.
 
 ### Upgrading from v1.3.0
 
-The store's schema changes in this release, and part of that change is one
-musefs will not make without being asked. Steps 1 to 4 are that upgrade and
-what follows it. Do them in order, and before anything else below.
+#### In short
 
-**1. Run `musefs migrate`** ([#705],
-[#706]). `mount`, `scan`, `revalidate` and `vacuum` refuse a 1.3.0 store and
-name the command:
+1. **If you renamed files so that they swapped names**, or renumbered an album, [sort that out
+   first](#files-that-swapped-names).
+2. **Stop** the mount, and any scheduled scan or plugin.
+3. **Install 2.0.0**, and the [plugins](#plugins) of the same version.
+4. **Run `musefs migrate --db library.db`**, and say yes to the revalidate that it offers. Have your drives connected.
+5. **Look at your `--template`**, if you use one: [some tags have new names](#names-of-tags-in-path-templates).
+6. **Mount again.**
+7. **Sync once from your tagger**: `beet musefs`, "Sync to musefs" in Picard, or `musefs-lidarr-sync --all`. That last one
+   only if a single Lidarr writes to the store: two [remove each other's tracks](integrations/lidarr.md#notes).
+
+Then see which of these are about you:
+
+| If you | Read |
+| ------ | ---- |
+| use containers with `:latest` or `:musl` | [Containers](#containers) |
+| run musefs from systemd, cron or a script | [Scripts and timers](#scripts-and-timers) |
+| have Ogg files or audiobooks, or playlists of the mount | [New file extensions](#new-file-extensions) |
+| sync or back up the mount with rsync, Syncthing or the like | [Programs that compare times](#programs-that-compare-times) |
+| have MP3s or WAVs with credits (producer, arranger) | [Credits](#credits-in-mp3-and-wav-files) |
+| edited no tags in the store, and want all that 2.0.0 can read | [Tags that only a new scan reads](#tags-that-only-a-new-scan-reads) |
+| get failures from the first `revalidate` | [Files that are refused now](#files-that-are-refused-now) |
+| use `--allow-other`, `--owner` or `--group`, or share the mount | [Sharing](#sharing-the-mount) |
+| use beets, Picard or Lidarr | [Plugins](#plugins) |
+| wrote something that writes to the store | [External writers](#external-writers) |
+| use the Rust crates | [Rust crate API](#rust-crate-api) |
+
+#### Files that swapped names
+
+**`revalidate` refuses a file that is another track's** ([#890](https://github.com/Sohex/musefs/issues/890)).
+After files swapped names, or an album was renumbered, it used to accept them, and each title played
+another song. Now it names them and exits `2`, on each run until
+[you settle it](guide/moving-files.md#files-that-took-each-others-names). It goes by the stored
+fingerprints, which the upgrade clears. So it finds nothing wrong with files that were renamed before
+the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
+replaces the tags you edited.
+
+#### The store
 
 ```bash
 musefs migrate --db library.db
 ```
 
-Stop the old mount and any scheduled scan first. The commands that refuse the
-store change neither its data nor its schema version, so 1.3.0 still opens it
-until `migrate` has run ([#749]). Its file bytes can still change: closing the
-store checkpoints any write-ahead-log frames left pending into the database.
+`mount`, `scan`, `revalidate` and `vacuum` refuse a store from 1.3.0 until this has run ([#705], [#706]). They leave its
+data as it is, so 1.3.0 still opens it until then ([#749]). [Upgrading the store](guide/upgrading.md) goes through it
+step by step, with the flags for scripts. What to know beforehand:
 
-`migrate` refuses a store anything else has open — a mount, even an idle one, a
-running scan, another `migrate`. In a script it needs `--yes`, since there is no
-terminal to confirm on, and its two follow-up offers (step 4) decline unless
-`--vacuum` / `--revalidate` ask for them. Once the store is upgraded, musefs
-1.1.0 to 1.3.0 refuse to open it. 1.0.x has no such check and does not refuse a
-newer store, so never run a 1.0.x binary against an upgraded one. The
-[maintenance guide](guide/maintenance.md#upgrading-the-store-musefs-migrate) has
-the full walkthrough and flag table.
+- **Going back.** `migrate` writes a copy, `library.db.v2.bak`, before it changes anything (`.v1.bak` for a
+  store that only 1.0.0 has opened). To go back, stop everything,
+  put that in the place of `library.db`, delete `library.db-wal` and `library.db-shm` if they are there, and run 1.3.0.
+  With `--no-snapshot` there is no way back.
+- **1.0.x does not notice a newer store.** 1.1.0 to 1.3.0 refuse the upgraded one. Never run 1.0.x on it.
+- **Free space.** It needs three times the size of the store, or four with a vacuum afterwards, and says so at the start
+  if that is not there ([in detail](guide/upgrading.md#disk-space)).
+- **If it refuses the store**, some rows are not valid, or something else has added a table or the like. musefs and its
+  plugins do not write such rows, apart from what an older version let through. `--repair` deletes them, or corrects them
+  if they are pictures ([what to do](guide/upgrading.md#when-it-refuses)). They are:
+  - values of the wrong type, such as text in a blob column, or a NUL in a key, a MIME type, a description or a digest;
+  - a picture with a dimension past 32 bits, or a path that is empty or over 64 KiB ([#758]);
+  - a picture whose digest is not 64 lowercase hexadecimal characters ([#761]), or whose length is not right;
+  - a tag, picture link or structural block of a track that is gone, or a link to a picture that is;
+  - one path stored twice, once as text and once as bytes.
 
-**Containers.** The floating `:latest` and `:musl` image tags move to 2.0.0
-with this release. A container that pulls them automatically refuses its 1.x
-store, and will not start until `musefs migrate` has run against the store
-volume. Pin `:1.3.0` (or `:1.3.0-musl`) until you are ready to upgrade.
-[Running in containers](guide/containers.md) shows how to run `migrate` from
-the image.
+#### The first revalidate
 
-**2. Disk space, and the way back** ([#705]). Before asking anything, `migrate`
-checks for free space on each filesystem the upgrade writes to, and refuses up
-front rather than failing part-way. With the store, the snapshot and SQLite's
-temporary directory on one filesystem, it needs three times the store's on-disk
-size (the database with its `-wal` and `-shm`), or four with a vacuum;
-`--no-snapshot` takes one copy away, and declining the vacuum another. SQLite's
-temporary directory is the first of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`,
-`/usr/tmp` and `/tmp` it can write to. Where that is a RAM-backed `/tmp`,
-checking the rows and vacuuming each hold a copy of the store in memory, so
-point `SQLITE_TMPDIR` at a disk with room. The
-[maintenance guide](guide/maintenance.md#disk-space) breaks the peak down by
-phase.
+`migrate` offers it. You can also run `musefs revalidate /path/to/music --db library.db` yourself. Use the default
+`--checksum` or a higher one: with `none` it leaves out files on filesystems where musefs records no inode. It keeps your
+tags, and puts these right:
 
-The snapshot is a single compacted copy at `<db>.v<version>.bak`, where the
-version is the one the store is at when `migrate` runs — `library.db.v2.bak` for
-a store 1.3.0 left. `--snapshot PATH` puts it elsewhere; `--no-snapshot` skips
-it, and the upgrade is then one-way. `migrate` refuses to overwrite an existing
-snapshot, and moves the copy under the snapshot's name only once it is complete,
-so a run killed while copying leaves nothing there to restore from by mistake.
-Such a run leaves a `.partial-` file beside it, which `migrate` names and does not delete.
-On a filesystem without hard links, under FreeBSD, the copy cannot be given its
-name without risking replacing a file, so `migrate` refuses before upgrading:
-put the snapshot on another filesystem with `--snapshot PATH`, or pass
-`--no-snapshot`.
-There is no restore command: to go back, stop everything, replace the
-store with the snapshot, delete any leftover `library.db-wal` and
-`library.db-shm`, and run 1.3.0.
+- **Fingerprints** ([#691]). Until they are there again, a file that you move is taken for a new one, without the tags you
+  edited. Those stay with the old track. A plain `scan` does not compute them.
+- **Full hashes** ([#689]), if you use them: run `musefs revalidate --checksum=full`. Until then `--match=auto` goes by the
+  fingerprint, and `--match=strict` moves nothing.
+- **Inodes** ([#674]), which help to notice a file that was replaced. They are recorded where the filesystem keeps them
+  ([#757]), and not on FAT, exFAT, SMB shares, FUSE mounts and overlayfs
+  ([Drives & network storage](guide/storage.md)).
+- **What each file says of its pictures** ([#716], [#746]): the MIME type, dimensions, depth and colours. 1.3.0 kept those
+  once for all files with the same picture. A picture that a plugin put there keeps what the plugin wrote.
+- **Where the audio is**, in some files that 1.3.0 got wrong:
+  - **Ogg FLAC with a zero header-packet count** ([#723]). The revalidate corrects
+    where their audio starts; until it does, they serve as 1.3.0 served them. Tags and art that 1.3.0 never read from those files
+    arrive only through `musefs scan --force <file>`, which replaces that file's
+    curated tags and art with what it embeds.
+  - **FLAC and Ogg files over 64 MiB.** 1.3.0 could store one whose metadata
+    needed many reads to walk, several large cover images say, with its audio
+    ending at 64 MiB, and served it truncated. The revalidate re-probes each row
+    whose stored audio stops short of its file, corrects its bounds and keeps your
+    tags.
+  - **MP3s and FLACs that lost the end of their last frame** ([#857](https://github.com/Sohex/musefs/issues/857)).
+    Where the audio happened to spell an ID3v1 tag, 1.3.0 left out the last 128 bytes. The
+    revalidate puts them back.
+  - **MP3s with an appended ID3v2 tag** ([#768]). 1.3.0 counted a tag appended
+    after the audio as part of it, so the served file carried the backing file's
+    own tag at its end. The revalidate re-probes every MP3 and corrects where its
+    audio ends, keeping your tags. That tag's contents reach the store only through
+    `musefs scan --force <file>`, which replaces that file's curated tags and art.
+    MP3s 1.3.0 refused because they begin with more than one ID3v2 tag ([#767])
+    have no row yet; a plain `musefs scan` adds them.
 
-The upgraded store is larger than the old one. `migrate` says by how much and
-offers a `vacuum`.
+Until it has been through, `mount`, `scan` and `revalidate` warn with the number of tracks left ([#705]). If a file fails
+or is not there, `migrate` exits with `2` ([#750]) and [says what to do](guide/upgrading.md#the-revalidate-afterwards).
 
-**3. Rows the new schema refuses** ([#705]). This release tightens what a store
-row may hold ([#693], [#716], [#718]). Before anything is copied or written,
-`migrate` refuses a store that something else added a table, view, index, trigger or
-column to, since the upgrade would lose it, and names what it found. Then it offers every
-row to the new tables. If any are refused, it reports how many per table and stops, with
-nothing changed. It then tries the whole upgrade on a throwaway copy without the images,
-and stops if that fails. The refused shapes are ones a writer has to produce by binding
-the wrong type or by turning the store's constraints off:
+#### New songs from a plain scan
 
-- a value stored in the wrong class — text in a blob column, bytes in a text
-  column, a fractional number where an integer belongs;
-- an embedded NUL in a tag key, a picture's MIME type or description, or an art
-  row's digest;
-- a picture dimension past `u32`, an empty `backing_path`, or one over 64 KiB
-  ([#758]);
-- an art row whose digest is not 64 lowercase hex characters ([#761]), or whose length
-  is not that of its image;
-- a tag, picture link or structural block whose track is gone, or a link whose
-  image is;
-- the same `backing_path` stored twice, once as text and once as bytes: before
-  2.0.0 nothing compared the two spellings, and the upgrade stores both as bytes.
+2.0.0 takes files that 1.3.0 refused. Run `musefs scan` to add them:
 
-Fix the rows with whatever wrote them, or pass `--repair` to have `migrate`
-delete them, apart from the pictures below. It does so after the confirmation and the snapshot, so the rows are
-still in the copy — which is why `--repair` refuses `--no-snapshot` — and as part
-of the upgrade's own transaction, so if the upgrade then fails nothing has been
-deleted. Deleting a track takes its tags and picture links with it, and the
-report counts those too. For a path stored twice, `--repair` keeps the row
-carrying tags or picture links (the older one when neither does); when both
-carry some, it refuses and names both track ids, and you delete the one you do
-not want first.
-
-An art row with a wrong digest or length can only have come from a tool other than
-musefs or its plugins. Its image is fine, so `--repair` keeps it and corrects the row, or
-moves its links to the row that already holds the same image. Each link keeps its own
-type, dimensions and description. A digest that is another image's does not stop the upgrade;
-`migrate` says how many there are, and `--repair` corrects those
-[too](guide/maintenance.md#rows-the-new-schema-refuses).
-
-**4. Revalidate afterwards.** Accept `migrate`'s offer to revalidate your
-library, or run `musefs revalidate /path/to/music --db library.db` yourself. The
-upgrade leaves several things only a revalidate puts right, and it is the
-**first** revalidate that does it, as long as it runs at the default checksum
-tier or above, as the offer does. A `--checksum=none` revalidate skips an
-unchanged file on a filesystem whose inode numbers musefs does not record (see
-[Freshness](architecture/tree-scanning.md#freshness-two-version-counters)), so
-there it restores neither picture metadata nor an Ogg FLAC's bounds.
-
-The offer revalidates the deepest directory every stored track shares. Stored
-paths are already resolved, symlinks included, so that walk reaches every track
-without following symlinks. If your tracks resolve into unrelated trees — a
-library of symlinks pointing into two different disks, say — they share no
-directory below `/`, so `migrate` makes no offer and prints the command instead:
-run `musefs revalidate` over each tree yourself. Until
-every track has been re-probed, `mount`, `scan` and `revalidate` each warn with
-the number still waiting ([#705]). That number counts tracks with neither a
-fingerprint nor an inode, so a track on a filesystem where musefs records no
-inode that was scanned at `--checksum=none` stays in it until a default-tier `revalidate` records its
-fingerprint. What waits for the revalidate:
-
-- **Fingerprints are cleared** ([#691]). Until they are recomputed, a moved file
-  is not recognised: `scan` ingests it as a new track and leaves its curated
-  row behind. A plain `scan` does not recompute them for files already in the
-  store; `revalidate` does.
-- **Full-file hashes are cleared too** ([#689]). A 1.x rescan could leave a
-  row's `content_hash` describing bytes its file no longer holds, so none is
-  carried across. If you scan with `--checksum=full`, run
-  `musefs revalidate --checksum=full` to recompute them. Until then
-  `--match=auto` confirms a move by fingerprint alone, and `--match=strict`
-  refuses to retarget.
-- **Stored inodes start unknown** ([#674]). The check that catches a backing
-  file replaced in place cannot use the inode until a revalidate records it.
-  One is recorded only on filesystems known to keep their inode numbers across
-  a remount, such as ext4, btrfs, XFS, ZFS, APFS and NFS ([#757]). FAT and
-  exFAT renumber files on every mount, and SMB shares, FUSE mounts and overlayfs
-  can, so an inode recorded there could fail every file after a remount. The
-  check is weaker on them as a result, and FAT and exFAT are
-  [not recommended](guide/installation.md) for the backing library.
-- **Picture metadata is copied, not per file** ([#716], [#746]). 1.3.0 kept one
-  MIME type and one set of dimensions per image, so the upgrade copies those
-  onto every file that embeds it, with FLAC's bit depth and colour count at 0.
-  The revalidate restores each file's own values for the pictures the file
-  itself embeds. A picture a plugin linked keeps what the plugin wrote.
-
-A few files need more than that:
-
-- **Ogg FLAC with a zero header-packet count** ([#723]). The revalidate corrects
-  where their audio starts; until it does, they serve as 1.3.0 served them. Tags and art that 1.3.0 never read from those files
-  arrive only through `musefs scan --force <file>`, which replaces that file's
-  curated tags and art with what it embeds.
-- **MP3s with an appended ID3v2 tag** ([#768]). 1.3.0 counted a tag appended
-  after the audio as part of it, so the served file carried the backing file's
-  own tag at its end. The revalidate re-probes every MP3 and corrects where its
-  audio ends, keeping your tags. That tag's contents reach the store only through
-  `musefs scan --force <file>`, which replaces that file's curated tags and art.
-  MP3s 1.3.0 refused because they begin with more than one ID3v2 tag ([#767])
-  have no row yet; a plain `musefs scan` adds them.
 - **Files 1.3.0 refused for a stray tag or padding.** An M4A with tags appended
   ([#807]), an MP3 with padding or an APE tag before the audio ([#808]), and an Ogg,
   Opus or WAV file with ID3v2 tags in front ([#809]) have no row yet either; a plain
   `musefs scan` adds them.
-- **FLAC and Ogg files over 64 MiB.** 1.3.0 could store one whose metadata
-  needed many reads to walk, several large cover images say, with its audio
-  ending at 64 MiB, and served it truncated. The revalidate re-probes each row
-  whose stored audio stops short of its file, corrects its bounds and keeps your
-  tags.
-- **M4A files with QuickTime keyed metadata** ([#771]). The mount stops serving
-  a file's own keyed metadata beside the store's tags straight away, but 1.3.0
-  never ingested it, and a revalidate never adds tags. Its values reach the
-  store only through `musefs scan --force <file>`, which replaces that file's
-  curated tags and art.
-- **Files with metadata 1.3.0 did not read.** A revalidate never adds or changes tags,
-  so what follows reaches a file already in the store only through
-  `musefs scan --force <file>`, which replaces that file's curated tags and art:
+
+#### Tags that only a new scan reads
+
+A revalidate never adds or changes tags. So what 1.3.0 did not read reaches a file that is in the store already only through
+`musefs scan --force <file>`. **That replaces the tags and art you edited for the file with those in it.**
+[Copy the store first](guide/maintenance.md#copying-the-store-first). If a tagger fills your store, sync from that instead.
+If you never edited anything, and no plugin writes to the store, you can run it on the whole library.
+
+- **Dates, genres and other tags:**
   - MP3 and WAV files with ID3v2.3 dates ([#814]). Until then `$date` stays empty for
     them, and they keep the place it gives them in the tree. The date is stored as
     `TYER`, and is served as an ID3v2.4 date straight away, unless you have set a
@@ -303,15 +199,36 @@ A few files need more than that:
     malformed picture ([#816]);
   - WAV `INFO` text with accented letters shown as `�` ([#820]), and M4A tags in
     the older QuickTime places ([#821]).
+- **M4A files with QuickTime keyed metadata** ([#771]). The mount stops serving
+  a file's own keyed metadata beside the store's tags straight away, but its
+  values are not in the store.
+- **WAVs over 64 MiB with tags behind the audio.** 1.3.0 did not read those.
+- **Audiobooks and other M4As.** The mark in an M4A or M4B file that says it is an audiobook is served as well now, and so are its
+  narrator, publisher, descriptions and other tags that musefs has no name for
+  ([#932](https://github.com/Sohex/musefs/issues/932)). If you edited tags of such a file, set the tags in the store instead: `itunesmediatype` to `2`, and
+  `mp4:©nrt` to the narrator, for example. A file with such a tag that is over
+  [a limit](architecture/store.md#what-one-track-can-hold), 16 MB or so for one tag, was served without
+  it, and is refused now. The scan names it and counts it as `oversize`.
 
-  If a tagger fills your store, sync it again instead.
-- **Files 1.3.0 stored and 2.0.0 refuses**, besides chained Ogg below: AAC (ADTS) named
+#### Files that are refused now
+
+1.3.0 took these, and 2.0.0 does not. The revalidate names those that it fails on, and exits with `2` for them.
+
+- **Kinds of files that musefs does not serve any more**: AAC (ADTS) named
   `.mp3` ([#826]), Ogg files whose audio begins on the last header page ([#819]), WAV
   files with the `fmt ` chunk after `data` ([#818]), and M4A files that locate data
-  outside the `mdat` box ([#822]). They too count as `unsupported` in every
+  outside the `mdat` box ([#822]). They count as `unsupported` in every
   `revalidate` until one with `--prune` removes them. Until then the AAC files still
   play from the mount, and the others fail to open. A prune deletes the tags you
   edited along with the track: `--prune --dry-run` lists what would go, and why.
+- **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
+  so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
+  and `revalidate` exits `2` while any remain. Until they are removed, the mount
+  still plays a chain's first stream, but reads into its second stream fail with
+  `EIO`. `musefs revalidate --prune`
+  removes them. The run that does so still exits `2`, and the next one does not.
+  `migrate`'s offer never prunes; if its revalidate counts failures, or leaves
+  a track not re-probed because its file is gone, `migrate` exits `2` ([#750]).
 - **Damaged files that 1.3.0 stored and 2.0.0 refuses**: an M4A whose sample tables point
   outside its `mdat` box, contradict themselves or are there twice ([#859](https://github.com/Sohex/musefs/issues/859)), an Ogg FLAC with
   a wrong header-packet count ([#858](https://github.com/Sohex/musefs/issues/858)), and a WAV
@@ -323,20 +240,6 @@ A few files need more than that:
   `musefs revalidate <library> --prune --db <store>`. If that leaves its folder empty, or
   you delete the folder as well,
   [the prune takes another flag](guide/maintenance.md#what-a-prune-keeps).
-- **MP3s and FLACs that lost the end of their last frame** ([#857](https://github.com/Sohex/musefs/issues/857)).
-  Where the audio happened to spell an ID3v1 tag, 1.3.0 left out the last 128 bytes. The
-  revalidate puts them back.
-- **WAVs over 64 MiB with tags behind the audio.** 1.3.0 did not read those. They reach a
-  file already in the store only through `musefs scan --force <file>`. That replaces the
-  tags you edited in the store with those of the file, so note them first.
-- **Chained Ogg** stored by 1.3.0 ([#722], [#747]). 2.0.0's scan refuses these,
-  so they cannot be refreshed. Each counts as `failed` (reason `unsupported`),
-  and `revalidate` exits `2` while any remain. Until they are removed, the mount
-  still plays a chain's first stream, but reads into its second stream fail with
-  `EIO`. `musefs revalidate --prune`
-  removes them. The run that does so still exits `2`, and the next one does not.
-  `migrate`'s offer never prunes; if its revalidate counts failures, or leaves
-  a track not re-probed because its file is gone, `migrate` exits `2` ([#750]).
 - **Files whose names are not valid UTF-8** ([#680]). 1.3.0 stored each under
   a mangled path it could not serve, and merged two whose names differed only in
   those bytes into one track. A `scan` adds the real files as new tracks. Until
@@ -344,23 +247,7 @@ A few files need more than that:
   on it (with `--recursive` if a folder's name was the mangled part), the mount lists that row as an entry that fails to open, and a real
   file with the same displayed name appears with a ` (2)` suffix.
 
-**Sync tools will see changed files, twice unless you revalidate first**
-([#725], [#696]). A synthesized file's modification time now carries its
-content version in the nanoseconds, so a tag edit is visible to a tool that
-compares size and mtime. 1.3.0 served whole seconds, so on the first mount
-nearly every synthesized file's mtime changes. The first revalidate then moves
-it again. The upgrade cleared every fingerprint, so at the default checksum tier
-that revalidate re-probes every file, and a re-probe moves a file's mtime only
-where it records something the store did not hold ([#757]). Where musefs records
-inodes, that includes the file's inode, recorded for the first time, so nearly every file's mtime moves again, seconds included. On a filesystem where
-musefs records no inode (FAT, exFAT, SMB shares, FUSE mounts and overlayfs),
-the mtime moves only where the revalidate corrects what
-the store holds for the file: its picture metadata, an Ogg FLAC's bounds, or
-FLAC structural data an older scan never recorded. A restored picture or Ogg
-FLAC bound can change the size too. To have rsync without `--checksum`,
-Syncthing or a backup tool re-copy the library once rather than twice,
-revalidate before the first sync from the new mount. A whole-second comparison
-sees only the second change. `--mode structure-only` is unaffected.
+#### New file extensions
 
 **Ogg Vorbis, Ogg FLAC and `.m4b` files have new paths** ([#923](https://github.com/Sohex/musefs/issues/923),
 [#929](https://github.com/Sohex/musefs/issues/929)). 1.3.0 served them as `.vorbis`, `.oggflac` and
@@ -368,44 +255,6 @@ sees only the second change. `--mode structure-only` is unaffected.
 the old paths no longer find those songs: change the extension in them. Rescan the mount in your
 media server, which can take such a song for a new one, and drop its play count or rating. A sync
 tool copies them again. Opus files stay `.opus`.
-
-The mark in an M4A or M4B file that says it is an audiobook is served as well now, and so are its
-narrator, publisher, descriptions and other tags that musefs has no name for
-([#932](https://github.com/Sohex/musefs/issues/932)). For a file that
-is in the store already, that takes a `scan --force`, which replaces the tags you edited with those in
-the file. If you edited some, set the tags in the store instead: `itunesmediatype` to `2`, and
-`mp4:©nrt` to the narrator, for example. A file with such a tag that is over
-[a limit](architecture/store.md#what-one-track-can-hold), 16 MB or so for one tag, was served without
-it, and is refused now. The scan names it and counts it as `oversize`.
-
-**`scan` exits `2` when the store rejects a file** ([#662]). A constraint
-violation on one file used to stop the scan with exit `1`. Now that file fails,
-everything else is stored, and the scan exits `2` with the file counted under
-`rejected` in the `failed N: …` summary. A script that treated exit `1` as "the
-store refused something" should check for `2` and read the summary.
-
-**`scan` and `revalidate` exit `2` when they could not read all of the library.** A folder
-they may not read, a followed link that leads nowhere, or a file that changes while it is
-read used to leave the exit code at `0`. The rest of the library is in the store as before.
-
-This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a whole drive** and
-not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
-one there are often folders that only root or another user may read, such as `lost+found` on
-ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
-The warnings name the first ten, and `-vv` shows them all. Scan the folder with the music in it instead, or leave them out with
-the new [`--exclude`](guide/scanning.md#leaving-folders-out):
-
-```bash
-musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
-```
-
-**`revalidate` refuses a file that is another track's** ([#890](https://github.com/Sohex/musefs/issues/890)).
-After files swapped names, or an album was renumbered, it used to accept them, and each title played
-another song. Now it names them and exits `2`, on each run until
-[you settle it](guide/maintenance.md#files-that-took-each-others-names). It goes by the stored
-fingerprints, which the upgrade clears. So it finds nothing wrong with files that were renamed before
-the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
-replaces the tags you edited.
 
 #### Names of tags in path templates
 
@@ -455,6 +304,19 @@ both finds either: `${label|TPUB}`.
 An M4A now keeps its names to sort by as well. For one that is in the store already, that takes a
 sync that writes them, or a `scan --force`, which replaces the tags you edited.
 
+**Templates naming a tag key that contains a colon need one more.** In
+`${field:02}` the text after the last `:` is now a format spec, so in a braced
+field, add a `:` after each key that has a colon in it: `${my:key}` becomes
+`${my:key:}`, and `${my:key|title}` becomes `${my:key:|title}`. Most such
+templates are refused at mount with an error naming the spec. Two kinds are not,
+and look up the wrong key instead:
+
+- a key that ends in a colon, as an MP3 comment with a language and no
+  description does: `${id3:COMM:eng:}` becomes `${id3:COMM:eng::}`;
+- a last or only key that ends like a spec, such as `${id3:COMM:eng:02}`, which
+  becomes `${id3:COMM:eng:02:}`. The specs are `0` and a number, `.` or `-.` and a
+  number from 1 to 255, and `year`: `${my:year}` becomes `${my:year:}`.
+
 #### Credits in MP3 and WAV files
 
 The arranger, the producer and the other credits of an MP3 or a WAV are text tags now, so an edit in beets or
@@ -502,15 +364,37 @@ ID3v2.3. The store does not know which files had them, so they are not on the li
   want them for, and then sync those as in step 3. Given a folder, it replaces the tags of everything in it.
 - If you do not need them, there is nothing to do: an edit takes effect in these files without a scan.
 
+#### Programs that compare times
+
+**Sync tools will see changed files, twice unless you revalidate first**
+([#725], [#696]). A synthesized file's modification time now carries its
+content version in the nanoseconds, so a tag edit is visible to a tool that
+compares size and mtime. 1.3.0 served whole seconds, so on the first mount
+nearly every synthesized file's mtime changes. The first revalidate then moves
+it again. The upgrade cleared every fingerprint, so at the default checksum tier
+that revalidate re-probes every file, and a re-probe moves a file's mtime only
+where it records something the store did not hold ([#757]). Where musefs records
+inodes, that includes the file's inode, recorded for the first time, so nearly every file's mtime moves again, seconds included. On a filesystem where
+musefs records no inode (FAT, exFAT, SMB shares, FUSE mounts and overlayfs),
+the mtime moves only where the revalidate corrects what
+the store holds for the file: its picture metadata, an Ogg FLAC's bounds, or
+FLAC structural data an older scan never recorded. A restored picture or Ogg
+FLAC bound can change the size too. To have rsync without `--checksum`,
+Syncthing or a backup tool re-copy the library once rather than twice,
+revalidate before the first sync from the new mount. A whole-second comparison
+sees only the second change. `--mode structure-only` is unaffected.
+
+**The modification time of a folder moves** ([#944](https://github.com/Sohex/musefs/issues/944)) when something in it is added, removed or
+renamed. It used to be the time of the mount. NFS clients that share the mount see changes for it, and a
+program that skips folders by their time looks at those that changed. There is nothing to do.
+
+#### Sharing the mount
+
 **A mount with `--allow-other`, `--owner` or `--group` opens up** ([#943](https://github.com/Sohex/musefs/pull/943)).
 In 1.3.0 these flags let nobody in but the account that mounted. Now they do what they say, and with
 the default modes every account on the machine can read the music, and the metrics file if you use
 `--expose-metrics`. To keep it to an owner and a group, add `--file-mode 440 --dir-mode 550`. Root can
 always read it.
-
-**The modification time of a folder moves** ([#944](https://github.com/Sohex/musefs/issues/944)) when something in it is added, removed or
-renamed. It used to be the time of the mount. NFS clients that share the mount see changes for it, and a
-program that skips folders by their time looks at those that changed. There is nothing to do.
 
 **If you share the mount with Samba 4.22 or later**, clients can go on showing old names after a retag. This was so
 before. [Whether to turn off its directory leases](guide/mounting.md#over-smb) is up to you: it
@@ -519,7 +403,18 @@ handle"](guide/mounting.md#over-nfs).
 
 **If you copy songs to a NAS over NFS 4.2**, scan them on the NAS itself, or unmount the share and mount it
 again before you scan ([#945](https://github.com/Sohex/musefs/issues/945)). Otherwise [they can be refused
-later](guide/installation.md#songs-copied-to-a-nas-over-nfs-42), until you revalidate.
+later](guide/storage.md#songs-copied-to-a-nas-over-nfs-42), until you revalidate.
+
+#### Containers
+
+The image tags `:latest` and `:musl` are 2.0.0 now. A container that pulls them by itself refuses its store from 1.x, and does
+not start until `musefs migrate` has run on the store's volume. Pin `:1.3.0` or `:1.3.0-musl` until you are ready.
+[Upgrading from 1.x](guide/containers.md#upgrading-from-1x) has the command.
+
+#### Scripts and timers
+
+**`migrate` in a script** needs `--yes`, or `MUSEFS_YES=true` in its environment, since nobody is there to ask. Add
+`--revalidate` if you want that.
 
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
@@ -528,24 +423,26 @@ tags. Copy the new unit, set your library path in it, and run `systemctl --user 
 [adds new files each day as well](integrations/systemd.md#install), and has the prune as a line to
 turn on.
 
-**The `._` files that macOS writes beside songs count as `skipped`**
-([#892](https://github.com/Sohex/musefs/issues/892)), no longer as `failed`, and do not make `scan`
-exit `2`. There is nothing to do. If you left them out with a wrapper script, or did not go by the exit code
-because of them, [that is no longer needed](guide/scanning.md#files-that-macos-writes-beside-songs).
+**`scan` and `revalidate` exit `2` when they could not read all of the library.** A folder
+they may not read, a followed link that leads nowhere, or a file that changes while it is
+read used to leave the exit code at `0`. The rest of the library is in the store as before.
 
-**Other `scan` output a script may read:**
+This can stop a `scan && mount`, or make a timer's unit fail, **if you scan a whole drive** and
+not a folder on it: `/mnt/drive`, or `/mnt/music` with the drive mounted there. At the top of
+one there are often folders that only root or another user may read, such as `lost+found` on
+ext4, `.snapshots` from snapper, `.Trash-1000`, or `.Trashes` and `.Spotlight-V100` from macOS.
+The warnings name the first ten, and `-vv` shows them all. Scan the folder with the music in it instead, or leave them out with
+the new [`--exclude`](guide/scanning.md#leaving-folders-out):
 
-- A file whose metadata exceeds a store limit — an oversize tag, picture or
-  binary tag — now fails, counted under `oversize` ([#644], [#651]). 1.3.0
-  stored such a file without the oversize picture or binary tag, and stopped
-  the whole scan on an oversize tag.
-- A `--checksum=full` scan that cannot hash a file now fails it, counted under
-  `checksum-failed`, instead of storing it with no full-file hash ([#690]).
-- Piped progress lines read `processed N/M (P%)`, not `ingested N/M (P%)`, and
-  now reach `100%` when files fail ([#655]).
-- The per-extension breakdown of `skipped` is logged at `info`, not `warn`, so it
-  needs `-v` or `RUST_LOG=info`. The `skipped N` count still prints at any level
-  ([#651]).
+```bash
+musefs scan /mnt/drive --db library.db --exclude lost+found --exclude '.Trash-*'
+```
+
+**`scan` exits `2` when the store rejects a file** ([#662]). A constraint
+violation on one file used to stop the scan with exit `1`. Now that file fails,
+everything else is stored, and the scan exits `2` with the file counted under
+`rejected` in the `failed N: …` summary. A script that treated exit `1` as "the
+store refused something" should check for `2` and read the summary.
 
 **`revalidate --prune` keeps more.** 1.3.0 deleted the track, and its edited tags, of
 every file it did not find, which on a day one drive was not mounted meant all of that
@@ -587,31 +484,37 @@ switching it off. An empty value is treated as unset. `mount` does not read
 these variables and is unaffected, so an environment file shared by the mount
 and scan units only matters to the scan.
 
-**Templates naming a tag key that contains a colon need one more.** In
-`${field:02}` the text after the last `:` is now a format spec, so in a braced
-field, add a `:` after each key that has a colon in it: `${my:key}` becomes
-`${my:key:}`, and `${my:key|title}` becomes `${my:key:|title}`. Most such
-templates are refused at mount with an error naming the spec. Two kinds are not,
-and look up the wrong key instead:
-
-- a key that ends in a colon, as an MP3 comment with a language and no
-  description does: `${id3:COMM:eng:}` becomes `${id3:COMM:eng::}`;
-- a last or only key that ends like a spec, such as `${id3:COMM:eng:02}`, which
-  becomes `${id3:COMM:eng:02:}`. The specs are `0` and a number, `.` or `-.` and a
-  number from 1 to 255, and `year`: `${my:year}` becomes `${my:year:}`.
-
 **`vacuum` refuses a store that is in use.** It always said it did, but it only
 noticed a mount that was actively reading, and compacted the store underneath
 one sitting idle. It now refuses while any mount or scan has the store open
 ([#721]). A scheduled `vacuum` that used to run while the library was mounted
 will start failing with *the store is in use*; stop the mount around it.
 
-**External writers.** Upgrade the `contrib/` packages together with musefs:
-they open only a store at the new schema version, just as musefs 1.3.0 refuses
-the new one. The [contrib changelog](integrations/overview.md#contrib-changelog)
-has the package side.
+**Other `scan` output a script may read:**
 
-If you use the Lidarr plugin, run `musefs-lidarr-sync --all` once afterwards. It
+- A file whose metadata exceeds a store limit — an oversize tag, picture or
+  binary tag — now fails, counted under `oversize` ([#644], [#651]). 1.3.0
+  stored such a file without the oversize picture or binary tag, and stopped
+  the whole scan on an oversize tag.
+- A `--checksum=full` scan that cannot hash a file now fails it, counted under
+  `checksum-failed`, instead of storing it with no full-file hash ([#690]).
+- Piped progress lines read `processed N/M (P%)`, not `ingested N/M (P%)`, and
+  now reach `100%` when files fail ([#655]).
+- The per-extension breakdown of `skipped` is logged at `info`, not `warn`, so it
+  needs `-v` or `RUST_LOG=info`. The `skipped N` count still prints at any level
+  ([#651]).
+
+**The `._` files that macOS writes beside songs count as `skipped`**
+([#892](https://github.com/Sohex/musefs/issues/892)), no longer as `failed`, and do not make `scan`
+exit `2`. There is nothing to do. If you left them out with a wrapper script, or did not go by the exit code
+because of them, [that is no longer needed](guide/scanning.md#files-that-macos-writes-beside-songs).
+
+#### Plugins
+
+**Upgrade the plugins together with musefs.** They open only a store of the new version, just as 1.3.0 refuses it. The
+[contrib changelog](integrations/overview.md#contrib-changelog) has what else changed in them.
+
+**Lidarr.** Run `musefs-lidarr-sync --all` once afterwards. It
 corrects the recording, release-track and release ids, which earlier versions
 wrote under the wrong tags
 ([what changed](integrations/lidarr.md#musicbrainz-ids-changed-in-200)); a template
@@ -632,7 +535,7 @@ plugin also makes two small lock files beside the store, so that
 [one sync runs at a time](integrations/lidarr.md#one-sync-at-a-time): the user that Lidarr
 runs as has to be able to create files in that folder.
 
-The beets plugin no longer replaces what other tools wrote to the store. It
+**beets.** The beets plugin no longer replaces what other tools wrote to the store. It
 used to run `musefs scan --force` before each sync. A tag that beets does not
 manage, and that you change in a file, now stays as it was in the store until you
 run that yourself, or `beet musefs --restore-backing`
@@ -645,16 +548,18 @@ one in `artists`. It used to be the first name in `$artist` and `$albumartist`, 
 move their folders, with the default template too. A date of which beets knows the month and not
 the day is `1999-04` in `$date`, where it was `1999`.
 
-A sync now skips a track that would hold more tags or pictures than musefs can
-serve, and `musefs scan` refuses such a file. A track like that in your store
-already failed to open ([the limits](architecture/store.md#what-one-track-can-hold)).
-
-If you installed the Picard plugin, delete its old folder and
+**Picard.** If you installed the Picard plugin, delete its old folder and
 [install it again](integrations/picard.md#install). The old one never loaded. On
 Picard 3 the folder goes in a different place.
 
-For anything writing to the store without the packages, this is what changed
-underneath:
+**All of them.** A sync now skips a track that would hold more tags or pictures than musefs can
+serve, and `musefs scan` refuses such a file. A track like that in your store
+already failed to open ([the limits](architecture/store.md#what-one-track-can-hold)).
+
+#### External writers
+
+For anything that writes to the store without our packages, this is what changed
+([the whole contract](architecture/store.md#the-external-writer-contract)):
 
 - `tracks.backing_path` is a `BLOB` holding the filesystem's bytes, not text
   ([#680]), of at most 64 KiB ([#758]). Bind paths as bytes; a text value is
@@ -697,7 +602,9 @@ The scan-flag changes above need no plugin update: the packages have called the
 `revalidate` subcommand since their 1.2.0 and pass neither `--fast` nor
 `--strict`.
 
-**Rust crate API.** This only affects code depending on the musefs crates
+#### Rust crate API
+
+This only affects code depending on the musefs crates
 directly.
 
 - The store model follows the schema ([#674], [#680], [#716]).
@@ -856,6 +763,12 @@ directly.
 [#824]: https://github.com/Sohex/musefs/issues/824
 [#826]: https://github.com/Sohex/musefs/issues/826
 [#833]: https://github.com/Sohex/musefs/issues/833
+[#836]: https://github.com/Sohex/musefs/issues/836
+[#837]: https://github.com/Sohex/musefs/issues/837
+[#838]: https://github.com/Sohex/musefs/issues/838
+[#839]: https://github.com/Sohex/musefs/issues/839
+[#866]: https://github.com/Sohex/musefs/issues/866
+[#884]: https://github.com/Sohex/musefs/issues/884
 
 ## v1.3.0
 
@@ -909,12 +822,6 @@ break a downstream consumer.
 update is needed alongside musefs.
 
 [#602]: https://github.com/Sohex/musefs/issues/602
-[#836]: https://github.com/Sohex/musefs/issues/836
-[#837]: https://github.com/Sohex/musefs/issues/837
-[#838]: https://github.com/Sohex/musefs/issues/838
-[#839]: https://github.com/Sohex/musefs/issues/839
-[#866]: https://github.com/Sohex/musefs/issues/866
-[#884]: https://github.com/Sohex/musefs/issues/884
 
 ## v1.2.0
 

@@ -279,7 +279,7 @@ files move or drives come back.
 
 - `scan --force` is how to ask for the file's own tags, and replaces the edited ones.
 - A copy that is scanned while the original's drive is offline looks like a move, and
-  takes the track with it ([Copies](../guide/scanning.md#content-checksums-and-move-re-identification)).
+  takes the track with it ([Copies](../guide/moving-files.md#copies)).
 - A prune takes a renamed file for a deleted one, if no `scan` has come before it
   ([#889](https://github.com/Sohex/musefs/issues/889)).
 - A file that was moved, and rewritten before the next scan, gets a new track, also if it was
@@ -393,7 +393,7 @@ or one of another version, is left as it was by every other command too.
   and on the disk keeping what it says it has written.
 - `--repair` deletes one row of a path stored twice, and what is wrong with more than how
   it is filed
-  ([rows the new schema refuses](../guide/maintenance.md#rows-the-new-schema-refuses)).
+  ([rows the new schema refuses](../guide/upgrading.md#rows-the-new-schema-refuses)).
 
 **Tests**
 
