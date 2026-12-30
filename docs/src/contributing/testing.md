@@ -392,7 +392,9 @@ What survived is in `mutants-out/in-diff/<leg>/mutants.out/missed.txt`.
   repo). For a small in-diff mutant set, the default tmpfs `/tmp` is fine —
   and faster. For *large* sets (a full-crate campaign), some mutants are
   allocation bombs (e.g. a constant-return on a parser position helper spins
-  a collect-loop) that can OOM the host before the test timeout fires: put
+  a collect-loop) that can OOM the host before the test timeout fires.
+  `scripts/mutants.sh` limits each process to 4 GB, so that the test fails instead. If you
+  run `cargo mutants` yourself, nothing does. The limit is not for all of them together, so put
   `TMPDIR` on real disk and run inside a memory-capped cgroup, e.g.
 
   ```bash

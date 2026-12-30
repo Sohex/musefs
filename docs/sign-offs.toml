@@ -2171,3 +2171,28 @@ alternatives = """
 - Without the test: the mutant of `access` goes on the list, though a program that asks would get an I/O error if it were real.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "the-mutation-tests-have-a-memory-limit"
+proposed = 2026-12-30
+change = """
+`scripts/mutants.sh` limits each process that it starts to 4 GB of memory of its own (`ulimit -d`), here and in CI. A test program that wants more fails, and
+its mutant counts as caught.
+"""
+direction = "tightens"
+where = ["scripts/mutants.sh", "docs/src/contributing/testing.md"]
+reason = """
+Some mutants make a loop take memory without end. At least 19 of `musefs-core` do, 18 of them in `readahead.rs`, which the weekly run takes since the entry
+`the-weekly-mutants-are-of-all-files`. Tests catch them, so they do not belong on the list of what is skipped. But one like them has stopped a runner of
+GitHub before, and the results of its shard were lost. On 2026-12-30 a run of them without a limit took all memory of the maintainer's machine. With the
+limit, the one that was tried fails after 2 seconds.
+"""
+cost = """
+A test that needs more than 4 GB would fail, and then every run of its crate stops before the first mutant. None does today: the tests of all crates, with
+those that mount, pass under the limit. The limit is for each process, so several at once can still take more together.
+"""
+alternatives = """
+- Put the 19 on the list of what is skipped: no limit, but tests catch them, and the next one like them stops a runner again.
+- Nothing: some shards of the weekly run may end without a result.
+"""
+signed_off = "Conor Futro"
