@@ -18,7 +18,7 @@ use fuser::{
     AccessFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx,
-    ReplyXattr, Request, Session, StatxMask,
+    ReplyXattr, Request, Session, StatxMask, XattrFlags,
 };
 use jobs::JobPool;
 use musefs_core::CoreError;
@@ -1310,6 +1310,7 @@ struct SentAttrs {
 
 impl SentAttrs {
     /// The kernel negotiated `readdirplus`: from now on, replies are recorded.
+    #[cfg(any(test, not(target_os = "macos")))]
     fn start_recording(&self) {
         self.recording.store(true, Ordering::Relaxed);
     }
@@ -1542,7 +1543,6 @@ fn finish_plus_round(round: &PlusRound) {
         // The stored cookie resumes at the *next* entry, as in
         // `reply_dir_entries`: the kernel hands it back to resume from here.
         if reply.add(
-            INodeNo(*child),
             dir_cookie(fill.cookie_tag, i + 1),
             name,
             &entry.ttl,
@@ -2033,6 +2033,7 @@ impl Filesystem for MusefsFs {
         // the rest — so request them individually. ASYNC_READ is already on by
         // default; PARALLEL_DIROPS may be unsupported on older kernels (ignored).
         let _ = config.add_capabilities(InitFlags::FUSE_ASYNC_READ);
+        #[cfg(not(target_os = "macos"))]
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         // READDIRPLUS folds the per-entry `lookup` into the directory read, and
         // AUTO lets the kernel drop back to plain `readdir` when the caller is
@@ -2042,16 +2043,25 @@ impl Filesystem for MusefsFs {
         // handler below the kernel would never send the op anyway, and without
         // AUTO it would send it for every listing. The attrs fallback serves only
         // this op, so replies are recorded only if the kernel will send it.
-        if config
-            .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
-            .is_ok()
+        // macFUSE has neither this nor PARALLEL_DIROPS.
+        #[cfg(not(target_os = "macos"))]
         {
-            self.sent_attrs.start_recording();
+            if config
+                .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
+                .is_ok()
+            {
+                self.sent_attrs.start_recording();
+            }
+            let _ = config.add_capabilities(InitFlags::FUSE_READDIRPLUS_AUTO);
         }
-        let _ = config.add_capabilities(InitFlags::FUSE_READDIRPLUS_AUTO);
         // Kernel passthrough (Linux-only) is requested by the platform module;
         // off Linux this is a no-op and reads are served through the daemon.
         platform::passthrough::request_capabilities(config);
+        // macFUSE has to be told; the other kernels look every name up as it is spelled.
+        #[cfg(target_os = "macos")]
+        if self.core.folds_case() {
+            let _ = config.add_capabilities(InitFlags::FUSE_CASE_INSENSITIVE);
+        }
         Ok(())
     }
 
@@ -2170,7 +2180,6 @@ impl Filesystem for MusefsFs {
         _req: &Request,
         _ino: INodeNo,
         _fh: Option<FileHandle>,
-        _flags: u32,
         _mask: StatxMask,
         reply: ReplyStatx,
     ) {
@@ -2422,8 +2431,9 @@ impl Filesystem for MusefsFs {
         _ino: INodeNo,
         _name: &OsStr,
         _value: &[u8],
-        _flags: i32,
+        _flags: XattrFlags,
         _position: u32,
+        _kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         // Read-only: setting an xattr is unsupported. Replied explicitly for

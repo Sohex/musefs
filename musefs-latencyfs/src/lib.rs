@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    AccessFlags, BackgroundSession, BsdFileFlags, Config, FileAttr, FileHandle, FileType,
-    FopenFlags, Generation, INodeNo, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    Session, TimeOrNow, WriteFlags,
+    AccessFlags, BackgroundSession, Config, FileAttr, FileHandle, FileType, FopenFlags, Generation,
+    INodeNo, Mode, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, Session, SetAttr, WriteFlags,
 };
 
 // latencyfs is 64-bit-only, like the rest of the workspace (musefs-db's
@@ -476,11 +476,12 @@ impl fuser::Filesystem for PassthroughFs {
         _req: &Request,
         parent: INodeNo,
         name: &std::ffi::OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
         _kill_suid_gid: bool,
         _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         nap(self.lat().open);
@@ -587,18 +588,8 @@ impl fuser::Filesystem for PassthroughFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
@@ -611,7 +602,7 @@ impl fuser::Filesystem for PassthroughFs {
         // intentionally ignored (see the crate doc). Propagate any size failure
         // rather than replying ok with the stale (un-truncated) size, which
         // would lie to the kernel and desync the WAL on disk.
-        if let Some(sz) = size
+        if let Some(sz) = changes.size
             && let Err(e) = OpenOptions::new()
                 .write(true)
                 .open(&p)
@@ -671,9 +662,10 @@ impl fuser::Filesystem for PassthroughFs {
         _req: &Request,
         parent: INodeNo,
         name: &std::ffi::OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
         _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         nap(self.lat().other);

@@ -1743,3 +1743,112 @@ alternatives = """
 - Nothing: the help goes on contradicting the tuning guide.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "macos-mounts-with-limits"
+proposed = 2026-12-30
+change = """
+musefs can mount on macOS with macFUSE, untested and with fewer guarantees than elsewhere, which the docs name. It comes with
+fuser 0.23, up from 0.19, in `musefs-fuse` and `musefs-latencyfs` alike. Nothing changes in what is promised for Linux and
+FreeBSD.
+  1. Now every mount on macOS fails with "Mount is not enabled; this is test-only configuration", since fuser is built with
+     `macos-no-mount`. fuser 0.23 has no such switch, and mounts with macFUSE.
+  2. What it needs: macFUSE 5.5 or newer on macOS 27 or newer. An older macOS is not supported, also where `--allow-other`
+     makes it mount. FUSE-T is not supported and no longer named.
+  3. The docs say that nobody has tried a mount there, and what does not hold:
+     - Who can read it: without `--allow-other`, root can as well, and other accounts can get at what macFUSE has cached or
+       at a file that another program has open. macFUSE ignores owners and groups, so `--owner`, `--group`, `--file-mode` and
+       `--dir-mode` cannot reliably restrict access to particular users or groups. To keep others out, mount inside a folder that only you can enter (mode 0700).
+     - Edits: macFUSE cannot be told to drop what it has cached, so a file can stay as it was after an edit in the store.
+  4. The guarantees page has these as limits, under "After a refresh, a read gets the file as the store now describes it, or
+     fails" and "With `--allow-other`, other accounts can use the mount, as far as its modes let them". The part of the guide
+     on letting in only one user or group says that it does not work on macOS.
+  5. The help of two flags says the same as the guide:
+     - `--allow-other`: "Mount with `allow_other` + `default_permissions` so accounts other than the mounting user can reach
+       the mount and the presented owner/mode bits are kernel-enforced. Implied by `--owner`/`--group`. Non-root mounts also
+       require `user_allow_other` in `/etc/fuse.conf`." becomes "Mount with `allow_other` + `default_permissions` so accounts
+       other than the mounting user can reach the mount and the presented owner/mode bits are kernel-enforced. Not on macOS:
+       there the bits cannot reliably restrict access to particular users or groups, and a mount without this flag is not
+       reliably private either. Implied by `--owner`/`--group`. On Linux, non-root mounts also require `user_allow_other` in
+       `/etc/fuse.conf`."
+     - `--keep-cache`: after "drops the affected files' cached pages at the mount's next refresh." comes "Not on macOS, where
+       musefs cannot tell the kernel to drop them, so a file can go on being served as it was before a re-tag."
+  6. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
+     fuser asked for that by itself until now.
+"""
+direction = "loosens"
+where = [
+  "musefs-fuse/Cargo.toml",
+  "musefs-fuse/src/lib.rs",
+  "musefs-cli/src/lib.rs",
+  "musefs-latencyfs/Cargo.toml",
+  "README.md",
+  "docs/src/introduction.md",
+  "docs/src/guide/installation.md",
+  "docs/src/guide/configuration.md",
+  "docs/src/guide/tuning.md",
+  "docs/src/contributing/setup.md",
+  "docs/src/contributing/guarantees.md",
+]
+reason = """
+The docs and the help let Mac users think that a mount may work, and it never does. With the new fuser it may, but not with all that
+musefs promises elsewhere, and who mounts there has to know that. No other work goes into macOS for now.
+"""
+cost = """
+A Mac that several people use can show the library to all of them, unless its owner has read the docs or the help: nothing in musefs
+checks or warns. Nobody here has a Mac, and CI does not mount on macOS, so the limits are by fuser's account of macFUSE and
+the first to try it finds what else is wrong.
+"""
+alternatives = """
+- Add safeguards: demand a private folder, refuse modes that do nothing, and do not cache. Better protection, but new checks
+  for one system that cannot be tested here.
+- Refuse to mount on macOS, and say so: keeps every guarantee, and leaves Mac users with nothing.
+- Stay on fuser 0.19 and correct only the docs: the same for Mac users, without the fixes in fuser for the others.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "direct-read-test-needs-a-mount"
+proposed = 2026-12-30
+change = """
+A new test, `one_large_direct_read_gets_every_byte_in_its_place`, is left out of a plain run, like the other tests that mount. It reads a
+4 MiB song with one direct read (`O_DIRECT`), twenty times, and compares the audio with the original's. It needs `/dev/fuse`,
+so a plain `cargo test` leaves it out, and the `e2e` job of CI runs it. It runs on Linux only.
+The test was first written before this entry, by oversight, and then taken out until the entry is signed.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/concurrent_reads.rs"]
+reason = """
+fuser 0.23 lets Linux send the parts of one large direct read all at once (`FUSE_ASYNC_DIO`), so they are answered in any
+order. No other test reads that way.
+"""
+cost = """
+Who runs only `cargo test` does not run it.
+"""
+alternatives = """
+- No test: nothing would notice if the parts of such a read got mixed up.
+- Turn `FUSE_ASYNC_DIO` off: nothing new to test, but one large direct read at a time is then about a third slower (2.9
+  against 4.4 GB/s with 4 MiB at once).
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "deny-drops-bsd-3-clause"
+proposed = 2026-12-30
+change = """
+`BSD-3-Clause` leaves the licences that `deny.toml` allows. Nothing that musefs depends on needs it any more: it was there for
+packages that fuser 0.23 no longer uses.
+"""
+direction = "tightens"
+where = ["deny.toml"]
+reason = """
+The `deny` job fails on a licence in the list that no package has, so that the list approves nothing in advance.
+"""
+cost = """
+A later dependency that has only this licence fails the check until the line is back.
+"""
+alternatives = """
+- Keep the line and let the check pass over licences that no package has: nothing to put back later, but old approvals pile up
+  unseen.
+"""
+signed_off = "Conor Futro"

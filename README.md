@@ -22,8 +22,8 @@ much as you like while the originals stay bit-for-bit verifiable; and
 **torrents**, where you keep seeding from the untouched files while serving a
 clean, re-tagged view of them on top.
 
-Runs on **Linux**, **FreeBSD**, and **macOS\*** &mdash; *\*macOS builds and
-passes unit tests, but mounted end-to-end behaviour is not yet validated.*
+Runs on **Linux**, **FreeBSD**, and **macOS\*** &mdash; *\*with macFUSE. Nobody has tried a
+mount there yet, and it [guarantees less](docs/src/guide/installation.md#macos).*
 
 ## Quick start
 

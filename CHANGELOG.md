@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **musefs can mount on macOS**, with macFUSE 5.5 or newer on macOS 27 or newer. Until now every mount there failed.
+  Nobody has tried it yet, and it guarantees less than elsewhere: other accounts may be able to read the mount, and a file
+  can stay as it was after an edit. [What to know first](docs/src/guide/installation.md#macos).
+
 - **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
   name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
   it are neither updated nor pruned, nor moved to another file. [More in the guide](docs/src/guide/scanning.md#leaving-folders-out).
@@ -1064,7 +1068,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timed out waiting for runs that had already happened. It now uses the run's
   `created_at`, which stays at the tag push.
 
-- **`fuser` 0.19, jemalloc 5.4** and a refresh of every other dependency, which
+- **`fuser` 0.23, jemalloc 5.4** and a refresh of every other dependency, which
   also drops the unmaintained `paste` (RUSTSEC-2024-0436). An unmount no longer
   risks detaching an unrelated filesystem mounted at the same path afterwards.
 

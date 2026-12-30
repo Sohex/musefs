@@ -4,6 +4,9 @@
 
 **By default, only the user who mounted can use the mount.** Not even root can.
 
+> **On macOS, none of this reliably keeps anyone out**, with or without these flags. If others use your Mac,
+> [mount inside a private folder](installation.md#macos).
+
 To let others in, such as the account that a media server runs as, use `--allow-other`:
 
 ```bash
@@ -13,7 +16,7 @@ musefs mount /mnt/music --db library.db --allow-other
 Every account can then read it, as far as the owner and permissions that the mount shows allow. By default those
 are your own user and group, `444` for files and `555` for folders, which lets everyone read.
 
-**If you are not root, `/etc/fuse.conf` needs a line `user_allow_other`.** That is a rule of FUSE, not of musefs.
+**On Linux, if you are not root, `/etc/fuse.conf` needs a line `user_allow_other`.** That is a rule of FUSE, not of musefs.
 musefs checks it first, and says so if the line is missing. The published container images have it.
 
 | Flag | Default | What it does |
@@ -25,7 +28,7 @@ musefs checks it first, and says so if the line is missing. The published contai
 | `--dir-mode <OCTAL>` | `555` | Permission bits for directories, in octal. |
 
 **`--owner` or `--group` alone lets everyone in**, not just that user or group: each implies `--allow-other`, and `444`
-and `555` let every account read. To let in only one user or group, take the permissions of everyone else away:
+and `555` let every account read. To let in only one user or group, take the permissions of everyone else away. This does not work on macOS:
 
 ```bash
 musefs mount /mnt/music --db library.db --group 1001 --file-mode 440 --dir-mode 550

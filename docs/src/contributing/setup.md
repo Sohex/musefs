@@ -24,7 +24,7 @@ cargo test
 - **Rust** — stable (edition 2024) with `rustfmt` and `clippy`.
 - **A C compiler and `make`** — rusqlite's bundled SQLite and the default
   `jemalloc` feature compile C sources. No libfuse headers or `pkg-config`:
-  `fuser` is built without its `libfuse` feature and mounts in pure Rust.
+  `fuser` mounts in pure Rust.
 - **FUSE** (to mount, or to run the FUSE end-to-end tests) — Linux with
   `/dev/fuse` and the `fuse3` runtime (for the `fusermount3` helper), or
   FreeBSD with `/dev/fuse` and the `fusefs` kernel module (no libfuse — see
@@ -179,6 +179,6 @@ Notes:
 - Kernel FUSE passthrough (StructureOnly) is **Linux-only**; on FreeBSD it falls
   back to daemon serving.
 
-macOS support is best-effort: CI builds there with `fuser`'s `macos-no-mount`
-feature, and the platform-specific logic is unit-tested. Mounted e2e on
-macOS/FUSE-T is not yet validated.
+macOS support is best-effort: CI builds there and runs the unit tests, which needs no
+macFUSE, but mounts nothing. Nobody has tried a mount there yet
+([what does not hold](../guide/installation.md#macos)).

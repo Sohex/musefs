@@ -16,6 +16,10 @@ see the [Release notes](release-notes.md).
 
 ### Added
 
+- **musefs can mount on macOS**, with macFUSE 5.5 or newer on macOS 27 or newer. Until now every mount there failed.
+  Nobody has tried it yet, and it guarantees less than elsewhere: other accounts may be able to read the mount, and a file
+  can stay as it was after an edit. [What to know first](guide/installation.md#macos).
+
 - **`--exclude`** for `scan`, `revalidate` and `migrate`: leaves a folder or file alone, by its
   name at any depth (`lost+found`, `'.Trash-*'`) or by its path. It is not read, and tracks in
   it are neither updated nor pruned, nor moved to another file. [More in the guide](guide/scanning.md#leaving-folders-out).
@@ -1813,9 +1817,12 @@ see the [Release notes](release-notes.md).
   which stays at the tag push; the retry procedure in
   [Releasing](contributing/releasing.md) says to re-run CI first.
 
-- **`fuser` 0.19, jemalloc 5.4** and a refresh of every other dependency, which
+- **`fuser` 0.23, jemalloc 5.4** and a refresh of every other dependency, which
   also drops the unmaintained `paste` (RUSTSEC-2024-0436). An unmount no longer
   risks detaching an unrelated filesystem mounted at the same path afterwards.
+  From 0.23 on, Linux may send the parts of one large direct read (`O_DIRECT`) at once
+  (`FUSE_ASYNC_DIO`). `musefs-latencyfs` moves with it. `macos-no-mount` is gone, and macFUSE is
+  told to ignore case when musefs does (`--case-insensitive`).
 
 - **The bundled SQLite is now 3.55.0.** `rusqlite` 0.44 brings in the fix for
   RUSTSEC-2026-0459 (CVE-2026-119375), where opening a crafted store beside a
