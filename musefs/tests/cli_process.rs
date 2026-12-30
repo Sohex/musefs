@@ -2988,16 +2988,25 @@ fn terminal() -> (std::fs::File, std::fs::File) {
 /// `musefs` with `args` at a terminal, giving each answer once its question is there.
 /// Returns what the terminal showed.
 fn at_a_terminal(args: &[&std::ffi::OsStr], answers: &[(&str, &str)]) -> (Option<i32>, String) {
+    let (ours, theirs) = terminal();
+    let mut musefs = musefs();
+    musefs.args(args).env("TERM", "xterm");
+    musefs.stdin(theirs.try_clone().unwrap());
+    musefs.stdout(theirs.try_clone().unwrap()).stderr(theirs);
+    converse(musefs, ours, answers)
+}
+
+/// The same for a `musefs` that has some of its ends at the terminal `ours` belongs to. It
+/// is read while the program runs: FreeBSD drops what is unread once the program has ended.
+fn converse(
+    mut musefs: std::process::Command,
+    mut ours: std::fs::File,
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String) {
     use std::io::{Read, Write};
-    let (mut ours, theirs) = terminal();
-    let mut child = musefs()
-        .args(args)
-        .env("TERM", "xterm")
-        .stdin(theirs.try_clone().unwrap())
-        .stdout(theirs.try_clone().unwrap())
-        .stderr(theirs)
-        .spawn()
-        .unwrap();
+    let mut child = musefs.spawn().unwrap();
+    // It holds the terminal open.
+    drop(musefs);
     let (send, screen) = std::sync::mpsc::channel();
     let mut reads = ours.try_clone().unwrap();
     std::thread::spawn(move || {
@@ -3079,11 +3088,8 @@ fn migrate_does_not_ask_where_it_can_only_be_read() {
     let mut musefs = musefs();
     musefs.args(["migrate", "--db"]).arg(&db);
     musefs.stdin(std::process::Stdio::null()).stderr(theirs);
-    let status = musefs.stdout(std::process::Stdio::null()).status().unwrap();
-    drop(musefs);
-    let mut shown = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut &ours, &mut shown);
-    let shown = String::from_utf8_lossy(&shown);
-    assert_eq!(status.code(), Some(1), "{shown}");
+    musefs.stdout(std::process::Stdio::null());
+    let (code, shown) = converse(musefs, ours, &[]);
+    assert_eq!(code, Some(1), "{shown}");
     assert!(shown.contains("--yes"), "{shown}");
 }
