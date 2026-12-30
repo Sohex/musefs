@@ -415,7 +415,7 @@ the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
 `musefs-format`, `musefs-fuse`, `musefs-cli` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
 `exclude_globs` permanently exclude `musefs/**` and the
 feature-gated `musefs-core/src/metrics.rs`. All other files are mutated, so a new one
-needs no entry anywhere. `musefs-fuse`, `musefs-cli` and `musefs-latencyfs` need
+needs no entry anywhere, but for `musefs-latencyfs`: `scripts/mutants.sh` names its one file. `musefs-fuse`, `musefs-cli` and `musefs-latencyfs` need
 `/dev/fuse` to kill their mutants, so their legs install `fuse3` and
 run the mounted `#[ignore]`d tests.
 

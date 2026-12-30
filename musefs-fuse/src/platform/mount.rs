@@ -171,8 +171,12 @@ mod preflight_tests {
     fn the_guard_goes_by_the_user_and_the_file() {
         assert!(check_allow_other(false).is_ok());
         let allowed = rustix::process::geteuid().is_root()
-            || std::fs::read_to_string("/etc/fuse.conf")
-                .is_ok_and(|conf| conf.lines().any(|line| line.trim() == "user_allow_other"));
+            || std::fs::read_to_string("/etc/fuse.conf").is_ok_and(|conf| {
+                conf.lines().any(|line| {
+                    let setting = line.split_once('#').map_or(line, |(before, _)| before);
+                    setting.trim() == "user_allow_other"
+                })
+            });
         let checked = check_allow_other(true);
         assert_eq!(checked.is_ok(), allowed, "{checked:?}");
         if let Err(e) = checked {
