@@ -9,7 +9,10 @@ file is **performance only** — correctness gates (byte-identical proptests, FU
 e2e, in-diff mutation) live in CI and [the contributor guide](contributing/setup.md), not
 here.
 
-Read it in three layers:
+**The newest numbers are in [2.0.0 against 1.3.0](#200-against-130)**, from another machine than everything below
+them. Compare within that section, not with the others.
+
+Read the rest in three layers:
 
 1. [**Results at a glance**](#results-at-a-glance) — the cumulative per-subsystem
    delta and a one-line headline per pass.
@@ -18,6 +21,123 @@ Read it in three layers:
    detail section assumes it.
 3. [**Per-pass detail**](#per-pass-detail) — one section per pass: what changed,
    the before/after table, the reproduce command, and the "why" where it matters.
+
+---
+
+## 2.0.0 against 1.3.0
+
+December 2026, for [#952](https://github.com/Sohex/musefs/issues/952). 1.3.0 is the released tag; 2.0.0 is `5365fb4`
+unless a table says otherwise. Both were measured on the same day, in turns.
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 9 7950X3D, 16 cores (32 threads), governor `powersave` |
+| RAM | 64 GB, transparent huge pages `always` |
+| Storage | NVMe (btrfs, zstd:1, on LUKS); USB hard disk (2.5", exFAT, bare disk 124 MB/s); tmpfs |
+| Toolchain | rustc 1.98.1, release builds |
+| Kernel | Linux 7.4 |
+
+### Scanning
+
+Median of 10 runs for 592 real songs (FLAC, warm cache, NVMe), of one run for a first scan of 100,000 small generated
+FLACs (tmpfs), and of 5 for the unchanged ones.
+
+| | 1.3.0 | 2.0.0 before #957 | 2.0.0 |
+|---|---:|---:|---:|
+| 592 songs, first scan | 211 ms | 327 ms | **192 ms** |
+| the same, `--checksum none` | 206 ms | 316 ms | **185 ms** |
+| the same, `--jobs 1` | 227 ms | 339 ms | **208 ms** |
+| 100,000 songs, first scan | 11.6 s | 26.0 s | **7.0 s** |
+| 100,000 songs, scan with nothing new | 0.24 s | 0.17 s | **0.17 s** |
+| 100,000 songs, `revalidate` with nothing changed | 0.38 s | 0.42 s | **0.43 s** |
+
+These benchmarks are what found [#957](https://github.com/Sohex/musefs/issues/957): SQLite compiled about ten statements
+again for every file, and the tables of the new schema made each compile dearer. The smaller the files, the more that
+is of the whole.
+
+### Reading
+
+In process, with the 592 songs in the page cache, median over 40 mounts:
+
+| 128 KiB | 1.3.0 | 2.0.0 (`73837a8`) |
+|---|---:|---:|
+| first read of a mount | 651 µs | 652 µs |
+| first read of each other file | 50 µs | 53 µs |
+| next read of the same file | 28 µs | 29 µs |
+| first read is deep in the file | 45 µs | 46 µs |
+
+In `read_throughput`, `sequential_read` is 1 to 4% slower than 1.3.0, which is about what two runs of one build differ
+by, and 9% for Ogg Opus, which is not explained. Its `cold_first_read` and `seek_read` are 9 to 26% slower, about
+0.08 ms. They make a new store and mount for every sample, and the table above does not show it per song.
+
+### Settings for slow storage
+
+Through a real mount, cold, one file at a time in MB/s. The hard disk: 10 runs each in shuffled order, quartiles about
+±5%. NFS: `benches/storage_tunables_bench.sh nfs`, backed by RAM, median of 3 in a fixed order.
+
+| | Hard disk | NFS, 8 ms round trip | NFS, 50 ms |
+|---|---:|---:|---:|
+| `--read-ahead-budget-mib 0` | 88 | 116 to 181 | 21 to 24 |
+| **default** | **108** | **178** | **30** |
+| `--read-ahead-prefetch` | 99 | 219 | 33 |
+| not through musefs / passthrough | 124 | 242 | 40 |
+
+- **musefs's own read-ahead helps on this hard disk**, by about 24%, where the older measurement found no difference.
+  With 16 files at once it was 3 to 6%, which is within the noise.
+- **`--read-ahead-prefetch`** is about 9% slower on the hard disk, and 10 to 20% faster over NFS.
+- At 8 ms without read-ahead, the same setting gave 116 at the start of the run and 181 later. So that column does not
+  show what read-ahead is worth there.
+
+**`--max-readahead-kib` has a ceiling.** The kernel used 256 KiB for whatever was above that, the default of 512
+included:
+
+| Asked for | The kernel uses | Hard disk | Hard disk, budget 0 | NFS 8 ms, budget 0 | NFS 50 ms, budget 0 |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 16 | 107 | 83 | 150 | 20.4 |
+| 128 | 128 | 105 | 84 | 173 | 22.1 |
+| 512 | 256 | 108 | 88 | 181 | 21.2 |
+| 4096 | 256 | 105 | — | 180 | 22.1 |
+
+With musefs's own read-ahead on, all four gave 178 to 182 MB/s over NFS at 8 ms, and 30 at 50 ms. The ceiling is in
+`/sys/class/bdi/<device>/read_ahead_kb` of the mount. [The older table](#--max-readahead-kib--no-benefit-anywhere-hurts-on-hdd)
+did not record it, so its rows above 256 may have measured one and the same setting.
+
+**`--max-background`**, 16 files at once:
+
+| | Hard disk, MB/s | NFS 8 ms, s | NFS 50 ms, s |
+|---:|---:|---:|---:|
+| 16 | 92 | 1.01 | 6.34 |
+| 64 (default) | 92 | 0.77 | 4.32 |
+| 128 | not repeated | 0.68 | 4.06 |
+
+Each NFS number is one run, always in this order, so part of the difference can be the connection warming up.
+
+**`--keep-cache`**: opening a file again took 5 ms and not 21 ms (60 MiB, hard disk), and over NFS 2 ms and not 12 ms
+(48 MiB).
+
+### Memory
+
+100,000 songs in 11,112 albums, default settings (64 workers), one run each. "All of it" is a look at every folder and
+the size of every file, by 64 threads.
+
+| | After mounting | After all of it | At most |
+|---|---:|---:|---:|
+| 1.3.0 | 252 MiB | 250 MiB | 547 MiB |
+| 2.0.0 | 170 MiB | 348 MiB | 365 MiB |
+| 2.0.0, system allocator | 147 MiB | 319 MiB | 325 MiB |
+
+Under constant use, by `scripts/rss-churn-bench.sh` with 500 of the 592 real songs:
+
+| | 8 readers | 24 readers |
+|---|---:|---:|
+| 2.0.0 (jemalloc), 200 s, two runs | 302, 309 MiB | 273, 280 MiB |
+| 2.0.0, system allocator, 200 s, two runs | 200, 213 MiB | 197, 198 MiB |
+| 1.3.0 (jemalloc), 70 and 90 s | 496, 439 MiB | not measured |
+
+**Here the system allocator took less than jemalloc**, the opposite of [the measurement that jemalloc was chosen
+by](#global-allocator--steady-state-rss-360). Huge pages are not the reason: with `thp:never` it was the same. That
+machine had 8 CPUs and this one has 32 threads, which means more workers and more jemalloc arenas, but whether that is why
+was not looked into. Nor do 200 seconds show what jemalloc is there for, which is growth over days.
 
 ---
 
@@ -777,6 +897,10 @@ the digits, are the signal.
 
 ### `--max-readahead-kib` — no benefit anywhere; hurts on HDD
 
+> **In doubt since the [measurements for 2.0.0](#settings-for-slow-storage).** There the kernel used 256 KiB for
+> whatever was above that. If it did here too, the rows of 512, 2048 and 4096 are one setting, and "hurts on HDD" is
+> noise or the order of the runs.
+
 Cold single-stream sequential throughput (MB/s), `synthesis`:
 
 | readahead KiB | HDD /home (RAID1) | HDD /data (btrfs) | NFS 8 ms | NFS-on-HDD 50 ms | NFS-on-HDD 200 ms |
@@ -1059,6 +1183,8 @@ open/read/release handle-table and read-synthesis allocation path.
 | system malloc  | ~74.7 MiB (76496 kiB) |
 | jemalloc       | ~28.7 MiB (29368 kiB) |
 
+> For 2.0.0, on a machine with 32 threads, [it was the other way round](#memory).
+
 **Decision: SHIP jemalloc.** Steady-state RSS is ~62% lower (jemalloc ≤ system
 malloc, the §4 ship rule). Under identical churn glibc retained ~46 MiB of dirty
 pages that jemalloc's decay + background purge return to the OS — the #360
@@ -1118,6 +1244,9 @@ positioned reads per file on a descriptor the probe already holds, so the shape
 is unchanged — a bounded constant per file, not a pass over the file — but on a
 seek-bound backing the tail window is one more seek per file and these
 percentages understate the current tier. Neither bench has been re-run.
+
+> The first was, for 2.0.0 on [another machine](#200-against-130): 8.2 ms with `None` and 90.3 ms with `Fingerprint`. Its
+> files all have the same audio, which a library does not. A first scan of 592 real songs took 185 and 192 ms.
 
 ---
 
