@@ -1217,7 +1217,8 @@ where = [
 ]
 reason = """
 Whoever copies songs to a NAS with `cp -p` or `rsync -a` and scans them from the same computer (#945). The cause
-is in the kernel, and was still in its source on 2026-12-29. It is to be reported there. It was seen with Linux
+is in the kernel, and was still in its source on 2026-12-29. Whether to report it there is
+#946, for after 2.0.0, and not part of this change. It was seen with Linux
 7.0, client and server on one machine. That it starts with 6.18 is from reading the source.
 """
 cost = """
