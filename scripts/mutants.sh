@@ -60,6 +60,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Some mutants make a loop take memory without end, faster than any time limit. Each
+# process gets 4 GB (in KiB), so that such a test fails and the machine goes on.
+ulimit -d 4194304 || exit 1
+
 OUT_ROOT="$ROOT/mutants-out"
 
 # musefs-cli's mutants are tested with its own tests and with those of the binary, which
