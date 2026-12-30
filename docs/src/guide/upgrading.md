@@ -63,8 +63,8 @@ to `library.db`.
 - **After it**, as while it compacts the store or revalidates, the store is upgraded, and the older musefs refuses it. To
   go back, put the copy in its place as above. **With `--no-snapshot` there is no copy, and no way back.**
 
-To see which it is, run `musefs migrate --db library.db` again. It says that the store is up to date, or asks before it
-upgrades.
+To see which it is, run `musefs migrate --db library.db` again. On an upgraded store it says `nothing to migrate`. On an
+old one it asks before it upgrades, or stops because [the copy is there already](#the-snapshot).
 
 ## In scripts
 

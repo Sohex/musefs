@@ -83,7 +83,7 @@ track drops out can be read to its end.
 
 - They work only in braces: `$tracknumber:02` is `$tracknumber` and then the text `:02`.
 - There can be one, after the last field of a chain. It applies to whichever field is used:
-  `${track|trackno:02}`. One on an earlier field is an error.
+  `${originaldate|date:year}`. One on an earlier field is an error.
 - They apply to a `--fallback` value too, but not to `--default-fallback`.
 - They do not work on `$!{field}`.
 - A tag whose name has a colon in it takes one more colon at its end: `${my:key:}`, and in a chain
