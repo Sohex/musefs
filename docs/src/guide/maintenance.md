@@ -31,8 +31,13 @@ wrong bytes.
 At the end, each target gets a line:
 
 ```text
-revalidated /path/to/music: 12 updated, 940 unchanged, 0 pruned, 1 failed in 3 seconds
+revalidated /path/to/music: 12 updated, 940 unchanged, 3 missing, 0 pruned, 1 failed in 3 seconds
 ```
+
+**`missing`** counts the tracks whose file is gone, and that a prune has not deleted. The files can be deleted, on a
+drive that is not connected, or moved: without a `scan` since, or
+[not recognised by it](moving-files.md#if-a-track-was-left-behind). A file that goes while `revalidate` runs may count only the next time.
+The count does not change the exit code, and nothing happens to the tracks until you [prune](#deleting-the-tracks-of-files-that-are-gone).
 
 It exits with `2` if a file failed ([exit codes](troubleshooting.md#exit-codes)). `--jobs`,
 `--follow-symlinks`, `--exclude`, `--quiet` and `--checksum` work as for [`scan`](scanning.md). If there is no
@@ -59,8 +64,8 @@ another description, stays as it is.
 ### When to run it
 
 After files in your library changed on disk. If you also moved or renamed files, **run `scan` first**, so that
-their tracks follow them. It does not recognise every file, so look at `revalidate --prune --recursive --dry-run` before you run
-`revalidate --prune` ([why](moving-files.md#before-you-prune)).
+their tracks follow them. It does not recognise every file, so
+[see whether a track was left behind](moving-files.md) before you prune.
 
 ## Deleting the tracks of files that are gone
 
@@ -130,13 +135,14 @@ target instead of the whole library.
 ```text
 would prune /path/to/music/a.wav: unsupported WAV: RF64/BW64 (64-bit sizes)
 would prune /path/to/music/b.flac: the file is gone
-dry run of /path/to/music: 3 would be updated, 940 unchanged, 2 would be pruned, 1 failed in 2 seconds; nothing was written
+dry run of /path/to/music: 3 would be updated, 940 unchanged, 0 missing, 2 would be pruned, 1 failed in 2 seconds; nothing was written
 ```
 
 - Give it the same `--recursive` and `--confirm` as the prune: it lists what they add.
 - It reads the files that the prune would, so it takes about as long.
 - It is refused where the prune would be, and exits with `2` where the prune would. A refused file or a kept
   track is enough for that.
+- `missing` counts those whose file is gone too, and that the prune would keep.
 - `--quiet` leaves out only the summary.
 
 After a prune that you did not preview, `-v` logs each track as it is deleted.

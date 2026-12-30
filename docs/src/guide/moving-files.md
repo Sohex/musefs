@@ -7,34 +7,42 @@ short:
    default settings, and `MUSEFS_CHECKSUM` is not set to `none`. After an [upgrade from 1.x](upgrading.md), run `musefs revalidate` once first.
 2. Move or rename the files.
 3. Run `musefs scan` on the new places. The tracks of files that it recognises go along with them.
-4. See what a prune would delete, with `--prune --recursive --dry-run`. The old path of a file that you moved should
-   not be there.
-5. If only files that are gone for good are listed, run
-   [`musefs revalidate --prune`](maintenance.md#deleting-the-tracks-of-files-that-are-gone).
+4. See whether a track was left behind, with `--prune --recursive --dry-run`. It writes nothing. If it ends with
+   `0 missing, 0 would be pruned`, no track was left without a file, and you are done. That does not cover a file whose
+   old name another file has now: see [Files that took each other's names](#files-that-took-each-others-names).
 
 ```bash
 musefs scan ~/Music --db library.db
-musefs revalidate ~/Music --db library.db --prune --recursive --dry-run   # see what would go
-musefs revalidate ~/Music --db library.db --prune
+musefs revalidate ~/Music --db library.db --prune --recursive --dry-run   # was a track left behind?
 ```
 
-## Before you prune
+## If a track was left behind
 
-**Do not prune before the scan.** To a prune, a file that moved since the last scan is a file that is gone, and
-its track goes with the tags you gave it.
+The scan says how many files `moved`:
 
-**The scan does not say which files it recognised**, and it succeeds if it recognised none. A dry run shows it, with
-`--recursive` so that it also lists files whose whole folder was renamed. If the old path of a file that you moved is
-there, its track did not go along:
+```text
+scanned /home/me/Music: 1 added, 11 moved, 12000 already present, skipped 310, failed 0 in 41 seconds
+```
+
+If that is fewer than you moved, some were not recognised, and were added as new ones. The number alone does not prove
+that all went along, since it counts every file that was found elsewhere. The dry run does, and it lists the tracks
+without a file:
 
 ```text
 would prune /home/me/Music/old name.flac: the file is gone
 ```
 
-A folder that is empty now is not listed file by file. The dry run says `kept … because … is empty` instead
-([why](maintenance.md#what-a-prune-keeps)). Delete the folder if you emptied it yourself, and look again.
+If the old path of a file that you moved is there, its track did not go along. The tags you edited are still in the
+store, on that track. **Do not prune until you have
+[brought the two together](#bringing-a-track-and-its-file-together-again)**, or they are deleted.
 
-The edited tags of such a file are still in the store, on the old track, and a second track has the new path.
+A folder that is empty now is not listed file by file: its tracks count as `missing`, and the dry run says
+`kept … because … is empty` ([why](maintenance.md#what-a-prune-keeps)). Delete the folder if you emptied it yourself,
+and look again.
+
+If only files that are gone for good are listed, you can
+[delete their tracks](maintenance.md#deleting-the-tracks-of-files-that-are-gone). **Never prune before the scan**: to a
+prune, a file that moved since the last scan is a file that is gone.
 
 ### Bringing a track and its file together again
 
@@ -57,8 +65,9 @@ The edited tags of such a file are still in the store, on the old track, and a s
 
 3. If only those are listed, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones
    what they are recognised by.
-4. Move the files again, and scan as in step 1. If several files are identical, move and scan them one at a time: a
-   file that two missing tracks match is not recognised.
+4. Move the files again, and scan as in step 1. They should count as `moved` now.
+   If several files are identical, move and scan them one at a time: a file that two missing tracks match is not
+   recognised.
 
 **Give `--checksum=full` each time.** Without it, a `MUSEFS_CHECKSUM=none` that is set somewhere goes on applying, and the
 file is not recognised this time either. With `full` it works under `MUSEFS_MATCH=strict` too. It reads every file whole,

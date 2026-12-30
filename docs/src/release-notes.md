@@ -492,6 +492,10 @@ will start failing with *the store is in use*; stop the mount around it.
 
 **Other `scan` output a script may read:**
 
+- The last line of `scan` tells new files from moved ones: `940 added, 12 moved`, where it was `952 file(s)`. With
+  `--force`, files that had a track count as `replaced`, in place of `already present`. That of `revalidate` has the
+  number of files that are gone, as `3 missing`, before `pruned`
+  ([#954](https://github.com/Sohex/musefs/issues/954)).
 - A file whose metadata exceeds a store limit — an oversize tag, picture or
   binary tag — now fails, counted under `oversize` ([#644], [#651]). 1.3.0
   stored such a file without the oversize picture or binary tag, and stopped

@@ -1215,6 +1215,13 @@ fn a_prune_deletes_what_the_shared_table_says() {
         }
         let ran = revalidate_with(&lib.db, &lib.root, &opts);
         clear_hook(&BEFORE_DELETE_HOOK);
+        // What came back or went elsewhere before the deletion is not missing (#954).
+        let missing = (lib.db.list_tracks().unwrap().iter())
+            .filter(|track| {
+                let found = std::fs::symlink_metadata(&track.backing_path);
+                found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .count();
         drop(locked);
         if case["refused"] == true {
             for refused in [preview.err(), ran.err()] {
@@ -1224,14 +1231,90 @@ fn a_prune_deletes_what_the_shared_table_says() {
                 );
             }
         } else {
-            let pruned = ran.unwrap().pruned;
+            let ran = ran.unwrap();
+            let pruned = ran.pruned;
             assert_eq!(usize_from(pruned), files.len() - left.len(), "{what}");
+            assert_eq!(usize_from(ran.missing), missing, "{what}");
             if between.is_none() {
                 assert_eq!(preview.unwrap().0.pruned, pruned, "{what}: the preview");
             }
         }
         assert_eq!(lib.names(), left, "{what}");
     }
+}
+
+/// #954: without a prune too, it is the end of the pass that counts.
+#[test]
+fn what_comes_back_or_moves_during_a_revalidate_is_not_missing() {
+    let lib = Library::new();
+    for (n, name) in (0..).zip(["back", "moved", "gone"]) {
+        std::fs::write(lib.path(name), flac(n)).unwrap();
+    }
+    scan_directory(&lib.db, &lib.root).unwrap();
+    for name in ["back", "moved", "gone"] {
+        std::fs::remove_file(lib.path(name)).unwrap();
+    }
+    assert_eq!(revalidate(&lib.db, &lib.root).unwrap().missing, 3);
+    let (other, root) = (lib.other(), lib.root.clone());
+    let (back, new) = (lib.path("back"), lib.path("new"));
+    set_hook(&AFTER_DISTRUST_HOOK, move || {
+        std::fs::write(&back, flac(0)).unwrap();
+        std::fs::write(&new, flac(1)).unwrap();
+        assert_eq!(scan_directory(&other, &root).unwrap().moved, 1);
+    });
+    let stats = revalidate(&lib.db, &lib.root);
+    clear_hook(&AFTER_DISTRUST_HOOK);
+    assert_eq!(stats.unwrap().missing, 1);
+}
+
+/// #954: the same the other way round, whether the file goes before the pass has looked at
+/// it or once it is to be read. The next pass says the same.
+#[test]
+fn a_file_that_goes_during_a_revalidate_is_missing() {
+    for (hook, changed) in [(&AFTER_KNOWN_HOOK, false), (&AFTER_DISTRUST_HOOK, true)] {
+        let lib = Library::with(&["a", "b"]);
+        if changed {
+            lib.write("a", 7);
+        }
+        let a = lib.path("a");
+        set_hook(hook, move || std::fs::remove_file(&a).unwrap());
+        let stats = revalidate(&lib.db, &lib.root);
+        clear_hook(hook);
+        let stats = stats.unwrap();
+        assert_eq!((stats.unchanged, stats.missing), (1, 1), "{changed}");
+        assert_eq!(revalidate(&lib.db, &lib.root).unwrap().missing, 1);
+    }
+}
+
+/// #954: a file that comes back to its empty folder during a prune was not kept for that.
+#[test]
+fn a_track_whose_file_is_back_is_not_counted_as_kept() {
+    let lib = Library::with(&["a"]);
+    let album = lib.place("album");
+    std::fs::create_dir(&album).unwrap();
+    for (n, name) in [(5, "back.flac"), (6, "gone.flac")] {
+        std::fs::write(album.join(name), flac(n)).unwrap();
+    }
+    scan_directory(&lib.db, &lib.root).unwrap();
+    for name in ["back.flac", "gone.flac"] {
+        std::fs::remove_file(album.join(name)).unwrap();
+    }
+    let opts = ScanOptions {
+        prune: true,
+        ..ScanOptions::default()
+    };
+    let run = || {
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        (stats.missing, stats.kept, stats.pruned)
+    };
+    assert_eq!(run(), (2, 2, 0));
+    let back = album.join("back.flac");
+    set_hook(&BEFORE_DELETE_HOOK, move || {
+        std::fs::write(&back, flac(5)).unwrap();
+    });
+    let counts = run();
+    clear_hook(&BEFORE_DELETE_HOOK);
+    assert_eq!(counts, (1, 1, 0));
 }
 
 /// While one program scans, revalidates and prunes without pause, another moves files

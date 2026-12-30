@@ -175,6 +175,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`scan` says how many files moved, and `revalidate` how many are missing**
+  ([#954](https://github.com/Sohex/musefs/issues/954)): `1 added, 11 moved` in place of `12 file(s)`, and `3 missing`. So
+  [a file that was moved and not recognised](docs/src/guide/moving-files.md#if-a-track-was-left-behind) shows before a prune deletes its
+  edits.
+
 - **The documentation is arranged anew.** Each page has the common case first. Path templates, moved and renamed
   files, upgrading the store, and drives and network storage have [pages of their own](docs/src/guide/templates.md), and the
   upgrade notes begin with [a short list of steps](docs/src/release-notes.md#upgrading-from-v130).

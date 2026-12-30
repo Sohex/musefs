@@ -213,7 +213,12 @@ impl fmt::Debug for ProgressSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScanStats {
+    /// Files stored. `moved` and `replaced` of them had a track before, and the others are new.
     pub scanned: u64,
+    /// Files whose track was found by their fingerprint, under a path that is gone.
+    pub moved: u64,
+    /// Files whose track was written anew, which takes [`ScanOptions::force`].
+    pub replaced: u64,
     pub skipped: u64,
     /// Files skipped because a track already exists at that path.
     pub already_present: u64,
@@ -622,6 +627,11 @@ struct Double {
 pub struct RevalidateStats {
     pub updated: u64,
     pub unchanged: u64,
+    /// Tracks under the root whose file is gone at the end of the pass, and that it did not
+    /// prune. Those that `kept` counts are among them. A file that goes once the pass has found
+    /// it unchanged, or a prune has seen that it is there, is left to the next pass: to count it
+    /// would take a second look at every file.
+    pub missing: u64,
     pub pruned: u64,
     /// Tracks a prune left although their file is gone, because its folder is
     /// missing or empty too. See [`revalidate_with`].
@@ -2023,6 +2033,10 @@ impl WritePolicy {
 /// What became of a probed file.
 enum Ingested {
     Written,
+    /// Written over the track that was at this path.
+    Replaced,
+    /// Given the track of a file that is gone from this path.
+    Moved(PathBuf),
     /// The [`WritePolicy`] had nothing to write: the track was added, or deleted, by
     /// something else since the pass began.
     Left,
@@ -3127,7 +3141,7 @@ fn ingest_unit(
                     // nothing either (#689).
                     ChecksumWrite::from_computed(new_hash.as_deref(), false),
                 )?;
-                return Ok(Ingested::Written);
+                return Ok(Ingested::Moved(cand.backing_path.clone()));
             }
             if back {
                 log::warn!(
@@ -3161,7 +3175,11 @@ fn ingest_unit(
         fp_write,
         hash_write,
     )?;
-    Ok(Ingested::Written)
+    Ok(if existing.is_some() {
+        Ingested::Replaced
+    } else {
+        Ingested::Written
+    })
 }
 
 /// Upsert a track from a probed backing file through a direct `&Db`. Thin
@@ -3562,6 +3580,8 @@ fn run_pipeline(
     // wrong story for a scan that completed and is about to report `failed N`.
     let mut finished = 0u64;
     let mut left = 0u64;
+    let mut moved = 0u64;
+    let mut replaced = 0u64;
     // Failures already folded into `finished`. Workers tally on their own
     // threads; only the counts cross back here, because a `ProgressSink` may be
     // invoked from the writer and the walk but never from a probe worker.
@@ -3649,6 +3669,14 @@ fn run_pipeline(
                     failures.record(SkipReason::PartialMetadata, format_args!("{line}"));
                 }
                 *scanned += 1;
+                match what {
+                    Ingested::Moved(from) => {
+                        moved += 1;
+                        log::info!("moved {} to {}", from.display(), abs_path.display());
+                    }
+                    Ingested::Replaced => replaced += 1,
+                    _ => {}
+                }
                 ScanProgress::Ingested {
                     done,
                     total,
@@ -3789,6 +3817,8 @@ fn run_pipeline(
 
     let stats = ScanStats {
         scanned,
+        moved,
+        replaced,
         // Those that the walk skipped are added by scan_directory_with.
         skipped: appledouble.load(Ordering::Relaxed),
         already_present: left, // and those known before, by scan_directory_with
@@ -3834,6 +3864,8 @@ pub fn scan_directory_full_oracle(db: &Db, root: &Path) -> Result<ScanStats> {
     }
     let mut stats = ScanStats {
         scanned: 0,
+        moved: 0,
+        replaced: 0,
         skipped,
         already_present: 0,
         failed: 0,
@@ -4336,7 +4368,7 @@ fn revalidate_pass<M>(
 
     // Main-thread pre-dispatch skip pass: take each existing row's `Stored`
     // once, stat each candidate, keep only changed files. Workers stay DB-free.
-    let existing: HashMap<PathBuf, Stored> = rows
+    let mut existing: HashMap<PathBuf, Stored> = rows
         .into_iter()
         .filter(|t| !before.pruned.contains(&t.backing_path))
         .map(|t| {
@@ -4431,6 +4463,11 @@ fn revalidate_pass<M>(
                     && !needs_bounds
             {
                 unchanged += 1;
+                // What is left at the end is looked at again, for whether it is missing. A
+                // prune looks at all tracks by itself, and needs these to compare them with.
+                if !opts.prune {
+                    existing.remove(&path);
+                }
                 continue;
             }
             changed.push(Changed {
@@ -4478,7 +4515,9 @@ fn revalidate_pass<M>(
     }
 
     let mut pruned = Vec::new();
-    let mut kept = Kept::default();
+    // Each track that is kept for its folder, with that folder.
+    let mut spared: Vec<(PathBuf, PathBuf, PruneNeeds)> = Vec::new();
+    let mut found_gone: Vec<PathBuf> = Vec::new();
     let unsupported: Arc<std::sync::Mutex<Vec<Refused>>> = Arc::default();
     let scan = run_pipeline(
         writer,
@@ -4563,6 +4602,8 @@ fn revalidate_pass<M>(
                 gone.push(track);
             }
         }
+        found_gone.extend(gone.iter().map(|track| track.backing_path.clone()));
+
         // An unmounted drive leaves its empty mount point behind, and every file
         // under it reads as deleted. Before anything is.
         if !gone.is_empty() && there == 0 && !opts.prune_confirmed {
@@ -4595,13 +4636,13 @@ fn revalidate_pass<M>(
                     confirmed: true,
                     folder,
                 };
-                kept.add(dir.to_path_buf(), needs);
+                spared.push((path.clone(), dir.to_path_buf(), needs));
                 return false;
             }
             if let Some((folder, needs)) = vanished_folder(path, root, &dotted, &mut seen)
                 && !needs.met_by(opts)
             {
-                kept.add(folder, needs);
+                spared.push((path.clone(), folder, needs));
                 return false;
             }
             is_gone(path) && as_begun(track)
@@ -4694,6 +4735,31 @@ fn revalidate_pass<M>(
         );
     }
 
+    if !opts.prune {
+        found_gone.extend(
+            (existing.into_keys())
+                .filter(|path| path.starts_with(root) && opts.exclude.find(path, root).is_none()),
+        );
+    }
+    // What is true at the end counts: a file can have come back meanwhile, or another scan
+    // have moved its track. A preview leaves the tracks that it would prune in the store.
+    let would_go: HashSet<&Path> = pruned.iter().map(|track| track.path.as_path()).collect();
+    let mut missing: HashSet<&Path> = HashSet::new();
+    for path in &found_gone {
+        looked();
+        if !would_go.contains(path.as_path())
+            && is_gone(path)
+            && db.get_track_by_path(path)?.is_some()
+        {
+            missing.insert(path);
+        }
+    }
+    let mut kept = Kept::default();
+    for (path, folder, needs) in spared {
+        if missing.contains(path.as_path()) {
+            kept.add(folder, needs);
+        }
+    }
     for line in kept.report() {
         log::warn!("{line}");
     }
@@ -4701,6 +4767,7 @@ fn revalidate_pass<M>(
     let stats = RevalidateStats {
         updated: scan.scanned,
         unchanged,
+        missing: missing.len() as u64,
         pruned: pruned.len() as u64,
         kept: kept.tracks(),
         failed: scan.failed + skip_failed,

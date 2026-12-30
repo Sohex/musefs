@@ -98,7 +98,7 @@ fn scan_succeeds_and_ingests_through_the_binary() {
     // reports one scanned file).
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("1 file(s)"),
+        stdout.contains("1 added, 0 moved, 0 already present"),
         "expected one ingested file in the summary, stdout: {stdout}"
     );
 }
@@ -186,7 +186,7 @@ fn scan_with_checksum_full_exits_zero() {
     assert!(db.exists(), "scan should create the DB at --db");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("1 file(s)"),
+        stdout.contains("1 added, 0 moved, 0 already present"),
         "expected one ingested file in the summary, stdout: {stdout}"
     );
 }
@@ -1021,7 +1021,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
             listed[1].ends_with("gone.flac: the file is gone"),
             "{stdout}"
         );
-        let summary = "1 would be updated, 0 unchanged, 2 would be pruned, 1 failed in ";
+        let summary = "1 would be updated, 0 unchanged, 0 missing, 2 would be pruned, 1 failed in ";
         assert_eq!(
             stdout.contains(summary),
             !args.contains(&"--quiet"),
@@ -1033,7 +1033,7 @@ fn a_prune_dry_run_lists_what_the_prune_deletes_and_writes_nothing() {
     let (code, stdout, stderr) = run(&db, &["revalidate", "--prune", "-v"], None);
     assert_eq!(code, Some(2), "{stderr}");
     assert!(
-        stdout.contains("1 updated, 0 unchanged, 2 pruned, 1 failed"),
+        stdout.contains("1 updated, 0 unchanged, 0 missing, 2 pruned, 1 failed"),
         "{stdout}"
     );
     assert!(stderr.contains("gone.flac: the file is gone"), "{stderr}");
@@ -2625,4 +2625,146 @@ fn the_scan_unit_keeps_the_tags_of_a_moved_file_and_prunes_only_if_told_to() {
     assert_eq!(titles(), ["Mine", "Other"], "nothing is pruned");
     assert_eq!(run(&pruning), Some(0));
     assert_eq!(titles(), ["Mine"]);
+}
+
+/// The case of #954: a song that was moved is told from a new one, whether its track went
+/// along or not.
+#[test]
+fn the_last_line_tells_a_moved_file_from_a_new_one_and_from_a_missing_one() {
+    for (checksum, known) in [("none", false), ("fingerprint", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let music = root.join("music");
+        for folder in ["old", "new", "out"] {
+            std::fs::create_dir_all(music.join(folder)).unwrap();
+        }
+        let song = |name: &str, n: u8| {
+            let bytes = make_flac(&[&format!("TITLE={n}")], &[n; 40]);
+            std::fs::write(music.join(name), bytes).unwrap();
+        };
+        // The last line, without the target and the time, and all of stderr.
+        let run = |args: &[&str]| {
+            let mut musefs = musefs();
+            musefs.args(args).arg(&music).args(["--db", "m.db"]);
+            let out = musefs.current_dir(&root).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let said = String::from_utf8(out.stdout).unwrap();
+            let line = said.lines().last().unwrap();
+            let line = line.split_once(": ").unwrap().1;
+            let line = line.rsplit_once(" in ").unwrap().0.to_string();
+            (line, String::from_utf8(out.stderr).unwrap())
+        };
+        song("old/a.flac", 1);
+        song("old/b.flac", 2);
+        song("out/c.flac", 3);
+        let scan = |more: &[&str]| run(&[&["scan", "-v", "--checksum", checksum], more].concat());
+        assert_eq!(
+            scan(&[]).0,
+            "3 added, 0 moved, 0 already present, skipped 0, failed 0"
+        );
+
+        std::fs::rename(music.join("old/a.flac"), music.join("new/a.flac")).unwrap();
+        std::fs::remove_file(music.join("out/c.flac")).unwrap();
+        song("new/d.flac", 4);
+        let (line, log) = scan(&[]);
+        let moved = format!(
+            "moved {} to {}",
+            music.join("old/a.flac").display(),
+            music.join("new/a.flac").display()
+        );
+        assert_eq!(log.contains(&moved), known, "{log}");
+        let (now, missing) = if known {
+            ("1 added, 1 moved, 1 already present", 1)
+        } else {
+            ("2 added, 0 moved, 1 already present", 2)
+        };
+        assert_eq!(line, format!("{now}, skipped 0, failed 0"));
+
+        // What is left out is not looked at, and so not missing.
+        let revalidate =
+            |more: &[&str]| run(&[&["revalidate", "--checksum", checksum], more].concat()).0;
+        let said = |missing: u64, pruned: &str| {
+            format!("0 updated, 3 unchanged, {missing} missing, {pruned}, 0 failed")
+        };
+        assert_eq!(revalidate(&[]), said(missing, "0 pruned"));
+        assert_eq!(
+            revalidate(&["--exclude", "out"]),
+            said(missing - 1, "0 pruned")
+        );
+
+        assert_eq!(
+            scan(&["--force"]).0,
+            "0 added, 0 moved, 3 replaced, skipped 0, failed 0"
+        );
+    }
+}
+
+/// Of the tracks whose file is gone, `missing` counts those that a prune leaves.
+#[test]
+fn what_a_prune_deletes_is_not_missing_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = std::fs::canonicalize(dir.path()).unwrap().join("music");
+    let db = dir.path().join("m.db");
+    let run = |args: &[&str]| {
+        let mut musefs = musefs();
+        let out = musefs.args(args).arg(&music).arg("--db").arg(&db).output();
+        let out = out.unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        (out.status.code(), said.lines().last().unwrap().to_string())
+    };
+    for (n, name) in [
+        (1, "a.flac"),
+        (2, "b.flac"),
+        (3, "drive/c.flac"),
+        (4, "drive/d.flac"),
+    ] {
+        std::fs::create_dir_all(music.join("drive")).unwrap();
+        std::fs::write(music.join(name), make_flac(&["TITLE=T"], &[n; 40])).unwrap();
+    }
+    assert_eq!(run(&["scan"]).0, Some(0));
+    std::fs::remove_file(music.join("a.flac")).unwrap();
+    std::fs::remove_file(music.join("drive/c.flac")).unwrap();
+    std::fs::remove_file(music.join("drive/d.flac")).unwrap();
+
+    for (args, code, counts) in [
+        (&["revalidate"][..], 0, "1 unchanged, 3 missing, 0 pruned"),
+        (
+            &["revalidate", "--prune", "--dry-run"],
+            2,
+            "1 unchanged, 2 missing, 1 would be pruned",
+        ),
+        // The empty folder can be a drive that is away: its tracks are kept, and missing.
+        (
+            &["revalidate", "--prune"],
+            2,
+            "1 unchanged, 2 missing, 1 pruned",
+        ),
+        (
+            &["revalidate", "--prune", "--confirm"],
+            0,
+            "1 unchanged, 0 missing, 2 pruned",
+        ),
+        (&["revalidate"], 0, "1 unchanged, 0 missing, 0 pruned"),
+    ] {
+        let (found, line) = run(args);
+        assert!(line.contains(counts), "{args:?}: {line}");
+        assert_eq!(found, Some(code), "{args:?}: {line}");
+    }
+
+    // A song that was replaced by a folder is not gone, and one outside the target is not asked for.
+    std::fs::remove_file(music.join("b.flac")).unwrap();
+    std::fs::create_dir(music.join("b.flac")).unwrap();
+    assert!(run(&["revalidate"]).1.contains("0 unchanged, 0 missing"));
+    std::fs::remove_dir(music.join("b.flac")).unwrap();
+    assert!(run(&["revalidate"]).1.contains("0 unchanged, 1 missing"));
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut musefs = musefs();
+    let out = musefs
+        .arg("revalidate")
+        .arg(&elsewhere)
+        .arg("--db")
+        .arg(&db);
+    let said = String::from_utf8(out.output().unwrap().stdout).unwrap();
+    assert!(said.contains("0 unchanged, 0 missing"), "{said}");
 }
