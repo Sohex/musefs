@@ -165,8 +165,9 @@ pub(crate) fn upsert_track_in(
 ) -> Result<i64> {
     let (fp_set, fp_val) = fingerprint.params();
     let (ch_set, ch_val) = content_hash.params();
-    Ok(conn.query_row(
-        "INSERT INTO tracks
+    Ok(conn
+        .prepare_cached(
+            "INSERT INTO tracks
             (backing_path, format, audio_offset, audio_length, backing_size, backing_mtime_ns,
              backing_ctime_ns, backing_ino, updated_at, fingerprint, content_hash)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CAST(strftime('%s','now') AS INTEGER),
@@ -180,22 +181,24 @@ pub(crate) fn upsert_track_in(
             fingerprint  = CASE WHEN ?9  THEN ?10 ELSE fingerprint  END,
             content_hash = CASE WHEN ?11 THEN ?12 ELSE content_hash END
          RETURNING id",
-        params![
-            crate::models::path_to_col(&t.backing_path),
-            t.format.as_str(),
-            t.audio_offset,
-            t.audio_length,
-            t.backing_size,
-            t.backing_mtime_ns,
-            t.backing_ctime_ns,
-            crate::models::ino_to_col(t.backing_ino),
-            fp_set,
-            fp_val,
-            ch_set,
-            ch_val,
-        ],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row(
+            params![
+                crate::models::path_to_col(&t.backing_path),
+                t.format.as_str(),
+                t.audio_offset,
+                t.audio_length,
+                t.backing_size,
+                t.backing_mtime_ns,
+                t.backing_ctime_ns,
+                crate::models::ino_to_col(t.backing_ino),
+                fp_set,
+                fp_val,
+                ch_set,
+                ch_val,
+            ],
+            |r| r.get(0),
+        )?)
 }
 
 pub(crate) fn get_track_by_path_in(
@@ -231,13 +234,13 @@ pub(crate) fn set_track_checksums_in(
 ) -> Result<()> {
     let (fp_set, fp_val) = fingerprint.params();
     let (ch_set, ch_val) = content_hash.params();
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE tracks SET
             fingerprint  = CASE WHEN ?2 THEN ?3 ELSE fingerprint  END,
             content_hash = CASE WHEN ?4 THEN ?5 ELSE content_hash END
          WHERE id = ?1",
-        params![id, fp_set, fp_val, ch_set, ch_val],
-    )?;
+    )?
+    .execute(params![id, fp_set, fp_val, ch_set, ch_val])?;
     Ok(())
 }
 
@@ -257,7 +260,7 @@ pub(crate) fn retarget_track_in(
 ) -> Result<()> {
     let (fp_set, fp_val) = fingerprint.params();
     let (ch_set, ch_val) = content_hash.params();
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE tracks SET
             backing_path     = ?2,
             backing_size     = ?3,
@@ -269,21 +272,21 @@ pub(crate) fn retarget_track_in(
             fingerprint      = CASE WHEN ?9  THEN ?10 ELSE fingerprint  END,
             content_hash     = CASE WHEN ?11 THEN ?12 ELSE content_hash END
          WHERE id = ?1",
-        params![
-            id,
-            crate::models::path_to_col(new_backing_path),
-            backing_size,
-            backing_mtime_ns,
-            backing_ctime_ns,
-            crate::models::ino_to_col(backing_ino),
-            audio_offset,
-            audio_length,
-            fp_set,
-            fp_val,
-            ch_set,
-            ch_val,
-        ],
-    )?;
+    )?
+    .execute(params![
+        id,
+        crate::models::path_to_col(new_backing_path),
+        backing_size,
+        backing_mtime_ns,
+        backing_ctime_ns,
+        crate::models::ino_to_col(backing_ino),
+        audio_offset,
+        audio_length,
+        fp_set,
+        fp_val,
+        ch_set,
+        ch_val,
+    ])?;
     Ok(())
 }
 

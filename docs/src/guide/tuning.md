@@ -32,17 +32,17 @@ The [benchmarks](../benchmarks.md#storage-tunables) have the measurements behind
 ### Read-ahead
 
 A player asks for a file in small pieces, and over a network each costs a round trip. So musefs reads one large
-piece ahead. Over NFS with a round trip of 200 ms that made a single stream five to six times as fast. On a local
-disk it makes no difference. The memory is shared by all open files, and those that were read longest ago give
+piece ahead. Over NFS with a round trip of 200 ms that made a single stream five to six times as fast, and with 50 ms
+about a third faster. On a hard disk it was between no difference and 24% faster. The memory is shared by all open files, and those that were read longest ago give
 theirs up first.
 
 `--read-ahead-prefetch` adds threads that read further ahead. **It is worth it only on a network with a long round
 trip**: at 200 ms, one stream was about 30% faster again (6.3 to 8.2 MB/s), and four at once were done about 5%
-sooner. On a local disk or a fast network it reads each stream twice, for no gain.
+sooner. With a round trip of 50 ms it was about 10% faster. On a hard disk it made one stream about 9% slower.
 
 ### The kernel's cache
 
-With `--keep-cache`, a file that is opened again comes from memory. That was about three times as fast from a hard
+With `--keep-cache`, a file that is opened again comes from memory. That was three to five times as fast from a hard
 disk or NFS.
 
 - **After an edit in the store**, the mount's next refresh drops what is cached of the files concerned, with this
@@ -76,9 +76,10 @@ the pool was full.
 
 ### Two that seldom help
 
-- **`--max-readahead-kib`** does not make musefs faster, since the kernel asks for a file in pieces of a fixed size
-  whatever this is. On a hard disk, much higher values can make it slower.
-- **`--max-background`** does not limit the reads that a program waits for, so it makes little difference.
+- **`--max-readahead-kib`** makes no difference that we could measure while musefs reads ahead itself, which is the
+  default. The kernel also has a maximum of its own, which differs between systems, and uses that for anything larger. On
+  Linux, `cat /sys/class/bdi/$(mountpoint -d /mnt/music)/read_ahead_kb` prints what it uses for a mount.
+- **`--max-background`** does not limit the reads that a program waits for, so it makes little difference to one song. Over NFS, 16 at once were slower with `16` than with the default.
 
 ## Memory footprint
 

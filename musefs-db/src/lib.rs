@@ -99,6 +99,11 @@ pub(crate) fn bound_lengths(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// How many compiled statements a writing connection keeps. A scan runs more
+/// different ones for each file than rusqlite's default of 16, and as they come in
+/// the same order every time, one too many would have each push out the next (#957).
+const WRITE_CONN_STATEMENTS: usize = 64;
+
 /// Page-cache cap for [`Db::open_readonly`] connections, in KiB (negative
 /// `PRAGMA cache_size` form). See the comment at the pragma site.
 const READ_CONN_CACHE_KIB: i64 = 512;
@@ -221,6 +226,7 @@ impl Db<ReadWrite> {
     fn configure(conn: &mut Connection, wal: bool) -> Result<()> {
         conn.busy_timeout(Duration::from_secs(5))?;
         bound_lengths(conn)?;
+        conn.set_prepared_statement_cache_capacity(WRITE_CONN_STATEMENTS);
         conn.pragma_update(None, "foreign_keys", true)?;
         let mut unchecked = true;
         if wal {

@@ -154,8 +154,9 @@ pub struct MountArgs {
     /// Higher cuts lookup/getattr traffic but slows visibility of DB edits.
     #[arg(long, env = "MUSEFS_ATTR_TTL_MS", default_value_t = 1000)]
     pub attr_ttl_ms: u64,
-    /// Kernel read-ahead window (KiB). Larger hides HDD/NFS latency while
-    /// streaming; clamped to the kernel maximum at mount.
+    /// Kernel read-ahead window (KiB). The kernel has a maximum of its own, which
+    /// differs between systems, and uses that for anything larger. Seldom makes a
+    /// difference: musefs reads ahead by itself (`--read-ahead-budget-mib`).
     #[arg(long, env = "MUSEFS_MAX_READAHEAD_KIB", default_value_t = 512)]
     pub max_readahead_kib: u32,
     /// Global read-ahead RAM budget (MiB) shared across all active streams. 0 disables.

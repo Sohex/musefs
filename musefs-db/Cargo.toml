@@ -53,7 +53,8 @@ test-support = []
 [dev-dependencies]
 # Used to plant a future `user_version` on a file-backed store, exercising the
 # "store is newer than this binary" guard the public API cannot otherwise reach.
-rusqlite = { version = "0.44", features = ["bundled"] }
+# hooks: the authorizer, which SQLite calls when it compiles a statement.
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 tempfile = "3"
 # Self-dependency: turns `test-support` on for this crate's own test builds.
 musefs-db = { path = ".", features = ["test-support"] }

@@ -364,6 +364,19 @@ see the [Release notes](release-notes.md).
   nothing. Those crates now exclude `tests/` (and `musefs-core` its `benches/`),
   with the reason in each manifest; `musefs` keeps its tests, which build.
 
+- **The help of `--max-readahead-kib` no longer says that a larger value helps**
+  ([#952](https://github.com/Sohex/musefs/issues/952)). No measurement showed it, and the
+  kernel uses its own maximum for anything larger. The flag works as before.
+
+- **A scan compiles its SQL statements once**
+  ([#957](https://github.com/Sohex/musefs/issues/957)). The savepoint around each file, and the
+  statements that write a track, its tags, its art and its structural blocks, were compiled
+  again for every file. The tables and checks of the new schema made that dearer, and a first
+  scan of 592 songs took 327 ms where 1.3.0 took 211 ms; it now takes 192 ms. A connection that
+  writes keeps up to 64 compiled statements, since a scan uses more than the 16 that are kept by
+  default. A test has SQLite report what it compiles, and allows nothing once two files are
+  written.
+
 - **The serve path no longer zero-fills buffers a read is about to overwrite**
   ([#670](https://github.com/Sohex/musefs/issues/670)). Each backing-audio
   segment and Ogg audio page a read touched was zero-filled and then overwritten

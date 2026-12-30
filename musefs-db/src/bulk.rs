@@ -184,7 +184,8 @@ impl BulkWriter<'_> {
                 Ok(v)
             }
             Err(e) => {
-                self.batch("ROLLBACK TO musefs_item; RELEASE musefs_item")?;
+                self.batch("ROLLBACK TO musefs_item")?;
+                self.batch("RELEASE musefs_item")?;
                 Err(e)
             }
         }
@@ -193,7 +194,9 @@ impl BulkWriter<'_> {
     /// One savepoint statement, with its error mapped into the caller's type.
     fn batch<E: From<DbError>>(&self, sql: &str) -> std::result::Result<(), E> {
         self.tx
-            .execute_batch(sql)
+            .prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([]))
+            .map(drop)
             .map_err(|e| E::from(DbError::from(e)))
     }
 
@@ -207,6 +210,124 @@ impl BulkWriter<'_> {
 mod tests {
     use crate::Db;
     use crate::models::{Format, NewArt, NewTrack, Tag, TrackArt};
+
+    /// Every write a scan or a revalidate makes for one file.
+    fn write_everything_for(bw: &mut super::BulkWriter<'_>, n: u8) {
+        use crate::models::{BinaryTag, ChecksumWrite, EmbeddedArt, StructuralBlock};
+        let track = |name: String| NewTrack {
+            backing_path: std::path::PathBuf::from(name),
+            format: Format::Flac,
+            audio_offset: 100,
+            audio_length: 200,
+            backing_size: 300,
+            backing_mtime_ns: 1,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        };
+        let sum = format!("{n:064x}");
+        let set = ChecksumWrite::Set(&sum);
+        bw.item(|bw| -> crate::Result<()> {
+            let song = track(format!("/m/{n}.flac"));
+            assert!(bw.get_track_by_path(&song.backing_path)?.is_none());
+            assert!(bw.tracks_by_fingerprint(&sum)?.is_empty());
+            let id = bw.upsert_track_with_checksums(&song, set, set)?;
+            bw.set_track_checksums(id, set, ChecksumWrite::Clear)?;
+            bw.replace_tags(id, &[Tag::new("title", "t", 0)])?;
+            bw.set_binary_tags(
+                id,
+                &[BinaryTag {
+                    key: "PRIV".into(),
+                    payload: vec![n],
+                    ordinal: 0,
+                }],
+            )?;
+            // The second one finds the first, and compares it.
+            let cover = NewArt { data: vec![n; 4] };
+            let art_id = bw.upsert_art(&cover)?;
+            assert_eq!(bw.upsert_art(&cover)?, art_id);
+            bw.set_track_art(
+                id,
+                &[TrackArt {
+                    art_id,
+                    picture_type: 3,
+                    description: String::new(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    depth: 0,
+                    colors: 0,
+                    ordinal: 0,
+                }],
+            )?;
+            let picture = EmbeddedArt {
+                data: cover.data,
+                mime: "image/jpeg".into(),
+                picture_type: 3,
+                description: String::new(),
+                width: None,
+                height: None,
+                depth: 0,
+                colors: 0,
+            };
+            assert_eq!(bw.refresh_embedded_art(id, &[picture])?, 1);
+            for body in [vec![n], vec![n], vec![n, n]] {
+                bw.set_structural_blocks(
+                    id,
+                    &[StructuralBlock {
+                        kind: "STREAMINFO".into(),
+                        ordinal: 0,
+                        body,
+                    }],
+                )?;
+            }
+            let to = std::path::PathBuf::from(format!("/moved/{n}.flac"));
+            bw.retarget_track(id, &to, 300, 2, 0, None, 100, 200, set, set)
+        })
+        .unwrap();
+        let refused = bw.item(|bw| -> crate::Result<()> {
+            bw.upsert_track(&track(format!("/refused/{n}.flac")))?;
+            Err(rusqlite::Error::QueryReturnedNoRows.into())
+        });
+        assert!(refused.is_err());
+    }
+
+    /// Compiling a statement costs more than running it, so a scan compiles each
+    /// once and not once for every file (#957). SQLite calls the authorizer when it
+    /// compiles a statement, and never when it runs one.
+    #[test]
+    fn a_later_file_compiles_no_statement() {
+        use std::sync::{Arc, Mutex};
+        let mut db = Db::open_in_memory().unwrap();
+        let compiled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&compiled);
+        db.conn
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                seen.lock().unwrap().push(format!("{:?}", ctx.action));
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .unwrap();
+        let mut bw = db.bulk_writer().unwrap();
+        write_everything_for(&mut bw, 1);
+        assert!(!std::mem::take(&mut *compiled.lock().unwrap()).is_empty());
+        // SQLite may compile a query once more when it is given its second values.
+        write_everything_for(&mut bw, 2);
+        compiled.lock().unwrap().clear();
+        write_everything_for(&mut bw, 3);
+        assert_eq!(*compiled.lock().unwrap(), [] as [String; 0]);
+        bw.commit().unwrap();
+        // All are there, and nothing of the refused ones.
+        let mut paths: Vec<_> = db
+            .list_tracks()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.backing_path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["/moved/1.flac", "/moved/2.flac", "/moved/3.flac"].map(std::path::PathBuf::from)
+        );
+    }
 
     #[test]
     fn bulk_writer_persists_a_batch_in_one_commit() {

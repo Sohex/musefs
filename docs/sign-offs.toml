@@ -1713,3 +1713,33 @@ alternatives = """
 - Nothing: both links work, with one more click.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "max-readahead-help"
+proposed = 2026-12-30
+change = """
+The help of `--max-readahead-kib` says what the flag does, and no longer that a larger value helps. The flag, its default of
+512 and what musefs does with it stay as they are.
+  It is: "Kernel read-ahead window (KiB). Larger hides HDD/NFS latency while streaming; clamped to the kernel maximum at
+  mount."
+  It becomes: "Kernel read-ahead window (KiB). The kernel has a maximum of its own, which differs between systems, and uses
+  that for anything larger. Seldom makes a difference: musefs reads ahead by itself (`--read-ahead-budget-mib`)."
+"""
+direction = "removes"
+where = ["musefs-cli/src/lib.rs"]
+reason = """
+The help promises something that no measurement has shown (#952). Whoever has a slow disk or a NAS reads it, sets 4096, and
+gets the same mount as before: on Linux 7.4 the kernel used 256 KiB for 512 and for 4096. With musefs's own read-ahead on, 16
+to 4096 were alike within 4% on a hard disk and over NFS with a round trip of 8 and 50 ms.
+"""
+cost = """
+None for how musefs works. The help does not say what the maximum is, since that differs. The tuning guide says how to look
+it up.
+"""
+alternatives = """
+- With the 256 KiB that was measured: it shows that the default can be over the maximum already, but it is one computer's
+  number and wrong on others.
+- Lower the default to 256, or remove the flag: more honest still, but a change to the flag itself, for no gain in speed.
+- Nothing: the help goes on contradicting the tuning guide.
+"""
+signed_off = "Conor Futro"
