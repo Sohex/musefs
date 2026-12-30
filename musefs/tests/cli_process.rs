@@ -2768,3 +2768,328 @@ fn what_a_prune_deletes_is_not_missing_any_more() {
     let said = String::from_utf8(out.output().unwrap().stdout).unwrap();
     assert!(said.contains("0 unchanged, 0 missing"), "{said}");
 }
+
+/// With one target there is no next one to go on to, so the refusal itself is the error.
+#[test]
+fn a_refused_prune_of_the_only_target_says_why() {
+    let (_dir, library, db) = library_with_one_flac();
+    let run = |args: &[&str]| {
+        let mut musefs = musefs();
+        musefs.arg(args[0]).arg(&library).arg("--db").arg(&db);
+        let out = musefs.args(&args[1..]).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, stderr) = run(&["scan"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    // Off a terminal the scan tells of its progress in lines.
+    assert!(stderr.contains("processed 1/1 (100%)"), "{stderr}");
+    std::fs::remove_file(library.join("a.flac")).unwrap();
+    for args in [
+        &["revalidate", "--prune"][..],
+        &["revalidate", "--prune", "--dry-run"],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(1), "{stderr}");
+        let context = format!("revalidating {}", library.display());
+        assert!(stderr.contains(&context), "{stderr}");
+        assert!(!stderr.contains("of 1 targets"), "{stderr}");
+    }
+}
+
+/// The sample ends at thirty paths, and what it leaves out is counted.
+#[test]
+fn a_mount_dry_run_lists_thirty_paths_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let db = dir.path().join("library.db");
+    let dry_run = |songs: std::ops::Range<usize>| {
+        for n in songs {
+            let flac = make_flac(&[&format!("TITLE=Song {n:02}")], &vec![0xAB; 32 + n]);
+            std::fs::write(library.join(format!("{n}.flac")), flac).unwrap();
+        }
+        let scan = musefs()
+            .arg("scan")
+            .arg(&library)
+            .arg("--db")
+            .arg(&db)
+            .output();
+        assert!(scan.unwrap().status.success());
+        let mut mount = musefs();
+        mount.args(["mount", "--dry-run", "--template", "$title", "--db"]);
+        String::from_utf8(mount.arg(&db).output().unwrap().stdout).unwrap()
+    };
+    let said = dry_run(0..30);
+    assert_eq!(said.matches("  Song ").count(), 30, "{said}");
+    assert!(!said.contains("more"), "{said}");
+    let said = dry_run(30..32);
+    assert_eq!(said.matches("  Song ").count(), 30, "{said}");
+    assert!(said.contains("  Song 29.flac\n  ... and 2 more"), "{said}");
+    assert!(said.contains("32 files across 0 directories"), "{said}");
+    let mut mount = musefs();
+    mount.args([
+        "mount",
+        "--dry-run",
+        "--template",
+        "all/$title/song",
+        "--db",
+    ]);
+    let said = String::from_utf8(mount.arg(&db).output().unwrap().stdout).unwrap();
+    assert!(said.contains("32 files across 33 directories"), "{said}");
+}
+
+/// What `migrate` says to a store that needs no repair, and which folder each need is about.
+#[test]
+fn migrate_tells_of_no_repair_where_none_is_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let out = musefs()
+        .args([
+            "migrate",
+            "--yes",
+            "--vacuum=false",
+            "--revalidate=false",
+            "--db",
+        ])
+        .arg(&db)
+        .env("SQLITE_TMPDIR", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(!said.contains("under a digest"), "{said}");
+    assert!(!said.contains("repaired"), "{said}");
+    let needs = format!(
+        "  {} (the store, the snapshot, SQLite's temporary files): about ",
+        dir.path().canonicalize().unwrap().display()
+    );
+    assert!(said.contains(&needs), "{said}");
+}
+
+/// A repair tells of rows in the snapshot if it deleted some, and of corrected pictures if
+/// there were some.
+#[test]
+fn migrate_tells_only_of_the_repairs_it_made() {
+    const PICTURE: &str = "INSERT INTO art (sha256, mime, byte_len, data)
+        VALUES ('short', 'image/png', 3, x'010203');";
+    const ORPHAN: &str = "INSERT INTO tags (track_id, key, value) VALUES (999, 'orphan', 'v');";
+    for (rows, picture, deleted) in [(PICTURE, true, false), (ORPHAN, false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = store_before_the_upgrade(dir.path());
+        conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute_batch(rows).unwrap();
+        drop(conn);
+        let out = migrate(&db, &["--repair"]);
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        let corrects = "art row(s) hold a picture under a digest or length";
+        assert_eq!(said.contains(corrects), picture, "{said}");
+        let kept = "they are in the snapshot at";
+        assert_eq!(said.contains(kept), deleted, "{said}");
+        assert!(!said.contains("picture link(s) point at"), "{said}");
+    }
+}
+
+/// Enough of them that the upgrade's copy of the table does not fit in what is free already.
+const MANY_TAGS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n
+    WHERE i < 5000) INSERT INTO tags (track_id, key, value, ordinal)
+    SELECT 1, 'genre', 'genre ' || i, i FROM n;";
+
+/// `migrate` says that the store grew, and how to compact it, only if it did.
+#[test]
+fn migrate_offers_a_vacuum_only_to_a_store_that_grew() {
+    for (rows, grows) in [("", false), (MANY_TAGS, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = store_before_the_upgrade(dir.path());
+        conn.execute_batch(rows).unwrap();
+        drop(conn);
+        let size = || std::fs::metadata(&db).unwrap().len();
+        let before = size();
+        let out = migrate(&db, &[]);
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        if grows {
+            assert!(size() > before, "{} from {before}: {said}", size());
+        }
+        assert_eq!(said.contains("the store grew from"), grows, "{said}");
+        assert_eq!(said.contains("run later: musefs vacuum"), grows, "{said}");
+    }
+}
+
+/// The revalidate after an upgrade says what it left undone, and nothing if that is nothing.
+#[test]
+fn migrate_says_what_the_revalidate_left_undone() {
+    let (_dir, library, db) = library_with_one_flac();
+    let scan = || {
+        let out = musefs()
+            .arg("scan")
+            .arg(&library)
+            .arg("--db")
+            .arg(&db)
+            .output();
+        assert!(out.unwrap().status.success());
+    };
+    scan();
+    let song = library.join("a.flac");
+    let good = std::fs::read(&song).unwrap();
+    let other = library.join("b.flac");
+    std::fs::write(&other, make_flac(&["TITLE=Other"], &[0xCD; 99])).unwrap();
+    scan();
+    // As an upgrade leaves a row that no probe has read since.
+    let owe = "UPDATE tracks SET fingerprint = NULL, backing_ino = 0
+        WHERE CAST(backing_path AS TEXT) LIKE '%/a.flac'";
+    let run = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(conn.execute(owe, []).unwrap(), 1);
+        drop(conn);
+        let mut musefs = musefs();
+        musefs.args(["migrate", "--yes", "--vacuum=false", "--revalidate", "--db"]);
+        let out = musefs.arg(&db).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let left = "the revalidate left";
+    let (code, said) = run();
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains(left), "{said}");
+    // The one it owes is read, and another fails.
+    std::fs::write(&other, "not a flac at all").unwrap();
+    let (code, said) = run();
+    assert_eq!(code, Some(2), "{said}");
+    let failed = "left 1 file(s) or folder(s) undone and 0 track(s) not re-probed";
+    assert!(said.contains(failed), "{said}");
+    // The one it owes is gone, and nothing fails.
+    std::fs::write(&other, make_flac(&["TITLE=Other"], &[0xCD; 99])).unwrap();
+    std::fs::remove_file(&song).unwrap();
+    let (code, said) = run();
+    assert_eq!(code, Some(2), "{said}");
+    let owed = "left 0 file(s) or folder(s) undone and 1 track(s) not re-probed";
+    assert!(said.contains(owed), "{said}");
+    std::fs::write(&song, good).unwrap();
+}
+
+/// A pseudo-terminal: our end, and the one a program gets.
+fn terminal() -> (std::fs::File, std::fs::File) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::os::unix::ffi::OsStrExt;
+    let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&ours).unwrap();
+    unlockpt(&ours).unwrap();
+    let name = ptsname(&ours, Vec::new()).unwrap();
+    let theirs = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
+        .unwrap();
+    (ours.into(), theirs)
+}
+
+/// `musefs` with `args` at a terminal, giving each answer once its question is there.
+/// Returns what the terminal showed.
+fn at_a_terminal(args: &[&std::ffi::OsStr], answers: &[(&str, &str)]) -> (Option<i32>, String) {
+    let (ours, theirs) = terminal();
+    let mut musefs = musefs();
+    musefs.args(args).env("TERM", "xterm");
+    musefs.stdin(theirs.try_clone().unwrap());
+    musefs.stdout(theirs.try_clone().unwrap()).stderr(theirs);
+    converse(musefs, ours, answers)
+}
+
+/// The same for a `musefs` that has some of its ends at the terminal `ours` belongs to. It
+/// is read while the program runs: FreeBSD drops what is unread once the program has ended.
+fn converse(
+    mut musefs: std::process::Command,
+    mut ours: std::fs::File,
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String) {
+    use std::io::{Read, Write};
+    let mut child = musefs.spawn().unwrap();
+    // It holds the terminal open.
+    drop(musefs);
+    let (send, screen) = std::sync::mpsc::channel();
+    let mut reads = ours.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let mut some = [0; 4096];
+        // Linux fails the read once the program has ended, and others return nothing.
+        while let Ok(n @ 1..) = reads.read(&mut some) {
+            if send.send(some[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut shown = Vec::new();
+    let mut answers = answers.iter().peekable();
+    loop {
+        match screen.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(some) => shown.extend(some),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("it waits: {}", String::from_utf8_lossy(&shown));
+            }
+        }
+        let text = String::from_utf8_lossy(&shown);
+        if let Some((_, answer)) = answers.next_if(|(question, _)| text.contains(question)) {
+            ours.write_all(answer.as_bytes()).unwrap();
+        }
+    }
+    let code = child.wait().unwrap().code();
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(
+        answers.peek().is_none(),
+        "a question was not asked: {shown}"
+    );
+    (code, shown)
+}
+
+/// At a terminal the upgrade waits for a yes, and each offer has its own default: Enter
+/// compacts a store that grew, and does not revalidate.
+#[test]
+fn migrate_asks_at_a_terminal_and_does_as_it_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    conn.execute_batch(MANY_TAGS).unwrap();
+    drop(conn);
+    let args = ["migrate".as_ref(), "--db".as_ref(), db.as_os_str()];
+    let question = "Upgrade ";
+
+    let (code, shown) = at_a_terminal(&args, &[(question, "n")]);
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION - 1, "{shown}");
+
+    let compact = "Compact the store now?";
+    let revalidate = "Revalidate /lib now?";
+    let (code, shown) = at_a_terminal(
+        &args,
+        &[(question, "y"), (compact, "\r"), (revalidate, "\r")],
+    );
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(user_version(&db), musefs_db::LATEST_VERSION, "{shown}");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let free: i64 = conn
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .unwrap();
+    assert_eq!(free, 0, "Enter compacts it: {shown}");
+    assert!(
+        shown.contains("run later: musefs revalidate /lib"),
+        "{shown}"
+    );
+}
+
+/// A question needs both ends: with nobody to answer, a terminal to show it on is no use.
+#[test]
+fn migrate_does_not_ask_where_it_can_only_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = store_before_the_upgrade(dir.path());
+    drop(conn);
+    let (ours, theirs) = terminal();
+    let mut musefs = musefs();
+    musefs.args(["migrate", "--db"]).arg(&db);
+    musefs.stdin(std::process::Stdio::null()).stderr(theirs);
+    musefs.stdout(std::process::Stdio::null());
+    let (code, shown) = converse(musefs, ours, &[]);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("--yes"), "{shown}");
+}

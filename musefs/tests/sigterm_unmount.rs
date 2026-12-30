@@ -114,8 +114,9 @@ fn sigterm_unmounts_cleanly() {
     let pid = rustix::process::Pid::from_child(&child);
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
 
-    let status = wait_exit(&mut child, Duration::from_secs(15))
-        .unwrap_or_else(|| panic!("daemon did not exit after SIGTERM"));
+    // After five seconds (`GRACE`) it forces its exit, so only a clean unmount is faster.
+    let status = wait_exit(&mut child, Duration::from_secs(5))
+        .unwrap_or_else(|| panic!("daemon did not unmount cleanly after SIGTERM"));
     assert!(status.success(), "daemon exited non-zero: {status:?}");
     assert!(
         !song.exists(),
@@ -180,11 +181,21 @@ fn sigterm_exits_bounded_when_mount_is_busy() {
         .unwrap_or_else(|| panic!("daemon hung on SIGTERM with the mount busy"));
     assert!(status.success(), "daemon exited non-zero: {status:?}");
 
-    // Release the fd and best-effort clean up the lazily-detached mountpoint.
+    // The mountpoint is free again, although the file is still open. A dead mount there
+    // gives an error, or is another device than the folder it is in.
+    let device = |path: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|meta| meta.dev())
+    };
+    let left = device(mp.path());
+    let free = left.as_ref().ok() == device(mp.path().parent().unwrap()).as_ref().ok();
     drop(busy);
-    let _ = Command::new("fusermount3")
-        .args(["-u", "-z", mp.path().to_str().unwrap()])
-        .status();
+    if !free {
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z", mp.path().to_str().unwrap()])
+            .status();
+    }
+    assert!(free, "still mounted after the exit: {left:?}");
 }
 
 /// Listing, stat-ing and copying are what every client does, so none may reach a

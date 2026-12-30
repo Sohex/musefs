@@ -672,7 +672,7 @@ pub fn run_revalidate(
             }
             stats => stats.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.raced + stats.unread + stats.kept;
+        undone += stats.undone();
         if !quiet {
             progress::suspend(|| {
                 println!(
@@ -745,7 +745,7 @@ pub fn run_prune_preview(
             }
             preview => preview.with_context(|| format!("revalidating {}", target.display()))?,
         };
-        undone += stats.failed + stats.raced + stats.unread + stats.kept;
+        undone += stats.undone();
         progress::suspend(|| {
             for track in &tracks {
                 println!("would prune {}: {}", track.path.display(), track.reason);
@@ -983,27 +983,31 @@ pub fn run_mount(args: &MountArgs) -> Result<()> {
         mountpoint.display(),
         template,
     );
-    musefs_fuse::mount_with(core, mountpoint, "musefs", fuse_config).map_err(|e| {
+    musefs_fuse::mount_with(core, mountpoint, "musefs", fuse_config)
+        .map_err(|e| mount_failed(e, mountpoint))
+}
+
+/// The error a mount that failed is reported with, and what to do about it if that is known.
+fn mount_failed(e: std::io::Error, mountpoint: &Path) -> anyhow::Error {
+    use std::io::ErrorKind;
+    let help = match e.kind() {
+        // The allow_other preflight produced its own self-contained message, so
+        // that two different hints are not stacked (#509).
+        ErrorKind::PermissionDenied if e.to_string().contains("/etc/fuse.conf") => None,
         // A bare EACCES from fusermount3 (e.g. an AppArmor-denied prefix) is
-        // otherwise opaque. Append actionable guidance — but not when the
-        // allow_other preflight already produced its own self-contained message
-        // (it names /etc/fuse.conf), to avoid stacking two different hints (#509).
-        let denied_hint = e.kind() == std::io::ErrorKind::PermissionDenied
-            && !e.to_string().contains("/etc/fuse.conf");
+        // otherwise opaque.
+        ErrorKind::PermissionDenied => Some(MOUNT_DENIED_HELP),
         // A missing FUSE userspace (no fusermount3 on PATH, kernel module not
         // loaded, or /dev/fuse absent) surfaces as NotFound with an opaque
         // message — the most common first-run failure on a fresh host/container.
-        let no_fuse_hint = !denied_hint && e.kind() == std::io::ErrorKind::NotFound;
-        let err = anyhow::Error::new(e).context(format!("mounting at {}", mountpoint.display()));
-        if denied_hint {
-            err.context(MOUNT_DENIED_HELP)
-        } else if no_fuse_hint {
-            err.context(MOUNT_NO_FUSE_HELP)
-        } else {
-            err
-        }
-    })?;
-    Ok(())
+        ErrorKind::NotFound => Some(MOUNT_NO_FUSE_HELP),
+        _ => None,
+    };
+    let err = anyhow::Error::new(e).context(format!("mounting at {}", mountpoint.display()));
+    match help {
+        Some(help) => err.context(help),
+        None => err,
+    }
 }
 
 /// Total on-disk footprint of the store: the main `.db` plus its `-wal`/`-shm`
@@ -1160,11 +1164,13 @@ fn parent_dir(path: &Path) -> &Path {
 /// search, and `.` when none is (`unixTempFileDir`). It reads the environment
 /// each time it creates one, so this finds the directory it will use.
 fn sqlite_temp_dir() -> PathBuf {
+    sqlite_temp_dir_from(|var| std::env::var_os(var), can_hold_temp_files)
+}
+
+/// Whether `dir` is a directory the process can write to and search.
+fn can_hold_temp_files(dir: &Path) -> bool {
     use rustix::fs::{Access, access};
-    sqlite_temp_dir_from(
-        |var| std::env::var_os(var),
-        |dir| dir.is_dir() && access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok(),
-    )
+    dir.is_dir() && access(dir, Access::WRITE_OK.union(Access::EXEC_OK)).is_ok()
 }
 
 /// [`sqlite_temp_dir`]'s order, over any environment and test of a directory.
@@ -1207,6 +1213,21 @@ fn also_repaired(plan: &Rejections) -> String {
         plan.refiled(),
         "picture(s) given their right digest and length",
     )
+}
+
+/// What helps against too little room on a filesystem, by what an upgrade writes to it.
+fn ways_out([store, snapshot, temp]: [bool; 3], vacuum: bool) -> Vec<&'static str> {
+    let mut ways = vec!["free some space there"];
+    if snapshot {
+        ways.push("pass --no-snapshot to skip the copy, or --snapshot PATH to put it elsewhere");
+    }
+    if vacuum && (store || temp) {
+        ways.push("pass --vacuum=false to skip the compaction");
+    }
+    if temp {
+        ways.push("point SQLITE_TMPDIR at a filesystem with room");
+    }
+    ways
 }
 
 /// The error an upgrade that failed is reported with: where the store stands
@@ -1657,20 +1678,19 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             snapshot_fs.as_ref() == Some(&fs),
             temp_fs == fs,
         );
-        let dir = match snapshot_dir {
-            _ if has_store => store_dir,
-            Some(snapshot_dir) if has_snapshot => snapshot_dir,
-            _ => temp_dir.as_path(),
-        };
-        let roles = [
-            (has_store, "the store"),
-            (has_snapshot, "the snapshot"),
-            (has_temp, "SQLite's temporary files"),
+        let (dirs, roles): (Vec<&Path>, Vec<&str>) = [
+            (has_store.then_some(store_dir), "the store"),
+            (snapshot_dir.filter(|_| has_snapshot), "the snapshot"),
+            (
+                has_temp.then_some(temp_dir.as_path()),
+                "SQLite's temporary files",
+            ),
         ]
         .into_iter()
-        .filter_map(|(here, role)| here.then_some(role))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .filter_map(|(dir, role)| Some((dir?, role)))
+        .unzip();
+        let dir = dirs[0];
+        let roles = roles.join(", ");
         let have = (disks.available)(dir)?;
         println!(
             "  {} ({roles}): about {} free, has {}",
@@ -1679,18 +1699,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
             HumanBytes(have)
         );
         if have < need {
-            let mut ways = vec!["free some space there"];
-            if has_snapshot {
-                ways.push(
-                    "pass --no-snapshot to skip the copy, or --snapshot PATH to put it elsewhere",
-                );
-            }
-            if vacuum && (has_store || has_temp) {
-                ways.push("pass --vacuum=false to skip the compaction");
-            }
-            if has_temp {
-                ways.push("point SQLITE_TMPDIR at a filesystem with room");
-            }
+            let ways = ways_out([has_store, has_snapshot, has_temp], vacuum);
             anyhow::bail!(
                 "not enough free space on {} ({roles}): need about {}, have {}. To go \
                  ahead, {}. Nothing has been changed",
@@ -1774,33 +1783,29 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
 
     let grown = store_footprint(real_db);
-    if grown > footprint {
+    let grew = grown.saturating_sub(footprint) > 0;
+    if grew {
         println!(
             "the store grew from {} to {}; a vacuum reclaims the difference.",
             HumanBytes(footprint),
             HumanBytes(grown)
         );
     }
-    if prompt::decide(args.vacuum, "Compact the store now?", grown > footprint)? {
+    if prompt::decide(args.vacuum, "Compact the store now?", grew)? {
         store.vacuum()?;
         println!("{}", vacuum_summary(db, grown, store_footprint(real_db)));
-    } else if grown > footprint {
+    } else if grew {
         println!("  run later: musefs vacuum --db {}", db.display());
     }
 
-    // Every read of the store has to happen before the handle is dropped, and
-    // the handle has to be dropped before a revalidate can open its own: the
-    // exclusive claim taken above is held for as long as it lives.
     let owed = store.count_tracks_awaiting_revalidate()?;
-    let root = if owed > 0 {
-        common_library_root(&store.list_backing_paths()?)
-    } else {
-        None
-    };
-    drop(store);
-
     let mut undone = 0u64;
     if owed > 0 {
+        // Every read of the store has to happen before the handle is dropped, and
+        // the handle has to be dropped before a revalidate can open its own: the
+        // exclusive claim taken above is held for as long as it lives.
+        let root = common_library_root(&store.list_backing_paths()?);
+        drop(store);
         println!(
             "{owed} track(s) now carry no fingerprint; a revalidate recomputes them and \
              restores each file's own picture metadata, and until it runs those tracks \
@@ -2179,6 +2184,128 @@ mod tests {
             sqlite_temp_dir_from(env(&[("TMPDIR", "/b")]), |_| false),
             PathBuf::from(".")
         );
+    }
+
+    /// SQLite passes over a directory that it can write to but not search, and the other way
+    /// round, so the pre-flight does too.
+    #[test]
+    fn a_temp_dir_has_to_be_writable_and_searchable() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("tmp");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(can_hold_temp_files(&dir));
+        let file = parent.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(!can_hold_temp_files(&file));
+        // Root may do either whatever the mode says.
+        if !rustix::process::geteuid().is_root() {
+            for mode in [0o600, 0o500] {
+                std::fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
+                assert!(!can_hold_temp_files(&dir), "{mode:o}");
+            }
+        }
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_mount_says_what_to_do_if_that_is_known() {
+        use std::io::{Error, ErrorKind};
+        let said = |kind, text: &str| {
+            let err = mount_failed(Error::new(kind, text.to_owned()), Path::new("/mnt/music"));
+            let said: Vec<String> = err.chain().map(ToString::to_string).collect();
+            let known = [MOUNT_DENIED_HELP, MOUNT_NO_FUSE_HELP];
+            let (help, rest): (Vec<_>, Vec<_>) =
+                said.into_iter().partition(|s| known.contains(&s.as_str()));
+            assert_eq!(rest, ["mounting at /mnt/music", text]);
+            help
+        };
+        assert_eq!(said(ErrorKind::PermissionDenied, "no"), [MOUNT_DENIED_HELP]);
+        assert_eq!(said(ErrorKind::NotFound, "no"), [MOUNT_NO_FUSE_HELP]);
+        let own = "add user_allow_other to /etc/fuse.conf";
+        assert!(said(ErrorKind::PermissionDenied, own).is_empty());
+        assert!(said(ErrorKind::Other, "no").is_empty());
+    }
+
+    /// A vacuum writes to the store's filesystem and to that of the temporary files, and not to
+    /// the snapshot's.
+    #[test]
+    fn only_what_would_help_is_advised_where_room_is_short() {
+        let advised = |store, snapshot, temp, vacuum| {
+            let ways = ways_out([store, snapshot, temp], vacuum).join("; ");
+            ["--no-snapshot", "--vacuum=false", "SQLITE_TMPDIR"].map(|way| ways.contains(way))
+        };
+        assert_eq!(advised(true, false, false, true), [false, true, false]);
+        assert_eq!(advised(true, false, false, false), [false, false, false]);
+        assert_eq!(advised(false, true, false, true), [true, false, false]);
+        assert_eq!(advised(false, false, true, true), [false, true, true]);
+        assert_eq!(advised(false, false, true, false), [false, false, true]);
+        assert_eq!(advised(true, true, true, true), [true, true, true]);
+    }
+
+    /// The row check needs room for a copy of the store, and no more than that.
+    #[test]
+    fn the_row_check_runs_with_exactly_the_room_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        musefs_db::seed_store_at_version(&db, musefs_db::LATEST_VERSION - 1).unwrap();
+        let temp = dir.path().join("tmp");
+        std::fs::create_dir(&temp).unwrap();
+        let argv = [
+            "musefs",
+            "migrate",
+            "--yes",
+            "--vacuum=false",
+            "--revalidate=false",
+            "--db",
+        ];
+        let argv = argv.into_iter().chain([db.to_str().unwrap()]);
+        let Command::Migrate(args) = parse_from::<Cli>(argv).unwrap().command else {
+            panic!("expected Migrate");
+        };
+        let run = |room: u64| {
+            let available = |d: &Path| Ok(if d == temp { room } else { u64::MAX });
+            let disks = Disks {
+                available: &available,
+                temp_dir: &|| temp.clone(),
+            };
+            run_migrate_on(&args, &disks)
+        };
+        let needs = {
+            let pending = PendingMigration::open(&db).unwrap();
+            store_footprint(&db).max(pending.rehearsal_size().unwrap())
+        };
+        assert!(run(needs - 1).is_err());
+        run(needs).unwrap();
+    }
+
+    /// "Rolled back" sends the user to the old binary, which does not open an upgraded store.
+    #[test]
+    fn a_failed_upgrade_says_where_the_store_stands_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let now = musefs_db::LATEST_VERSION - 1;
+        musefs_db::seed_store_at_version(&db, now).unwrap();
+        let said = |db: &Path, from, repaired, snapshot| {
+            let err = musefs_db::DbError::Sqlite(rusqlite::Error::InvalidQuery);
+            format!("{:#}", upgrade_failed(err, db, from, repaired, snapshot))
+        };
+        let repaired = "the rows --repair was to delete included";
+        let same = said(&db, now, false, None);
+        assert!(same.contains("rolled back"), "{same}");
+        assert!(!same.contains(repaired), "{same}");
+        assert!(same.contains("no snapshot was taken"), "{same}");
+        let same = said(&db, now, true, Some(Path::new("/srv/copy.bak")));
+        assert!(same.contains("rolled back"), "{same}");
+        assert!(same.contains(repaired), "{same}");
+        assert!(same.contains("/srv/copy.bak"), "{same}");
+        let moved = said(&db, now - 1, false, None);
+        assert!(!moved.contains("rolled back"), "{moved}");
+        let version = format!("the store is now at schema version {now}");
+        assert!(moved.contains(&version), "{moved}");
+        let gone = said(&dir.path().join("not-there"), now, false, None);
+        assert!(gone.contains("could not be reopened"), "{gone}");
     }
 
     /// #705: a filesystem without the room its largest phase needs is refused
@@ -2836,6 +2963,7 @@ mod tests {
         assert_eq!(parse_octal_mode("644").unwrap(), 0o644);
         assert_eq!(parse_octal_mode("644").unwrap(), 420);
         assert_eq!(parse_octal_mode("0755").unwrap(), 0o755);
+        assert_eq!(parse_octal_mode("7777").unwrap(), 0o7777);
     }
 
     #[test]

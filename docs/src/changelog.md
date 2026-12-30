@@ -2540,6 +2540,12 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **The command line is tested by mutation too.** An audit of what the mutation tests skipped found questions
+  that `migrate` asks, reports that it prints and steps of an unmount that no test checked. They have tests now, as have
+  the caps and the metrics of a mount. `musefs-cli` and ten mutants of `musefs-core` are no longer skipped, and CI
+  downloads cargo-mutants instead of compiling it. The audit also found that the buffer of a read of more than 2 MiB kept its
+  memory; it gives it back now.
+
 - **ThreadSanitizer has to pass, and macOS holds nothing up**
   ([#961](https://github.com/Sohex/musefs/pull/961)). The `tsan` job failed on about one run in five over a
   false positive in SQLite's WAL-index header. It leaves out the two functions concerned

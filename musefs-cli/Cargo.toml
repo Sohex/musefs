@@ -36,6 +36,8 @@ rustix = { version = "1", features = ["fs"] }
 # Used to rewind a store's user_version, so the migrate command can be exercised
 # against a store an older musefs build would have left behind.
 rusqlite = { version = "0.44", features = ["bundled"] }
+# `geteuid`: root may write to a directory whatever its mode says.
+rustix = { version = "1", features = ["process"] }
 sha2 = "0.11"
 tempfile = "3"
 # `musefs-db`'s test scaffolding (`seed_store_at_version`), for building a store

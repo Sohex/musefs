@@ -44,6 +44,13 @@ thread_local! {
     static READ_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Empty `buf` for the next read, and give back what it has over [`MAX_RETAINED_READ_BUF`].
+fn reset_read_buf(buf: &mut Vec<u8>) {
+    // First: a buffer never shrinks below what is in it.
+    buf.clear();
+    buf.shrink_to(MAX_RETAINED_READ_BUF);
+}
+
 /// Fuse-layer mount knobs: kernel tuning, page-cache policy, and the ownership
 /// (`uid`/`gid`) and permission bits (`file_mode`/`dir_mode`) presented for
 /// every entry. Distinct from `musefs_core::MountConfig`, which governs how the
@@ -232,15 +239,8 @@ fn allocator_stats() -> Option<AllocatorStats> {
 }
 
 /// Serve-path syscall counters, present only on a `metrics`-feature build.
-#[cfg(feature = "metrics")]
-#[allow(clippy::unnecessary_wraps)]
 fn syscall_snapshot() -> Option<musefs_core::metrics::Snapshot> {
-    Some(musefs_core::metrics::snapshot())
-}
-
-#[cfg(not(feature = "metrics"))]
-fn syscall_snapshot() -> Option<musefs_core::metrics::Snapshot> {
-    None
+    cfg!(feature = "metrics").then(musefs_core::metrics::snapshot)
 }
 
 /// Synthetic `statfs` reply values (#368). musefs is a read-only passthrough
@@ -394,13 +394,12 @@ const MAX_QUEUED_JOBS: usize = 4096;
 
 /// The admission cap a mount's pool runs with: [`MAX_QUEUED_JOBS`], unless a
 /// test forced another through `FuseConfig::pool_admission_cap`.
-#[cfg(feature = "test-support")]
 fn admission_cap(config: &FuseConfig) -> usize {
-    config.pool_admission_cap.unwrap_or(MAX_QUEUED_JOBS)
-}
-
-#[cfg(not(feature = "test-support"))]
-fn admission_cap(_config: &FuseConfig) -> usize {
+    #[cfg(feature = "test-support")]
+    if let Some(forced) = config.pool_admission_cap {
+        return forced;
+    }
+    let _ = config;
     MAX_QUEUED_JOBS
 }
 
@@ -427,28 +426,24 @@ pub type RouteTrace = Arc<Mutex<Vec<(&'static str, PoolRoute)>>>;
 
 /// The directory-handle cap a mount runs with: [`MAX_DIR_HANDLES`], unless a
 /// test forced another through `FuseConfig::dir_handle_cap`.
-#[cfg(feature = "test-support")]
 fn configured_dir_handle_cap(config: &FuseConfig) -> usize {
-    config.dir_handle_cap.unwrap_or(MAX_DIR_HANDLES)
-}
-
-#[cfg(not(feature = "test-support"))]
-fn configured_dir_handle_cap(_config: &FuseConfig) -> usize {
+    #[cfg(feature = "test-support")]
+    if let Some(forced) = config.dir_handle_cap {
+        return forced;
+    }
+    let _ = config;
     MAX_DIR_HANDLES
 }
 
 /// How many listings a mount's stateless enumerations keep pinned:
 /// [`MAX_STATELESS_LISTINGS`], unless a test forced another through
 /// `FuseConfig::stateless_listing_cap`.
-#[cfg(feature = "test-support")]
 fn configured_stateless_listing_cap(config: &FuseConfig) -> usize {
-    config
-        .stateless_listing_cap
-        .unwrap_or(MAX_STATELESS_LISTINGS)
-}
-
-#[cfg(not(feature = "test-support"))]
-fn configured_stateless_listing_cap(_config: &FuseConfig) -> usize {
+    #[cfg(feature = "test-support")]
+    if let Some(forced) = config.stateless_listing_cap {
+        return forced;
+    }
+    let _ = config;
     MAX_STATELESS_LISTINGS
 }
 
@@ -702,7 +697,7 @@ const COOKIE_INDEX_BITS: u32 = 32;
 /// The cookie that resumes a listing tagged `tag` at entry `next`.
 fn dir_cookie(tag: u32, next: usize) -> u64 {
     let index = u32::try_from(next).expect("a directory listing has fewer than 2^32 entries");
-    (u64::from(tag) << COOKIE_INDEX_BITS) | u64::from(index)
+    (u64::from(tag) << COOKIE_INDEX_BITS) + u64::from(index)
 }
 
 /// Split a cookie into its generation tag and the index it resumes at.
@@ -777,10 +772,11 @@ impl StatelessListings {
     /// replaced — refused as stale the moment its listing was evicted, though
     /// nothing it was paging had changed.
     fn tag_for(&mut self, generation: u64) -> Option<u32> {
-        match self.current {
-            Some((held, tag)) if held == generation => Some(tag),
-            Some((held, _)) if held > generation => None,
-            _ => {
+        use std::cmp::Ordering;
+        match self.current.map(|(held, tag)| (held.cmp(&generation), tag)) {
+            Some((Ordering::Equal, tag)) => Some(tag),
+            Some((Ordering::Greater, _)) => None,
+            Some((Ordering::Less, _)) | None => {
                 self.last_tag = self.last_tag.checked_add(1).unwrap_or(1);
                 self.current = Some((generation, self.last_tag));
                 Some(self.last_tag)
@@ -1308,6 +1304,13 @@ struct SentAttrs {
     recording: std::sync::atomic::AtomicBool,
 }
 
+/// The room that a map of [`SentAttrs`] with `len` entries and room for `capacity` is to
+/// shrink to, if it is to.
+fn shrunk_room(len: usize, capacity: usize) -> Option<usize> {
+    let worth_it = capacity > SENT_ATTRS_KEPT && len < capacity / 8;
+    worth_it.then(|| (len * 2).max(SENT_ATTRS_KEPT / 2))
+}
+
 impl SentAttrs {
     /// The kernel negotiated `readdirplus`: from now on, replies are recorded.
     #[cfg(any(test, not(target_os = "macos")))]
@@ -1330,8 +1333,7 @@ impl SentAttrs {
     fn forget(&self, ino: u64) {
         let mut attrs = self.map();
         attrs.remove(&ino);
-        if attrs.capacity() > SENT_ATTRS_KEPT && attrs.len() < attrs.capacity() / 8 {
-            let room = (attrs.len() * 2).max(SENT_ATTRS_KEPT / 2);
+        if let Some(room) = shrunk_room(attrs.len(), attrs.capacity()) {
             attrs.shrink_to(room);
         }
     }
@@ -1851,21 +1853,22 @@ struct MusefsFs {
     metrics_fh: Arc<AtomicU64>,
 }
 
-/// How long an unmount waits for a refresh that is still running, at most.
-const REFRESH_AT_UNMOUNT: Duration = Duration::from_secs(5);
+/// How often an unmount looks whether a refresh is still running, and how many times at most:
+/// for five seconds.
+const REFRESH_AT_UNMOUNT: (Duration, u32) = (Duration::from_millis(5), 1000);
 
 /// The session drops this once the mount is gone. A program that goes on afterwards may
 /// want the store for something else, so a refresh that is still running is waited for (#867).
 impl Drop for MusefsFs {
     fn drop(&mut self) {
-        let start = std::time::Instant::now();
-        while self.poll_pending.load(Ordering::Acquire) {
-            if start.elapsed() > REFRESH_AT_UNMOUNT {
-                log::warn!("a refresh of the store is still running after the unmount");
+        let (pause, times) = REFRESH_AT_UNMOUNT;
+        for _ in 0..times {
+            if !self.poll_pending.load(Ordering::Acquire) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(pause);
         }
+        log::warn!("a refresh of the store is still running after the unmount");
     }
 }
 
@@ -2535,9 +2538,7 @@ impl Filesystem for MusefsFs {
                         reply.error(e);
                     }
                 }
-                if buf.capacity() > MAX_RETAINED_READ_BUF {
-                    buf.shrink_to(MAX_RETAINED_READ_BUF);
-                }
+                reset_read_buf(&mut buf);
             });
         });
     }
@@ -3057,6 +3058,138 @@ mod tests {
         assert_eq!(bsize, 512);
         assert_eq!(frsize, 512);
         assert_eq!(namelen, 255);
+    }
+
+    /// What `df` shows, and what a program that asks for free space is told.
+    #[test]
+    fn statfs_params_are_a_free_tebibyte_and_four_billion_files() {
+        let (blocks, bfree, bavail, files, ffree, bsize, _, _) = statfs_params();
+        assert_eq!(blocks * u64::from(bsize), 1_099_511_627_776);
+        assert_eq!((bfree, bavail), (blocks, blocks));
+        assert_eq!((files, ffree), (4_294_967_296, 4_294_967_296));
+    }
+
+    #[test]
+    fn a_read_buffer_gives_back_what_a_large_read_took() {
+        let mut buf = vec![1; 8 << 20];
+        reset_read_buf(&mut buf);
+        assert!(buf.is_empty());
+        assert!((2 << 20..3 << 20).contains(&buf.capacity()));
+        // One of an ordinary size stays, so that the next read allocates nothing.
+        let mut buf = vec![1; 1 << 20];
+        let room = buf.capacity();
+        reset_read_buf(&mut buf);
+        assert_eq!((buf.len(), buf.capacity()), (0, room));
+    }
+
+    #[test]
+    fn a_panic_is_told_by_its_message() {
+        let told =
+            |work: fn()| panic_message(&*std::panic::catch_unwind(work).unwrap_err()).to_owned();
+        assert_eq!(told(|| panic!("as it is")), "as it is");
+        assert_eq!(told(|| panic!("with {}", 1)), "with 1");
+        assert_eq!(told(|| std::panic::panic_any(1)), "<non-string panic>");
+    }
+
+    #[test]
+    fn a_mount_has_its_caps_unless_a_test_forces_others() {
+        let (_dir, fs) = test_fs();
+        let caps = |fs: &MusefsFs| {
+            let stateless = fs.stateless_listings.lock().unwrap().cap;
+            (fs.pool.cap, fs.dir_handle_cap, stateless)
+        };
+        assert_eq!(
+            caps(&fs),
+            (MAX_QUEUED_JOBS, MAX_DIR_HANDLES, MAX_STATELESS_LISTINGS)
+        );
+        #[cfg(feature = "test-support")]
+        {
+            let config = FuseConfig {
+                pool_admission_cap: Some(5),
+                dir_handle_cap: Some(6),
+                stateless_listing_cap: Some(7),
+                ..FuseConfig::default()
+            };
+            assert_eq!(
+                caps(&MusefsFs::over(Arc::clone(&fs.core), config)),
+                (5, 6, 7)
+            );
+        }
+    }
+
+    /// The value of `name` in the metrics that `fs` renders.
+    fn metric(fs: &MusefsFs, name: &str) -> Option<u64> {
+        let text = String::from_utf8(fs.render_metrics()).unwrap();
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))?;
+        Some(line.parse().unwrap())
+    }
+
+    /// Two on two workers, and three behind them.
+    #[test]
+    fn the_metrics_tell_what_the_pool_runs_and_what_waits() {
+        let (_dir, fs) = test_fs();
+        let config = FuseConfig {
+            workers: 2,
+            ..FuseConfig::default()
+        };
+        let fs = MusefsFs::over(Arc::clone(&fs.core), config);
+        let counts = || ["musefs_pool_active", "musefs_pool_queued"].map(|m| metric(&fs, m));
+        assert_eq!(counts(), [Some(0), Some(0)]);
+        let (began, begins) = std::sync::mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        for _ in 0..2 {
+            let (began, gate) = (began.clone(), Arc::clone(&gate));
+            fs.pool.submit_read(move || {
+                began.send(()).unwrap();
+                gate.wait();
+            });
+        }
+        for _ in 0..2 {
+            begins.recv().unwrap();
+        }
+        for _ in 0..3 {
+            fs.pool.submit_read(|| ());
+        }
+        assert_eq!(counts(), [Some(2), Some(3)]);
+        gate.wait();
+        fs.pool.join();
+    }
+
+    /// The only test here that installs one: it is for the whole process.
+    #[test]
+    fn the_metrics_have_what_the_allocator_probe_says() {
+        let (_dir, fs) = test_fs();
+        assert_eq!(allocator_stats(), None);
+        set_alloc_probe(|| {
+            Some(AllocatorStats {
+                allocated: 12_345,
+                ..AllocatorStats::default()
+            })
+        });
+        let text = String::from_utf8(fs.render_metrics()).unwrap();
+        assert!(text.contains(" 12345\n"), "{text}");
+    }
+
+    /// They count only in a build with the `metrics` feature, and are left out otherwise.
+    #[test]
+    fn the_metrics_count_syscalls_if_they_are_built_to() {
+        musefs_core::metrics::on_open();
+        let (_dir, fs) = test_fs();
+        let counted = metric(&fs, "musefs_backing_opens_total").map(|opens| opens > 0);
+        assert_eq!(counted, cfg!(feature = "metrics").then_some(true));
+    }
+
+    #[test]
+    fn a_map_shrinks_only_if_it_is_large_and_mostly_empty() {
+        assert_eq!(SENT_ATTRS_KEPT, 1024);
+        assert_eq!(shrunk_room(0, 1024), None, "not large");
+        assert_eq!(shrunk_room(0, 1025), Some(512));
+        assert_eq!(shrunk_room(1000, 8000), None, "an eighth of it");
+        assert_eq!(shrunk_room(999, 8000), Some(1998));
+        assert_eq!(shrunk_room(200, 8000), Some(512), "no smaller than this");
+        assert_eq!(shrunk_room(8000, 8000), None);
     }
 
     fn test_fs() -> (tempfile::TempDir, MusefsFs) {
@@ -4423,10 +4556,10 @@ mod warn_target_tests {
     use super::reply_errno;
     use musefs_core::CoreError;
 
-    static CAPTURED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    static CAPTURED: Mutex<Vec<(String, String, log::Level)>> = Mutex::new(Vec::new());
     static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
 
-    /// Global logger keeping each record's target and rendered message.
+    /// Global logger keeping each record's target, rendered message and level.
     struct CaptureLogger;
 
     impl log::Log for CaptureLogger {
@@ -4437,7 +4570,11 @@ mod warn_target_tests {
             CAPTURED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((record.target().to_string(), record.args().to_string()));
+                .push((
+                    record.target().to_string(),
+                    record.args().to_string(),
+                    record.level(),
+                ));
         }
         fn flush(&self) {}
     }
@@ -4454,14 +4591,26 @@ mod warn_target_tests {
         let captured = CAPTURED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hits: Vec<&(String, String)> = captured
+        let hits: Vec<&(String, String, log::Level)> = captured
             .iter()
-            .filter(|(_, m)| m.contains("warn-target-probe.flac"))
+            .filter(|(_, m, _)| m.contains("warn-target-probe.flac"))
             .collect();
         assert_eq!(hits.len(), 1, "expected exactly one record, got {hits:?}");
         assert_eq!(
             hits[0].0, "musefs_fuse",
             "reply_errno must log under this crate, not the limiter's module"
         );
+        drop(captured);
+
+        // A name that is not there is no failure, and does not use up the limit of warnings.
+        reply_errno("lookup-probe", 1, &CoreError::NoEntry(1));
+        let captured = CAPTURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let miss = captured
+            .iter()
+            .find(|r| r.1.starts_with("lookup-probe("))
+            .unwrap();
+        assert_eq!(miss.2, log::Level::Debug);
     }
 }

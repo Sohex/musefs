@@ -60,7 +60,8 @@ musefs-db = { path = "../musefs-db", features = ["test-support"] }
 # Plants the rows an older musefs, or a writer with the constraints off, left in
 # a store, for the process-level `migrate --repair` tests.
 rusqlite = { version = "0.44", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "process"] }
+# `pty`: `migrate` asks its questions only on a terminal, so a test gives it one.
+rustix = { version = "1", features = ["fs", "process", "pty"] }
 
 [lints]
 workspace = true
