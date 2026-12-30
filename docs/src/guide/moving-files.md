@@ -6,10 +6,11 @@ short:
 1. Before you move anything, make sure that every track has a fingerprint. It does if you scanned with the
    default settings, and `MUSEFS_CHECKSUM` is not set to `none`. After an [upgrade from 1.x](upgrading.md), run `musefs revalidate` once first.
 2. Move or rename the files.
-3. Run `musefs scan` on the new places. The tracks of files that it recognises go along with them.
+3. Run `musefs scan` on the new places. The tracks of files that it recognises go along with them. If you want a link at
+   an old path, make it after this scan.
 4. See whether a track was left behind, with `--prune --recursive --dry-run`. It writes nothing. If it ends with
-   `0 missing, 0 would be pruned`, no track was left without a file, and you are done. That does not cover a file whose
-   old name another file has now: see [Files that took each other's names](#files-that-took-each-others-names).
+   `0 missing, 0 would be pruned`, you are done, unless
+   [something else is at an old path now](#if-something-else-is-at-the-old-path).
 
 ```bash
 musefs scan ~/Music --db library.db
@@ -25,8 +26,8 @@ scanned /home/me/Music: 1 added, 11 moved, 12000 already present, skipped 310, f
 ```
 
 If that is fewer than you moved, some were not recognised, and were added as new ones. The number alone does not prove
-that all went along, since it counts every file that was found elsewhere. The dry run does, and it lists the tracks
-without a file:
+that all went along, since it counts every file that was found elsewhere. The dry run lists the
+tracks whose file is gone:
 
 ```text
 would prune /home/me/Music/old name.flac: the file is gone
@@ -43,6 +44,15 @@ and look again.
 If only files that are gone for good are listed, you can
 [delete their tracks](maintenance.md#deleting-the-tracks-of-files-that-are-gone). **Never prune before the scan**: to a
 prune, a file that moved since the last scan is a file that is gone.
+
+### If something else is at the old path
+
+Then the old path is not gone. The scan does not take the file for a moved one, and the dry run does not list its track.
+
+- **A link**, to the new place or to nowhere, in place of the file or of a folder above it: remove the link, and look
+  again with the dry run. If the old path is listed now,
+  [bring the two together](#bringing-a-track-and-its-file-together-again), and make the link after that.
+- **Another file**: see [Files that took each other's names](#files-that-took-each-others-names).
 
 ### Bringing a track and its file together again
 
@@ -87,6 +97,7 @@ with a prune: see first what it would delete.
   track without a fingerprint cannot get one while its file is elsewhere. Run
   `musefs revalidate --checksum=fingerprint` *before* moving the files, and scan with the same flag afterwards.
 - **A file that several missing tracks match.** Only a unique match is moved.
+- **A file that left something at its old path**, such as [a link to the new place](#if-something-else-is-at-the-old-path).
 - **A file whose size, times or inode have changed** since the scan read it. It gets a track of its own.
 
 ## Copies
