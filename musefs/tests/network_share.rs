@@ -75,8 +75,8 @@ impl Share {
         let owner = share.dir.path().metadata().unwrap();
         let (kind, options, source) = match over {
             Over::Nfs(version) => {
-                // A FUSE filesystem has no number that NFS could go by.
-                let fsid = owner.ino() & 0x7fff_ffff | 1;
+                // A number that no other test has, since a FUSE filesystem has none to go by.
+                let fsid = (owner.ino() & 0x7fff_ffff).max(1);
                 run(sudo("exportfs")
                     .args([
                         "-o",

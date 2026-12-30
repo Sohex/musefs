@@ -71,8 +71,8 @@ impl Library {
                 }
             }
             On::Nfs(_) => {
-                // A number of its own, since a tmpfs has none to go by.
-                let fsid = meta.ino() & 0x7fff_ffff | 1;
+                // A number that no other test has, since a tmpfs has none to go by.
+                let fsid = (meta.ino() & 0x7fff_ffff).max(1);
                 let options = format!("rw,no_subtree_check,no_root_squash,insecure,fsid={fsid}");
                 run(sudo("exportfs")
                     .args(["-o", &options])
