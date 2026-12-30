@@ -64,7 +64,7 @@ here.
   whose audio holds a whole Ogg page serves that page unchanged ([#812]).
 - Work in the mount is limited before it can pile up ([#694]).
 
-See the [Changelog](changelog.md#200---2026-09-14) for the full list.
+See the [Changelog](changelog.md#200---2026-12-30) for the full list.
 
 ### Upgrading from v1.3.0
 
