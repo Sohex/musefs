@@ -267,6 +267,69 @@ mod milestone_tests {
         }
     }
 
+    fn renderer(mode: Mode) -> Renderer {
+        Renderer {
+            mode,
+            prev_done: AtomicU64::new(0),
+            started: Instant::now(),
+            last_line: AtomicU64::new(0),
+        }
+    }
+
+    /// A milestone gives a line at once, also for a file that failed or was left.
+    #[test]
+    fn a_milestone_is_told_without_waiting() {
+        let (done, total) = (1, 4);
+        let path = Path::new("a.flac");
+        for ev in [
+            ScanProgress::Ingested { done, total, path },
+            ScanProgress::Failed { done, total },
+            ScanProgress::Left { done, total },
+        ] {
+            let plain = renderer(Mode::Plain);
+            let line = plain.plain_line(&ev, Duration::ZERO);
+            assert_eq!(line.as_deref(), Some("processed 1/4 (25%)"));
+            assert_eq!(plain.plain_line(&ev, Duration::ZERO), None, "only once");
+        }
+    }
+
+    #[test]
+    fn the_bar_follows_the_scan() {
+        let bar = ProgressBar::hidden();
+        let shown = renderer(Mode::Tty(bar.clone()));
+        let now = || (bar.position(), bar.length(), bar.message());
+
+        shown.handle(ScanProgress::Discovered { found: 7 });
+        assert_eq!(bar.message(), "discovering files… 7 found");
+        bar.set_position(5);
+        shown.handle(ScanProgress::Walked { total: 3 });
+        assert_eq!((bar.position(), bar.length()), (0, Some(3)));
+        let path = Path::new("/lib/album/a.flac");
+        let total = 3;
+        shown.handle(ScanProgress::Ingested {
+            done: 1,
+            total,
+            path,
+        });
+        assert_eq!(now(), (1, Some(3), "a.flac".to_owned()));
+        // Neither blanks the name of the last file that was stored (#655).
+        shown.handle(ScanProgress::Failed { done: 2, total });
+        assert_eq!(now(), (2, Some(3), "a.flac".to_owned()));
+        shown.handle(ScanProgress::Left { done: 3, total });
+        assert_eq!(now(), (3, Some(3), "a.flac".to_owned()));
+    }
+
+    #[test]
+    fn the_bar_goes_when_the_scan_ends() {
+        let bar = ProgressBar::hidden();
+        let reporter = ScanReporter {
+            inner: Arc::new(renderer(Mode::Tty(bar.clone()))),
+        };
+        assert!(!bar.is_finished());
+        reporter.finish();
+        assert!(bar.is_finished());
+    }
+
     #[test]
     fn zero_total_is_none() {
         assert_eq!(next_milestone(0, 0, 0), None);

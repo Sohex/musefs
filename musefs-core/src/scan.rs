@@ -644,6 +644,34 @@ pub struct RevalidateStats {
     pub unread: u64,
 }
 
+impl RevalidateStats {
+    /// How much the pass left undone: files that failed or changed while they were read,
+    /// what the walk could not read, and tracks that a prune kept.
+    pub fn undone(&self) -> u64 {
+        self.failed + self.raced + self.unread + self.kept
+    }
+}
+
+#[cfg(test)]
+mod revalidate_stats_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_undone_is_what_failed_raced_was_not_read_or_was_kept() {
+        let stats = RevalidateStats {
+            updated: 100,
+            unchanged: 200,
+            missing: 400,
+            pruned: 800,
+            kept: 1,
+            failed: 2,
+            raced: 4,
+            unread: 8,
+        };
+        assert_eq!(stats.undone(), 15);
+    }
+}
+
 /// A track a prune would delete: see [`preview_prune`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
