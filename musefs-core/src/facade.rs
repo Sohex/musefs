@@ -14,6 +14,8 @@ use crate::reader::{HeaderCache, ResolvedFile, read_at_into, read_at_with_file_i
 use crate::template::Template;
 use crate::tree::{InodeAllocator, NodeKind, VirtualTree, track_of_inode};
 
+use folder_times::FolderTimes;
+
 /// How the mount serves file *contents*. The virtual tree is identical either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -158,8 +160,8 @@ pub struct Attr {
     pub inode: u64,
     pub is_dir: bool,
     pub size: u64,
-    /// `None` for a synthetic node — a virtual directory, which has no row and
-    /// no timestamp of its own.
+    /// `None` for a synthetic node — a virtual directory, which has no row. Its time
+    /// is [`Musefs::folder_time`].
     ///
     /// This used to be a bare `i64` where `0` meant both "synthetic" and "the
     /// Unix epoch", and the FUSE layer substituted the mount time for anything
@@ -180,14 +182,15 @@ pub struct Attr {
 #[derive(Clone)]
 pub struct TreeSnapshot(Arc<PublishedTree>);
 
-/// A virtual tree as [`Musefs`] publishes it: the tree, and where it falls in
-/// the order of publication.
+/// A virtual tree as [`Musefs`] publishes it: the tree, where it falls in the order of
+/// publication, and when its folders last changed.
 ///
-/// The generation sits beside the tree rather than in it because it is no part
+/// Those two sit beside the tree rather than in it because they are no part
 /// of what the tree *is*: two builds of the same store compare equal, and must.
 struct PublishedTree {
     generation: u64,
     tree: VirtualTree,
+    folder_times: FolderTimes,
     _counted: Counted,
 }
 
@@ -630,6 +633,7 @@ impl Musefs {
             tree: ArcSwap::from_pointee(PublishedTree {
                 generation: 0,
                 tree,
+                folder_times: FolderTimes::new(std::time::SystemTime::now()),
                 _counted: Counted::new(&trees),
             }),
             trees,
@@ -690,14 +694,28 @@ impl Musefs {
         TreeSnapshot(self.tree.load_full())
     }
 
-    /// Publish `tree` as the next generation. Callers are serialized — every
+    /// When this mount was opened.
+    pub fn mounted_at(&self) -> std::time::SystemTime {
+        self.tree.load().folder_times.mounted
+    }
+
+    /// When the entries of the folder `inode` last changed: when the mount was opened, if
+    /// they have not since.
+    pub fn folder_time(&self, inode: u64) -> std::time::SystemTime {
+        self.tree.load().folder_times.of(inode)
+    }
+
+    /// Publish `tree` as the next generation, in which the entries of `changed_folders` are
+    /// not those of the one before. Callers are serialized — every
     /// publish runs inside a refresh, and refreshes never overlap — so reading
     /// the current generation and storing its successor cannot interleave with
     /// another publish, and generations strictly increase.
-    fn publish_tree(&self, tree: VirtualTree) {
-        let generation = self.tree.load().generation + 1;
+    fn publish_tree(&self, tree: VirtualTree, changed_folders: &[u64]) {
+        let old = self.tree.load();
+        let now = std::time::SystemTime::now();
         self.tree.store(Arc::new(PublishedTree {
-            generation,
+            generation: old.generation + 1,
+            folder_times: old.folder_times.after_change(changed_folders, &tree, now),
             tree,
             _counted: Counted::new(&self.trees),
         }));
@@ -740,7 +758,7 @@ impl Musefs {
                             inode,
                             is_dir: true,
                             size: 0,
-                            // Synthetic: no row, so no timestamp of its own.
+                            // Synthetic: no row. See `folder_time`.
                             mtime: None,
                         });
                     }
@@ -1324,6 +1342,7 @@ impl Musefs {
     }
 }
 
+mod folder_times;
 mod refresh;
 
 #[cfg(test)]

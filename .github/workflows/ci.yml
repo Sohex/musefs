@@ -108,7 +108,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy for the tests that have to be named
-        run: cargo clippy -p musefs --test library_filesystems --test shared_mount -- -D warnings
+        run: cargo clippy -p musefs --test library_filesystems --test network_share --test shared_mount -- -D warnings
       - name: Rustdoc
         # The docs docs.rs publishes. Nothing else builds them, so broken or
         # private intra-doc links and stray HTML in doc comments accumulated
@@ -421,9 +421,10 @@ jobs:
         run: cargo test -p musefs -- --ignored
       - name: Install file servers and the tools for exFAT
         run: ./scripts/apt-install.sh samba cifs-utils nfs-kernel-server exfatprogs dosfstools
-      - name: Libraries on FAT, exFAT, NFS and SMB, and a mount that others use
+      - name: Libraries on FAT, exFAT, NFS and SMB, and a mount that others use or that is shared
         run: |
           cargo test -p musefs --test library_filesystems -- --ignored
+          cargo test -p musefs --test network_share -- --ignored
           cargo test -p musefs --test shared_mount -- --ignored
       - name: latencyfs end-to-end tests
         run: cargo test -p musefs-latencyfs -- --ignored

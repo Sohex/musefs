@@ -1,6 +1,9 @@
 //! What the tests that run the binary share. Not every one uses all of it.
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod servers;
+
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};

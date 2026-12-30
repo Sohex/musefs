@@ -75,7 +75,7 @@ fn virtual_mtime_to_system_time(m: VirtualMtime) -> Option<SystemTime> {
 /// inert for writes).
 ///
 /// A node with no `mtime` — a synthetic directory, which has no row — reports
-/// `fallback_mtime` (the mount time) so tools do not see a 1970 timestamp. That
+/// `folder_time`, [`Musefs::folder_time`](musefs_core::Musefs::folder_time). That
 /// used to be spelled "any `mtime_secs <= 0`", which made a legitimate
 /// epoch-zero file report the mount time, and would have done the same to every
 /// pre-epoch file once the store stopped refusing one (#696). The distinction is
@@ -86,12 +86,12 @@ pub(crate) fn to_file_attr(
     gid: u32,
     file_mode: u16,
     dir_mode: u16,
-    fallback_mtime: SystemTime,
+    folder_time: SystemTime,
 ) -> FileAttr {
     let mtime = attr
         .mtime
         .and_then(virtual_mtime_to_system_time)
-        .unwrap_or(fallback_mtime);
+        .unwrap_or(folder_time);
     let node = if attr.is_dir {
         (FileType::Directory, dir_mode, 2)
     } else {
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(fa.perm, 0o555);
         assert_eq!(fa.uid, 501);
         assert_eq!(fa.gid, 20);
-        // A synthetic node has no mtime and falls back to the mount time.
+        // A synthetic node has no mtime and gets the folder's time.
         assert_eq!(fa.mtime, fallback);
 
         let file = Attr {

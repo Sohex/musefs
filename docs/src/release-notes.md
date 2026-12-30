@@ -460,6 +460,19 @@ the default modes every account on the machine can read the music, and the metri
 `--expose-metrics`. To keep it to an owner and a group, add `--file-mode 440 --dir-mode 550`. Root can
 always read it.
 
+**The modification time of a folder moves** ([#944](https://github.com/Sohex/musefs/issues/944)) when something in it is added, removed or
+renamed. It used to be the time of the mount. NFS clients that share the mount see changes for it, and a
+program that skips folders by their time looks at those that changed. There is nothing to do.
+
+**If you share the mount with Samba 4.22 or later**, clients can go on showing old names after a retag. This was so
+before. [Whether to turn off its directory leases](guide/mounting.md#over-smb) is up to you: it
+affects every share of the server. With NFS 3, a song that is open can fail with ["Stale file
+handle"](guide/mounting.md#over-nfs).
+
+**If you copy songs to a NAS over NFS 4.2**, scan them on the NAS itself, or unmount the share and mount it
+again before you scan ([#945](https://github.com/Sohex/musefs/issues/945)). Otherwise [they can be refused
+later](guide/installation.md#songs-copied-to-a-nas-over-nfs-42), until you revalidate.
+
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
 That takes a file that was renamed since the last `scan` for a deleted one, and deletes its edited

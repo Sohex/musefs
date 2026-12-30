@@ -536,6 +536,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **NFS clients of a shared mount see retags and new songs** ([#944](https://github.com/Sohex/musefs/issues/944)). A client that had listed a folder
+  kept the old names until it mounted again. A folder now gets a new modification time when something in it
+  is added, removed or renamed. It used to have the time of the mount for as long as that lasted.
+  The guide has a section on [sharing the mount](docs/src/guide/mounting.md#sharing-the-mount-over-the-network),
+  with two limits that stay: with Samba 4.22 or later, clients can go on showing old names unless you turn
+  off its directory leases, and with NFS 3 a song that is open can fail with "Stale file handle".
+
+- **The guide says why songs that were copied to a NAS over NFS 4.2 can be refused** ([#945](https://github.com/Sohex/musefs/issues/945)): the
+  NFS server of Linux can replace their modification time after the scan.
+  [How to avoid it, and what helps](docs/src/guide/installation.md#songs-copied-to-a-nas-over-nfs-42).
+
 - **`--allow-other` lets other accounts in** ([#943](https://github.com/Sohex/musefs/pull/943)). With it, and with
   `--owner` or `--group`, every account but the one that mounted still got "Permission denied". With the
   default modes, [every account on the machine can now read such a mount](docs/src/release-notes.md#upgrading-from-v130),
