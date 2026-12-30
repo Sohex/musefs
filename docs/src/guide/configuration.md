@@ -24,8 +24,8 @@ musefs checks it first, and says so if the line is missing. The published contai
 | `--file-mode <OCTAL>` | `444` | Permission bits for regular files, in octal. The mount is read-only, so write bits are advertised but writes still fail with `EROFS`. |
 | `--dir-mode <OCTAL>` | `555` | Permission bits for directories, in octal. |
 
-**To let in only one user or group**, take the permissions of everyone else away. `--owner` and `--group` alone
-only change what is shown:
+**`--owner` or `--group` alone lets everyone in**, not just that user or group: each implies `--allow-other`, and `444`
+and `555` let every account read. To let in only one user or group, take the permissions of everyone else away:
 
 ```bash
 musefs mount /mnt/music --db library.db --group 1001 --file-mode 440 --dir-mode 550

@@ -116,22 +116,31 @@ Requires=musefs-initial-scan.service
 
 ## Upgrading to 2.0.0
 
-The mount refuses a store from 1.x, and its unit then starts over and over. Stop the units, upgrade, and start them
-again:
+The mount refuses a store from 1.x, and its unit then starts over and over. So:
+
+**1. Stop the units and upgrade.** Run `migrate` in a terminal, where it can ask, or add `--yes`:
 
 ```bash
 systemctl --user stop musefs.service musefs-scan.timer musefs-scan.service
 musefs migrate --db ~/.local/share/musefs/library.db   # your MUSEFS_DB
-systemctl --user start musefs.service musefs-scan.timer
 ```
 
-- Run `migrate` in a terminal, where it can ask, or add `--yes`.
-- Delete any line with `MUSEFS_REVALIDATE`, `MUSEFS_FAST` or `MUSEFS_STRICT` from `musefs.conf`. `scan` does not start
-  while one is set.
-- `musefs-scan.service` itself has changed too: copy the new one, and set your path in it again. The
-  [release notes](../release-notes.md#upgrading-from-v130) have the details.
-- The log warns about tracks that `have not been re-probed` until a
-  [revalidate](../guide/upgrading.md#the-revalidate-afterwards) has been through.
+**2. If you use the daily scan, replace `musefs-scan.service`** with the new one, and set your path in it again. The old
+one [deletes tracks](../release-notes.md#scripts-and-timers).
+
+**3. Delete any line with `MUSEFS_REVALIDATE`, `MUSEFS_FAST` or `MUSEFS_STRICT`** from `musefs.conf`. `scan` does not
+start while one is set.
+
+**4. Start the mount again**, and the timer if you use it:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start musefs.service
+systemctl --user start musefs-scan.timer   # only if you use the daily scan
+```
+
+The log warns about tracks that `have not been re-probed` until a
+[revalidate](../guide/upgrading.md#the-revalidate-afterwards) has been through.
 
 ## Hardening
 

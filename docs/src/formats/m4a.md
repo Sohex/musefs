@@ -1,7 +1,7 @@
 # M4A
 
-**In short:** all tags are kept, those that musefs has no name for as well, and so are chapters and the cover. The audio
-is served as it is. A fragmented file, or one with a video in it, [is not served](#what-is-not-served).
+**In short:** tags are kept, those that musefs has no name for as well, and so are chapters and the cover, with
+[a few exceptions](#lossy-edges), also [in QuickTime metadata](#what-keyed-metadata-loses). The audio is served as it is. A fragmented file, or one with a video in it, [is not served](#what-is-not-served).
 
 How musefs scans and synthesizes MP4-container audio (`.m4a`, `.m4b`). Only
 unfragmented files with exactly one audio (`soun`) track are accepted; chapter

@@ -1,6 +1,7 @@
 # The store & external-writer contract
 
-The store is one SQLite file. musefs reads all it serves from it, and it is the **interface that other tools write
+The store is one SQLite file. It has the tags and pictures that musefs serves, and where each original
+is, but no audio: that comes from the originals. And it is the **interface that other tools write
 to**: the beets, Picard and Lidarr plugins put their tags and pictures there, and yours can too.
 
 - **Writing a tool?** Read [the contract](#the-external-writer-contract). In Python, use
@@ -257,7 +258,8 @@ scanner already replaces a track's blocks by delete-then-insert. The update
 trigger bumps both the old and the new owner regardless.
 
 **Prefer `ON CONFLICT` to `OR REPLACE`.** `INSERT OR REPLACE` deletes the row in
-its way and inserts another, and SQLite fires no delete trigger for it. On
+its way and inserts another. SQLite fires the delete triggers for that row only with
+`PRAGMA recursive_triggers` on, which is off by default and in musefs. On
 `tracks` that gives the file a new id and drops the old row's tags and art with
 it; `tracks_changelog_bi` and `tracks_changelog_bu` log the old id, so a mount
 lets go of it. A row put back under an id used before starts its `content_version`
@@ -518,11 +520,12 @@ only the statement that fired it.
 Neither column is `UNIQUE` by design — duplicate-content tracks legitimately
 share both values. On a normal `scan`, when a probed file's path is not yet in
 the store and its fingerprint matches exactly one orphaned row (a row whose
-`backing_path` no longer exists on disk), the scanner retargets that row to
+`backing_path` no longer exists on disk), and the match is
+[confirmed as `--match` asks](../guide/moving-files.md#--match-how-a-match-is-confirmed), the scanner retargets that row to
 the new path in place, preserving its `id`, tags, and art rather than
 orphaning them. This is how musefs recovers from a backing-library move or
-reorganization: run `musefs scan` after moving files, and existing store rows
-follow their backing files to the new locations.
+reorganization: run `musefs scan` after moving files, and the rows of files
+that it recognises follow them to the new locations.
 
 ## The inode
 

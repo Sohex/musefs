@@ -140,7 +140,7 @@ binary are importable/on `PATH`.
 ## Try it
 
 1. Import a small album. Lidarr's library should then have symlinks to the downloaded files.
-2. Mount: `musefs mount /tmp/mnt --db "$MUSEFS_DB"`.
+2. Mount: `mkdir -p /tmp/mnt`, and then `musefs mount /tmp/mnt --db "$MUSEFS_DB"`.
 3. The album should be there with Lidarr's tags, and the downloaded files as they were.
 
 If you have music in Lidarr already, go on with [Manual backfill](#manual-backfill), or with

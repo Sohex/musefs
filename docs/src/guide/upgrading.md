@@ -205,7 +205,7 @@ The refused rows were written before the constraint that now refuses them, or by
 musefs: refusing to upgrade library.db: 2 row(s) would be rejected. Pass --repair to delete 1 and correct 1, or fix them yourself first. The upgrade changes nothing until this is resolved
 ```
 
-You can fix the rows with whatever wrote them, or run `musefs migrate --repair`. **`--repair` deletes them**,
+You can fix the rows with whatever wrote them, or run `musefs migrate --db library.db --repair`. **`--repair` deletes them**,
 apart from pictures, which it can correct:
 
 - It deletes only after the copy has been written, so the rows are still in there.

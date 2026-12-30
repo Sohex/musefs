@@ -139,12 +139,13 @@ done and before the rest of this list, since what they find changes the branch.
    `cargo +nightly fuzz build` rebuilds it; commit that too.
 5. Promote the changelogs. In both `CHANGELOG.md` and `docs/src/changelog.md`,
    rename `## [Unreleased]` to `## [X.Y.Z] - <date>` and open a fresh, empty
-   `## [Unreleased]` above it. Then update each file's footer link definitions:
+   `## [Unreleased]` above it. If there is a heading for the version already, do
+   not add a second: move what is under `## [Unreleased]` to it, and set its date to
+   the day of the release, in `contrib/CHANGELOG.md` too, and in the link to it in
+   `docs/src/release-notes.md`. Then update each file's footer link definitions:
    point `[Unreleased]` at `compare/vX.Y.Z...HEAD` and add
    `[X.Y.Z]: https://github.com/Sohex/musefs/releases/tag/vX.Y.Z`. Without the
-   definition, GitHub renders the new heading with literal brackets. If the version
-   has a heading already, set its date to the day of the release, in
-   `contrib/CHANGELOG.md` too, and in the link to it in `docs/src/release-notes.md`. Finally,
+   definition, GitHub renders the new heading with literal brackets. Finally,
    confirm `docs/src/release-notes.md` has a `## vX.Y.Z` section, with upgrade
    steps where the release needs any, and that its issue link definitions cover
    every `[#N]` it cites.

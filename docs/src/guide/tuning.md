@@ -46,7 +46,8 @@ With `--keep-cache`, a file that is opened again comes from memory. That was abo
 disk or NFS.
 
 - **After an edit in the store**, the mount's next refresh drops what is cached of the files concerned, with this
-  setting on or off.
+  setting on or off. On FreeBSD, with this setting on, the kernel can go on serving the old contents
+  ([what to do](installation.md#freebsd)).
 - **If an original is rewritten in place**, the store does not know. A file that is open can go on being served from
   the cache. The next time it is opened, that fails with an I/O error (`EIO`) if the file's size, times or inode
   changed. On a filesystem with coarse times, a rewrite of the same size can change none of them.
@@ -57,9 +58,9 @@ disk or NFS.
   slow network. Edits take as long as that to show up.
 - **`--trust-backing-mtime`** saves one look at the original for each file that is listed. Use it only where that is
   slow: NFS, SMB, or disks that spin down. If an original changes without the store knowing, its size and time can
-  be out of date until it is opened. Every open, and every read that reaches musefs, still checks the file, so no
-  byte of a changed file gets through musefs. What the kernel has cached is another matter
-  ([above](#the-kernels-cache)).
+  be out of date until it is opened. Every open, and every read that reaches musefs, still checks the file's size, times and
+  inode, and refuses it if one changed. A rewrite that changes none of them is not noticed, nor is what the kernel has
+  cached checked ([above](#the-kernels-cache)).
 
 ### Workers
 

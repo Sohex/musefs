@@ -13,7 +13,8 @@
 | how changed files are noticed | [other filesystems](#libraries-on-other-filesystems) |
 | dependencies | [advisories and licenses](#dependency-advisories--licenses) |
 
-CI runs these on a pull request, some only if it touches what they are about. Once a week, it runs the harnesses that
+CI runs these on a pull request, some only if it touches what they are about. The fuzz build is one: it runs for
+`musefs-format/` and `fuzz/`, so after a change to the API of `musefs-core` or `musefs-db`, run it yourself. Once a week, it runs the harnesses that
 take a seed on random ones ([`harnesses.yml`](https://github.com/Sohex/musefs/blob/main/.github/workflows/harnesses.yml)).
 
 ## What a test has to be

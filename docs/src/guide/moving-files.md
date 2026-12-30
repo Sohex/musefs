@@ -55,9 +55,10 @@ The edited tags of such a file are still in the store, on the old track, and a s
    If it says `kept … because … is empty`, moving the files back has emptied their new folder. Delete that folder, and
    look again. Otherwise the second tracks stay, and step 4 does not work.
 
-3. If only those are listed, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones what they are
-   recognised by.
-4. Move the files again, and scan as in step 1.
+3. If only those are listed, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones
+   what they are recognised by.
+4. Move the files again, and scan as in step 1. If several files are identical, move and scan them one at a time: a
+   file that two missing tracks match is not recognised.
 
 **Give `--checksum=full` each time.** Without it, a `MUSEFS_CHECKSUM=none` that is set somewhere goes on applying, and the
 file is not recognised this time either. With `full` it works under `MUSEFS_MATCH=strict` too. It reads every file whole,
@@ -65,7 +66,8 @@ so for a large library name a smaller folder that has both the old and the new p
 
 **If a file was also rewritten**, by a tagger for example, it depends on the fingerprints. If the old or the new track has
 none, the steps work as above. If both have one, step 2 skips the file as `another-track`, and nothing is deleted. Then
-edit the new track instead, and prune the old one after that.
+move the file to its new path again, and scan. Make your edits again on the new track. After that, the old one can go
+with a prune: see first what it would delete.
 
 ## What is not recognised
 

@@ -3,8 +3,9 @@
 A served file has new metadata, made from the store, and the audio of the original, byte for byte. Each format has a page
 that begins with what it keeps and loses, and then says how the file is put together.
 
-musefs goes by the extension of the original. If a file with one of these cannot be served, the scan names it
-([which ones](../guide/scanning.md#files-musefs-does-not-serve)).
+musefs goes by the extension of the original. The scan names the files with one of these that it
+refuses ([which ones](../guide/scanning.md#files-musefs-does-not-serve)). A few limits show only when a file is opened,
+such as [the size of a served WAV](wav.md#riff-form-size-enforcement).
 
 | Format | Extensions | What is synthesized |
 | ------ | ---------- | ------------------- |

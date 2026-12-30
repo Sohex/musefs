@@ -10,8 +10,8 @@ or `apk add fuse3`).
 cargo install musefs    # needs a Rust toolchain, a C compiler and make
 ```
 
-To avoid compiling, take a [prebuilt binary](installation.md#prebuilt-binaries) or a
-[container image](containers.md).
+To avoid compiling, take a [prebuilt binary](installation.md#prebuilt-binaries). There is a container image too: follow
+[Running in containers](containers.md) for that, in place of the steps below.
 
 **2. Scan your library.** This reads the tags and art of your files into a database, the *store*.
 
@@ -29,7 +29,7 @@ musefs mount ~/mnt/music --db library.db \
 
 `~/mnt/music` now has your library as `Album Artist/Album/Title.flac`. The metadata of each file is
 made from the store, in front of your original, untouched audio. `mount` keeps running until you
-press Ctrl-C or run `fusermount3 -u ~/mnt/music`.
+press Ctrl-C or run `fusermount3 -u ~/mnt/music`, or `umount ~/mnt/music` on FreeBSD and macOS.
 
 ## Where to go next
 

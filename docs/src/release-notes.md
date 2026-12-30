@@ -77,7 +77,8 @@ See the [Changelog](changelog.md#200---2026-12-30) for the full list.
 4. **Run `musefs migrate --db library.db`**, and say yes to the revalidate that it offers. Have your drives connected.
 5. **Look at your `--template`**, if you use one: [some tags have new names](#names-of-tags-in-path-templates).
 6. **Mount again.**
-7. **Sync once from your tagger**: `beet musefs`, `musefs-lidarr-sync --all`, or "Sync to musefs" in Picard.
+7. **Sync once from your tagger**: `beet musefs`, "Sync to musefs" in Picard, or `musefs-lidarr-sync --all`. That last one
+   only if a single Lidarr writes to the store: two [remove each other's tracks](integrations/lidarr.md#notes).
 
 Then see which of these are about you:
 
@@ -412,7 +413,8 @@ not start until `musefs migrate` has run on the store's volume. Pin `:1.3.0` or 
 
 #### Scripts and timers
 
-**`migrate` in a script** needs `--yes`, since nobody is there to ask, and `--revalidate` if you want that.
+**`migrate` in a script** needs `--yes`, or `MUSEFS_YES=true` in its environment, since nobody is there to ask. Add
+`--revalidate` if you want that.
 
 **The systemd timer that we ship no longer prunes** ([#889](https://github.com/Sohex/musefs/issues/889)).
 Your copy of `musefs-scan.service` stays as it is, with `revalidate --prune`, until you replace it.
