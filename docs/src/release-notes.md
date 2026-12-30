@@ -96,6 +96,16 @@ Then see which of these are about you:
 | wrote something that writes to the store | [External writers](#external-writers) |
 | use the Rust crates | [Rust crate API](#rust-crate-api) |
 
+#### Files that swapped names
+
+**`revalidate` refuses a file that is another track's** ([#890](https://github.com/Sohex/musefs/issues/890)).
+After files swapped names, or an album was renumbered, it used to accept them, and each title played
+another song. Now it names them and exits `2`, on each run until
+[you settle it](guide/moving-files.md#files-that-took-each-others-names). It goes by the stored
+fingerprints, which the upgrade clears. So it finds nothing wrong with files that were renamed before
+the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
+replaces the tags you edited.
+
 #### The store
 
 ```bash
@@ -160,16 +170,6 @@ tags, and puts these right:
 
 Until it has been through, `mount`, `scan` and `revalidate` warn with the number of tracks left ([#705]). If a file fails
 or is not there, `migrate` exits with `2` ([#750]) and [says what to do](guide/upgrading.md#the-revalidate-afterwards).
-
-#### Files that swapped names
-
-**`revalidate` refuses a file that is another track's** ([#890](https://github.com/Sohex/musefs/issues/890)).
-After files swapped names, or an album was renumbered, it used to accept them, and each title played
-another song. Now it names them and exits `2`, on each run until
-[you settle it](guide/moving-files.md#files-that-took-each-others-names). It goes by the stored
-fingerprints, which the upgrade clears. So it finds nothing wrong with files that were renamed before
-the first `revalidate`: put them in order before you upgrade, or run `scan --force` on them, which
-replaces the tags you edited.
 
 #### New songs from a plain scan
 
