@@ -166,6 +166,24 @@ mod preflight_tests {
         assert!(preflight_decision(true, true, None).is_ok());
     }
 
+    /// Before the mount it is asked of this process and this machine.
+    #[test]
+    fn the_guard_goes_by_the_user_and_the_file() {
+        assert!(check_allow_other(false).is_ok());
+        let allowed = rustix::process::geteuid().is_root()
+            || std::fs::read_to_string("/etc/fuse.conf").is_ok_and(|conf| {
+                conf.lines().any(|line| {
+                    let setting = line.split_once('#').map_or(line, |(before, _)| before);
+                    setting.trim() == "user_allow_other"
+                })
+            });
+        let checked = check_allow_other(true);
+        assert_eq!(checked.is_ok(), allowed, "{checked:?}");
+        if let Err(e) = checked {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
     #[test]
     fn preflight_requires_directive_for_nonroot() {
         assert!(preflight_decision(true, false, Some("user_allow_other")).is_ok());

@@ -2542,7 +2542,8 @@ see the [Release notes](release-notes.md).
 
 - **The command line is tested by mutation too.** An audit of what the mutation tests skipped found questions
   that `migrate` asks, reports that it prints and steps of an unmount that no test checked. They have tests now, as have
-  the caps and the metrics of a mount. `musefs-cli` and ten mutants of `musefs-core` are no longer skipped, and CI
+  the caps and the metrics of a mount. `musefs-cli`, the mount code of `musefs-fuse` and some thirty mutants of the other crates are no longer skipped, the weekly run takes
+  every file, and CI
   downloads cargo-mutants instead of compiling it. The audit also found that the buffer of a read of more than 2 MiB kept its
   memory; it gives it back now.
 

@@ -47,7 +47,10 @@ fn mount_one_track(
 
     let fs = Musefs::open(db, config_with_mode(mode)).unwrap();
     let mountpoint = tempfile::tempdir().unwrap();
-    let session = musefs_fuse::spawn(fs, mountpoint.path(), "musefs-passthrough-test").unwrap();
+    let mut fuse_config = musefs_fuse::FuseConfig::default();
+    fuse_config.expose_metrics = true;
+    let name = "musefs-passthrough-test";
+    let session = musefs_fuse::spawn_with(fs, mountpoint.path(), name, fuse_config).unwrap();
     let mnt = mountpoint.keep(); // keep mount alive for the test's duration
     let virt = mnt.join("Alpha").join("Track.flac");
     (flac, virt, session, backing, mnt)
@@ -116,6 +119,40 @@ fn structure_only_reads_are_kernel_passthrough() {
     // map entry; session drop tears down the channel) — a regression there
     // manifests as a hang here.
     drop(f);
+    drop(session);
+}
+
+/// How many files the kernel reads by itself, by the metrics.
+fn passed_through(mnt: &std::path::Path) -> u64 {
+    let text = std::fs::read_to_string(mnt.join(".musefs-metrics/metrics")).unwrap();
+    let name = "musefs_passthrough_active ";
+    let value = text.lines().find_map(|line| line.strip_prefix(name));
+    value.unwrap().parse().unwrap()
+}
+
+/// What is registered with the kernel keeps the file open, so it goes with the handle.
+#[test]
+#[ignore = "real mount; needs /dev/fuse + kernel >= 6.9 + CAP_SYS_ADMIN — build as user, run test binary via sudo"]
+fn a_file_that_the_kernel_reads_is_let_go_when_it_is_closed() {
+    if !kernel_supports_passthrough() {
+        skip_unless_required("kernel < 6.9: no FUSE passthrough");
+        return;
+    }
+    if !have_cap_sys_admin() {
+        skip_unless_required("no CAP_SYS_ADMIN (run the test binary via sudo)");
+        return;
+    }
+    let (_bytes, virt, session, _backing, mnt) = mount_one_track(Mode::StructureOnly);
+    assert_eq!(passed_through(&mnt), 0);
+    let file = std::fs::File::open(&virt).unwrap();
+    assert_eq!(passed_through(&mnt), 1);
+    drop(file);
+    // The kernel tells of a close without waiting for it to be done.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while passed_through(&mnt) != 0 {
+        assert!(std::time::Instant::now() < end, "it is still registered");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     drop(session);
 }
 

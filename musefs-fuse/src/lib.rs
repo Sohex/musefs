@@ -3343,6 +3343,58 @@ mod tests {
         );
     }
 
+    /// The caller tells the user, so an error of a mount has to come back.
+    #[test]
+    fn a_mount_on_a_folder_that_is_not_there_is_an_error() {
+        let core = || {
+            let db = musefs_db::Db::open_in_memory().unwrap();
+            Musefs::open(db, musefs_core::MountConfig::default()).unwrap()
+        };
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        assert!(mount(core(), &gone, "musefs").is_err());
+        assert!(mount_with(core(), &gone, "musefs", FuseConfig::default()).is_err());
+    }
+
+    /// One listing may have as many lookups under way as can run.
+    #[test]
+    fn a_listing_uses_all_workers_that_are_not_kept_for_reads() {
+        let workers = Workers::new(ThreadPool::new(8), 100);
+        assert_eq!(workers.listing_share(), workers.pool.others_max());
+        assert!(workers.listing_share() > 1);
+    }
+
+    /// Passthrough is for a mount that serves the files as they are.
+    #[test]
+    fn only_a_mount_without_new_tags_prepares_for_passthrough() {
+        use musefs_core::Mode::{StructureOnly, Synthesis};
+        for mode in [StructureOnly, Synthesis] {
+            let mut config = musefs_core::MountConfig::default();
+            config.mode = mode;
+            let db = musefs_db::Db::open_in_memory().unwrap();
+            let fs = MusefsFs::new(Musefs::open(db, config).unwrap(), FuseConfig::default());
+            let expected = platform::passthrough::PassthroughState::new(mode == StructureOnly);
+            assert_eq!(fs.passthrough.telemetry(), expected.telemetry(), "{mode:?}");
+        }
+    }
+
+    /// #867: whoever unmounts may use the store next, so a refresh ends first.
+    #[test]
+    fn an_unmount_waits_for_a_refresh() {
+        let (_d, fs) = test_fs();
+        let pending = Arc::clone(&fs.poll_pending);
+        pending.store(true, Ordering::SeqCst);
+        let refresh = {
+            let pending = Arc::clone(&pending);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                pending.store(false, Ordering::SeqCst);
+            })
+        };
+        drop(fs);
+        assert!(!pending.load(Ordering::SeqCst), "it did not wait");
+        refresh.join().unwrap();
+    }
+
     #[test]
     fn fire_poll_refresh_clears_gate_after_task() {
         let (_d, fs) = test_fs();
@@ -3388,6 +3440,31 @@ mod tests {
             metrics_dir::METRICS_DIR_INO,
             metrics_dir::METRICS_DIR_NAME
         ));
+    }
+
+    #[test]
+    fn what_the_tree_lists_may_be_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+        db.upsert_track(&musefs_db::NewTrack {
+            backing_path: dir.path().join("a.flac"),
+            format: musefs_db::Format::Flac,
+            audio_offset: 0,
+            audio_length: 10,
+            backing_size: 10,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        })
+        .unwrap();
+        let mut config = musefs_core::MountConfig::default();
+        config.template = "song".to_string();
+        let core = Musefs::open(db, config).unwrap();
+        let root = musefs_core::VirtualTree::ROOT;
+        let song = core.lookup(root, "song.flac").unwrap();
+        let now = core.tree_snapshot();
+        assert!(still_listed(&now, root, song, "song.flac"));
+        assert!(!still_listed(&now, root, song, "renamed.flac"));
     }
 
     /// #695: tag 0 is the plain index a held listing always used, and a tag

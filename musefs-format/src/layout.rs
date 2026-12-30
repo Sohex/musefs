@@ -218,6 +218,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_segment_is_empty_if_it_has_no_bytes() {
+        assert!(Segment::Inline(Vec::new()).is_empty());
+        assert!(!Segment::Inline(vec![0]).is_empty());
+    }
+
+    #[test]
     fn validate_rejects_raw_ogg_art_slice_past_source() {
         let seg = Segment::OggArtSlice {
             art_id: 1,

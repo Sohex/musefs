@@ -257,7 +257,7 @@ workspace and the `contrib/` packages cuts both tags, `vX.Y.Z` and
   expensive jobs at the *job* level — the aggregators still report.
 - Three more workflows run on PRs, filtered by path and not required checks:
   the fuzz smoke (`fuzz.yml`: `musefs-format/**`, `fuzz/**`, the workflow),
-  the in-diff mutation gate (`mutants.yml`: `musefs-db/**`, `musefs-core/**`, `musefs-cli/**`, `musefs/**`,
+  the in-diff mutation gate (`mutants.yml`: `musefs-db/**`, `musefs-core/**`, `musefs-fuse/**`, `musefs-cli/**`, `musefs/**`,
   `musefs-format/**`, `scripts/mutants.sh`, `.cargo/mutants.toml`,
   `scripts/check_mutant_anchors.py`, the workflow), and the security audit
   (`audit.yml`: `**/Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`, the

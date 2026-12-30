@@ -1,4 +1,4 @@
-//! E2E: what is closed is let go, and closing gives no error.
+//! E2E: what is closed is let go, closing gives no error, and a file may be read.
 //!
 //! Run with:
 //!   cargo test -p musefs-fuse --test closing -- --ignored
@@ -79,5 +79,20 @@ fn closing_a_file_gives_no_error() {
         let out = out.output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(out.stderr.is_empty(), "{out:?}");
+    });
+}
+
+/// Musefs has to answer, or the kernel reports an I/O error for a file that can be read.
+#[test]
+#[ignore = "requires /dev/fuse + fusermount3; run with --ignored"]
+fn a_program_that_asks_may_read_a_file() {
+    use rustix::fs::{Access, access};
+    mounted(|mount| {
+        let song = mount.join("Alice/Song.flac");
+        assert_eq!(access(&song, Access::READ_OK), Ok(()));
+        assert_eq!(
+            access(&song, Access::WRITE_OK),
+            Err(rustix::io::Errno::ROFS)
+        );
     });
 }

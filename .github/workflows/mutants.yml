@@ -6,6 +6,7 @@ on:
       - 'musefs-db/**'
       - 'musefs-core/**'
       - 'musefs-format/**'
+      - 'musefs-fuse/**'
       - 'musefs-cli/**'
       - 'musefs/**'
       - 'scripts/mutants.sh'
@@ -69,7 +70,7 @@ jobs:
     # at least 5, and emits a matrix of `i/n` shards the `in-diff` job runs in
     # parallel (n == 1 for <=5, i.e. a single runner identical to the unsharded
     # gate, since each shard first builds and tests the code without a mutant).
-    # musefs-core, musefs-cli and the rest are sharded each on their own, since they
+    # musefs-core, musefs-cli, musefs-fuse and the rest are sharded each on their own, since they
     # are tested in different ways (scripts/mutants.sh --in-diff).
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -114,7 +115,7 @@ jobs:
           # jobs, so `--shard i/n` partitions exactly this set (--list is
           # parse-only; no build, no tests).
           pairs=""
-          for leg in musefs-core musefs-cli rest; do
+          for leg in musefs-core musefs-cli musefs-fuse rest; do
             count="$(MUTANTS_LIST=1 scripts/mutants.sh --in-diff mutants.diff "$leg" | wc -l)"
             echo "$leg: $count in-diff mutants"
             [ "$count" -eq 0 ] || pairs="$pairs $leg:$count"
@@ -170,8 +171,8 @@ jobs:
           git diff "$BASE_SHA...HEAD" -- '*.rs' > mutants.diff
           echo "Changed Rust lines:"; wc -l mutants.diff
       - name: Install FUSE
-        # The tests that stop a real mount are in this leg only.
-        if: matrix.leg == 'musefs-cli'
+        # Only these two legs mount in their tests.
+        if: matrix.leg == 'musefs-cli' || matrix.leg == 'musefs-fuse'
         run: ./scripts/apt-install.sh fuse3
       - name: Mutate changed lines (shard ${{ matrix.label }})
         # musefs-latencyfs is left out: only its mounted tests can catch its mutants,
@@ -289,8 +290,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Install FUSE
-        # Only these two legs mount in their tests.
-        if: matrix.crate == 'musefs-latencyfs' || matrix.crate == 'musefs-cli'
+        # Only these legs mount in their tests.
+        if: contains(fromJSON('["musefs-latencyfs", "musefs-cli", "musefs-fuse"]'), matrix.crate)
         run: ./scripts/apt-install.sh fuse3
       - name: Install cargo-mutants
         # The action's commit fixes the version: 27.1.0.

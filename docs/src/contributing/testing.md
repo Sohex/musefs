@@ -375,11 +375,12 @@ git diff "$(git merge-base main HEAD)...HEAD" -- '*.rs' > mutants.diff
 scripts/mutants.sh --in-diff mutants.diff
 ```
 
-It has three legs, and a name after the diff runs only that one:
+It has four legs, and a name after the diff runs only that one:
 
 - `musefs-core`, with the `metrics` feature, which the tests that count reads need;
 - `musefs-cli`, with its own tests and those of the `musefs` binary, which see what a process prints. Two of them stop a real
   mount, so this leg needs `/dev/fuse` and `fusermount3`;
+- `musefs-fuse`, with `metrics` and with the tests that mount, so it needs the same two;
 - `rest`, the other crates but `musefs-latencyfs`, each with its own tests.
 
 What survived is in `mutants-out/in-diff/<leg>/mutants.out/missed.txt`.
@@ -412,12 +413,14 @@ What survived is in `mutants-out/in-diff/<leg>/mutants.out/missed.txt`.
 `scripts/mutants.sh` wraps `cargo-mutants` for the logic-bearing crates;
 the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
 `musefs-format`, `musefs-fuse`, `musefs-cli` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
-`exclude_globs` permanently exclude `musefs/**`, the
-feature-gated `musefs-core/src/metrics.rs`, and, in `musefs-fuse`,
-`src/lib.rs` and `src/platform/**`. The rest of `musefs-fuse` —
-`src/convert.rs`'s pure helpers — is mutated. `musefs-latencyfs` carries real
-logic and needs `/dev/fuse` to kill its mutants, so its leg installs `fuse3` and
-runs the mounted `#[ignore]`d tests.
+`exclude_globs` permanently exclude `musefs/**` and the
+feature-gated `musefs-core/src/metrics.rs`. All other files are mutated, so a new one
+needs no entry anywhere, but for `musefs-latencyfs`: `scripts/mutants.sh` names its one file. `musefs-fuse`, `musefs-cli` and `musefs-latencyfs` need
+`/dev/fuse` to kill their mutants, so their legs install `fuse3` and
+run the mounted `#[ignore]`d tests.
+
+Not on Linux, or not without root, are a few mutants of `musefs-fuse/src/platform/`: each is in the list with
+that reason. The `e2e` job runs the tests of kernel passthrough as root.
 
 #### Leaving a mutant out
 
