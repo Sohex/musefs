@@ -31,7 +31,10 @@ there, its track did not go along:
 would prune /home/me/Music/old name.flac: the file is gone
 ```
 
-Its edited tags are still in the store, on that old track, and a second track has the new path.
+A folder that is empty now is not listed file by file. The dry run says `kept … because … is empty` instead
+([why](maintenance.md#what-a-prune-keeps)). Delete the folder if you emptied it yourself, and look again.
+
+The edited tags of such a file are still in the store, on the old track, and a second track has the new path.
 
 ### Bringing a track and its file together again
 
@@ -49,7 +52,10 @@ Its edited tags are still in the store, on that old track, and a second track ha
    musefs revalidate ~/Music --db library.db --checksum=full --prune --recursive --dry-run
    ```
 
-3. If so, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones what they are
+   If it says `kept … because … is empty`, moving the files back has emptied their new folder. Delete that folder, and
+   look again. Otherwise the second tracks stay, and step 4 does not work.
+
+3. If only those are listed, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones what they are
    recognised by.
 4. Move the files again, and scan as in step 1.
 
