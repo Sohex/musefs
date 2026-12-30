@@ -1653,9 +1653,10 @@ where = [
   "docs/src/release-notes.md",
 ]
 reason = """
-Who sorts albums by year and has whole dates in the tags cannot do it with a template. Only for the original date from
-beets is there a way round it. The cut is for what `year` does not cover: folders by the first letter
-(`${albumartist:.1}`), or the year of a date that ends in it (`${date:-.4}`).
+Who sorts albums by year and has whole dates in the tags cannot do it with a template. With beets there is a way round
+it: a line under `fields:` in its config stores either year as a tag of its own, such as `year: release_year` or
+`original_year: original_year`. For files that beets has not synced there is none. The cut is for what `year` does not
+cover: folders by the first letter (`${albumartist:.1}`), or the year of a date that ends in it (`${date:-.4}`).
 """
 cost = """
 - A tag key that ends in `:year`, or in `:.` or `:-.` and a number from 1 to 255, is looked up without that end if it is
@@ -1671,7 +1672,7 @@ cost = """
   does not tell them apart (`--case-insensitive`, the default on macOS).
 """
 alternatives = """
-- Nothing: `original_year: original_year` in the beets config stays the only way.
+- Nothing: who uses beets can store either year a second time, with a line in its config, and all others have no way.
 - Only `year`: less to explain, but no folders by letter, and nothing for a date that ends in the year.
 - Only the cut: `${date:.4}` gives nonsense for a date written another way, and does not go on to the next field.
 - `year` finds four digits anywhere: it reads `05.04.1999`, but also finds a year in other text.
