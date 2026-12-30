@@ -15,6 +15,7 @@ use crate::probe::Extent;
 use crate::size;
 use crate::skipped::Skipped;
 
+mod credits;
 mod frame;
 mod front;
 mod legacy;
@@ -22,6 +23,7 @@ mod merge;
 mod trailer;
 mod walk;
 
+pub use credits::{credits_as_text, is_credits_frame};
 pub(crate) use merge::read_one;
 pub use merge::{Mp3Metadata, read_leading, read_leading_text, read_metadata};
 pub use trailer::{Mp3Trailer, locate_trailer};
@@ -440,6 +442,8 @@ pub fn build_id3v2_segments(
         reject_embedded_nul("tag key", &t.key)?;
     }
     let tags = &*split_rows(tags);
+    let (credits, tags) = credits::frames(tags, binary_tags);
+    let tags = &*tags;
     for art in arts {
         reject_embedded_nul("art mime", &art.mime)?;
         reject_embedded_nul("art description", &art.description)?;
@@ -457,7 +461,10 @@ pub fn build_id3v2_segments(
     let (promoted, rest) = split_promoted(&tags);
     // Each spelling of these is a field of its own, so they are not to be grouped as one.
     let (spelled, rest): (Vec<&TagInput>, Vec<_>) = rest.into_iter().partition(|t| {
-        crate::tagmap::key_to_id3(&t.key) == Some(crate::tagmap::Id3Slot::AsSpelled)
+        matches!(
+            crate::tagmap::key_to_id3(&t.key),
+            Some(crate::tagmap::Id3Slot::AsSpelled | crate::tagmap::Id3Slot::Credit)
+        )
     });
     let mut groups: Vec<(Cow<str>, Vec<&TagInput>)> = Vec::new();
     for tag in spelled {
@@ -491,7 +498,7 @@ pub fn build_id3v2_segments(
                 buf.extend_from_slice(&data);
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
-            Some(crate::tagmap::Id3Slot::AsSpelled) => {
+            Some(crate::tagmap::Id3Slot::AsSpelled | crate::tagmap::Id3Slot::Credit) => {
                 let data = txxx_frame_data(key, &joined);
                 push_frame_header(&mut buf, b"TXXX", data.len())?;
                 buf.extend_from_slice(&data);
@@ -528,6 +535,12 @@ pub fn build_id3v2_segments(
                 frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
             }
         }
+    }
+
+    for (id, data) in credits {
+        push_frame_header(&mut buf, id, data.len())?;
+        buf.extend_from_slice(&data);
+        frames_len = size::checked_add(frames_len, 10 + data.len() as u64)?;
     }
 
     // Rebuilt promoted frames (POPM from rating/playcount, UFID from MBID).
@@ -839,7 +852,8 @@ pub(crate) const MUSICBRAINZ_UFID_OWNER: &str = "http://musicbrainz.org";
 ///   frames are NOT in `opaque`.
 ///
 /// - `TIPL`, `TMCL`, `CHAP` and `CTOC` are opaque too. v2.3's `IPLS` is read as the
-///   `TIPL` that replaces it, whose contents are laid out alike (#817).
+///   `TIPL` that replaces it, whose contents are laid out alike (#817). A scan makes text
+///   of `TIPL` and `TMCL` once all tags are merged: see [`credits_as_text`].
 ///
 /// Other text (`T***`), `COMM`, `USLT`, `APIC` are handled by
 /// `read_tags`/`read_pictures` and skipped. Of a v2.2 tag, whose ids are three
@@ -1114,6 +1128,17 @@ mod tests {
             }
         }
         ids
+    }
+
+    #[test]
+    fn frames_of_credits_count_towards_the_length_of_the_tag() {
+        let tags = ["producer", "performer", "title"].map(|key| TagInput::new(key, "Ann"));
+        let (segments, len) = build_id3v2_segments(&tags, &[], &[]).unwrap();
+        let [Segment::Inline(header), Segment::Inline(frames)] = &segments[..] else {
+            panic!("{segments:?}");
+        };
+        assert_eq!(len, (header.len() + frames.len()) as u64);
+        assert_eq!(header[6..], syncsafe(u32::try_from(frames.len()).unwrap()));
     }
 
     /// #817: rows an older version stored, which cannot go into a v2.4 tag as they are.

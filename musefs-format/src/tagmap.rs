@@ -19,6 +19,9 @@ pub(crate) enum Id3Slot {
     /// `TXXX` frames named as the key is spelled, for what does not go to a frame that is
     /// rebuilt from the key itself. A scan takes no other spelling for that key.
     AsSpelled,
+    /// A role in `TIPL`, which `mp3::credits` builds. Where it cannot, and for any other
+    /// spelling, as [`Self::AsSpelled`].
+    Credit,
     /// The `COMM` comment frame.
     Comment,
     /// The `USLT` unsynchronised-lyrics frame.
@@ -265,11 +268,12 @@ const VOCAB: &[Entry] = &[
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "REMIXER"),
         vorbis: "REMIXER",
     },
-    // beets looks for just this spelling in an M4A, and Picard for any. In an MP3 it belongs in
-    // `TIPL` (#937).
+    // beets looks for just this spelling in an M4A, and Picard for any. An MP3 has it in `TIPL`,
+    // and in a `TXXX` only if the store has that frame whole. A `TXXX` in another spelling is a
+    // tag of its own, as for the other credits.
     Entry {
         key: "arranger",
-        id3: Id3Slot::Txxx("ARRANGER"),
+        id3: Id3Slot::Credit,
         mp4: Mp4Slot::Freeform("com.apple.iTunes", "Arranger"),
         vorbis: "ARRANGER",
     },

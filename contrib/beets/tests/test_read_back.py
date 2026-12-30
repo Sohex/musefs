@@ -21,9 +21,9 @@ from beetsplug import _core  # noqa: E402
 pytestmark = pytest.mark.e2e
 
 FORMATS = ["flac", "mp3", "m4a", "opus", "ogg", "wav"]  # mediafile does not read Ogg FLAC
-# Fields that beets does not find in the served file. Take one out when it reads: the test fails
-# until then. An arranger belongs in a frame with other credits (#937).
-UNREAD = {"mp3": {"arrangers"}, "wav": {"arrangers"}}
+# Fields that beets does not find in the served file, by format. There are none. Take one out when
+# it reads: the test fails until then.
+UNREAD = {}
 # Not text: an integer, a float or a list of times.
 NUMBERS = {
     "track": 3, "tracktotal": 9, "disc": 1, "disctotal": 2, "bpm": 120, "comp": True,

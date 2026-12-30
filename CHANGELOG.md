@@ -555,6 +555,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Tags that a plugin writes are where players look for them**, and an M4A keeps its names to sort
   by ([#886](https://github.com/Sohex/musefs/issues/886)).
 
+- **An edited credit replaces the old one in an MP3 or a WAV**
+  ([#937](https://github.com/Sohex/musefs/issues/937)), such as the arranger, the producer or a performer. Files that are in
+  the store already [may need a new scan](docs/src/release-notes.md#credits-in-mp3-and-wav-files).
+
 - **A title no longer plays another song after files took each other's names**
   ([#890](https://github.com/Sohex/musefs/issues/890)). `revalidate` now leaves such a track as it was, names both files and exits
   `2`. [More in the guide](docs/src/guide/maintenance.md#files-that-took-each-others-names).

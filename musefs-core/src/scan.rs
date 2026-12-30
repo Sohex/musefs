@@ -1136,6 +1136,35 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
     }
 }
 
+/// `probed`, all of whose tags are merged, with the credits of an MP3 or a WAV as text, so that
+/// an edit can replace one (#937). They stay the frames they are if text cannot hold them, or if
+/// the file would be over a limit with them as text and is not without.
+///
+/// For after the fingerprint: that is of the file, and a store has it from before.
+fn with_credits_as_text(mut probed: Probed) -> Probed {
+    if !matches!(probed.format, Format::Mp3 | Format::Wav) {
+        return probed;
+    }
+    let keys: Vec<_> = stored_text(&probed).map(|(key, _)| key).collect();
+    let room = musefs_db::limits::MAX_TAGS_PER_TRACK.saturating_sub(keys.len());
+    let Some(credits) = mp3::credits_as_text(&keys, &probed.binary_tags, room) else {
+        return probed;
+    };
+    let before = probed.tags.len();
+    probed.tags.extend(credits);
+    let (frames, others): (Vec<_>, _) = std::mem::take(&mut probed.binary_tags)
+        .into_iter()
+        .partition(|b| mp3::is_credits_frame(&b.key));
+    probed.binary_tags = others;
+    // The error goes nowhere, so neither does the path. Whatever else is wrong with the file
+    // is found again when it is stored.
+    if check_storable(Path::new(""), &probed).is_err() {
+        probed.tags.truncate(before);
+        probed.binary_tags.extend(frames);
+    }
+    probed
+}
+
 /// Assemble an MP3 [`Probed`] from located audio bounds, merging every ID3v2 tag
 /// the locator found at either end of the file (#767, #768). `front` holds the
 /// file from offset 0 and `tail` its last bytes, of a file `file_len` long.
@@ -1538,7 +1567,7 @@ fn probe_file(
         return Ok(ProbeOutcome::Raced);
     }
     Ok(match settled {
-        Ok((p, c)) => ProbeOutcome::Probed(p, s1, c),
+        Ok((p, c)) => ProbeOutcome::Probed(with_credits_as_text(p), s1, c),
         Err(f) => ProbeOutcome::Failed(Failure {
             stamp: Some(s1),
             ..f
@@ -4930,6 +4959,8 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
 mod appledouble_tests;
 #[cfg(test)]
 mod bounded_probe_tests;
+#[cfg(test)]
+mod credits_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

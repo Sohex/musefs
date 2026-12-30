@@ -1048,6 +1048,13 @@ see the [Release notes](release-notes.md).
   ([#886](https://github.com/Sohex/musefs/issues/886)). About 40 fields went to custom tags in an MP3, a WAV or an M4A,
   such as `artistsort`, `label` and `media`. A total is with its number now, `3/9`.
 
+- **An edited credit replaces the old one in an MP3 or a WAV**
+  ([#937](https://github.com/Sohex/musefs/issues/937)): arranger, producer, engineer, mixer, DJ mixer and performers. They
+  were kept as whole `TIPL` and `TMCL` frames, and an edit went to a custom tag that players do not read. They
+  are text tags now, under the names that Picard has, and path templates can use them. This replaces what is said
+  of these two frames under [#817](https://github.com/Sohex/musefs/issues/817) below. Files that are in the store
+  already [may need a new scan](release-notes.md#credits-in-mp3-and-wav-files).
+
 - **An M4A keeps its names to sort by** ([#886](https://github.com/Sohex/musefs/issues/886)): `soar`, `soaa`, `soal`,
   `sonm` and `soco`. For a file that is in the store already, that takes a sync that writes them, or a
   `scan --force`, which replaces the tags you edited.

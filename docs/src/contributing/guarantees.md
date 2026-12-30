@@ -467,14 +467,19 @@ in one that beets tagged itself.
 
 **Limits**
 
-- An arranger in an MP3 or a WAV is in a custom tag, where beets does not look
-  ([#937](https://github.com/Sohex/musefs/issues/937)).
+- In an MP3 or a WAV whose credits are stored whole, an edited one is in a custom tag, where beets
+  does not look. Those are files that were scanned before 2.0.0 and not since, and a few whose
+  credits [text cannot hold](../formats/mp3.md#credits).
 - Ogg FLAC is not checked, since beets does not read it.
 
 **Tests**
 
 - `contrib/beets/tests/test_read_back.py::test_a_served_file_reads_as_beets_would_have_written_it`:
   `mediafile`, which beets uses, reads both files.
+- `contrib/beets/tests/test_credits.py::test_beets_replaces_and_removes_the_arranger_and_leaves_the_rest`:
+  over credits that the file has already. mutagen reads what is served.
+- `contrib/beets/tests/test_credits.py::test_credits_that_are_stored_whole_are_served_as_they_were`:
+  the limit.
 
 ### Once Lidarr's syncs are done, its tracks are as Lidarr has them
 
