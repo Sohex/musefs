@@ -1805,4 +1805,4 @@ alternatives = """
 - Refuse to mount on macOS, and say so: keeps every guarantee, and leaves Mac users with nothing.
 - Stay on fuser 0.19 and correct only the docs: the same for Mac users, without the fixes in fuser for the others.
 """
-signed_off = ""
+signed_off = "Conor Futro"
