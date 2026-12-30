@@ -1655,8 +1655,9 @@ where = [
 reason = """
 Who sorts albums by year and has whole dates in the tags cannot do it with a template. With beets there is a way round
 it: a line under `fields:` in its config stores either year as a tag of its own, such as `year: release_year` or
-`original_year: original_year`. For files that beets has not synced there is none. The cut is for other
-fields: folders by the first letter (`${albumartist:.1}`), or by the end of a value, such as a catalog number.
+`original_year: original_year`. For files that beets has not synced there is none. The cut is for other fields:
+alphabetical folders, by the first letter of the artist (`${albumartist:.1}/$albumartist`), and catalog numbers, by the
+label's prefix (`${catalognumber:.3}`) or the number at the end (`${catalognumber:-.4}`). The guide has these examples.
 """
 cost = """
 - A tag key that ends in `:year`, or in `:.` or `:-.` and a number from 1 to 255, is looked up without that end if it is
