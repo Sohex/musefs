@@ -120,6 +120,8 @@ pub struct MountArgs {
     pub db: PathBuf,
     /// Path template, e.g. "$albumartist/$album/$title". Supports ${a|b}
     /// fallback chains, ${field:02} zero-padding (e.g. track numbers),
+    /// ${date:year} for the year of a date, ${field:.1} and ${field:-.4} for
+    /// the first or last characters of a value,
     /// [...] conditional sections ($[/$] for literal brackets), and
     /// $!{field} path fields that keep '/' as separators.
     #[arg(

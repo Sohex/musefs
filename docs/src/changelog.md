@@ -53,6 +53,15 @@ see the [Release notes](release-notes.md).
   it; see the
   [upgrade steps](release-notes.md#upgrading-from-v130).
 
+- **The year of a date, and cuts, in path templates**
+  ([#938](https://github.com/Sohex/musefs/issues/938)). `${date:year}` takes four digits
+  at the start of the value, or else at its end, that are no part of a longer number and
+  not `0000`. `${field:.<n>}` and `${field:-.<n>}` keep the first or the last `n`
+  characters (Unicode scalar values), up to 255. A value without a year counts as missing:
+  the chain goes on, each field's `--fallback` before the next field, and
+  `--skip-on-missing` hides the track if none has one.
+  [More in the guide](guide/mounting.md#path-templates).
+
 - **Big-endian RIFX WAV files scan and serve**
   ([#770](https://github.com/Sohex/musefs/issues/770)). `riff_wave_start` required
   the literal `RIFF` and every size was decoded little-endian, so a `RIFX` file,

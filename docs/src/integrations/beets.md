@@ -134,8 +134,10 @@ A few plugins ignore that gate or are redundant in this mode:
   the one in beets: `albumstatus` is `$releasestatus`, `albumtype` `$releasetype`, `catalognum`
   `$catalognumber`, `country` `$releasecountry`, `disctitle` `$discsubtitle`, `encoder`
   `$encodedby`, and `initial_key` `$initialkey`. The original date is `$originaldate`. To have
-  one under the name in beets as well, add it to `fields:`, as in `country: country`. With
-  `original_year: original_year` a template can use the year alone.
+  one under the name in beets as well, add it to `fields:`, as in `country: country`. For
+  the year alone, a template has `${date:year}` and `${originaldate:year}`
+  ([path templates](../guide/mounting.md#path-templates)). To have it as a tag as well, add
+  `year: release_year` or `original_year: original_year`.
 - **Artists** are as beets has them: `artist` is one text, "A feat. B", and `artists` has "A"
   and "B".
 - **Merge, not replace:** beets' values win for the fields it manages; any other

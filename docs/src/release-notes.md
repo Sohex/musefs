@@ -427,14 +427,15 @@ From the beets plugin, with the first sync:
 | `$initial_key` | `$initialkey` |
 | `$original_year`, `$original_month`, `$original_day` | in `$originaldate` |
 
-Or keep an old name beside the new, with a line for it under `fields:` in the beets config. **For
-folders by the original year**, that is the way, since a template cannot take the year out of a date yet
-([#938](https://github.com/Sohex/musefs/issues/938)):
+**For folders by the original year**, write `${originaldate:year}`
+([#938](https://github.com/Sohex/musefs/issues/938)), or `${originaldate|date:year}` to use the year of
+the release where there is no original one. For any other name, you can also keep the old one beside the
+new, with a line for it under `fields:` in the beets config:
 
 ```yaml
 musefs:
   fields:
-    original_year: original_year
+    country: country
 ```
 
 From the tags of an MP3 or a WAV, for files that are scanned from now on:
@@ -596,7 +597,8 @@ and look up the wrong key instead:
 - a key that ends in a colon, as an MP3 comment with a language and no
   description does: `${id3:COMM:eng:}` becomes `${id3:COMM:eng::}`;
 - a last or only key that ends like a spec, such as `${id3:COMM:eng:02}`, which
-  becomes `${id3:COMM:eng:02:}`.
+  becomes `${id3:COMM:eng:02:}`. The specs are `0` and a number, `.` or `-.` and a
+  number from 1 to 255, and `year`: `${my:year}` becomes `${my:year:}`.
 
 **`vacuum` refuses a store that is in use.** It always said it did, but it only
 noticed a mount that was actively reading, and compacted the store underneath
