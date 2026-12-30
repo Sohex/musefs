@@ -1742,4 +1742,4 @@ alternatives = """
 - Lower the default to 256, or remove the flag: more honest still, but a change to the flag itself, for no gain in speed.
 - Nothing: the help goes on contradicting the tuning guide.
 """
-signed_off = ""
+signed_off = "Conor Futro"
