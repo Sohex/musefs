@@ -516,7 +516,9 @@ place for plugin state). musefs renders tags outside its native VOCAB
 `TXXX`, mp4 freeform), so such tags appear but are not guaranteed
 byte-identical to a given tagger's own per-format encoding, and a player may not look for
 them under that name. For what is in VOCAB, use its keys, which are those that Picard has in a
-FLAC: `label`, `releasecountry`, `originaldate`. A value a native
+FLAC: `label`, `releasecountry`, `originaldate`. That goes for the
+[credits](../formats/mp3.md#credits) as well, in lower case: `arranger`, `producer`, `engineer`, `mixer`,
+`djmixer`, and `performer` as `Name (Role)`. A value a native
 field cannot hold (a `rating` outside 0–255 on an MP3, a fractional `bpm` on an
 M4A) takes the same passthrough under its key instead of being dropped; the
 [MP3](../formats/mp3.md#what-round-trips) and

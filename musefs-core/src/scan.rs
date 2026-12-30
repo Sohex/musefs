@@ -1123,7 +1123,7 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         let absent = id3.binary_tags.into_iter();
         binary_tags.extend(absent.filter(|t| !present.contains(&t.key)));
     }
-    Probed {
+    with_credits_as_text(Probed {
         format: Format::Wav,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
@@ -1133,7 +1133,29 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
         structural_blocks: Vec::new(),
         skipped,
         own_header: Some(own_header(&[front])),
+    })
+}
+
+/// `probed`, all of whose tags are merged, with its credits as text, so that an edit can
+/// replace one (#937). They stay the frames they are if text cannot hold them, or if the file
+/// would be over a limit with them as text and is not without.
+fn with_credits_as_text(mut probed: Probed) -> Probed {
+    let Some(credits) = mp3::credits_as_text(&probed.tags, &probed.binary_tags) else {
+        return probed;
+    };
+    let before = probed.tags.len();
+    probed.tags.extend(credits);
+    let (frames, others): (Vec<_>, _) = std::mem::take(&mut probed.binary_tags)
+        .into_iter()
+        .partition(|b| mp3::is_credits_frame(&b.key));
+    probed.binary_tags = others;
+    // The error goes nowhere, so neither does the path. Whatever else is wrong with the file
+    // is found again when it is stored.
+    if check_storable(Path::new(""), &probed).is_err() {
+        probed.tags.truncate(before);
+        probed.binary_tags.extend(frames);
     }
+    probed
 }
 
 /// Assemble an MP3 [`Probed`] from located audio bounds, merging every ID3v2 tag
@@ -1142,7 +1164,7 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
 /// Shared by the bounded and full-buffer probe paths.
 fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds) -> Probed {
     let metadata = mp3::read_metadata(front, tail, file_len, bounds);
-    Probed {
+    with_credits_as_text(Probed {
         format: Format::Mp3,
         audio_offset: bounds.audio_offset,
         audio_length: bounds.audio_length,
@@ -1152,7 +1174,7 @@ fn mp3_probed(front: &[u8], tail: &[u8], file_len: u64, bounds: &mp3::Mp3Bounds)
         structural_blocks: Vec::new(),
         skipped: metadata.skipped,
         own_header: None,
-    }
+    })
 }
 
 /// Assemble the FLAC `Probed` for an already-located audio region, reading tags
@@ -4930,6 +4952,8 @@ fn clear_hook(hook: &'static std::thread::LocalKey<TestHook>) {
 mod appledouble_tests;
 #[cfg(test)]
 mod bounded_probe_tests;
+#[cfg(test)]
+mod credits_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

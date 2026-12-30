@@ -99,7 +99,8 @@ settings (handy for testing).
 - **Field coverage:** every populated Picard tag is synced under its canonical
   musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,
   movement, totals, and any custom field; multi-values expand and per-role
-  performers fold to `Name (Role)`. Picard's hidden `~` internals (length,
+  performers fold to `Name (Role)`. In an MP3 or a WAV they replace the old credits, unless
+  those are [stored whole](../formats/mp3.md#credits), as in a store from before 2.0.0. Picard's hidden `~` internals (length,
   rating, …) are never written.
 - **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
   over the library garbage-collects them. Given single files, it does so only if it

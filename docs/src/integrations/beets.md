@@ -127,8 +127,8 @@ A few plugins ignore that gate or are redundant in this mode:
 - **Field coverage:** every tag beets writes to a file (its `_media_tag_fields`)
   is synced — ReplayGain, MusicBrainz IDs, comment, lyrics, grouping, isrc,
   multi-valued artists, and any custom field — where beets itself would write it. An arranger
-  in an MP3 or a WAV is not there yet
-  ([#937](https://github.com/Sohex/musefs/issues/937)).
+  replaces the old one in an MP3 or a WAV, unless its credits are
+  [stored whole](../formats/mp3.md#credits), as they are in a store from before 2.0.0.
   Read-only file facts (bitrate, length, …) are never written as tags.
 - **Names in path templates:** some fields go under the name that they have in files, and not
   the one in beets: `albumstatus` is `$releasestatus`, `albumtype` `$releasetype`, `catalognum`

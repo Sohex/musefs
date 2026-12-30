@@ -454,6 +454,38 @@ both finds either: `${label|TPUB}`.
 An M4A now keeps its names to sort by as well. For one that is in the store already, that takes a
 sync that writes them, or a `scan --force`, which replaces the tags you edited.
 
+#### Credits in MP3 and WAV files
+
+The arranger, the producer and the other credits of an MP3 or a WAV are text tags now, so an edit in beets or
+Picard replaces the old name, and a path template can use them ([#937](https://github.com/Sohex/musefs/issues/937)).
+A file that is in the store already may need a new scan for it, in two cases:
+
+- **You want to edit its credits, or use them in a template, and the store has them in the old form.** The
+  second step lists those files. Until then they are served as before, with an edited credit in a custom tag.
+- **You want credits back that 1.3.0 dropped**, which it did with those in ID3v2.4 tags. The store does not know
+  which files had them. New edits take effect in these without a scan.
+
+1. **[Copy the store](guide/maintenance.md#copying-the-store-first).** The third step replaces the tags and the art
+   of these files in the store with what is in them, without asking.
+2. List the files, and look at the list. If it is empty, you are done:
+
+   ```bash
+   sqlite3 -readonly library.db "SELECT CAST(backing_path AS TEXT) FROM tracks WHERE id IN (SELECT track_id FROM tags WHERE key IN ('TIPL', 'IPLS', 'TMCL'))" > credits.txt
+   ```
+
+3. Scan those, and not the whole library:
+
+   ```bash
+   tr '\n' '\0' < credits.txt | xargs -0 musefs scan --force --db library.db --
+   ```
+
+4. Sync them from beets or Picard. Tags that you edited in another way have to be edited again, or put the copy
+   back.
+
+A few files stay on the list: their credits [cannot be text](formats/mp3.md#credits).
+
+An `arranger` that a plugin wrote goes to the right place at once, if the file is not on the list.
+
 **A mount with `--allow-other`, `--owner` or `--group` opens up** ([#943](https://github.com/Sohex/musefs/pull/943)).
 In 1.3.0 these flags let nobody in but the account that mounted. Now they do what they say, and with
 the default modes every account on the machine can read the music, and the metrics file if you use

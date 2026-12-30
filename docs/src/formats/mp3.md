@@ -30,8 +30,8 @@ described here is shared with WAV's embedded `id3 ` chunk — see
 - **Genres** ([#824](https://github.com/Sohex/musefs/issues/824)). A reference to an ID3v1 genre is read as its name:
   `(17)`, or a bare `17`, is `Rock`, `(4)Eurodisco` is `Disco` and `Eurodisco`, and
   `RX` and `CR` are `Remix` and `Cover`. A number no genre has is kept as text.
-- **Credits** ([#817](https://github.com/Sohex/musefs/issues/817)): `TIPL` and `TMCL`, lists of who did what, are kept
-  whole as binary frames. v2.3's `IPLS` becomes the `TIPL` that replaced it.
+- **Credits**: `TIPL` and `TMCL`, lists of who did what, are stored as text tags and built
+  again, [as below](#credits). v2.3's `IPLS` becomes the `TIPL` that replaced it.
 - **Chapters**: `CHAP` and `CTOC` frames are kept, with the frames inside them
   rewritten for v2.4. A chapter's byte positions are marked "not given", since the
   file they counted is laid out differently; its times stay.
@@ -72,6 +72,32 @@ described here is shared with WAV's embedded `id3 ` chunk — see
   not know whose flags say to discard it when the tag is changed: it is left out.
 - **Embedded pictures** (`APIC`): MIME type, picture type, and description
   round-trip; image bytes are stored content-addressed and streamed.
+
+### Credits
+
+The arranger, producer, engineer, mixer and DJ mixer in `TIPL` are stored as `arranger`, `producer`,
+`engineer`, `mixer` and `djmixer`. Every other credit, in `TIPL` or `TMCL`, is a `performer`: `Ann (guitar)`,
+or `Ann` if it has no role. These are the names that Picard has, so an edit in beets or Picard replaces the
+credit ([#937](https://github.com/Sohex/musefs/issues/937)), and a path template can use them.
+
+When the file is served, the five are in `TIPL` and the performers in `TMCL`. So a role that is not one of the
+five moves from `TIPL` to `TMCL`. The five are spelled as Picard spells them, and the order is kept within a
+role only. A `performer` that ends in brackets is served with what is in them as the role, also if a plugin
+wrote `Foo (UK)` and meant a name.
+
+A `TXXX` with such a name in another spelling, like the `PRODUCER` that ffmpeg writes, is a custom tag and stays
+one. A tag `producer` in lower case goes to `TIPL`, wherever it is from.
+
+Both frames are kept whole, byte for byte, if
+
+- text cannot hold them: a credit has no name, a performer without a role has a name that ends in brackets, or
+  the frame is not a list of pairs;
+- the file also has a `TXXX` with one of the six names in lower case, since the store could not tell the two apart;
+- the credits as text would take the file over [a limit](../architecture/store.md#what-one-track-can-hold).
+
+They are also whole in a store that an earlier version scanned, until a `scan --force`, which replaces the
+tags you edited ([the steps](../release-notes.md#credits-in-mp3-and-wav-files)). As long as a track has a whole
+frame, its credits in text tags are served as `TXXX`, so an edited one does not replace the old one.
 
 ## Where the tags are
 

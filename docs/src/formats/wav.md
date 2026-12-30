@@ -118,6 +118,9 @@ A file fails to parse, and is counted `unparseable`, when:
   MusicBrainz `UFID`→`musicbrainz_trackid`, opaque `PRIV`/`GEOB`/… byte-exact)
   — classification identical to MP3, only the chunk extraction differs. That goes for a custom
   `MUSICBRAINZ_TRACKID` too, which [stays one](mp3.md#what-round-trips).
+- **Credits** are [as in an MP3](mp3.md#credits). If the file has an ID3 tag in front as well, the
+  `TIPL` in the `id3 ` chunk replaces the one there, and `TMCL` likewise. If one of the two that are left
+  cannot be text, both stay whole.
 - **Embedded pictures**: `APIC` frames inside the `id3 ` chunk, MIME +
   picture type + description preserved, image bytes streamed.
 - **Structural chunks**: `fmt ` (required) and `fact` (when present) are
