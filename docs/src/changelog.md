@@ -1029,6 +1029,7 @@ see the [Release notes](release-notes.md).
   kept the old names until it mounted again. A folder now gets a new modification time when something in it
   is added, removed or renamed. It used to have the time of the mount for as long as that lasted.
   `Musefs::folder_time` gives it, and `Musefs::mounted_at` the time of the mount.
+  A refresh reports the folder as `Invalidation::Folder`, and the kernel drops the old time at once.
   The guide has a section on [sharing the mount](guide/mounting.md#sharing-the-mount-over-the-network),
   with two limits that stay: with Samba 4.22 or later, clients can go on showing old names unless you turn
   off its directory leases, and with NFS 3 a song that is open can fail with "Stale file handle".

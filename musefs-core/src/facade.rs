@@ -226,6 +226,8 @@ pub enum Invalidation {
     File { inode: u64 },
     /// This entry of the folder `parent` is gone, or is another file or folder now.
     Name { parent: u64, name: Arc<str> },
+    /// The entries of this folder have changed, and with them its time: its attributes.
+    Folder { inode: u64 },
 }
 
 impl TreeSnapshot {

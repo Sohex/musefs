@@ -1655,7 +1655,9 @@ fn drop_cached(notifier: &OnceLock<Notifier>, sent: &SentAttrs, what: &Invalidat
         return;
     };
     let dropped = match what {
-        Invalidation::File { inode } => notifier.inval_inode(INodeNo(*inode), 0, 0),
+        Invalidation::File { inode } | Invalidation::Folder { inode } => {
+            notifier.inval_inode(INodeNo(*inode), 0, 0)
+        }
         Invalidation::Name { parent, name } => {
             notifier.inval_entry(INodeNo(*parent), OsStr::new(&**name))
         }

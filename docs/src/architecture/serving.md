@@ -335,7 +335,9 @@ it looks at. An ordinary refresh knows which tracks it put somewhere. A full reb
 those of both trees.
 
 The times are published with the tree, in the same step, so whoever sees the new time gets the
-new list. Each is the time of the clock, or one nanosecond after the last one given if the clock
+new list. The kernel is then told to drop the attributes that it has of each of these folders
+(`Invalidation::Folder`). A song that was only added takes no name away, so nothing else would make it
+ask again before `--attr-ttl-ms` has passed. Each is the time of the clock, or one nanosecond after the last one given if the clock
 has not got that far. So it is later than the one before, also when the clock was set back. They are
 kept in memory only: a new mount starts all folders at its own time.
 

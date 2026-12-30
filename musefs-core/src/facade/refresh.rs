@@ -271,8 +271,8 @@ impl Musefs {
     }
 
     /// Put in the queue what a kernel may have cached that is not so once `new` is out: the
-    /// pages and attributes of the `stale` tracks, and the names that led to a `moved` one
-    /// and no longer do. Returns the folders whose entries are not the same in both trees.
+    /// pages and attributes of the `stale` tracks, the names that led to a `moved` one
+    /// and no longer do, and the attributes of the folders that changed. Returns the folders whose entries are not the same in both trees.
     ///
     /// `moved` has to name every track that has another place in `new`, or none, and also
     /// those that are only in `new`: a folder to which a song was added has lost no name.
@@ -302,7 +302,12 @@ impl Musefs {
         let files = (stale.into_iter())
             .filter_map(|id| alloc.inode_of(id))
             .map(|inode| Invalidation::File { inode });
-        crate::lock::lock_recover(&self.undelivered, "undelivered").extend(names.chain(files));
+        // Not one that is new, or gone.
+        let folders = (changed_folders.iter())
+            .filter(|&&inode| old.is_dir(inode) && new.is_dir(inode))
+            .map(|&inode| Invalidation::Folder { inode });
+        crate::lock::lock_recover(&self.undelivered, "undelivered")
+            .extend(names.chain(files).chain(folders));
         changed_folders
     }
 
