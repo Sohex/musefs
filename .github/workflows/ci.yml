@@ -430,6 +430,8 @@ jobs:
         run: cargo test -p musefs-latencyfs -- --ignored
 
   macos:
+    # Not in ci-ok: GitHub has too few macOS runners, and a merge or a release would
+    # wait for one. Look at it before a merge.
     needs: changes
     if: needs.changes.outputs.src == 'true'
     runs-on: macos-latest
@@ -475,12 +477,12 @@ jobs:
           --target x86_64-unknown-linux-gnu
 
   tsan:
-    # ThreadSanitizer is BEST-EFFORT and deliberately NOT in ci-ok: it cannot
-    # instrument C code — the bundled SQLite that libsqlite3-sys compiles, and
-    # libc — so it sees races in our code around the FFI but may miss or
-    # false-positive inside SQLite. (libfuse is not involved: fuser's pure-Rust
-    # mount links none.) continue-on-error keeps a noisy run from showing as a
-    # hard failure.
+    # ThreadSanitizer cannot instrument C code — the bundled SQLite that
+    # libsqlite3-sys compiles, and libc — so it sees races in our code around the
+    # FFI but may miss or false-positive inside SQLite. (libfuse is not involved:
+    # fuser's pure-Rust mount links none.) The one false positive that it is known
+    # to give, on SQLite's WAL-index header, is left out by
+    # scripts/tsan-suppressions.txt.
     #
     # Unlike AddressSanitizer (which is ABI-compatible with an uninstrumented
     # std), ThreadSanitizer changes the ABI, so nightly rejects linking tsan
@@ -489,7 +491,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.src == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -505,14 +506,14 @@ jobs:
       - name: ThreadSanitizer (core concurrent reads)
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
-          TSAN_OPTIONS: "halt_on_error=0"
+          TSAN_OPTIONS: "halt_on_error=0 suppressions=${{ github.workspace }}/scripts/tsan-suppressions.txt"
         run: >-
           cargo +nightly test -p musefs-core -Zbuild-std --test concurrent_reads
           --target x86_64-unknown-linux-gnu
-      - name: ThreadSanitizer (mount concurrent reads, best-effort)
+      - name: ThreadSanitizer (mount concurrent reads)
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
-          TSAN_OPTIONS: "halt_on_error=0"
+          TSAN_OPTIONS: "halt_on_error=0 suppressions=${{ github.workspace }}/scripts/tsan-suppressions.txt"
         run: >-
           cargo +nightly test -p musefs-fuse -Zbuild-std --test concurrent_reads
           --target x86_64-unknown-linux-gnu -- --ignored
@@ -652,7 +653,7 @@ jobs:
   # if any failed or was cancelled.
   ci-ok:
     if: always()
-    needs: [changes, guarantees, sign-offs, docs-commands, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, macos, freebsd, asan, msrv]
+    needs: [changes, guarantees, sign-offs, docs-commands, check, deny, interop, contract, python-musefs, beets, lidarr, picard, e2e, freebsd, asan, tsan, msrv]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate required-job results

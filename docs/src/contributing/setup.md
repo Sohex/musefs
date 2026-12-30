@@ -180,5 +180,6 @@ Notes:
   back to daemon serving.
 
 macOS support is best-effort: CI builds there and runs the unit tests, which needs no
-macFUSE, but mounts nothing. Nobody has tried a mount there yet
+macFUSE, but mounts nothing. No merge waits for that job, since GitHub has few macOS runners, so look
+at it before you merge. Nobody has tried a mount there yet
 ([what does not hold](../guide/installation.md#macos)).

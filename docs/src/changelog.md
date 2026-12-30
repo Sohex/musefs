@@ -2540,6 +2540,11 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **ThreadSanitizer has to pass, and macOS holds nothing up**
+  ([#961](https://github.com/Sohex/musefs/pull/961)). The `tsan` job failed on about one run in five over a
+  false positive in SQLite's WAL-index header. It leaves out the two functions concerned
+  (`scripts/tsan-suppressions.txt`), and `ci-ok` waits for it. `ci-ok` does not wait for the `macos` job any more.
+
 - **Libraries on FAT, exFAT, NFS and SMB are tested** ([#921](https://github.com/Sohex/musefs/issues/921)),
   each mounted by the kernel, over remounts and changes. The tests only ran on the disk of the
   CI machine before.

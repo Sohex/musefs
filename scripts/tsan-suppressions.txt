@@ -1,0 +1,8 @@
+# What ThreadSanitizer leaves out in the `tsan` job of ci.yml.
+#
+# SQLite reads and writes the header of its WAL index without a lock on purpose, and checks
+# it afterwards by its second copy and its checksum. Its source marks these two functions as
+# ones that ThreadSanitizer can report wrongly (tag-20200519-1 in sqlite3.c), but that mark
+# works only if SQLite itself is built with the sanitizer.
+race:walIndexWriteHdr
+race:walIndexTryHdr

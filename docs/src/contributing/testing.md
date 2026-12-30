@@ -508,10 +508,8 @@ disabled. Rounds
 default to a sanitizer-friendly 24 per thread;
 `MUSEFS_READAHEAD_STRESS_ROUNDS=200` soaks it locally.
 
-CI runs the core test under **AddressSanitizer** as a required gate (`asan` job)
-and both tests under **ThreadSanitizer** as a non-required best-effort signal
-(`tsan` job, `continue-on-error`). TSan cannot instrument the C code linked in
-(the bundled SQLite), so it is a signal, not a gate. ASan is ABI-compatible with
+CI runs the core test under **AddressSanitizer** (`asan` job) and both tests under
+**ThreadSanitizer** (`tsan` job). Both have to pass. ASan is ABI-compatible with
 an uninstrumented std, but TSan is not — so the TSan command needs `-Zbuild-std`
 (and the `rust-src` component) to rebuild std with the sanitizer. Reproduce
 locally with:
@@ -521,22 +519,21 @@ rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly   # for TSan's -Zbuild-std
 RUSTFLAGS="-Zsanitizer=address" ASAN_OPTIONS="detect_leaks=0" \
   cargo +nightly test -p musefs-core --test concurrent_reads --target x86_64-unknown-linux-gnu
-RUSTFLAGS="-Zsanitizer=thread" TSAN_OPTIONS="halt_on_error=0" \
+RUSTFLAGS="-Zsanitizer=thread" \
+  TSAN_OPTIONS="halt_on_error=0 suppressions=$PWD/scripts/tsan-suppressions.txt" \
   cargo +nightly test -p musefs-core -Zbuild-std --test concurrent_reads --target x86_64-unknown-linux-gnu
 ```
 
-The uninstrumented-C caveat is not theoretical, and it reaches the core test —
-not just the mounted one. The `tsan` leg intermittently reports a `data race` on
-a `memcpy` inside `walIndexWriteHdr` / `walIndexTryHdr` (`sqlite3.c`), reached
-through `Db::open_readonly` from the serve-path tests. That is SQLite's
-WAL-index header, guarded by barriers of its own that TSan cannot see — a false
-positive, not a musefs defect. Every test still passes when it fires; the leg
-reddens only because TSan exits 66 whenever it emits a warning at all. It is
-probabilistic, so it shows up on some runs and not others.
+TSan cannot instrument the C code linked in (the bundled SQLite), so it does not see
+how SQLite guards its own memory. It used to report a `data race` between `walIndexWriteHdr`
+and `walIndexTryHdr` (`sqlite3.c`) on about one run in five. That is SQLite's WAL-index
+header, which it reads without a lock on purpose and then checks, and its source says of
+both functions that TSan can report them wrongly.
+`scripts/tsan-suppressions.txt` leaves out those two and nothing else.
 
-So before treating a red `tsan` leg as a finding, check whether any frame in the
-reported stacks names musefs code. Pure `sqlite3.c` stacks are this known noise;
-a frame in `musefs_core` is worth investigating.
+A red `tsan` job is a finding, then. If the report names other functions of `sqlite3.c`
+and no musefs code, look in SQLite's source for `TSAN` before you add a line to that file, which
+needs a [sign-off](conventions.md#changes-that-need-the-maintainers-sign-off).
 
 ### Dependency advisories & licenses
 
