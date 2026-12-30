@@ -1109,7 +1109,7 @@ alternatives = """
 - Keep the times in the store, so that they outlast a remount: a new schema, for one listing saved.
 - Only document it: then an NFS client has to mount again after each retag.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "samba-directory-leases"
@@ -1151,7 +1151,7 @@ alternatives = """
   offer it.
 - Leave it out: then the old names look like a fault of musefs.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "nfs3-stale-handles"
@@ -1184,7 +1184,7 @@ alternatives = """
 - Ask for `FUSE_EXPORT_SUPPORT` and answer the lookups that come with it. In a trial that fixed it. It is a new
   promise with a test of its own, for something that has not been seen in use.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "nfs42-delegated-times"
@@ -1230,4 +1230,4 @@ alternatives = """
   filesystem.
 - Recommend an older version of NFS: that avoids it, but gives up the rest of 4.2.
 """
-signed_off = ""
+signed_off = "Conor Futro"
