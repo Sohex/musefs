@@ -202,10 +202,8 @@ pub(crate) fn replace_tags_in(
     track_id: i64,
     tags: &[Tag],
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM tags WHERE track_id = ?1 AND value_blob IS NULL",
-        params![track_id],
-    )?;
+    conn.prepare_cached("DELETE FROM tags WHERE track_id = ?1 AND value_blob IS NULL")?
+        .execute(params![track_id])?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?1, ?2, ?3, ?4)",
     )?;
@@ -223,10 +221,8 @@ pub(crate) fn set_binary_tags_in(
     track_id: i64,
     tags: &[BinaryTag],
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM tags WHERE track_id = ?1 AND value_blob IS NOT NULL",
-        params![track_id],
-    )?;
+    conn.prepare_cached("DELETE FROM tags WHERE track_id = ?1 AND value_blob IS NOT NULL")?
+        .execute(params![track_id])?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO tags (track_id, key, value, value_blob, ordinal) \
          VALUES (?1, ?2, '', ?3, ?4)",

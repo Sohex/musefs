@@ -203,20 +203,19 @@ pub(crate) fn upsert_art_in(
     verified: &mut std::collections::HashSet<i64>,
 ) -> Result<i64> {
     let sha = sha256_hex(&a.data);
-    let inserted = conn.execute(
-        "INSERT INTO art (sha256, byte_len, data)
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO art (sha256, byte_len, data)
          VALUES (?1, ?2, ?3) ON CONFLICT(sha256) DO NOTHING",
-        params![sha, a.data.len() as u64, a.data],
-    )?;
-    let id: i64 = conn.query_row("SELECT id FROM art WHERE sha256 = ?1", params![sha], |r| {
-        r.get(0)
-    })?;
+        )?
+        .execute(params![sha, a.data.len() as u64, a.data])?;
+    let id: i64 = conn
+        .prepare_cached("SELECT id FROM art WHERE sha256 = ?1")?
+        .query_row(params![sha], |r| r.get(0))?;
     if inserted == 0 && !verified.contains(&id) {
-        let holds_these_bytes: bool = conn.query_row(
-            "SELECT data = ?2 FROM art WHERE id = ?1",
-            params![id, a.data],
-            |r| r.get(0),
-        )?;
+        let holds_these_bytes: bool = conn
+            .prepare_cached("SELECT data = ?2 FROM art WHERE id = ?1")?
+            .query_row(params![id, a.data], |r| r.get(0))?;
         if !holds_these_bytes {
             return Err(crate::error::DbError::ArtDigestMismatch {
                 art_id: id,
@@ -235,10 +234,8 @@ pub(crate) fn set_track_art_in(
     track_id: i64,
     items: &[TrackArt],
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM track_art WHERE track_id = ?1",
-        params![track_id],
-    )?;
+    conn.prepare_cached("DELETE FROM track_art WHERE track_id = ?1")?
+        .execute(params![track_id])?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO track_art (track_id, art_id, picture_type, description,
                                 mime, width, height, depth, colors, ordinal)

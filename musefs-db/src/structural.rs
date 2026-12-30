@@ -93,10 +93,8 @@ pub(crate) fn set_structural_blocks_in(
     if stored_set_is(conn, track_id, blocks)? {
         return Ok(());
     }
-    conn.execute(
-        "DELETE FROM structural_blocks WHERE track_id = ?1",
-        params![track_id],
-    )?;
+    conn.prepare_cached("DELETE FROM structural_blocks WHERE track_id = ?1")?
+        .execute(params![track_id])?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO structural_blocks (track_id, kind, ordinal, body) \
          VALUES (?1, ?2, ?3, ?4)",
@@ -121,11 +119,9 @@ fn stored_set_is(
     track_id: i64,
     blocks: &[StructuralBlock],
 ) -> Result<bool> {
-    let stored: i64 = conn.query_row(
-        "SELECT count(*) FROM structural_blocks WHERE track_id = ?1",
-        params![track_id],
-        |r| r.get(0),
-    )?;
+    let stored: i64 = conn
+        .prepare_cached("SELECT count(*) FROM structural_blocks WHERE track_id = ?1")?
+        .query_row(params![track_id], |r| r.get(0))?;
     if i64::try_from(blocks.len()).ok() != Some(stored) {
         return Ok(false);
     }

@@ -369,6 +369,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [release notes](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v130)
   list every break.
 
+- A first scan is about 9% faster than in 1.3.0
+  ([#957](https://github.com/Sohex/musefs/issues/957)): it compiles its SQL
+  statements once, and not again for each file.
+
 - The serve path no longer zero-fills buffers a read is about to overwrite
   ([#670](https://github.com/Sohex/musefs/issues/670)). Backing-audio segments,
   Ogg audio pages and read-ahead windows, whether a read or the background
