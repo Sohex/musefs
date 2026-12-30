@@ -154,10 +154,12 @@ any tag key in the store works):
   digits at the start of the value, or else at its end, that are not part of a
   longer number and not `0000`. Nothing else is checked, so `Live at 1200` has the
   year `1200`. A value without a year, such as `19990405` or `05.04.99`, counts as
-  missing: `${originaldate|date:year}` goes on to `date`, and then to the
-  fallbacks. **With `--skip-on-missing`, a track whose date has no year that can be
-  read is hidden**, unless the field is in a `[ … ]` section or has a `--fallback`
-  with a year.
+  missing, so the search goes on in the usual order: each field's value and then its
+  own `--fallback`, before the next field of the chain, and `--default-fallback` at
+  the end. With `${originaldate|date:year}`, a `--fallback originaldate=1990` is
+  therefore used before the `date`. **With `--skip-on-missing`, a track is hidden if
+  no field of the chain has a year that can be read**, in its value or its
+  `--fallback`, unless the field is in a `[ … ]` section.
 - `${field:.<n>}` and `${field:-.<n>}` — **cut**: keep the first or the last `n`
   characters, from 1 to 255. A shorter value stays whole.
   - Alphabetical folders: `${albumartist:.1}/$albumartist/$album/$title` puts ABBA
