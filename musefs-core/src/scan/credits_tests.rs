@@ -26,14 +26,14 @@ fn id3(frames: &[(&str, &[u8])]) -> Vec<u8> {
     [&b"ID3\x04\0\0"[..], &len, &body].concat()
 }
 
-fn mp3_with(frames: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn mp3_with(frames: &[(&str, &[u8])]) -> Vec<u8> {
     let plain = fixtures::mp3();
     let bounds = mp3::locate_audio(&plain).unwrap();
     [&id3(frames), &plain[usize_from(bounds.audio_offset)..]].concat()
 }
 
 /// A WAV with one tag in front of it and one in its `id3 ` chunk.
-fn wav_with(front: &[(&str, &[u8])], chunk: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn wav_with(front: &[(&str, &[u8])], chunk: &[(&str, &[u8])]) -> Vec<u8> {
     let mut wav = fixtures::wav(&[1, 2, 3, 4]);
     let mut tag = id3(chunk);
     tag.resize(tag.len().next_multiple_of(2), 0);
@@ -218,7 +218,7 @@ fn the_fingerprint_of_a_file_is_not_changed_by_what_is_made_of_its_credits() {
     let probed = probe_full(Path::new("a.mp3"), &bytes).unwrap();
     assert_eq!(probed.binary_tags.len(), 2, "whole");
     let file = std::fs::File::open(s.dir.path().join("a.mp3")).unwrap();
-    let of_the_file = fingerprint_of(&probed, &audio_sample(&file, &probed).unwrap());
+    let of_the_file = fingerprint_of(probed.identity(), &audio_sample(&file, &probed).unwrap());
     let stored = s.db.list_tracks().unwrap().remove(0).fingerprint;
     assert_eq!(stored, Some(of_the_file));
 }

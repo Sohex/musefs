@@ -221,7 +221,7 @@ fn payload_weight_sums_all_buffered_payloads() {
     };
     let probed = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -239,7 +239,7 @@ fn payload_weight_sums_all_buffered_payloads() {
     // Empty → 0, distinguishes the →1 constant (which ignores the input).
     let empty = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -604,7 +604,7 @@ fn progress_reaches_the_total_when_files_fail() {
 fn clone_probed(p: &Probed) -> Probed {
     Probed {
         skipped: p.skipped.clone(),
-        own_header: p.own_header,
+        outside_audio: p.outside_audio,
         format: p.format,
         audio_offset: p.audio_offset,
         audio_length: p.audio_length,
@@ -615,62 +615,185 @@ fn clone_probed(p: &Probed) -> Probed {
     }
 }
 
+/// One input at a time, with all the others the same.
 #[test]
 fn fingerprint_is_deterministic_and_sensitive_to_content() {
-    let p1 = Probed {
-        skipped: Skipped::default(),
-        own_header: None,
-        format: Format::Flac,
-        audio_offset: 8,
-        audio_length: 100,
-        tags: vec![("title".into(), "A".into())],
-        pictures: Vec::new(),
-        binary_tags: Vec::new(),
-        structural_blocks: vec![("STREAMINFO".into(), vec![1, 2, 3])],
-    };
-    let p2 = Probed {
-        tags: vec![("title".into(), "A".into())],
-        structural_blocks: vec![("STREAMINFO".into(), vec![1, 2, 3])],
-        ..clone_probed(&p1)
-    };
     let audio = b"AUDIO".as_slice();
+    let of = |audio_length, parts: &[&[u8]], sample| {
+        let file = Identity {
+            format: Format::Flac,
+            audio_offset: 8,
+            audio_length,
+            outside_audio: digest_of_parts(parts.iter().copied()),
+        };
+        fingerprint_of(file, sample)
+    };
+    let base = of(100, &[b"title=A"], audio);
     assert_eq!(
-        fingerprint_of(&p1, audio),
-        fingerprint_of(&p2, audio),
+        base,
+        of(100, &[b"title=A"], audio),
         "same content => same fp"
     );
-
-    let mut p3 = clone_probed(&p1);
-    p3.audio_length = 101;
     assert_ne!(
-        fingerprint_of(&p1, audio),
-        fingerprint_of(&p3, audio),
+        base,
+        of(101, &[b"title=A"], audio),
         "length change => fp change"
     );
-
-    let mut p4 = clone_probed(&p1);
-    p4.tags = vec![("title".into(), "B".into())];
     assert_ne!(
-        fingerprint_of(&p1, audio),
-        fingerprint_of(&p4, audio),
+        base,
+        of(100, &[b"title=B"], audio),
         "tag change => fp change"
     );
 
     // What a served header copies from the file's own (#837).
-    let mut p5 = clone_probed(&p1);
-    p5.own_header = Some(own_header(&[b"fmt "]));
-    let mut p6 = clone_probed(&p1);
-    p6.own_header = Some(own_header(&[b"fact"]));
-    assert_ne!(fingerprint_of(&p1, audio), fingerprint_of(&p5, audio));
-    assert_ne!(fingerprint_of(&p5, audio), fingerprint_of(&p6, audio));
+    let (none, fmt, fact) = (
+        of(100, &[], audio),
+        of(100, &[b"fmt "], audio),
+        of(100, &[b"fact"], audio),
+    );
+    assert_ne!(none, fmt);
+    assert_ne!(fmt, fact);
+    assert_ne!(
+        of(100, &[b"fm", b"t "], audio),
+        fmt,
+        "the same bytes in other parts => fp change"
+    );
 
-    // The #691 half: two files agreeing on every parsed field still differ if
+    // The #691 half: two files with all else the same still differ if
     // their sampled audio differs.
     assert_ne!(
-        fingerprint_of(&p1, audio),
-        fingerprint_of(&p1, b"OTHER"),
+        base,
+        of(100, &[b"title=A"], b"OTHER"),
         "sampled audio change => fp change"
     );
+}
+
+/// A file of each format with a title, and a picture with a description where the format
+/// has those. The same lengths of both make files of one length.
+fn tagged_files(title: &str, description: &str) -> Vec<(&'static str, Vec<u8>)> {
+    use base64::Engine as _;
+    use credits_tests::{mp3_with, wav_with};
+    use musefs_format::fuzz_check::fixtures;
+    use musefs_format::ogg::page_test_support::{build_header_pub, lace_packet_pub};
+
+    let be = |n: usize| u32::try_from(n).unwrap().to_be_bytes();
+    let block = [
+        &be(3)[..],
+        &be(9),
+        b"image/png",
+        &be(description.len()),
+        description.as_bytes(),
+        &[0; 16],
+        &be(4),
+        b"\x89PNG",
+    ]
+    .concat();
+    let title_comment = format!("TITLE={title}");
+    let comments = fixtures::vorbis_comment_body("v", &[&title_comment]);
+    let in_base64 = base64::engine::general_purpose::STANDARD.encode(&block);
+    let picture_comment = format!("METADATA_BLOCK_PICTURE={in_base64}");
+    let with_picture = fixtures::vorbis_comment_body("v", &[&title_comment, &picture_comment]);
+
+    let ogg = |headers: &[&[u8]]| {
+        let (mut file, pages) = build_header_pub(7, headers);
+        file.extend(lace_packet_pub(7, pages, false, 960, &[5; 300]).0);
+        file
+    };
+    let mut vorbis_id = b"\x01vorbis\0\0\0\0\x02\x44\xac\0\0".to_vec();
+    vorbis_id.extend([0; 12]);
+    vorbis_id.extend([0xb8, 1]);
+    let flac_id = [
+        &b"\x7fFLAC\x01\0\0\x02fLaC"[..],
+        &fixtures::flac_block(0, &fixtures::streaminfo_body(), false),
+    ]
+    .concat();
+
+    let text = [b"\x03", title.as_bytes()].concat();
+    let apic = [b"\0image/png\0\x03", description.as_bytes(), b"\0\x89PNG"].concat();
+    let frames: [(&str, &[u8]); 2] = [("TIT2", &text), ("APIC", &apic)];
+
+    let mut m4a = fixtures::m4a(&[5; 300]);
+    let at = m4a.windows(8).position(|w| w == b"Orig M4A").unwrap();
+    m4a[at..at + title.len()].copy_from_slice(title.as_bytes());
+
+    vec![
+        (
+            "a.flac",
+            fixtures::make_flac(
+                &[
+                    (0, fixtures::streaminfo_body()),
+                    (4, comments.clone()),
+                    (6, block.clone()),
+                ],
+                &[5; 300],
+            ),
+        ),
+        ("a.mp3", mp3_with(&frames)),
+        ("a.wav", wav_with(&[], &frames)),
+        (
+            "a.opus",
+            ogg(&[
+                b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0",
+                &[b"OpusTags", &with_picture[..]].concat(),
+            ]),
+        ),
+        (
+            "a.ogg",
+            ogg(&[
+                &vorbis_id,
+                &[b"\x03vorbis", &with_picture[..], b"\x01"].concat(),
+                b"\x05vorbis",
+            ]),
+        ),
+        (
+            "a.oga",
+            ogg(&[
+                &flac_id,
+                &fixtures::flac_block(4, &comments, false),
+                &fixtures::flac_block(6, &block, true),
+            ]),
+        ),
+        ("a.m4a", m4a),
+    ]
+}
+
+/// The one track that a scan makes of `bytes`, its title and descriptions, and its audio.
+fn scan_one(name: &str, bytes: &[u8]) -> (musefs_db::Track, String, Vec<String>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), bytes).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let stats = crate::scan_directory(&db, dir.path()).unwrap();
+    assert_eq!((stats.scanned, stats.failed), (1, 0), "{name}");
+    let track = db.list_tracks().unwrap().remove(0);
+    let mut tags = db.get_tags(track.id).unwrap();
+    tags.retain(|tag| tag.key == "title");
+    let art = db.get_track_art(track.id).unwrap();
+    let start = usize_from(track.bounds.audio_offset());
+    let audio = bytes[start..start + usize_from(track.bounds.audio_length())].to_vec();
+    let descriptions = art.into_iter().map(|a| a.description).collect();
+    (track, tags.remove(0).value, descriptions, audio)
+}
+
+/// Scans `one` and `other`, of which only a tag may differ, and wants two fingerprints.
+fn assert_the_tag_is_in_the_fingerprint(name: &str, one: &[u8], other: &[u8]) {
+    let (one, .., one_audio) = scan_one(name, one);
+    let (other, .., other_audio) = scan_one(name, other);
+    assert_eq!(
+        one.bounds, other.bounds,
+        "{name}: the audio is in its place"
+    );
+    assert_eq!(one_audio, other_audio, "{name}: and is the same");
+    assert!(one.fingerprint.is_some());
+    assert_ne!(one.fingerprint, other.fingerprint, "{name}");
+}
+
+#[test]
+fn fingerprint_changes_with_the_title() {
+    let (one, other) = (tagged_files("Aaaa", "front"), tagged_files("Bbbb", "front"));
+    for ((name, one), (_, other)) in one.iter().zip(&other) {
+        assert!(scan_one(name, one).1.starts_with("Aaaa"), "{name}");
+        assert_the_tag_is_in_the_fingerprint(name, one, other);
+    }
 }
 
 #[test]
@@ -702,7 +825,7 @@ fn audio_sample_reads_three_bounded_windows() {
     std::fs::write(&path, &bytes).unwrap();
     let p = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 16,
         audio_length: len as u64,
@@ -1069,7 +1192,7 @@ fn checksum_tier_defaults_to_fingerprint() {
 fn empty_probed() -> Probed {
     Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 0,
@@ -1472,7 +1595,7 @@ fn refresh_structural_into_restores_the_files_picture_metadata_through_a_db() {
     };
     let probed = |mime: &str, depth: u32| Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1527,7 +1650,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
     };
     let seeded = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 4,
         audio_length: 6,
@@ -1561,7 +1684,7 @@ fn refresh_structural_into_preserves_tags_and_art() {
 
     let changed = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 8,
         audio_length: 12,
@@ -1637,36 +1760,15 @@ fn refresh_structural_into_preserves_tags_and_art() {
 
 #[test]
 fn fingerprint_changes_with_picture_description() {
-    let pic = |desc: &str| EmbeddedPicture {
-        mime: "image/jpeg".into(),
-        picture_type: PictureType::new(3).unwrap(),
-        description: desc.into(),
-        width: 10,
-        height: 10,
-        depth: 0,
-        colors: 0,
-        data: vec![1, 2, 3],
-    };
-    let base = Probed {
-        skipped: Skipped::default(),
-        own_header: None,
-        format: Format::Flac,
-        audio_offset: 8,
-        audio_length: 100,
-        tags: Vec::new(),
-        pictures: vec![pic("front")],
-        binary_tags: Vec::new(),
-        structural_blocks: Vec::new(),
-    };
-    let other = Probed {
-        pictures: vec![pic("back")],
-        ..clone_probed(&base)
-    };
-    assert_ne!(
-        fingerprint_of(&base, b""),
-        fingerprint_of(&other, b""),
-        "picture description change => fp change"
-    );
+    let (one, other) = (tagged_files("Aaaa", "front"), tagged_files("Aaaa", "rear!"));
+    for ((name, one), (_, other)) in one.iter().zip(&other) {
+        // An M4A's cover has no description.
+        if *name == "a.m4a" {
+            continue;
+        }
+        assert_eq!(scan_one(name, one).2, ["front"], "{name}");
+        assert_the_tag_is_in_the_fingerprint(name, one, other);
+    }
 }
 
 // --- #690: checksums come from the probe's descriptor, inside its sandwich ---
@@ -1798,7 +1900,7 @@ fn a_checksum_that_cannot_be_produced_fails_the_file() {
         .unwrap();
     let probed = Probed {
         skipped: Skipped::default(),
-        own_header: None,
+        outside_audio: [0; 32],
         format: Format::Flac,
         audio_offset: 0,
         audio_length: 4096,

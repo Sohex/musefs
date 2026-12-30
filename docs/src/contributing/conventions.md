@@ -109,8 +109,9 @@ Most of what the reviews before 2.0.0 found broke one of these
    ([Python plugins](plugins.md#python-plugins-contrib)).
 4. Extend the test surface: a `fuzz_check::fixtures::<fmt>()` minimal file,
    a `fuzz/fuzz_targets/<fmt>.rs` target with a seed in `generate_seeds`, a
-   `musefs-format/tests/proptest_<fmt>.rs`, and a manifest row in
-   `musefs-core/tests/interop_emit.rs`.
+   `musefs-format/tests/proptest_<fmt>.rs`, a manifest row in
+   `musefs-core/tests/interop_emit.rs`, and two files in
+   `musefs-core/tests/data/fingerprints/make.py`.
 5. Write `docs/src/formats/<fmt>.md` (follow the shape of the existing five),
    and add it to `docs/src/SUMMARY.md` and the table in
    `docs/src/formats/overview.md`.

@@ -1402,6 +1402,15 @@ see the [Release notes](release-notes.md).
   stands before the audio of a WAV or an Ogg, and an M4A's `ftyp` and `moov`. A WAV whose
   sample rate changed kept its fingerprint.
 
+- **A change in how tags are read no longer changes the fingerprint of a file**
+  ([#949](https://github.com/Sohex/musefs/issues/949)). It was a hash of the tags and
+  pictures as musefs read them. A later version that reads some tag in another way would not
+  have recognised such a file after a move, nor served it after a `chmod`. It is now a hash of
+  the bytes they are in ([what exactly](architecture/store.md#the-external-writer-contract)). No release had the
+  problem, and this upgrade clears the fingerprints as it is. A FLAC, an MP3 or a WAV that
+  is moved and also rewritten with the same tags in other bytes is no longer recognised,
+  even if its audio stays in its place. For Ogg and M4A that has been so since #837.
+
 - **A served M4A no longer carries the file's QuickTime keyed metadata beside
   the store's tags** ([#771](https://github.com/Sohex/musefs/issues/771)). Synthesis
   rebuilt `moov/udta` from the store but copied every other `moov` child

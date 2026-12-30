@@ -781,6 +781,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the old file's full hash in place. And a WAV, Ogg or M4A whose own header changed, a
   WAV's sample rate for one, kept its fingerprint.
 
+- **A change in how tags are read no longer changes the fingerprint of a file**
+  ([#949](https://github.com/Sohex/musefs/issues/949)), so later versions still recognise a file
+  that was moved. It is a hash of the bytes that the tags are in, and not of what is
+  read from them. A FLAC, an MP3 or a WAV that is moved and also rewritten with the same tags
+  in other bytes is no longer recognised.
+
 - **A served M4A no longer carries the file's QuickTime keyed metadata beside
   the store's tags** ([#771](https://github.com/Sohex/musefs/issues/771)).
   Synthesis rebuilt the iTunes tags from the store but copied a keyed `meta` at
