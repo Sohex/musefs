@@ -99,3 +99,38 @@ fn many_files_in_parallel_through_mount() {
         h.join().unwrap();
     }
 }
+
+/// fuser lets Linux send the parts of one large direct read all at once
+/// (`FUSE_ASYNC_DIO`), so they can be answered in any order.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires /dev/fuse; run with: cargo test -p musefs-fuse -- --ignored"]
+fn one_large_direct_read_gets_every_byte_in_its_place() {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let backing = tempfile::tempdir().unwrap();
+    // No two pages are alike: each four bytes hold their own position.
+    let audio: Vec<u8> = (0u32..1024 * 1024).flat_map(u32::to_le_bytes).collect();
+    let flac = make_flac(&["ARTIST=A", "TITLE=S"], &audio);
+    std::fs::write(backing.path().join("t.flac"), &flac).unwrap();
+    let db = musefs_db::Db::open(backing.path().join("m.db")).unwrap();
+    scan_directory(&db, backing.path()).unwrap();
+    let fs = Musefs::open(db, config()).unwrap();
+    let mnt = tempfile::tempdir().unwrap();
+    let _session = musefs_fuse::spawn(fs, mnt.path(), "musefs-direct-read").unwrap();
+    let song = list_songs(mnt.path()).remove(0);
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&song)
+        .unwrap();
+    let len = usize::try_from(file.metadata().unwrap().len()).unwrap();
+    for _ in 0..20 {
+        let mut whole = vec![0u8; len];
+        let got = file.read_at(&mut whole, 0).unwrap();
+        assert_eq!(got, len, "one read gets the whole file");
+        assert!(whole[len - audio.len()..] == audio[..], "the audio differs");
+        assert!(whole.starts_with(b"fLaC"));
+    }
+}
