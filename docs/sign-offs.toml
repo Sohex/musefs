@@ -1044,11 +1044,20 @@ A folder of the mount gets a new modification time when its entries change: when
 renames something in it, or puts another file or folder under one of its names. Today every folder reports the
 time of the mount for as long as the mount lasts. A folder in which nothing has changed since the mount still
 does, and a remount still resets them all.
-  - A retag that changes no name moves the time of the file, as today, and not that of its folder.
+  - A retag that changes no name leaves the folder's time alone. What it does to the file's time stays as it is:
+    in synthesis mode that moves, in structure-only mode it does not.
+  - Each change gives a later time than the one before, and than the time of the mount, also if the clock of the
+    system returns the same value twice or is set back: the new time is the clock's, or one nanosecond after the
+    last one given, whichever is later. A test hands it a clock that stands still and one that goes back.
   - musefs finds the folders with the function that already finds the names that are gone
     (`names_gone_from`): run from the old tree to the new one and back, it gives the names that went and those
     that came, and the folders that these are in are the ones that changed. Their times are kept beside the
     tree, and published with it.
+  - The way back has to start from the tracks of the new tree. An ordinary refresh passes the ones it added
+    along with those it moved. A full rebuild passes every track of the new tree, and so does an ordinary
+    refresh that falls back to one. Passing only the old tree's tracks, as the code does today for the names
+    that are gone, would miss a song that was added and nothing else. Each of the three ways has a test in
+    which a song is added and nothing else changes.
   - The guarantees get this promise, with its limits. One test compares the times with a full comparison of
     the listings after random edits. Another shares a mount over NFS 4.2 and 3 and looks at what a client that
     had listed the folder sees after a retag and after a new song. It needs `sudo` and an NFS server, so it has
@@ -1082,7 +1091,9 @@ crates and in the random edits on a real mount: it agreed in all 1441 refreshes 
 cost = """
 A program that goes by folder times looks again at the folders that changed, which is the point of it. After a
 remount it looks at all of them, as today. musefs keeps one time for each folder that has changed since the
-mount and is still there. If the clock of the server is set back, a folder's time can go back too.
+mount and is still there. If the clock is set back, the times of folders that change run ahead of it until it
+has caught up. A program that keeps times less exactly than to the nanosecond can take two changes in quick
+succession for one.
 It does not help over SMB: see `samba-directory-leases`.
 """
 alternatives = """
@@ -1101,9 +1112,12 @@ The guide says what to expect when the mount is shared over SMB with Samba, and 
 `smb3 directory leases = no`. With leases, a client may keep a folder's list until Samba tells it of a change,
 and Samba does not learn of those that musefs makes. So a client that keeps looking at a folder goes on seeing
 the old names. The guide gives both sides:
-  - Set it if clients stay connected and should see retags and new songs at once.
-  - Leave it if the library seldom changes, or if browsing over a slow connection matters more: clients then
-    ask the server more often. The setting is for the whole Samba server, not for one share.
+  - Turn leases off if clients stay connected and should see retags and new songs soon. In the trial they did
+    the next time they listed the folder. The guide does not promise that for every client: each has caches of
+    its own.
+  - Leave them on if the library seldom changes, or if browsing over a slow connection matters more. Leases let
+    clients answer from their cache. Without them, clients ask the server more often.
+  - The setting is for the whole Samba server: it takes the leases from every share, not only from musefs's.
 The network test also covers SMB with the setting off, so that what the guide says stays true.
 """
 direction = "adds"
@@ -1117,10 +1131,13 @@ where = [
 reason = """
 Whoever shares the mount with Samba (#944). In a trial with Samba 4.23.6 and Linux 7.4, a client that listed a
 folder every second still had the old names after 50 and 64 seconds, whether the folder's time moved or not. One
-that left the folder alone for 35 seconds had the new names, and with the setting off they came at once.
+that left the folder alone for 35 seconds had the new names. With leases off, a client had them the first time
+that it listed the folder after the retag.
 """
 cost = """
-A limit that stays, written down. Whoever does not read it can see old names.
+Whoever follows the advice pays for it on the whole server: clients can no longer keep the folder lists of any
+share under a lease, so browsing sends more requests, which shows most with big folders and slow connections.
+How much was not measured. Whoever does not read it can go on seeing old names.
 """
 alternatives = """
 - Tell Samba of each change: musefs would need a way to do that for changes of its own, which FUSE does not
@@ -1163,8 +1180,15 @@ proposed = 2026-12-29
 change = """
 The guide names a limit for libraries on a NAS over NFS 4.2: songs that were copied in through the mount and
 scanned through it can be refused later, because the NFS server of Linux replaces their modification time after
-the scan. It says when this happens (NFS 4.2, a server with Linux 6.18 or later and delegated timestamps on),
-that `musefs revalidate` fixes it, and that a scan by a musefs on the NAS itself is not affected.
+the scan. The guide says:
+  - When it happens: the scan comes before the client has handed the file back to the server (returned its
+    delegation). It is then that the server replaces the time. A scan after that sees the time that stays.
+  - Which versions: servers with Linux 6.18 or later and delegated timestamps on are known to be affected. 6.14
+    to 6.17 work differently and were not examined, and the guide does not call any earlier version safe.
+  - The remedy: `musefs revalidate`, once the server has settled on the final time. A revalidate before that
+    records a time that is replaced again, and has to be repeated. A client has handed its files back once the
+    share is unmounted.
+  - That a scan by a musefs on the NAS itself is not affected.
 Nothing in musefs changes.
 """
 direction = "adds"
@@ -1176,7 +1200,8 @@ where = [
 ]
 reason = """
 Whoever copies songs to a NAS with `cp -p` or `rsync -a` and scans them from the same computer (#945). The cause
-is in the kernel, and was still in its source on 2026-12-29. It is to be reported there.
+is in the kernel, and was still in its source on 2026-12-29. It is to be reported there. It was seen with Linux
+7.0, client and server on one machine. That it starts with 6.18 is from reading the source.
 """
 cost = """
 A limit that stays until the kernel is fixed, written down. The files are refused until someone revalidates.
