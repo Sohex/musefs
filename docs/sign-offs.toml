@@ -1806,3 +1806,49 @@ alternatives = """
 - Stay on fuser 0.19 and correct only the docs: the same for Mac users, without the fixes in fuser for the others.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "direct-read-test-needs-a-mount"
+proposed = 2026-12-30
+change = """
+A new test, `one_large_direct_read_gets_every_byte_in_its_place`, is left out of a plain run, like the other tests that mount. It reads a
+4 MiB song with one direct read (`O_DIRECT`), twenty times, and compares the audio with the original's. It needs `/dev/fuse`,
+so a plain `cargo test` leaves it out, and the `e2e` job of CI runs it. It runs on Linux only.
+The test was first written before this entry, by oversight, and then taken out until the entry is signed.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/concurrent_reads.rs"]
+reason = """
+fuser 0.23 lets Linux send the parts of one large direct read all at once (`FUSE_ASYNC_DIO`), so they are answered in any
+order. No other test reads that way.
+"""
+cost = """
+Who runs only `cargo test` does not run it.
+"""
+alternatives = """
+- No test: nothing would notice if the parts of such a read got mixed up.
+- Turn `FUSE_ASYNC_DIO` off: nothing new to test, but one large direct read at a time is then about a third slower (2.9
+  against 4.4 GB/s with 4 MiB at once).
+"""
+signed_off = ""
+
+[[change]]
+id = "deny-drops-bsd-3-clause"
+proposed = 2026-12-30
+change = """
+`BSD-3-Clause` leaves the licences that `deny.toml` allows. Nothing that musefs depends on needs it any more: it was there for
+packages that fuser 0.23 no longer uses.
+"""
+direction = "tightens"
+where = ["deny.toml"]
+reason = """
+The `deny` job fails on a licence in the list that no package has, so that the list approves nothing in advance.
+"""
+cost = """
+A later dependency that has only this licence fails the check until the line is back.
+"""
+alternatives = """
+- Keep the line and let the check pass over licences that no package has: nothing to put back later, but old approvals pile up
+  unseen.
+"""
+signed_off = ""
