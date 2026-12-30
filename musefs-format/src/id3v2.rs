@@ -240,6 +240,21 @@ pub(crate) fn is_update(tag: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    /// Its size is synchsafe, and it has one byte of flags. Either alone is not enough.
+    #[test]
+    fn an_extended_header_needs_a_good_size_and_one_flag_byte() {
+        let len = |size: [u8; 4], flag_bytes: u8| {
+            let mut tag = b"ID3\x04\0\x40\0\0\0\x20".to_vec();
+            tag.extend(size);
+            tag.extend([flag_bytes, 0]);
+            tag.resize(HEADER_LEN + 0x20, 0);
+            extended_header_len(&tag, tag.len())
+        };
+        assert_eq!(len([0, 0, 0, 6], 1), Some(6));
+        assert_eq!(len([0, 0, 0, 0x86], 1), None);
+        assert_eq!(len([0, 0, 0, 6], 2), None);
+    }
+
     /// A minimal ID3v2.4 tag header declaring `body` bytes of (absent) frames.
     fn header(body_len: u32, flags: u8) -> Vec<u8> {
         let ss = [
