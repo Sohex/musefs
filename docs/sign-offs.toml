@@ -1938,3 +1938,30 @@ alternatives = """
 - Tests without a mount: these functions take a request that only fuser can make, so they would have to be split up first.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "stop-tests-check-how-it-stopped"
+proposed = 2026-12-30
+change = """
+Two tests in `musefs/tests/sigterm_unmount.rs` ask for more than before:
+- `sigterm_unmounts_cleanly`: musefs has to be gone within 5 seconds of the signal, and not within 15. After 5 seconds it stops
+  waiting for the unmount and forces its exit, so only a clean unmount is faster.
+- `sigterm_exits_bounded_when_mount_is_busy`: once musefs is gone, the mountpoint may not be mounted any more, even though a file
+  on it is still open. So far the test only asks that musefs exits.
+"""
+direction = "tightens"
+where = ["musefs/tests/sigterm_unmount.rs"]
+reason = """
+The audit of the mutants took out the clean unmount, and then the lazy one that follows if the mount is busy. Both tests still
+passed. Without the first, each `systemctl stop` would take 5 seconds. Without the second, a mount that was busy would leave a
+dead mountpoint behind, which gives an error to whoever looks into it, and has to be unmounted by hand.
+"""
+cost = """
+On a machine so slow that a clean unmount takes 5 seconds, the first test fails without a fault in musefs. Here the whole test
+takes well under one second.
+"""
+alternatives = """
+- Leave the tests as they are: musefs still stops in both cases, only late or untidily, and nothing would notice.
+- Check only the second: a slow stop is a nuisance, and a dead mountpoint is work.
+"""
+signed_off = ""
