@@ -1474,3 +1474,118 @@ alternatives = """
   dropped need the rescan all the same.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-of-file-bytes"
+proposed = 2026-12-29
+change = """
+A track's fingerprint is a hash of bytes of the file, and no longer of the tags and pictures that musefs reads from
+them. It covers:
+  - the format, and where the audio starts and how long it is, as now;
+  - the samples of the audio, as now;
+  - the bytes outside the audio that a scan reads as it is:
+      FLAC, Ogg: all that comes before the audio, and an `ID3v1` tag that musefs takes off the end;
+      MP3:       all that comes before the audio, and the tags after it that musefs takes off the end;
+      WAV:       all that comes before the audio, and the chunks after it that can hold tags (`id3 `, `INFO`, `CSET`);
+      M4A:       `ftyp` and `moov`.
+So a later version can read tags in another way, and a file that nobody touched keeps its fingerprint. The function
+that computes it is not given the tags any more.
+
+This takes back a decision in the design for #464 (2026-06-15): that a change in how files are read changes the
+fingerprints was "accepted up front". The design stays as it is, with a dated note that points here.
+
+Limits, to be named in the docs:
+- A file that was moved, and before the next scan also rewritten with the same tags in other bytes, is not recognised.
+  It gets a new track without the edited tags, and `--prune` deletes the old one. For an Ogg, an M4A and what comes
+  before the audio of a WAV it is so today, and for any file in which the audio starts elsewhere afterwards. New is
+  it for a FLAC, an MP3 and the tags after the audio of a WAV, where the audio stays in its place.
+- A later version that finds the start or the end of the audio elsewhere still changes the fingerprints of the files
+  concerned.
+- What a scan does not read is not covered, as now: a `free` box of an M4A, or a `bext` chunk after a WAV's audio.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/scan.rs",
+  "musefs-format/src/wav.rs",
+  "docs/src/architecture/store.md",
+  "docs/src/guide/scanning.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/superpowers/specs/2026-06/2026-06-15-backing-file-checksums-design.md",
+]
+reason = """
+Whoever upgrades to a later version that reads some tag otherwise, and has files with that tag (#949). #939 changed
+the keys of about 25 fields, so it can be much of a library. Such a file, if it was moved since its last scan, loses
+the tags that were edited. If only its ctime changed, the mount refuses it until a `revalidate`.
+It does not pass by itself: `revalidate` does not read an unchanged file again that has a fingerprint, so the old one
+stays until the file changes, and a move years later still fails.
+
+The design chose the parsed tags over the raw read buffer because that buffer varies with `--window`, so one file could
+have had two fingerprints. The bytes named above do not vary with it. It also held that new fingerprints are cheap to
+compute, but nothing has them computed. And since then the mount (#830) and `revalidate` (#890) go by them too.
+"""
+cost = """
+The first limit above. No more is read of a file than now.
+For those who upgrade from 1.3.0 nothing: that clears the fingerprints as it is. After 2.0.0 the same change would take a
+migration that clears them again.
+Stores made from the `v2.0.0` branch keep fingerprints of the old kind, which match nothing. No code is added for them:
+set `fingerprint` to `NULL` in `tracks`, in a copy of the store, and run `revalidate`, or make the store again.
+"""
+alternatives = """
+- Nothing: it is left to reviews to notice. In #948 one did, and no test.
+- Only the test of `fingerprint-written-down`: nothing is lost now, but each later change to how tags are read then
+  takes a migration that clears the fingerprints, and moves are not recognised until a `revalidate` after it.
+- Leave where the audio is out of the hash as well: the samples depend on it all the same, so it would gain nothing.
+"""
+signed_off = ""
+
+[[change]]
+id = "fingerprint-tests-on-files"
+proposed = 2026-12-29
+change = """
+Two tests in `scan_unit_tests.rs` give the fingerprint function tags or pictures made by hand, which it does not take
+any more after `fingerprint-of-file-bytes`:
+  - `fingerprint_is_deterministic_and_sensitive_to_content`
+  - `fingerprint_changes_with_picture_description`
+They make files instead, scan them, and want what they want now: the same fingerprint for the same file, and another one
+for another title, picture description, length of the audio, header or sampled audio. The first two are asked of each
+format that has them. No condition is dropped.
+"""
+direction = "tightens"
+where = ["musefs-core/src/scan/scan_unit_tests.rs"]
+reason = """
+They would not compile. Nobody who runs musefs is affected.
+"""
+cost = """
+Longer tests, that write files.
+"""
+alternatives = """
+- Give the function bytes made by hand: shorter, but it would not show that a title is among the bytes.
+- Remove them: then nothing says that an edited tag changes the fingerprint.
+"""
+signed_off = ""
+
+[[change]]
+id = "fingerprint-written-down"
+proposed = 2026-12-29
+change = """
+A new test scans a small file of each format and compares its fingerprint with one that is written down. The files have
+tags, a picture where the format can hold one, and tags after the audio where musefs reads or drops them. The expected
+values come from a Python script beside the test, which shares no code with musefs and is given the places of the bytes
+by hand.
+A value that is written down may change only with a sign-off, and once 2.0.0 is out only along with a migration that
+clears the fingerprints. The test says so where it fails.
+"""
+direction = "adds"
+where = ["musefs-core/tests/fingerprints.rs"]
+reason = """
+No test says what the fingerprint of a given file is, so none notices that it changed (#949, #948).
+"""
+cost = """
+A few small files in the repository. It notices a change only for what is in those files.
+"""
+alternatives = """
+- Nothing: the function is not given the tags any more, which rules out the known way to break it, but not a change to
+  its other input or to the order of it.
+- Values that musefs computed itself: no script, but a mistake in the first version would be written down as right.
+"""
+signed_off = ""
