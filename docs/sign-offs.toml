@@ -1687,4 +1687,4 @@ alternatives = """
 - Another character in place of a `.` that a cut leaves: the folder stays, but that is a rule of its own.
 - Month and day as well: nobody has asked for them, and they can follow.
 """
-signed_off = ""
+signed_off = "Conor Futro"
