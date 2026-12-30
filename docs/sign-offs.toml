@@ -1484,9 +1484,10 @@ them. It covers:
   - the format, and where the audio starts and how long it is, as now;
   - the samples of the audio, as now;
   - the bytes outside the audio that a scan reads as it is:
-      FLAC, Ogg: all that comes before the audio, and an `ID3v1` tag that musefs takes off the end;
-      MP3:       all that comes before the audio, and the tags after it that musefs takes off the end;
-      WAV:       all that comes before the audio, and the chunks after it that can hold tags (`id3 `, `INFO`, `CSET`);
+      FLAC, Ogg: all that comes before the audio;
+      MP3:       all that comes before the audio, and the ID3v2 tags after it;
+      WAV:       all that comes before the audio, and these chunks after it: `id3 `, `ID3 `, `CSET`, and `LIST` of the
+                 type `INFO`. Each with its header, and without the byte that pads one of an odd length;
       M4A:       `ftyp` and `moov`.
 So a later version can read tags in another way, and a file that nobody touched keeps its fingerprint. The function
 that computes it is not given the tags any more.
@@ -1499,9 +1500,14 @@ Limits, to be named in the docs:
   It gets a new track without the edited tags, and `--prune` deletes the old one. For an Ogg, an M4A and what comes
   before the audio of a WAV it is so today, and for any file in which the audio starts elsewhere afterwards. New is
   it for a FLAC, an MP3 and the tags after the audio of a WAV, where the audio stays in its place.
+- The guarantee "A track is not given the file of another" goes by the fingerprints too. If two files swapped names, and
+  both were then rewritten with the same tags in other bytes, nothing shows the swap, and `revalidate` accepts each for
+  the track of the other. With one of them as it was, both are still refused. It is new for the same files as above. The
+  guarantee has this limit already for a file that was renamed and given other tags, and now names this case as well.
 - A later version that finds the start or the end of the audio elsewhere still changes the fingerprints of the files
   concerned.
-- What a scan does not read is not covered, as now: a `free` box of an M4A, or a `bext` chunk after a WAV's audio.
+- What musefs makes nothing of is not covered, as now: an `ID3v1` tag that it takes off the end, a `free` box of an M4A,
+  or a `bext` chunk after a WAV's audio.
 """
 direction = "tightens"
 where = [
@@ -1524,7 +1530,9 @@ have had two fingerprints. The bytes named above do not vary with it. It also he
 compute, but nothing has them computed. And since then the mount (#830) and `revalidate` (#890) go by them too.
 """
 cost = """
-The first limit above. No more is read of a file than now.
+The first two limits above: edited tags can be lost from view after a move, and a title can play another song after a swap.
+Both take a program that writes the same tags in other bytes and leaves the audio in its place, and files that change
+their names, all before the next scan. No more is read of a file than now.
 For those who upgrade from 1.3.0 nothing: that clears the fingerprints as it is. After 2.0.0 the same change would take a
 migration that clears them again.
 Stores made from the `v2.0.0` branch keep fingerprints of the old kind, which match nothing. No code is added for them:
@@ -1534,6 +1542,10 @@ alternatives = """
 - Nothing: it is left to reviews to notice. In #948 one did, and no test.
 - Only the test of `fingerprint-written-down`: nothing is lost now, but each later change to how tags are read then
   takes a migration that clears the fingerprints, and moves are not recognised until a `revalidate` after it.
+- Keep the old kind of fingerprint beside the new one, to still recognise such files: another column in the store, two
+  values to compare wherever there is one, and the old one changes with how tags are read, which is what this is about.
+- Cover the `ID3v1` tag too: an edit of only that tag, which musefs neither reads nor serves, would then make a moved
+  file a new one, also for an Ogg, where it does not today.
 - Leave where the audio is out of the hash as well: the samples depend on it all the same, so it would gain nothing.
 """
 signed_off = ""
@@ -1542,25 +1554,41 @@ signed_off = ""
 id = "fingerprint-tests-on-files"
 proposed = 2026-12-29
 change = """
-Two tests in `scan_unit_tests.rs` give the fingerprint function tags or pictures made by hand, which it does not take
-any more after `fingerprint-of-file-bytes`:
-  - `fingerprint_is_deterministic_and_sensitive_to_content`
-  - `fingerprint_changes_with_picture_description`
-They make files instead, scan them, and want what they want now: the same fingerprint for the same file, and another one
-for another title, picture description, length of the audio, header or sampled audio. The first two are asked of each
-format that has them. No condition is dropped.
+Three tests give the fingerprint function what was read from a file, which it does not take any more after
+`fingerprint-of-file-bytes`.
+
+`fingerprint_is_deterministic_and_sensitive_to_content` still calls the function by itself, so that one input at a time
+differs, with bytes in place of the tags:
+  - the same input has the same fingerprint, and another length of the audio, other bytes from outside the audio, or other
+    samples each have another one, with all the rest the same;
+  - it wants another fingerprint for a file with a header than for one without. There is no "without" any more, so that
+    becomes no bytes against some. New is that the same bytes, divided otherwise among the parts, have another one.
+Its condition on a changed title moves to a new test, which scans files: of each format, two with titles of one length.
+The test first checks that the audio starts at the same place, is as long and has the same bytes, so that only the title
+can make the difference.
+
+`fingerprint_changes_with_picture_description` scans files as well, of each format that has descriptions (not M4A), with
+two of one length and the same check.
+
+`the_fingerprint_of_a_file_is_not_changed_by_what_is_made_of_its_credits` still wants the stored fingerprint to be that
+of the file, but works it out from the bytes. It can hardly fail then, since the function does not see the credits.
 """
 direction = "tightens"
-where = ["musefs-core/src/scan/scan_unit_tests.rs"]
+where = [
+  "musefs-core/src/scan/scan_unit_tests.rs",
+  "musefs-core/src/scan/credits_tests.rs",
+]
 reason = """
 They would not compile. Nobody who runs musefs is affected.
 """
 cost = """
-Longer tests, that write files.
+One more test, and two that write files. The condition on a missing header is replaced by the nearest one there is.
 """
 alternatives = """
-- Give the function bytes made by hand: shorter, but it would not show that a title is among the bytes.
-- Remove them: then nothing says that an edited tag changes the fingerprint.
+- Only bytes made by hand: shorter, but it would not show that a title is among the bytes.
+- Only files: a length of the audio, or a title of another length, also changes other input, so the tests could pass for
+  the wrong reason.
+- Remove the one on credits: `fingerprint-written-down` would notice the same, if one of its files has credits.
 """
 signed_off = ""
 
@@ -1568,10 +1596,14 @@ signed_off = ""
 id = "fingerprint-written-down"
 proposed = 2026-12-29
 change = """
-A new test scans a small file of each format and compares its fingerprint with one that is written down. The files have
-tags, a picture where the format can hold one, and tags after the audio where musefs reads or drops them. The expected
-values come from a Python script beside the test, which shares no code with musefs and is given the places of the bytes
-by hand.
+A new test scans files of each format and compares their fingerprints with those that are written down. The files have
+tags, a picture, credits in the MP3 and the WAV, and tags after the audio where musefs reads or drops them.
+  - Of each format one file has more than 24 KiB of audio, which differs at the start, in the middle and at the end, so
+    that the three samples are taken. One file has less, of which all the audio is hashed.
+  - Each is scanned with the smallest `--window`, the default, and one larger than the file, and has to have the same
+    fingerprint each time.
+The expected values come from a Python script beside the test, which shares no code with musefs and is given the
+places of the bytes by hand.
 A value that is written down may change only with a sign-off, and once 2.0.0 is out only along with a migration that
 clears the fingerprints. The test says so where it fails.
 """
@@ -1581,7 +1613,7 @@ reason = """
 No test says what the fingerprint of a given file is, so none notices that it changed (#949, #948).
 """
 cost = """
-A few small files in the repository. It notices a change only for what is in those files.
+A few files in the repository, the larger ones of some 30 KiB. It notices a change only for what is in those files.
 """
 alternatives = """
 - Nothing: the function is not given the tags any more, which rules out the known way to break it, but not a change to
