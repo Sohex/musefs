@@ -2825,6 +2825,17 @@ fn a_mount_dry_run_lists_thirty_paths_and_counts_the_rest() {
     let said = dry_run(30..32);
     assert_eq!(said.matches("  Song ").count(), 30, "{said}");
     assert!(said.contains("  Song 29.flac\n  ... and 2 more"), "{said}");
+    assert!(said.contains("32 files across 0 directories"), "{said}");
+    let mut mount = musefs();
+    mount.args([
+        "mount",
+        "--dry-run",
+        "--template",
+        "all/$title/song",
+        "--db",
+    ]);
+    let said = String::from_utf8(mount.arg(&db).output().unwrap().stdout).unwrap();
+    assert!(said.contains("32 files across 33 directories"), "{said}");
 }
 
 /// What `migrate` says to a store that needs no repair, and which folder each need is about.

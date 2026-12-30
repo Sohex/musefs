@@ -331,6 +331,41 @@ mod milestone_tests {
     }
 
     #[test]
+    fn a_new_target_starts_from_nothing() {
+        let bar = ProgressBar::hidden();
+        let reporter = ScanReporter {
+            inner: Arc::new(renderer(Mode::Tty(bar.clone()))),
+        };
+        reporter.inner.prev_done.store(3, Ordering::Relaxed);
+        bar.set_position(3);
+        bar.set_message("a.flac");
+        reporter.start_target();
+        assert_eq!(reporter.inner.prev_done.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            (bar.position(), bar.message()),
+            (0, "discovering files…".to_owned())
+        );
+    }
+
+    /// A line was due already, and `looked` is what gives it.
+    #[test]
+    fn a_look_at_a_target_shows_that_the_run_goes_on() {
+        let mut plain = renderer(Mode::Plain);
+        plain.started = Instant::now().checked_sub(ALIVE * 2).unwrap();
+        let reporter = ScanReporter {
+            inner: Arc::new(plain),
+        };
+        reporter.looked();
+        assert!(reporter.inner.last_line.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn the_end_is_told_once() {
+        assert_eq!(next_milestone(3, 3, 3), None);
+        assert_eq!(next_milestone(0, 1, 0), None, "of nothing");
+    }
+
+    #[test]
     fn zero_total_is_none() {
         assert_eq!(next_milestone(0, 0, 0), None);
     }
