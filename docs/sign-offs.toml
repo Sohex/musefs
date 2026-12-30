@@ -1852,3 +1852,61 @@ alternatives = """
   unseen.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "macos-job-is-optional"
+proposed = 2026-12-30
+change = """
+`ci-ok`, the check that a merge into `main` and a release wait for, no longer waits for the `macos` job of `ci.yml`. The job
+runs as before, on the same pull requests and tags, and shows red if it fails. It just holds nothing up.
+"""
+direction = "loosens"
+where = [".github/workflows/ci.yml", "docs/src/contributing/setup.md", "docs/src/contributing/releasing.md"]
+reason = """
+GitHub has too few macOS runners: the job of #960 waited in the queue until everything else was done, and never started. A
+release would wait for it twice, before the merge into `main` and after the tag. macOS is best-effort, and no release has a
+binary for it.
+"""
+cost = """
+A change that breaks the build or the unit tests on macOS can be merged and released. Only whoever looks at the pull request
+before the merge can stop that, and if the job has not run by then, there is nothing to see.
+"""
+alternatives = """
+- Nothing: each merge into `main` and each release waits for a runner, for hours if need be.
+- Fail only if the job ran and failed, and pass if it never got a runner: a job cannot say that it is still waiting, so it
+  takes a script that asks GitHub.
+- No macOS job: nothing would notice that the build is broken.
+"""
+signed_off = ""
+
+[[change]]
+id = "tsan-job-is-required"
+proposed = 2026-12-30
+change = """
+The `tsan` job of `ci.yml` has to pass, as `asan` does: `ci-ok` waits for it, and its `continue-on-error` goes. Both of its
+steps count, the core test and the mounted one.
+ThreadSanitizer leaves out one thing, by a new file `scripts/tsan-suppressions.txt`: data races with SQLite's
+`walIndexWriteHdr` or `walIndexTryHdr` on the stack. No test is left out, and any other race fails the job.
+"""
+direction = "tightens"
+where = [
+  ".github/workflows/ci.yml",
+  "scripts/tsan-suppressions.txt",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+The job was optional since it failed at random. In the last 200 runs of CI it finished 163 times and failed 33 times. All 45
+reports in those 33 are between these two functions, and every test passed. SQLite reads and writes that header without a lock on
+purpose, and checks it afterwards. Its source says of both functions that ThreadSanitizer can report them wrongly. Tried
+here: 9 of 40 runs failed without the file and none of 40 with it, and a race put in on purpose still failed all of 8.
+"""
+cost = """
+A real race on that header of SQLite's would not be seen. The job uses nightly Rust and rebuilds the standard library, so a bad
+nightly can hold up a merge or a release, as it already can with `asan`. If SQLite renames the functions, the reports come back.
+"""
+alternatives = """
+- Leave out the three tests that open the store: the job would then hardly look at how songs are served.
+- Leave out all of SQLite, by its file: simpler, but it also hides a race of ours that is seen inside SQLite.
+- Leave the job optional: a real race is then taken for the usual noise.
+"""
+signed_off = ""
