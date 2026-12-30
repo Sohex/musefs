@@ -162,9 +162,11 @@ layer is told what a kernel may have cached that is no longer true (`Invalidatio
 - a **name** that is gone, or leads to another file or folder than it did. When a refresh
   changes which track wins a name collision, `X.flac` is one of those, and neither file
   is, since each track keeps its own inode and bytes
-  ([#836](https://github.com/Sohex/musefs/issues/836)).
+  ([#836](https://github.com/Sohex/musefs/issues/836));
+- a **folder** that was there before and whose entries changed, since it has
+  [a new time](serving.md#what-a-folders-timestamp-promises).
 
-The incremental rebuild finds the names by checking only the tracks it re-inserted into
+The incremental rebuild finds the names and folders by checking only the tracks it re-inserted into
 the tree, the changed ones and every member of a collision group it rebuilt, so it stays
 O(changed); a full rebuild checks every track. Whether a track has moved goes by its
 rendered path, not by the names it is listed under. A track `X` that is listed as `X (2)`

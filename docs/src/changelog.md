@@ -941,8 +941,9 @@ see the [Release notes](release-notes.md).
   Directories have even inodes, interned by path as before.
 
 - **`poll_refresh_notify` reports an `Invalidation`** instead of an inode: `File { inode }`
-  for a file whose bytes or attributes changed or that is gone, and `Name { parent, name }`
-  for a directory entry that is gone or leads elsewhere. `TreeSnapshot` gains `lookup`,
+  for a file whose bytes or attributes changed or that is gone, `Name { parent, name }`
+  for a directory entry that is gone or leads elsewhere, and `Folder { inode }` for a
+  directory whose entries changed. `TreeSnapshot` gains `lookup`,
   which says whether a name is the listed one, and `lists`. `ResolvedFile` gains
   `checksums`.
 
