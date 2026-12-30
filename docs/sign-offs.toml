@@ -1629,13 +1629,18 @@ id = "template-year-and-cut"
 proposed = 2026-12-29
 change = """
 A field in braces in a path template can take three more specs, where today only `0<width>` is allowed (#938):
-  - `${date:year}` gives the year: the first four characters, if they are digits, no fifth digit follows, and they are
-    not `0000`. So `1999`, `1999-04-05` and `1999-12-25T15:30` give `1999`.
+  - `${date:year}` gives the year: the first four characters, if they are ASCII digits, no fifth one follows, and they
+    are not `0000`. So `1999`, `1999-04-05` and `1999-12-25T15:30` give `1999`. Whether the rest is a date is not
+    checked: `1999foo` gives `1999` too.
   - `${field:.4}` gives the first four characters, and all of a value that is shorter.
   - `${field:-.4}` gives the last four characters, in the same way.
-A value without a year, such as `05.04.1999` or `19990405`, counts as missing for `year`. The next field of a chain is
-used, as in `${originaldate|date:year}`, then `--fallback` and `--default-fallback`. A `[...]` section with no other
-field is left out, and `--skip-on-missing` hides the track if the field is outside a section.
+A character is a Unicode scalar value.
+A value without a year, such as `05.04.1999` or `19990405`, counts as missing for `year`. What follows is the order that
+there is today: for each field of a chain its value and then its own `--fallback`, before the next field, and
+`--default-fallback` at the end. So with `${originaldate|date:year}`, an `originaldate` without a year, a `date` of 2001
+and `--fallback originaldate=1990`, it is 1990. A `--fallback` without a year is passed over as well. If nothing in the
+chain has a year, a `[...]` section with no other field that is there is left out, and outside a section
+`--skip-on-missing` hides the track.
 A cut never makes a value missing: the first field of the chain that is there is used, and then cut.
 As with `0<width>`: there is one spec, after the last field of a chain; it applies to a value from `--fallback` too, but
 not to `--default-fallback`; and it is refused on `$!{...}`. The number in a cut is 1 to 255. `year` is in lower case.
@@ -1653,13 +1658,17 @@ beets is there a way round it. The cut is for what `year` does not cover: folder
 (`${albumartist:.1}`), or the year of a date that ends in it (`${date:-.4}`).
 """
 cost = """
-- A tag key that ends in `:year`, `:.4` or `:-.4` is refused when mounting on this branch, with an error. Now it is
-  accepted and looks up another key, unless a `:` is added: `${my:year:}`. The upgrade steps have to name it with the
+- A tag key that ends in `:year`, or in `:.` or `:-.` and a number from 1 to 255, is looked up without that end if it is
+  the only or the last field in `${...}`, unless a `:` is added: `${my:year:}`. On this branch it is refused when
+  mounting, with an error. Earlier in a chain, and in `$!{...}`, it still is. The upgrade steps have to name it with the
   two such cases that they have.
-- `--skip-on-missing` hides a track whose date has no year that can be read. The guide has to say so.
-- A cut does not know what it cuts: `${date:.4}` of `05.04.1999` is `05.0`. It counts Unicode characters, so an accent
-  that is stored as a character of its own can be cut off, and it can leave a space at the end of a name. `a` and `A` are
-  two folders.
+- `--skip-on-missing` hides a track if a field with `year` outside a section finds no year in any field of its chain, nor
+  in their `--fallback`, though there is a date. The guide has to say so.
+- A cut can leave out a folder. `${albumartist:.1}/$album/$title` gives `.` for `.38 Special`, and a folder called `.` or
+  `..` is dropped, as it is today. So the album stands beside the letters. The guide has to say so.
+- A cut does not know what it cuts: `${date:.4}` of `05.04.1999` is `05.0`. An accent that is stored as a character of its
+  own can be cut off, and a space can be left at the end of a name. `a` and `A` are two folders, but for a mount that
+  does not tell them apart (`--case-insensitive`, the default on macOS).
 """
 alternatives = """
 - Nothing: `original_year: original_year` in the beets config stays the only way.
@@ -1667,6 +1676,9 @@ alternatives = """
 - Only the cut: `${date:.4}` gives nonsense for a date written another way, and does not go on to the next field.
 - `year` finds four digits anywhere: it reads `05.04.1999`, but also finds a year in other text.
 - A value without a year stays as it is: nothing is hidden, but `05.04.1999 - Album` stands among the years.
+- `year` looks at the values of all fields before any `--fallback`: 2001 in the example above. What is in the tags goes
+  first, but `year` would then have another order than the rest of the template.
+- Another character in place of a `.` that a cut leaves: the folder stays, but that is a rule of its own.
 - Month and day as well: nobody has asked for them, and they can follow.
 """
 signed_off = ""
