@@ -1991,7 +1991,7 @@ alternatives = """
 - Only the weekly run: no pull request waits, but a gap is found up to a week later.
 - Nothing: the new tests stay, unchecked.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "ten-core-mutants-are-tested"
@@ -2015,7 +2015,7 @@ alternatives = """
 - Without `metrics`: the workflow stays as it is, and the three of `capture_after` stay on the list.
 - Nothing: ten mutants are skipped for reasons that do not hold.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "cargo-mutants-is-downloaded"
@@ -2039,4 +2039,4 @@ alternatives = """
 - Pin the version, and go on compiling it: nobody new to trust, and as slow as now.
 - Nothing: a run in two is about a minute slower, and a new version of cargo-mutants can change the result of a pull request.
 """
-signed_off = ""
+signed_off = "Conor Futro"
