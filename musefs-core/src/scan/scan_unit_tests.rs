@@ -1431,7 +1431,8 @@ fn a_track_moves_only_between_the_files_that_were_looked_at() {
                     ingest_unit(&db, unit, strictness, WritePolicy::Add, &|_| false).unwrap();
                 // Nothing is stored of a file that is no longer what was read.
                 assert_eq!(matches!(done, Ingested::Raced), what == "new.flac");
-                assert_eq!(matches!(done, Ingested::Written), what != "new.flac");
+                let stored_it = matches!(done, Ingested::Written | Ingested::Moved(_));
+                assert_eq!(stored_it, what != "new.flac");
                 let moved = db.get_track(id).unwrap().unwrap().backing_path == new;
                 // Strict is not content with a fingerprint.
                 let enough = stored || !matches!(strictness, MatchStrictness::Strict);
@@ -1472,7 +1473,7 @@ fn a_file_that_nobody_has_hashed_is_handed_back() {
         } else {
             assert!(fast || probed);
         }
-        assert!(matches!(done, Ingested::Written));
+        assert!(matches!(done, Ingested::Written | Ingested::Moved(_)));
         let track = db.get_track(id).unwrap().unwrap();
         assert_eq!(track.backing_path, new, "{strictness:?}");
         // Fast does not read it, and so has no hash to vouch for.

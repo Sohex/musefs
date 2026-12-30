@@ -474,11 +474,17 @@ pub fn run_scan(
             // Suspended like a log record: the bar is still ticking between
             // targets, and an un-lifted frame would swallow the summary line.
             progress::suspend(|| {
+                // With `--force` a file that is in the store is not left alone.
+                let (known, what) = if force {
+                    (stats.replaced, "replaced")
+                } else {
+                    (stats.already_present, "already present")
+                };
                 println!(
-                    "scanned {}: {} file(s), {} already present, skipped {}, failed {}{} in {}",
+                    "scanned {}: {} added, {} moved, {known} {what}, skipped {}, failed {}{} in {}",
                     target.display(),
-                    stats.scanned,
-                    stats.already_present,
+                    stats.scanned - stats.moved - stats.replaced,
+                    stats.moved,
                     stats.skipped,
                     stats.failed,
                     Unread(stats.unread, stats.raced),
@@ -665,10 +671,12 @@ pub fn run_revalidate(
         if !quiet {
             progress::suspend(|| {
                 println!(
-                    "revalidated {}: {} updated, {} unchanged, {} pruned, {} failed{} in {}",
+                    "revalidated {}: {} updated, {} unchanged, {} missing, {} pruned, \
+                     {} failed{} in {}",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
+                    stats.missing,
                     stats.pruned,
                     stats.failed,
                     Unread(stats.unread, stats.raced),
@@ -739,11 +747,12 @@ pub fn run_prune_preview(
             }
             if !quiet {
                 println!(
-                    "dry run of {}: {} would be updated, {} unchanged, {} would be pruned, \
-                     {} failed{} in {}; nothing was written",
+                    "dry run of {}: {} would be updated, {} unchanged, {} missing, \
+                     {} would be pruned, {} failed{} in {}; nothing was written",
                     target.display(),
                     stats.updated,
                     stats.unchanged,
+                    stats.missing,
                     stats.pruned,
                     stats.failed,
                     Unread(stats.unread, stats.raced),

@@ -53,7 +53,7 @@ It runs two commands:
   [recognises it](../guide/moving-files.md#what-is-not-recognised).
 - **`musefs revalidate` refreshes the tracks of files that changed.**
 
-It deletes no track, so the mount goes on listing files that are gone.
+It deletes no track, so the mount goes on listing files that are gone. The log says how many are `missing`.
 
 **If anything failed, the unit fails**, and the timer goes on all the same. A single file that musefs cannot read is
 enough. `systemctl --user --failed` lists the unit, and `journalctl --user -u musefs-scan` has the reason.

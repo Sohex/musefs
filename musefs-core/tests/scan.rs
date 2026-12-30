@@ -158,6 +158,74 @@ fn bare_scan_retargets_moved_file_preserving_tags() {
     assert_eq!(tags[0].value, "Curated");
 }
 
+/// #954
+#[test]
+fn a_scan_tells_new_moved_and_replaced_files_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let song = |name: &str, n: u8| write_flac(&dir.path().join(name), &["TITLE=T"], &[n; 30]);
+    let mv = |from: &str, to: &str| {
+        std::fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+    };
+    let scan = |force: bool| {
+        let mut opts = ScanOptions::default();
+        opts.force = force;
+        let stats = scan_directory_with(&db, dir.path(), &opts).unwrap();
+        let known = stats.already_present;
+        (stats.scanned, stats.moved, stats.replaced, known)
+    };
+    song("a.flac", 1);
+    song("b.flac", 2);
+    song("c.flac", 3);
+    assert_eq!(scan(false), (3, 0, 0, 0));
+    mv("a.flac", "a2.flac");
+    mv("b.flac", "b2.flac");
+    song("d.flac", 4);
+    assert_eq!(scan(false), (3, 2, 0, 1));
+    mv("a2.flac", "a3.flac");
+    song("e.flac", 5);
+    assert_eq!(scan(true), (5, 1, 3, 0));
+}
+
+/// #954
+#[test]
+fn a_revalidate_counts_the_tracks_whose_file_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let names = [
+        "in/a.flac",
+        "in/b.flac",
+        "in/c.flac",
+        "in/x/d.flac",
+        "out/e.flac",
+    ];
+    for (n, name) in (1..).zip(names) {
+        std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+        write_flac(&root.join(name), &["TITLE=T"], &[n; 30]);
+    }
+    scan_directory(&db, &root).unwrap();
+    let revalidate = |prune: bool, exclude: &[&str]| {
+        let mut opts = ScanOptions::default();
+        opts.prune = prune;
+        let exclude: Vec<_> = exclude.iter().map(Into::into).collect();
+        opts.exclude = musefs_core::Exclusions::new(&exclude).unwrap();
+        let stats = revalidate_with(&db, &root.join("in"), &opts).unwrap();
+        (stats.unchanged, stats.missing, stats.pruned, stats.kept)
+    };
+    assert_eq!(revalidate(false, &[]), (4, 0, 0, 0));
+    for name in ["in/a.flac", "in/b.flac", "in/x/d.flac", "out/e.flac"] {
+        std::fs::remove_file(root.join(name)).unwrap();
+    }
+    // Something else is there, so that one is not gone.
+    std::fs::create_dir(root.join("in/b.flac")).unwrap();
+    assert_eq!(revalidate(false, &[]), (1, 2, 0, 0));
+    assert_eq!(revalidate(false, &["x"]), (1, 1, 0, 0));
+    // The one in the empty folder is kept, and so still missing.
+    assert_eq!(revalidate(true, &[]), (1, 1, 1, 1));
+    assert_eq!(revalidate(false, &[]), (1, 1, 0, 0));
+}
+
 #[test]
 fn mp3_id3v1_trailer_is_not_served_as_audio() {
     use musefs_db::Format;

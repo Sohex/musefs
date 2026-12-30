@@ -326,6 +326,12 @@ see the [Release notes](release-notes.md).
 
 ### Changed
 
+- **`scan` says how many files moved, and `revalidate` how many are missing**
+  ([#954](https://github.com/Sohex/musefs/issues/954)): `1 added, 11 moved` in place of `12 file(s)`, and `3 missing`. So
+  [a file that was moved and not recognised](guide/moving-files.md#if-a-track-was-left-behind) shows before a prune deletes its
+  edits. `scan -v` logs each file that moved, with both paths. No exit code changes. In the crates, `ScanStats` has `moved` and `replaced`, both part of `scanned`, and
+  `RevalidateStats` has `missing`.
+
 - **The documentation is arranged anew.** Each page has the common case first. Path templates, moved and renamed
   files, upgrading the store, and drives and network storage have [pages of their own](guide/templates.md), and the
   upgrade notes begin with [a short list of steps](release-notes.md#upgrading-from-v130).

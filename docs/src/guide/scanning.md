@@ -37,13 +37,14 @@ files or folders in one command.
 At the end, each target gets a line:
 
 ```text
-scanned /path/to/music: 940 file(s), 12000 already present, skipped 310, failed 2 in 41 seconds
+scanned /path/to/music: 940 added, 12 moved, 12000 already present, skipped 310, failed 2 in 41 seconds
 ```
 
 | Count | Meaning |
 | ----- | ------- |
-| `file(s)` | Stored, or read again with `--force`. |
-| `already present` | In the store before, and left alone. |
+| `added` | New to the store. |
+| `moved` | Recognised as a file that was elsewhere before, so its track went along with it. |
+| `already present` | In the store before, and left alone. With `--force` it is `replaced`: read again, with the tags and art in the store replaced. |
 | `skipped` | Not a supported audio format: cover art, `.cue`, `.log` and `.nfo` files, and the like. Hundreds or thousands are normal in a big library. |
 | `failed` | **The one to watch.** Files that musefs took for audio by their extension, and could not parse, does not serve, or could not store. |
 
@@ -228,7 +229,7 @@ as unchanged and stays. Leave the option out to find it.
 
 A scan stores a fingerprint of each file, unless you turn that off with `--checksum=none`. When you move or rename
 files and scan again, musefs knows most of them by it, and their tracks keep the tags and art you edited. **Scan
-after you move files, and [see what a prune would delete](moving-files.md#before-you-prune) before you prune.**
+after you move files, and [see whether a track was left behind](moving-files.md) before you prune.**
 
 A row moves only while its old file is gone. So a copy gets a track of its own, unless the original's
 drive is offline when you scan the copy: then the track goes to the copy, with your edits.
