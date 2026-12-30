@@ -94,7 +94,7 @@ AMD64, AArch64 and RISC-V 64 are supported. If you'd like 32-bit support please 
 | --- | --- | --- | --- |
 | Linux | Yes (`/dev/fuse` + `fusermount3`, from the `fuse3` package) | Yes (6.9+, falls back to daemon serving otherwise) | Full support. |
 | FreeBSD | Yes (pure-rust `/dev/fuse` backend; `fusefs` kernel module, no libfuse) | No | Full FUSE support. The kernel [caches less](#freebsd). |
-| macOS (FUSE-T) | Best-effort | No | Compiles and runs unit tests with `macos-no-mount`; mounted e2e is not yet validated. |
+| macOS | Best-effort ([macFUSE](https://macfuse.github.io) 5.5 or newer, on macOS 27 or newer) | No | Nobody has tried a mount yet, and it [guarantees less](#macos). |
 
 On platforms without kernel passthrough, `--mode structure-only` still serves
 the original bytes, just through the daemon instead of the kernel.
@@ -120,3 +120,28 @@ A program that opens a file it has open already gets the same handle again. If t
 original was replaced by another file in the meantime, that handle fails with an I/O error,
 as it does everywhere, and on FreeBSD so does opening the file again, until the program
 has closed it. Other programs are not affected.
+
+### macOS
+
+**Nobody has tried a mount on macOS yet.** musefs is built and unit-tested there, no more. What follows is what
+[fuser](https://github.com/cberner/fuser), the library that musefs mounts with, says about macFUSE.
+
+You need [macFUSE](https://macfuse.github.io) 5.5 or newer on macOS 27 or newer, with its file system extension turned on in
+System Settings, under General > Login Items & Extensions > File System Extensions. An older macOS is not supported, even
+where `--allow-other` makes it mount.
+
+Two things that hold on Linux and FreeBSD do not hold there:
+
+- **Other accounts may be able to read the mount**, with or without `--allow-other`. Root always can. Others can get at what
+  macFUSE has cached, or at a file that another program has open. macFUSE ignores owners and groups, so `--owner`,
+  `--group`, `--file-mode` and `--dir-mode` cannot reliably restrict access to particular users or groups. **If others use
+  your Mac, mount inside a folder that only you can enter:**
+
+  ```bash
+  mkdir -p ~/private/music
+  chmod 700 ~/private
+  musefs mount ~/private/music --db library.db
+  ```
+
+- **A file can stay as it was after an edit in the store.** musefs cannot tell macFUSE to drop what it has cached. If you
+  see old tags, mount again.

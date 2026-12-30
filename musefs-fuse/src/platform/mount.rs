@@ -83,7 +83,7 @@ fn preflight_decision(allow_other: bool, is_root: bool, conf: Option<&str>) -> R
 
 #[cfg(target_os = "macos")]
 fn extend_os_specific(opts: &mut Vec<MountOption>, fs_name: &str) {
-    // fuser 0.17 has no `VolName` variant; macOS-specific options go through
+    // fuser has no `VolName` variant; macOS-specific options go through
     // CUSTOM. `noappledouble` stops Finder writing ._ sidecar files.
     opts.push(MountOption::CUSTOM(format!("volname={fs_name}")));
     opts.push(MountOption::CUSTOM("noappledouble".to_string()));

@@ -33,8 +33,8 @@ mount shows a clean library while your files stay exactly as they are.
 
 - **Formats:** FLAC, MP3, M4A/M4B, Ogg (Opus, Vorbis and FLAC) and WAV, with cover art. [Formats](formats/overview.md)
   has what each can hold.
-- **Systems:** Linux and FreeBSD. It compiles on macOS, where a mount has not been tested yet
-  ([Platform support](guide/installation.md#platform-support)).
+- **Systems:** Linux and FreeBSD. On macOS nobody has tried a mount yet, and it
+  [guarantees less](guide/installation.md#macos).
 - **Tag editors:** [beets, Picard and Lidarr](integrations/overview.md), or anything that can write to SQLite.
 
 ## Where to start

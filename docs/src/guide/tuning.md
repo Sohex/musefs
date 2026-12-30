@@ -47,7 +47,8 @@ disk or NFS.
 
 - **After an edit in the store**, the mount's next refresh drops what is cached of the files concerned, with this
   setting on or off. On FreeBSD, with this setting on, the kernel can go on serving the old contents
-  ([what to do](installation.md#freebsd)).
+  ([what to do](installation.md#freebsd)). On macOS it can as well, whatever this is set to
+  ([more](installation.md#macos)).
 - **If an original is rewritten in place**, the store does not know. A file that is open can go on being served from
   the cache. The next time it is opened, that fails with an I/O error (`EIO`) if the file's size, times or inode
   changed. On a filesystem with coarse times, a rewrite of the same size can change none of them.

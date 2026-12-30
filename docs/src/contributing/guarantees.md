@@ -100,7 +100,9 @@ cached too, with `--keep-cache` and without.
 - If the kernel refuses to drop what it has cached, it can go on serving that. The log
   says so (`the kernel would not drop …`).
 - The order of events that this rests on is that of the Linux kernel. The tests run on
-  FreeBSD too. On macOS nothing tests it on a real mount.
+  FreeBSD too.
+- On macOS it does not hold. macFUSE cannot be told to drop what it has cached, so a file can stay
+  as it was, and nothing tests a mount there ([more](../guide/installation.md#macos)).
 - On FreeBSD it does not hold with `--keep-cache`, which is off by default there, nor for a
   file that is mapped into memory. A name or a size can be late by the cache time. A
   program that has a file open while its original is replaced gets an I/O error when it
@@ -236,6 +238,10 @@ mounted can.
 - Root can read everything on such a mount, whatever the modes are.
 - The default modes let everyone read. `--file-mode` and `--dir-mode` restrict that.
 - An account other than root can only mount so if `/etc/fuse.conf` has `user_allow_other`.
+- On macOS it does not hold. macFUSE ignores owners and groups, so the modes cannot reliably restrict
+  access to particular users or groups. Without these flags root can read the mount too, and
+  other accounts can get at what macFUSE has cached or what another program has open. Only a folder that
+  the others cannot enter keeps them out ([how](../guide/installation.md#macos)).
 - The test runs on Linux only.
 
 **Tests**

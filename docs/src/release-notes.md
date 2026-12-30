@@ -47,6 +47,8 @@ here.
   listed right even if the library changes meanwhile ([#695]).
 - **Thousands of songs of one name**, as untagged ones have, mount in a second, where 20,000 took 40 ([#884]).
 - **Libraries on SMB shares and FUSE mounts** still play after a remount ([#757]).
+- **On macOS**, musefs can mount for the first time, with macFUSE. Nobody has tried it yet, and it guarantees less
+  ([read this first](guide/installation.md#macos)).
 - **On FreeBSD**, `--keep-cache` is off by default, since the kernel there can go on serving old bytes. Repeated and small
   reads are slower for it ([FreeBSD](guide/installation.md#freebsd)).
 
@@ -94,6 +96,7 @@ Then see which of these are about you:
 | use `--allow-other`, `--owner` or `--group`, or share the mount | [Sharing](#sharing-the-mount) |
 | use beets, Picard or Lidarr | [Plugins](#plugins) |
 | wrote something that writes to the store | [External writers](#external-writers) |
+| have a Mac | [macOS](guide/installation.md#macos): what a mount needs, and who can read it |
 | use the Rust crates | [Rust crate API](#rust-crate-api) |
 
 #### Files that swapped names

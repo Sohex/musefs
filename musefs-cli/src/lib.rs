@@ -189,7 +189,9 @@ pub struct MountArgs {
     /// it, the kernel caches no file contents there, and every read reaches musefs. A
     /// change
     /// recorded in the store, such as a re-tag, drops the affected files' cached
-    /// pages at the mount's next refresh. A backing file rewritten in place
+    /// pages at the mount's next refresh. Not on macOS, where musefs cannot tell
+    /// the kernel to drop them, so a file can go on being served as it was before
+    /// a re-tag. A backing file rewritten in place
     /// records nothing, so a file already open can keep reading pages cached
     /// before the rewrite; those reads never reach musefs, which fails the reads
     /// and opens it does see. Disable with `--keep-cache false`.
@@ -229,8 +231,10 @@ pub struct MountArgs {
     pub dir_mode: Option<u16>,
     /// Mount with `allow_other` + `default_permissions` so accounts other than
     /// the mounting user can reach the mount and the presented owner/mode bits
-    /// are kernel-enforced. Implied by `--owner`/`--group`. Non-root mounts also
-    /// require `user_allow_other` in `/etc/fuse.conf`.
+    /// are kernel-enforced. Not on macOS: there the bits cannot reliably restrict
+    /// access to particular users or groups, and a mount without this flag is not
+    /// reliably private either. Implied by `--owner`/`--group`. On Linux, non-root
+    /// mounts also require `user_allow_other` in `/etc/fuse.conf`.
     #[arg(long, env = "MUSEFS_ALLOW_OTHER", value_parser = clap::builder::BoolishValueParser::new())]
     pub allow_other: bool,
     /// Expose a `/proc`-style `.musefs-metrics/metrics` file at the mount root
