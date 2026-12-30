@@ -35,7 +35,7 @@ unless a table says otherwise. Both were measured on the same day, in turns.
 | RAM | 64 GB, transparent huge pages `always` |
 | Storage | NVMe (btrfs, zstd:1, on LUKS); USB hard disk (2.5", exFAT, bare disk 124 MB/s); tmpfs |
 | Toolchain | rustc 1.98.1, release builds |
-| Kernel | Linux 7.4 |
+| System | CachyOS, with its own kernel (`7.4.0-1-cachyos`) and glibc 2.44 |
 
 ### Scanning
 
@@ -100,7 +100,8 @@ included:
 
 With musefs's own read-ahead on, all four gave 178 to 182 MB/s over NFS at 8 ms, and 30 at 50 ms. The ceiling is in
 `/sys/class/bdi/<device>/read_ahead_kb` of the mount. [The older table](#--max-readahead-kib--no-benefit-anywhere-hurts-on-hdd)
-did not record it, so its rows above 256 may have measured one and the same setting.
+did not record it, so its rows above 256 may have measured one and the same setting. Other kernels can have another
+maximum, and this one is CachyOS's own.
 
 **`--max-background`**, 16 files at once:
 
@@ -134,10 +135,15 @@ Under constant use, by `scripts/rss-churn-bench.sh` with 500 of the 592 real son
 | 2.0.0, system allocator, 200 s, two runs | 200, 213 MiB | 197, 198 MiB |
 | 1.3.0 (jemalloc), 70 and 90 s | 496, 439 MiB | not measured |
 
-**Here the system allocator took less than jemalloc**, the opposite of [the measurement that jemalloc was chosen
-by](#global-allocator--steady-state-rss-360). Huge pages are not the reason: with `thp:never` it was the same. That
-machine had 8 CPUs and this one has 32 threads, which means more workers and more jemalloc arenas, but whether that is why
-was not looked into. Nor do 200 seconds show what jemalloc is there for, which is growth over days.
+**This does not put jemalloc in question.** It is there for a mount that runs for weeks, since the system allocator can
+grow under such use without a leak ([#360](https://github.com/Sohex/musefs/issues/360)). 200 seconds do not show that,
+either way.
+
+In this short run the system allocator took about 100 MiB less, where [the older
+measurement](#global-allocator--steady-state-rss-360) had it take more. Why was not looked into. Huge pages of jemalloc
+are not the reason: with `thp:never` it took the same. What else differs is the number of CPUs (8 there, 32 threads here),
+and with it the number of workers and of jemalloc's arenas, and the system: CachyOS has a kernel and settings for memory of
+its own.
 
 ---
 
