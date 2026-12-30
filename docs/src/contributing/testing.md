@@ -372,9 +372,17 @@ run the **in-diff gate**, as CI does. It mutates only the lines your branch chan
 
 ```bash
 git diff "$(git merge-base main HEAD)...HEAD" -- '*.rs' > mutants.diff
-grep -q '^@@ ' mutants.diff   # IMPORTANT: an empty diff mutates nothing and exits 0 — a silent false pass
-cargo mutants --in-diff mutants.diff -j2 --exclude 'musefs-latencyfs/**' --output /tmp/mutants-out/in-diff
+scripts/mutants.sh --in-diff mutants.diff
 ```
+
+It has three legs, and a name after the diff runs only that one:
+
+- `musefs-core`, with the `metrics` feature, which the tests that count reads need;
+- `musefs-cli`, with its own tests and those of the `musefs` binary, which see what a process prints. Two of them stop a real
+  mount, so this leg needs `/dev/fuse` and `fusermount3`;
+- `rest`, the other crates but `musefs-latencyfs`, each with its own tests.
+
+What survived is in `mutants-out/in-diff/<leg>/mutants.out/missed.txt`.
 
 - **Check the exit status directly.** Don't pipe the run through
   `tail`/`grep` — that masks the exit code.
@@ -390,20 +398,21 @@ cargo mutants --in-diff mutants.diff -j2 --exclude 'musefs-latencyfs/**' --outpu
   mkdir -p ~/.cache/musefs-mutants-tmp
   TMPDIR="$HOME/.cache/musefs-mutants-tmp" systemd-run --user --scope --collect \
       -p MemoryMax=10G -p MemorySwapMax=0 \
-      cargo mutants --in-diff mutants.diff -j2 --exclude 'musefs-latencyfs/**' --output /tmp/mutants-out/in-diff
+      scripts/mutants.sh --in-diff mutants.diff
   ```
 
   `scripts/mutants.sh` also supports sharding (`MUTANTS_SHARD=i/n`). CI shards
   every crate's scheduled campaign into ~50-mutant shards, and the per-PR
-  in-diff gate the same way (`cargo mutants --shard i/n`) but into at least five if there are
+  in-diff gate the same way, each leg on its own, but into at least five if a leg has
   more than 5 mutants, though a sharded
   local workflow hasn't been built out.
+
 #### Which crates are mutated
 
 `scripts/mutants.sh` wraps `cargo-mutants` for the logic-bearing crates;
 the scheduled campaign has a leg each for `musefs-db`, `musefs-core`,
-`musefs-format`, `musefs-fuse` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
-`exclude_globs` permanently exclude `musefs-cli/**`, `musefs/**`, the
+`musefs-format`, `musefs-fuse`, `musefs-cli` and `musefs-latencyfs`. `.cargo/mutants.toml`'s
+`exclude_globs` permanently exclude `musefs/**`, the
 feature-gated `musefs-core/src/metrics.rs`, and, in `musefs-fuse`,
 `src/lib.rs` and `src/platform/**`. The rest of `musefs-fuse` —
 `src/convert.rs`'s pure helpers — is mutated. `musefs-latencyfs` carries real

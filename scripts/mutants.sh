@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # Run cargo-mutants over the logic-bearing crates with a disk budget that fits a
-# small VPS. Known-good cargo-mutants version: 27.0.0.
+# small VPS. Known-good cargo-mutants version: 27.1.0.
 #
 # musefs-fuse is mostly thin glue, but its src/convert.rs holds portable
 # pure helpers (to_file_attr, assemble_dir_listing, cap_eff_has_sys_admin) that
 # ARE mutation-tested: the `musefs-fuse` leg below mutates that one file with a
 # plain mountless `cargo test`. The Filesystem adapter, session glue, and
-# cfg(macos) platform code stay excluded via .cargo/mutants.toml, as do
-# musefs-cli and the `musefs` binary (thin glue with no gateable logic).
+# cfg(macos) platform code stay excluded via .cargo/mutants.toml, as does
+# the `musefs` binary (a one-line entrypoint). musefs-cli has a leg that runs the
+# tests of the binary too, among them those that stop a real mount, so it needs
+# /dev/fuse + fusermount3.
 # musefs-latencyfs is NOT thin (inode map, latency table, attr mapping, passthrough
 # ops): it has its own leg below, which runs the crate's #[ignore]d mounted tests
 # (`-- -- --include-ignored`) and so needs /dev/fuse + libfuse. The fast per-PR
-# `--in-diff` gate excludes it separately (that job is mountless); see mutants.yml.
+# `--in-diff` gate leaves it out.
 #
 # Usage: scripts/mutants.sh [crate ...]   (default: the three in-scope logic crates)
+#        scripts/mutants.sh --in-diff DIFF [leg ...]
+#                     only the lines that DIFF changes, as a pull request does, and
+#                     fail if a mutant survives. The legs are musefs-core, musefs-cli
+#                     and `rest`, the other crates (default: all three).
 # Env:   MUTANTS_TMP  scratch PARENT dir, MUST be OUTSIDE this repo (default: the
 #                     system temp dir). cargo-mutants copies the source tree into
 #                     a build dir under TMPDIR, so a scratch dir inside the repo
@@ -59,12 +65,59 @@ trap cleanup EXIT
 
 OUT_ROOT="$ROOT/mutants-out"
 
+# musefs-cli's mutants are tested with its own tests and with those of the binary, which
+# alone see what a process prints and how it stops.
+CLI_TESTS=(-- -p musefs --lib)
+for test in cli scan logging migrate migrate_safety cli_process sigterm_unmount; do
+  CLI_TESTS+=(--test "$test")
+done
+CLI_TESTS+=(-- --include-ignored)
+
+# One leg of the per-PR gate. Unlike run_crate, a survivor makes it fail. Each file that
+# changed counts here, not only those that the campaign lists below.
+in_diff_leg() {
+  local diff="$1" leg="$2"
+  local args=(--in-diff "$diff") tests=()
+  case "$leg" in
+    musefs-core) args+=(-p musefs-core --features metrics) ;;
+    musefs-cli) args+=(-p musefs-cli); tests=("${CLI_TESTS[@]}") ;;
+    rest)
+      args+=(--exclude 'musefs-core/**' --exclude 'musefs-cli/**'
+        --exclude 'musefs-latencyfs/**')
+      ;;
+    *) echo "unknown leg: $leg" >&2; return 1 ;;
+  esac
+  [ -n "${MUTANTS_SHARD:-}" ] && args+=(--shard "$MUTANTS_SHARD")
+  if [ "${MUTANTS_LIST:-0}" = "1" ]; then
+    args+=(--list)
+  else
+    mkdir -p "$OUT_ROOT/in-diff/$leg"
+    args+=(-j1 --output "$OUT_ROOT/in-diff/$leg")
+  fi
+  TMPDIR="$SCRATCH_PARENT" cargo mutants "${args[@]}" "${tests[@]}"
+}
+
+if [ "${1:-}" = "--in-diff" ]; then
+  # An empty diff mutates nothing and exits 0, which looks like a pass.
+  if ! grep -qs '^@@ ' "${2:-}"; then
+    echo "mutants: no changed lines in '${2:-}'" >&2
+    exit 1
+  fi
+  diff="$2"; shift 2
+  [ "$#" -eq 0 ] && set -- musefs-core musefs-cli rest
+  status=0
+  for leg in "$@"; do
+    in_diff_leg "$diff" "$leg" || status=$?
+  done
+  exit "$status"
+fi
+
 # Per-crate args. --test-workspace=true for musefs-db: its dependents' tests are
 # cheap to build, so workspace-wide checking buys stronger mutant detection.
 # =false for core/format: workspace mode pulls in criterion/proptest scratch
 # builds that blew the disk/time budget in the audit; crate-local tests suffice.
 #
-# cargo-mutants 27.0.0 has no --target-dir; it builds inside a copy of the tree
+# cargo-mutants 27.1.0 has no --target-dir; it builds inside a copy of the tree
 # under TMPDIR. We point TMPDIR at a unique per-crate child so peak disk is one
 # build tree at a time, removed before the next crate.
 run_crate() {
@@ -119,7 +172,8 @@ for crate in "${crates[@]}"; do
         --file musefs-db/src/tags.rs
       ;;
     musefs-core)
-      run_crate musefs-core --test-workspace=false \
+      # `metrics`: the tests that count reads, and what only they see, need it.
+      run_crate musefs-core --test-workspace=false --features metrics \
         --file musefs-core/src/reader.rs \
         --file musefs-core/src/tree.rs \
         --file musefs-core/src/scan.rs \
@@ -144,6 +198,9 @@ for crate in "${crates[@]}"; do
       # musefs-latencyfs leg). Scoped to the one in-scope file.
       run_crate musefs-fuse --test-workspace=false \
         --file musefs-fuse/src/convert.rs
+      ;;
+    musefs-cli)
+      run_crate musefs-cli "${CLI_TESTS[@]}"
       ;;
     musefs-latencyfs)
       # Every test in this crate is #[ignore]d (it mounts a real passthrough
