@@ -2120,3 +2120,31 @@ alternatives = """
 - Nothing: the tests stay, and nothing notices if they stop testing anything.
 """
 signed_off = ""
+
+[[change]]
+id = "the-weekly-mutants-are-of-all-files"
+proposed = 2026-12-30
+change = """
+The weekly run of the mutation tests takes all files of `musefs-db`, `musefs-core` and `musefs-format`, less what `.cargo/mutants.toml` skips. The lists of
+files in `scripts/mutants.sh` go. (`musefs-fuse` is in the entry `mutants-of-the-mount-code`.)
+
+Three mutants go on the list of what is skipped, those of the size `WINDOW_FLOOR`. Several tests fail with them, but one then waits for ever.
+"""
+direction = "tightens"
+where = ["scripts/mutants.sh", ".cargo/mutants.toml", ".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The lists were written by hand, and a new file is not on them until somebody thinks of it. They leave out 48 files with 2,486 mutants, among them
+`migrate.rs`, `readahead.rs`, `template.rs` and most of the MP3 and MP4 code. A pull request tests the lines that it changes in them, but a
+test that is weakened later is noticed by nothing.
+"""
+cost = """
+About 50 more shards of the weekly run, which has 50 today. The time on GitHub's runners about doubles, from 7 hours to 14 in all; it is free for a public
+repository, but with 20 jobs at a time the run takes longer to finish. No pull request waits longer. All of these mutants were tried here first:
+2,253 were caught, 226 do not compile, and the 4 that were not noticed have tests now.
+"""
+alternatives = """
+- Every second week: the same time on the runners as today, and a gap is found a week later.
+- Add the 48 files to the lists: the same cost, and the next new file is left out again.
+- Nothing: half of the mutants are tested only when a pull request changes their lines.
+"""
+signed_off = ""
