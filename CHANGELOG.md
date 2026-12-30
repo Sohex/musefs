@@ -43,6 +43,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A malformed spec, or a spec on a `$!{…}` path field or on an earlier field of a
   chain, is rejected when the template is parsed.
 
+- **Path templates can take the year out of a date, and cut a value**
+  ([#938](https://github.com/Sohex/musefs/issues/938)): `${date:year}` is `1999` for
+  `1999-04-05`, `${albumartist:.1}` the first letter, for alphabetical folders, and
+  `${catalognumber:-.4}` the last four characters. A date without a year that can be
+  read counts as missing. [More in the guide](docs/src/guide/mounting.md#path-templates).
+
 - **Big-endian RIFX WAV files scan and serve**
   ([#770](https://github.com/Sohex/musefs/issues/770)). A `RIFX` file was refused
   as not a WAV. It is now read with big-endian sizes and served as RIFX, with

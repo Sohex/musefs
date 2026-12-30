@@ -149,6 +149,33 @@ any tag key in the store works):
   comment and lyrics keys, some of which already end in a colon: a comment with
   a language and no description is stored as `id3:COMM:eng:`, so write
   `${id3:COMM:eng::}`.
+- `${field:year}` — **the year of a date**: `${date:year} - $album` gives
+  `1999 - Album` for `1999`, `1999-04-05` and `05.04.1999` alike. It takes four
+  digits at the start of the value, or else at its end, that are not part of a
+  longer number and not `0000`. Nothing else is checked, so `Live at 1200` has the
+  year `1200`. A value without a year, such as `19990405` or `05.04.99`, counts as
+  missing, so the search goes on in the usual order: each field's value and then its
+  own `--fallback`, before the next field of the chain, and `--default-fallback` at
+  the end. With `${originaldate|date:year}`, a `--fallback originaldate=1990` is
+  therefore used before the `date`. **With `--skip-on-missing`, a track is hidden if
+  no field of the chain has a year that can be read**, in its value or its
+  `--fallback`, unless the field is in a `[ … ]` section.
+- `${field:.<n>}` and `${field:-.<n>}` — **cut**: keep the first or the last `n`
+  characters, from 1 to 255. A shorter value stays whole.
+  - Alphabetical folders: `${albumartist:.1}/$albumartist/$album/$title` puts ABBA
+    under `A/ABBA`.
+  - Catalog numbers: of `CAD 3420`, `${catalognumber:.3}` is the label's `CAD`, and
+    `${catalognumber:-.4}` the number `3420`. The length is fixed, so this suits
+    labels whose numbers all look alike.
+
+  A cut takes the characters as they are: `a` and `A` get a folder each (but for a
+  mount with `--case-insensitive`, the default on macOS), a space at the end stays,
+  and an accent stored as a character of its own can be cut off. **An artist such as
+  `.38 Special` gets no folder for its letter**, since a folder cannot be called `.`:
+  it is listed beside the letters.
+
+  What is said of zero-padding above goes for the year and for cuts too: one spec,
+  after the last field of a chain, only in braces, and not on `$!{…}`.
 - A missing field resolves in order: the field's value, then a **per-field
   fallback** from `--fallback FIELD=VALUE` (repeatable, e.g. `--fallback
   albumartist='Unknown Artist'`), then `--default-fallback`. Per-field

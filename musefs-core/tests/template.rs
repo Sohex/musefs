@@ -628,7 +628,206 @@ fn referenced_fields_are_the_bare_names_without_the_spec() {
     assert_eq!(got, ["beets_path", "name", "title", "tracknumber"]);
 }
 
+// ---- `${field:year}`, `${field:.<n>}` and `${field:-.<n>}` ----
+
+#[test]
+fn year_is_taken_from_either_end_of_a_value() {
+    for (value, want) in [
+        ("1999", "1999"),
+        ("1999-04-05", "1999"),
+        ("1999-12-25T15:30", "1999"),
+        ("2001/04/05", "2001"),
+        ("05.04.1999", "1999"),
+        ("04/05/1999", "1999"),
+        ("0999", "0999"),
+        // The start goes first, and `0000` there is no year.
+        ("1999-2001", "1999"),
+        ("0000-1999", "1999"),
+        // What is beside it is not checked.
+        ("1999foo", "1999"),
+        ("Live at 1200", "1200"),
+        ("\u{e9}1999", "1999"),
+        ("1999\u{e9}", "1999"),
+    ] {
+        assert_eq!(
+            render_n("${n:year}", value),
+            format!("{want}.flac"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_value_without_a_year_counts_as_missing() {
+    for value in [
+        "19990405",
+        "05.04.99",
+        "0000",
+        "0000-00-00",
+        "00.00.0000",
+        "999",
+        "19999",
+        "05.04.19990",
+        "Apr 1999 (UK)",
+        "unknown",
+        "\u{661}\u{669}\u{669}\u{669}", // digits, but not ASCII
+        " ",
+    ] {
+        assert_eq!(render_n("${n:year}", value), "Unknown.flac", "{value}");
+        assert_eq!(render_n("a[ (${n:year})]", value), "a.flac", "{value}");
+        assert_eq!(
+            parse("${n:year}").render_checked(&fields(&[("n", value)]), &BTreeMap::new(), "flac"),
+            None,
+            "{value}"
+        );
+    }
+    // Inside a section it does not hide the track.
+    assert_eq!(
+        parse("a[ (${n:year})]").render_checked(
+            &fields(&[("n", "19990405")]),
+            &BTreeMap::new(),
+            "flac"
+        ),
+        Some("a.flac".to_string())
+    );
+}
+
+/// Each field's value and then its own `--fallback`, before the next field, as
+/// without a spec. One without a year is passed over.
+#[test]
+fn year_goes_through_a_chain_in_the_order_of_any_other() {
+    let t = parse("${originaldate|date:year}");
+    let bad = fields(&[("originaldate", "05.04.99"), ("date", "2001-02-03")]);
+    let year = |f: &BTreeMap<String, &str>, fb: &[(&str, &str)]| {
+        t.render(f, &owned(fb), "Unknown", "flac")
+    };
+    assert_eq!(year(&bad, &[]), "2001.flac");
+    assert_eq!(year(&bad, &[("originaldate", "1990-01-01")]), "1990.flac");
+    assert_eq!(year(&bad, &[("originaldate", "none")]), "2001.flac");
+    let good = fields(&[("originaldate", "1985-06"), ("date", "2001")]);
+    assert_eq!(year(&good, &[("originaldate", "1990")]), "1985.flac");
+    let neither = fields(&[("originaldate", "?"), ("date", "?")]);
+    assert_eq!(year(&neither, &[("date", "1970")]), "1970.flac");
+    // The global default is emitted as it is.
+    assert_eq!(
+        t.render(&neither, &BTreeMap::new(), "1999-04-05", "flac"),
+        "1999-04-05.flac"
+    );
+}
+
+#[test]
+fn a_cut_keeps_the_first_or_last_characters() {
+    for (tmpl, value, want) in [
+        ("${n:.1}/$n", "ABBA", "A/ABBA"),
+        ("${n:.3}", "CAD 3420", "CAD"),
+        ("${n:-.4}", "CAD 3420", "3420"),
+        ("${n:-.1}", "ABBA", "A"),
+        // All of a value that is as long, or shorter.
+        ("${n:.4}", "ABBA", "ABBA"),
+        ("${n:-.4}", "ABBA", "ABBA"),
+        ("${n:.255}", "ABBA", "ABBA"),
+        ("${n:-.255}", "ABBA", "ABBA"),
+        // Characters, not bytes, and nothing is trimmed.
+        ("${n:.2}", "\u{c9}\u{e9}a", "\u{c9}\u{e9}"),
+        ("${n:-.2}", "a\u{c9}\u{e9}", "\u{c9}\u{e9}"),
+        ("${n:.4}", "The Band", "The "),
+        // Still one component.
+        ("${n:.3}", "AC/DC", "AC_"),
+        // The tree drops such a folder; see the guide.
+        ("${n:.1}/a", ".38 Special", "./a"),
+    ] {
+        assert_eq!(
+            render_n(tmpl, value),
+            format!("{want}.flac"),
+            "{tmpl} {value}"
+        );
+    }
+}
+
+#[test]
+fn a_cut_takes_the_first_field_that_is_there() {
+    let t = parse("${a|b:.2}");
+    let render = |f: &BTreeMap<String, &str>, fb: &[(&str, &str)]| {
+        t.render(f, &owned(fb), "Unknown", "flac")
+    };
+    assert_eq!(render(&fields(&[("a", "x"), ("b", "long")]), &[]), "x.flac");
+    assert_eq!(render(&fields(&[("b", "long")]), &[]), "lo.flac");
+    assert_eq!(
+        render(&fields(&[("b", "long")]), &[("a", "other")]),
+        "ot.flac"
+    );
+    assert_eq!(render(&fields(&[]), &[]), "Unknown.flac");
+}
+
+#[test]
+fn malformed_cuts_and_years_are_rejected() {
+    for bad in [
+        ".", "-.", ".0", "-.0", ".000", ".x", ".4x", ".-4", "--.4", "-04", "-", ". 4", "..4",
+        ".4.", "Year", "YEAR", "years", "-year", ".year", "year ", "month",
+    ] {
+        assert!(
+            matches!(
+                Template::parse(&format!("${{n:{bad}}}")),
+                Err(TemplateError::InvalidFormatSpec { spec }) if spec == bad
+            ),
+            "{bad} should be an invalid format spec"
+        );
+    }
+    for big in [".256", "-.256", ".99999999999999999999999999"] {
+        assert!(
+            matches!(
+                Template::parse(&format!("${{n:{big}}}")),
+                Err(TemplateError::FormatWidthTooLarge { limit: 255, .. })
+            ),
+            "{big}"
+        );
+    }
+}
+
+#[test]
+fn cuts_and_years_stand_only_where_a_width_may() {
+    for spec in ["year", ".4", "-.4"] {
+        assert!(matches!(
+            Template::parse(&format!("$!{{p:{spec}}}")),
+            Err(TemplateError::FormatSpecOnPathField)
+        ));
+        assert!(matches!(
+            Template::parse(&format!("${{p:{spec}|q}}")),
+            Err(TemplateError::FormatSpecInsideChain { .. })
+        ));
+        // A key that ends that way takes a `:` more.
+        let key = format!("my:{spec}");
+        let f = fields(&[(key.as_str(), "value"), ("my", "2001")]);
+        let render = |t: String| parse(&t).render(&f, &BTreeMap::new(), "Unknown", "flac");
+        assert_eq!(render(format!("${{{key}:}}")), "value.flac");
+        assert_eq!(render(format!("${{{key}}}")), "2001.flac");
+        assert!(
+            parse(&format!("${{my:{spec}}}"))
+                .referenced_fields()
+                .contains("my")
+        );
+    }
+}
+
 proptest! {
+    // The two cuts of a value at one place are the whole of it.
+    #[test]
+    fn cuts_are_the_two_ends_of_a_value(value in "[^/\\x00-\\x1f]{2,64}", at in 1usize..64) {
+        let chars: Vec<char> = value.chars().collect();
+        let at = at.min(chars.len() - 1);
+        let (first, last) = chars.split_at(at);
+        let want: String = first.iter().chain(&['/']).chain(last).collect();
+        let tmpl = format!("${{n:.{at}}}/${{n:-.{}}}", last.len());
+        prop_assert_eq!(render_n(&tmpl, &value), want + ".flac");
+    }
+
+    #[test]
+    fn year_is_found_in_a_date_of_either_order(y in 1u32..=9999, m in 1u32..=12, d in 1u32..=31) {
+        for date in [format!("{y:04}-{m:02}-{d:02}"), format!("{d:02}.{m:02}.{y:04}")] {
+            prop_assert_eq!(render_n("${n:year}", &date), format!("{y:04}.flac"));
+        }
+    }
+
     // The spec is the only thing that changes a braced field's output, and an
     // empty spec changes nothing: `${p:}` always renders as `${p}`.
     #[test]

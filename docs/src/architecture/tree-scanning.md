@@ -245,7 +245,9 @@ place writes nothing to the store and raises no notification (see
 mapping from rendered paths. Paths come from beets-style templates
 (`template.rs`): `$field` / `${field}` substitutions (with `${a|b}` fallback
 chains) over the track's tag fields, each resolving through per-field fallbacks
-and then a global `default_fallback`; `[...]` conditional sections suppress
+and then a global `default_fallback`; a spec such as `${date:year}` formats the
+value, and one that finds nothing in it moves on as if it were missing;
+`[...]` conditional sections suppress
 their literals when every field they reference is empty. With `skip_on_missing`
 set (CLI `--skip-on-missing`), an unresolved *top-level* field instead drops the
 track from the mount: `render_one` returns `None`, so the track enters neither
