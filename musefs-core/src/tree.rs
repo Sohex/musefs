@@ -1232,14 +1232,7 @@ const NAME_MAX: usize = 255;
 
 /// Largest char-boundary prefix of `s` that is at most `max` bytes.
 fn truncate_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// Truncate a rendered component to NAME_MAX bytes. For a leaf (`preserve_ext`),

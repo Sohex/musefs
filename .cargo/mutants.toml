@@ -1,24 +1,12 @@
 # cargo-mutants workspace config.
 #
 # Crates / files out of scope for mutation testing, with the reason each is
-# excluded (the in-scope crates mutate a hand-picked --file allowlist in
-# scripts/mutants.sh; this list governs both that campaign and the per-PR
-# --in-diff gate). See
+# excluded. It governs the weekly run and the per-PR --in-diff gate, both of which
+# scripts/mutants.sh runs. See
 # docs/superpowers/specs/2026-06/2026-06-10-mutants-fuse-convert-gating-design.md.
 #
-# musefs-fuse: only src/convert.rs is in scope — the portable, mutation-tested
-# pure helpers (to_file_attr, assemble_dir_listing, cap_eff_has_sys_admin),
-# killable by plain unit tests on the Linux runner. The rest is excluded:
-#   - src/lib.rs: the Filesystem trait adapter + session/mount glue (its mutants
-#     all survive plain `cargo test`), plus helpers whose only mutants are
-#     unviable (errno, open_flags), equivalent (reply_errno selects only a log
-#     level), or core-I/O (build_dir_listing takes &Musefs).
-#   - src/platform/**: the logic-bearing parts are #[cfg(target_os = "macos")]
-#     and uncoverable on the Linux mutation runner — the macOS code is cfg'd out
-#     there so its mutants always survive, and its tests only compile on macOS.
-#     Gating it needs a macOS mutation leg (deferred). NB: narrowing the glob to
-#     specific files means any future top-level musefs-fuse/src/*.rs becomes
-#     in-scope automatically — intended, but worth knowing.
+# musefs-fuse is tested with the tests that mount. What only another system compiles, or
+# only root sees, is in `exclude_re` below.
 #
 # The `musefs` binary is a one-line entrypoint, so it is excluded. Its tests see what
 # musefs-cli prints and how it stops, so that crate is tested with them.
@@ -36,8 +24,6 @@
 # serving/correctness role and are covered functionally by the feature-gated tests in
 # that file, so exclude them from mutation.
 exclude_globs = [
-    "musefs-fuse/src/lib.rs",
-    "musefs-fuse/src/platform/**",
     "musefs/**",
     "musefs-core/src/metrics.rs",
 ]
@@ -96,51 +82,28 @@ exclude_re = [
     # (it moves the reservation off the root, where nothing injects).
     'replace VirtualTree::is_reserved_root_name -> bool with true',
     'replace && with \|\| in VirtualTree::taken',
-    # `unparseable`'s diagnostic `file_len > MAX_PROBE_BYTES`: picks which of two
-    # wordings the skip message carries (naming the probe ceiling, or not). It has
-    # no effect on the returned verdict, its reason bucket, or any persisted state,
-    # so every mutation of the condition is unobservable — a pure observability
-    # shim, like the metrics counters above. (Was in `probe_body` before #651 moved
-    # the message out of the log call and into this helper.)
-    # guard: op=">" fn="unparseable" rows=3
-'musefs-core/src/scan\.rs:1877:31:',
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
 'musefs-core/src/scan\.rs:3452:46:',
-    # probe_body's FLAC tail-read predicate
-    # `has_ext(flac) && has_leading_id3(prefix)`, `&&` -> `||`: widening it makes
-    # every .flac, and every other file that opens with an ID3v2 tag, pay the
-    # 128-byte tail read, not just the rare FLAC with a leading ID3v2 tag (#602).
-    # No parsed result moves — flac::audio_end trims a trailer only when that
-    # same leading tag is present, so a stock FLAC's bounds, tags, and art are
-    # byte-identical either way, and no other arm reads this tail (an MP3 reads
-    # its own, `read_mp3_tail`, #768). The only observable is extra I/O
-    # (`scan_bytes_read`), which lives behind the `metrics` feature the in-diff
-    # gate does not build — the same class as the batching-cadence entries below.
-    # guard: op="&&" fn="probe_body" rows=1
-'musefs-core/src/scan\.rs:1815:41:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
     # top of the flush-on-empty safety net + the final post-loop flush, so any
     # cadence mutation persists the identical track set. The win is fewer commits
-    # (fsyncs), a performance property only observable via the `metrics`
-    # instrumentation the in-diff gate does not build.
-    # NB: line:col here (and for revalidate below) — `+=` and `>=`/`||` repeat in
+    # (fsyncs), which nothing counts.
+    # NB: line:col here — `+=` and `>=`/`||` repeat in
     # run_pipeline (e.g. the killable `*scanned += 1` at 2230), so these cannot be
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
-    # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3684:22:',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3787:33:',
     # guard: op="||" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3787:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3787:63:',
-    # guard: op="+=" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3801:37:',
+    # guard: op="+=" fn="run_pipeline" rows=1
+'musefs-core/src/scan\.rs:3801:37: replace \+= with \*=',
     # guard: op=">=" fn="run_pipeline" rows=1
 'musefs-core/src/scan\.rs:3803:41:',
     # guard: op="||" fn="run_pipeline" rows=1
@@ -169,14 +132,6 @@ exclude_re = [
     # `&&` on the same line is caught by `oversized_item_admitted_when_idle`.
     # guard: op="&&" fn="ByteBudget::acquire" rows=1
 'musefs-core/src/byte_budget\.rs:39:26:',
-    # revalidate_in `skip_failed += 1`: unreachable defensive accounting.
-    # collect_audio yields only existing regular files, so a just-collected file's
-    # metadata() fails solely under a TOCTOU race — not reachable from a
-    # deterministic test. (The walk yields canonical paths, so there is no second
-    # canonicalize() arm to exclude since #766.) The other `skip_failed += 1` counts
-    # the files that are another track's (#890), and is tested.
-    # guard: op="+=" fn="revalidate_pass" rows=2
-'musefs-core/src/scan\.rs:4452:29:',
     # Phase 2 ID3 binary tags: classify_frame's POPM counter fold
     # `(a << 8) | b` -> `(a << 8) ^ b`. The accumulator is left-shifted by 8 before
     # each combine, so its low byte is always zero where `b` lands; `|` and `^` are
@@ -221,34 +176,6 @@ exclude_re = [
     # guard: count=3
     'musefs-format/src/fuzz_check\.rs:\d+:\d+: replace >> with << in fixtures::flac_with_leading_id3::syncsafe',
 
-    # SP2 incremental tree refresh — equivalent mutants in apply_changes & friends.
-    # The whole design contract is "the incrementally-mutated tree is byte-identical
-    # to a full VirtualTree::build_with over the same final track set" (enforced by
-    # the property oracle + a debug_assert in poll_refresh). Several mutations only
-    # change HOW MUCH work the in-place path does — never its output — so no
-    # black-box test over the tree can distinguish them, and the in-diff gate builds
-    # without the `metrics` feature, so there is no counter to observe the path
-    # taken either. Anchored on file:line:col so killable siblings stay in scope.
-    #
-    # force_apply_failure_for_test -> (): the no-op leaves force_apply_fail false, so
-    # poll_refresh runs the incremental path instead of the injected full-rebuild
-    # fallback. Both produce an identical tree (same nodes AND same inodes — the
-    # allocator interns by path and never recycles), so the only difference is an
-    # eprintln on stderr. The fallback's build_with is itself directly tested; this
-    # injection point exists only to drive that branch, with nothing observable to
-    # assert in this config.
-    'replace Musefs::force_apply_failure_for_test with \(\)',
-    # apply_changes path-stable guard `&self.path_of(ino) == new_path` -> false: a
-    # `changed` id whose rendered path is unchanged would be treated as a move
-    # (remove + re-insert at the same path) instead of a no-op. Re-interning the same
-    # path yields the same inode and rebuild_subtree re-canonicalizes the parent, so
-    # the resulting tree is identical — a pure short-circuit optimization.
-    'replace match guard .* with false in VirtualTree::apply_changes',
-    # (The add-side/remove-side dirty-propagation walks formerly inline in
-    # apply_changes now live in dirty_min_flip_ancestors; their equivalent and
-    # hang-class mutants are covered by the description-anchored
-    # dirty_min_flip_ancestors entries at the top of this list.)
-    #
     # Non-terminating mutant (reported as TIMEOUT, never a clean kill): turns a
     # bounded upward walk into an infinite loop, because the root is its own parent
     # (root.parent == ROOT) and this guard is exactly what stops the walk at root.
@@ -271,7 +198,7 @@ exclude_re = [
     # returns a position behind where it was asked to start sends the walk back to it
     # for ever. The walk's bound `pos < abs_rend` -> `<=` asks for a page at the very
     # end, where there is none.
-    'replace next_page_start -> Result<u64> with Ok\([01]\)',
+    'replace next_page_start -> Result<u64> with Ok\(1\)',
     # Pinned by line:col — the other `<` in this fn are not hangs.
     # guard: op="<" fn="serve_ogg_window" rows=1
     'musefs-core/src/ogg_index\.rs:417:15: replace < with <= in serve_ogg_window',
@@ -348,19 +275,6 @@ exclude_re = [
     # guard: op=">" fn="data_bounds" rows=1
     'musefs-format/src/wav\.rs:244:47: replace > with >= in data_bounds',
 
-    # truncate_bytes char-boundary back-off loop `while end > 0 && ...`, `>`->`>=`:
-    # equivalent. `end` is usize so `end >= 0` is always true, but byte 0 is always a
-    # char boundary, so `!s.is_char_boundary(0)` is false and the `&&` short-circuits
-    # the loop to the same exit — identical `&s[..end]`. The sole `>` in truncate_bytes,
-    # so operator+function-anchored.
-    'replace > with >= in truncate_bytes',
-    # truncate_bytes back-off step `end -= 1` -> `end /= 1`: `/= 1` leaves `end`
-    # unchanged, so once the loop is entered on a non-boundary index it never advances
-    # — non-terminating (TIMEOUT-only, never a clean kill), the SP3 hang-class
-    # precedent. The decrement's correctness is pinned by the UTF-8-boundary truncation
-    # tests; only the un-steppable `/=` replacement is excluded. Sole `-=` in the fn.
-    'replace -= with /= in truncate_bytes',
-
     # Db::with_raw_conn is #[cfg(feature = "fuzzing")] — a test/fuzz-only raw
     # rusqlite-connection escape hatch enabled solely by the out-of-workspace fuzz
     # crate. The per-PR --in-diff gate runs cargo-mutants without that feature, so
@@ -379,7 +293,7 @@ exclude_re = [
     # Hang-class (TIMEOUT-only, never a clean kill — these CANCEL the in-diff CI
     # job, the SP3 non-terminating-loop precedent): `per_stream_cap` returning 0
     # (or inverting its `budget == 0` guard so every live pool reports cap 0) caps
-    # every window at 0, and `evict_one_coldest` reporting `Some`/widening its
+    # every window at 0, and `evict_one_coldest` reporting `Some`/inverting its
     # `freed > 0` guard claims progress it didn't make — either way the
     # evict-until-room loop in `permitted_window` spins forever. Each is the sole
     # such site in its fn, so operator+function-anchored (line-agnostic).
@@ -387,7 +301,7 @@ exclude_re = [
     'replace == with != in ReadAheadPool::per_stream_cap',
     'replace ReadAheadPool::evict_one_coldest -> Option<u64> with Some\(0\)',
     'replace ReadAheadPool::evict_one_coldest -> Option<u64> with Some\(1\)',
-    'replace > with (==|>=) in ReadAheadPool::evict_one_coldest',
+    'replace > with == in ReadAheadPool::evict_one_coldest',
     #
     # Boundary-equivalent guards: at the `==` boundary both branches do the same
     # no-op (`fetch_sub(0)`, `add(0)`, or `window = cap`), so charged total and
@@ -398,31 +312,12 @@ exclude_re = [
     'replace > with >= in ReadAheadPool::reconcile',
     'replace < with <= in ReadAheadPool::reconcile',
     'replace > with >= in ReadAhead::set_cap',
-    #
-    # Phase-2 prefetch ring size (`depth + 1`), off by default and best-effort: a
-    # wrong ring size only changes how many speculative windows are retained, never
-    # the served bytes. #429 moved it from serve_backing into read_exact_at (sizing
-    # the ring under the read lock), and #670 into `serve`, the body read_exact_at
-    # and read_append share; the fn's other two `+` are the observable fills
-    # counters and stay killable, so this one is pinned by coordinate, not by fn.
-    # guard: op="+" fn="BackingReader<'a>::serve" rows=2
-    'musefs-core/src/readahead\.rs:885:68:',
-    #
-    # musefs-core facade refresh single-flight guard (#444/#445 module split moved
-    # this into facade/refresh.rs, which put it in the in-diff gate's scope for the
-    # first time). RefreshGuard::drop resets the `refreshing` flag; replacing its
-    # body with () leaves `refreshing` stuck `true` after the first rebuild, so
-    # `refresh_for_test` — which UNIQUELY blocks until it owns the gate (spins on
-    # `compare_exchange`) rather than bailing like the production poll path — spins
-    # forever and hangs the test binary. TIMEOUT-only, and it CANCELS the in-diff job,
-    # the same hang-class as the InodeAllocator / dirty_min_flip_ancestors / read-ahead
-    # exclusions above. The reset's correctness is still pinned functionally:
-    # facade.rs's `failed_refresh_retries_after_backoff_not_every_call` asserts
-    # `poll_refresh` surfaces the read error, which the stuck gate makes impossible
-    # (the CAS bails first) — that assertion does fail under the mutation, it just
-    # can't be observed before the sibling stress test hangs the binary. Sole site.
-    # guard: count=1
-    'replace <impl Drop for RefreshGuard.*::drop with \(\)',
+    # WINDOW_ABS_CAP: smaller than the floor, it makes several tests fail, and one of them
+    # then waits for ever for a thread that has panicked. The `+` for the first `*` fails.
+    # guard: op="*" fn="" rows=1
+    'musefs-core/src/readahead\.rs:14:35: replace \* with /',
+    # guard: op="*" fn="" rows=2
+    'musefs-core/src/readahead\.rs:14:42:',
 
     # #464 backing-file checksums — ingest_unit retarget path equivalents.
     #
@@ -436,16 +331,10 @@ exclude_re = [
     # unchanged_file_at_fingerprint_tier_keeps_its_content_hash catch. Both
     # const-return mutants at those sites are in scope and killable.
     #
-    # ingest_unit log-only branches: both gate ONLY a `log::warn!` with no effect on
-    # persisted state, and the suite has no log-capture harness (same class as the
-    # probe_body oversize-diag warn and log_mp4_oversize_drops above).
-    #
-    # `candidates.len() > 1` ambiguity warn: every operator variant only changes
-    # whether the warn fires; the fresh-insert fall-through is identical (the `== 1`
-    # retarget arm above already handled the unique-candidate case). Sole `>` in
-    # ingest_unit, so description-anchored against `cargo fmt` line drift.
+    # `candidates.len() > 1`, `>`->`>=`: exactly one candidate is dealt with in the branches
+    # above. Equivalent. The others change what is logged, and are caught.
     # guard: count=1
-    'replace > with (==|<|>=) in ingest_unit',
+    'replace > with >= in ingest_unit',
 
     # --- musefs-latencyfs: bench-only passthrough FUSE adapter survivors ---
     # The bench harness's logic-bearing mutants (the inode map, latency table,
@@ -453,8 +342,7 @@ exclude_re = [
     # the read splice) ARE killed by the mounted `#[ignore]`d tests run in the
     # crate's own mutation leg (`-- -- --include-ignored`, scripts/mutants.sh).
     # The entries below are the residue: the thin `fuser::Filesystem` reply
-    # plumbing — the exact class `musefs-fuse/src/lib.rs` is excluded wholesale
-    # for (exclude_globs above). They split into two unkillable kinds.
+    # plumbing. They split into two unkillable kinds.
     #
     # Hang-class (TIMEOUT-only, the SP3 non-terminating-loop precedent): these
     # never produce a clean kill, only flag on the timeout budget, and OOM/cancel
@@ -522,7 +410,8 @@ exclude_re = [
     # mp4 box-walk advance freezes (hang-class, the wav walk_chunks precedent).
     # read_structure_from's `pos += total` and BoxRef::end's `start + total_len`
     # (or a constant `end`) pin the seeking walk's position forever while it
-    # re-reads the same box. The `+= -=` / `+ -` siblings underflow to a panic and
+    # re-reads the same box. The three of `BoxRef::end` also record it each time, and run
+    # out of memory. The `+= -=` / `+ -` siblings underflow to a panic and
     # ARE caught. One site each.
     'musefs-format/src/mp4\.rs:\d+:\d+: replace \+= with \*= in read_structure_from',
     'musefs-format/src/mp4\.rs:\d+:\d+: replace \+ with \* in BoxRef::end',
@@ -538,8 +427,9 @@ exclude_re = [
     # Ogg page lacer/reader advance freezes — hang-class plus the #266 OOM bomb.
     # total_len() -> 0, the `lace_pos < laces.len()` loop bounds, and the
     # `lace_pos += seg_count` / `+= chunk` advances each pin a page-walk index so
-    # the loop never terminates. lace_packet / lace_chunks_to_segments spin CPU-
-    # bound (TIMEOUT); read_packets's `pos += total_len` is the ALLOCATION BOMB: a
+    # the loop never terminates. lace_packet / lace_chunks_to_segments make page after
+    # page and run out of memory, but for `==` in the second, which only spins.
+    # read_packets's `pos += total_len` is the first ALLOCATION BOMB that was found: a
     # continued page-0 packet makes `cur.extend_from_slice` grow without bound,
     # OOMing the runner before the timeout fires (observed canceling shard 25/27 of
     # campaign #266). The `+= -=` / `-> 1` siblings underflow-panic / still advance
@@ -562,16 +452,6 @@ exclude_re = [
     # `|`->`^`: bit-disjoint operands (bit 7 vs bits 0-6), so `|`/`^` are identical
     # — the fixtures::flac_block equivalence above.
     'musefs-format/src/flac\.rs:\d+:\d+: replace \| with \^ in push_block_header',
-    # parse_picture_block mime/desc length-bound guards `mime_end > body.len()` /
-    # `desc_end > body.len()`, `>`->`>=`: at the boundary (a field ending exactly at
-    # body end) the original proceeds and the next field read goes out of bounds ->
-    # Malformed, the same error `>=` returns directly. The data_end guard below them
-    # IS behavioral (a picture whose data fills the body exactly is valid) and stays
-    # IN scope, so these two are pinned by line:col.
-    # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:613:17: replace > with >= in parse_picture_block',
-    # guard: op=">" fn="parse_picture_block" rows=1
-    'musefs-format/src/flac\.rs:621:17: replace > with >= in parse_picture_block',
     # lace_chunks_to_segments `header_len = 27 + seg_count`, `+`->`*`: header_len
     # only sizes a `Vec::with_capacity` hint; the header is built by `extend`, so
     # any capacity is behavior-identical (the CACHE_ESTIMATED_ITEMS precedent). The
@@ -589,7 +469,7 @@ exclude_re = [
     # so it is `#[cfg(any(target_os = "macos", target_os = "freebsd"))]` and is
     # not compiled on the Linux mutation runner at all. cargo-mutants lists its
     # mutants anyway; each edits code the build never includes, so every one
-    # survives — the same class as `musefs-fuse/src/platform/**` above. The name
+    # survives. The name
     # decision it feeds, `fs_name_keeps_inodes`, is compiled for tests on every
     # platform and stays in scope, killed by
     # `off_linux_the_filesystem_name_decides`.
@@ -602,4 +482,61 @@ exclude_re = [
     # as fs_name above. It has a name of its own so that this entry cannot also
     # hide the Linux body's mutant, which the tests kill.
     'musefs-db/src/migrate\.rs:\d+:\d+: replace no_replacing_rename_here -> ',
+
+    # --- musefs-fuse ---
+    # Not compiled on Linux, where these are tested: the macOS half of spotlight.rs and of
+    # the mount options, and the passthrough of the other systems. Their own tests run
+    # on those systems.
+    # guard: count=8
+    'musefs-fuse/src/platform/spotlight\.rs:(41|47|54):',
+    'replace extend_os_specific with \(\)',
+    'replace imp::PassthroughState::take -> Option<std::convert::Infallible>',
+    # guard: count=1
+    'musefs-fuse/src/platform/passthrough\.rs:161:\d+: replace imp::PassthroughState::telemetry',
+    # guard: count=1
+    'musefs-fuse/src/platform/passthrough\.rs:173:\d+: replace imp::reply_open with \(\)',
+
+    # Only a mount of root's passes reads on to the kernel. The e2e job in ci.yml runs
+    # tests/passthrough.rs as root, where each of these fails a test.
+    'replace imp::PassthroughState::take -> Option<BackingId> with None',
+    'delete ! in imp::reply_open',
+    'replace imp::request_capabilities with \(\)',
+    'replace imp::definitely_lacks_cap_sys_admin -> bool with true',
+
+    # Linux refuses both on a read-only mount, and never asks musefs.
+    # guard: count=2
+    'replace <impl Filesystem for MusefsFs>::(setxattr|removexattr) with \(\)',
+
+    # forget keeps the record of what was sent of a file that the kernel has dropped: a few
+    # bytes each, that only musefs's memory shows. What it calls is tested by itself.
+    'replace <impl Filesystem for MusefsFs>::forget with \(\)',
+
+    # These hang. A job that is dropped, or that no worker takes, answers no request:
+    'replace run_guarded with \(\)',
+    'replace Workers::submit_read with \(\)',
+    'replace Queue::take -> Option<Job> with None',
+    # guard: count=1
+    'musefs-fuse/src/jobs\.rs:(49):12: delete ! in Queue::take',
+    # guard: count=2
+    'replace JobPool::(read|wake) with \(\)',
+    'replace >= with < in JobPool::wake',
+    'replace \+= with \*= in JobPool::wake',
+    # a page of a listing whose cookies do not lead on is asked for again and again, and a
+    # round that is not finished sends nothing:
+    'replace \+ with [-*] in reply_dir_entries',
+    # guard: count=2
+    'replace \+ with - in queue_next_entry',
+    # guard: op="+" fn="queue_next_entry" rows=1
+    'musefs-fuse/src/lib\.rs:1477:50: replace \+ with \* in queue_next_entry',
+    # guard: count=2
+    'replace \+ with \* in finish_plus_round',
+    # guard: count=2
+    'replace (\|\| with &&|>= with <) in finish_plus_round',
+    # listings are pinned without end, or dropped while they are still paged:
+    'replace StatelessListings::with_cap -> StatelessListings with Default::default',
+    'replace > with < in StatelessListings::insert',
+    # and tests that wait for a refresh wait for ever, if there is none.
+    'replace MusefsFs::fire_poll_refresh with \(\)',
+    # guard: count=1
+    'musefs-fuse/src/lib\.rs:\d+:12: delete ! in MusefsFs::fire_poll_refresh',
 ]

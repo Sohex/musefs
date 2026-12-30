@@ -610,18 +610,14 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
     let mime_len = read_u32_be(body, pos)? as usize;
     pos += 4;
     let mime_end = pos + mime_len;
-    if mime_end > body.len() {
-        return Err(FormatError::Malformed);
-    }
-    let mime = String::from_utf8_lossy(&body[pos..mime_end]).into_owned();
+    let mime = body.get(pos..mime_end).ok_or(FormatError::Malformed)?;
+    let mime = String::from_utf8_lossy(mime).into_owned();
     pos = mime_end;
     let desc_len = read_u32_be(body, pos)? as usize;
     pos += 4;
     let desc_end = pos + desc_len;
-    if desc_end > body.len() {
-        return Err(FormatError::Malformed);
-    }
-    let description = String::from_utf8_lossy(&body[pos..desc_end]).into_owned();
+    let description = body.get(pos..desc_end).ok_or(FormatError::Malformed)?;
+    let description = String::from_utf8_lossy(description).into_owned();
     pos = desc_end;
     let width = read_u32_be(body, pos)?;
     pos += 4;
@@ -634,9 +630,7 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
     let data_len = read_u32_be(body, pos)? as usize;
     pos += 4;
     let data_end = pos + data_len;
-    if data_end > body.len() {
-        return Err(FormatError::Malformed);
-    }
+    let data = body.get(pos..data_end).ok_or(FormatError::Malformed)?;
     Ok(EmbeddedPicture {
         mime,
         picture_type: PictureType::new(picture_type).unwrap_or(PictureType::ZERO),
@@ -645,7 +639,7 @@ pub(crate) fn parse_picture_block(body: &[u8]) -> Result<EmbeddedPicture> {
         height,
         depth,
         colors,
-        data: body[pos..data_end].to_vec(),
+        data: data.to_vec(),
     })
 }
 

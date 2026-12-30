@@ -2,24 +2,21 @@
 # Run cargo-mutants over the logic-bearing crates with a disk budget that fits a
 # small VPS. Known-good cargo-mutants version: 27.1.0.
 #
-# musefs-fuse is mostly thin glue, but its src/convert.rs holds portable
-# pure helpers (to_file_attr, assemble_dir_listing, cap_eff_has_sys_admin) that
-# ARE mutation-tested: the `musefs-fuse` leg below mutates that one file with a
-# plain mountless `cargo test`. The Filesystem adapter, session glue, and
-# cfg(macos) platform code stay excluded via .cargo/mutants.toml, as does
-# the `musefs` binary (a one-line entrypoint). musefs-cli has a leg that runs the
-# tests of the binary too, among them those that stop a real mount, so it needs
+# All files of a crate are mutated, less what .cargo/mutants.toml leaves out: single
+# mutants, each with its reason, and the `musefs` binary, a one-line entrypoint.
+# musefs-fuse is tested with its #[ignore]d tests too, which mount, and musefs-cli
+# with those of the binary, among them those that stop a real mount. Both need
 # /dev/fuse + fusermount3.
 # musefs-latencyfs is NOT thin (inode map, latency table, attr mapping, passthrough
 # ops): it has its own leg below, which runs the crate's #[ignore]d mounted tests
 # (`-- -- --include-ignored`) and so needs /dev/fuse + libfuse. The fast per-PR
 # `--in-diff` gate leaves it out.
 #
-# Usage: scripts/mutants.sh [crate ...]   (default: the three in-scope logic crates)
+# Usage: scripts/mutants.sh [crate ...]   (default: musefs-db, musefs-core, musefs-format)
 #        scripts/mutants.sh --in-diff DIFF [leg ...]
 #                     only the lines that DIFF changes, as a pull request does, and
-#                     fail if a mutant survives. The legs are musefs-core, musefs-cli
-#                     and `rest`, the other crates (default: all three).
+#                     fail if a mutant survives. The legs are musefs-core,
+#                     musefs-cli, musefs-fuse and `rest`, the other crates (default: all).
 # Env:   MUTANTS_TMP  scratch PARENT dir, MUST be OUTSIDE this repo (default: the
 #                     system temp dir). cargo-mutants copies the source tree into
 #                     a build dir under TMPDIR, so a scratch dir inside the repo
@@ -73,17 +70,20 @@ for test in cli scan logging migrate migrate_safety cli_process sigterm_unmount;
 done
 CLI_TESTS+=(-- --include-ignored)
 
-# One leg of the per-PR gate. Unlike run_crate, a survivor makes it fail. Each file that
-# changed counts here, not only those that the campaign lists below.
+# One leg of the per-PR gate. Unlike run_crate, a survivor makes it fail.
 in_diff_leg() {
   local diff="$1" leg="$2"
   local args=(--in-diff "$diff") tests=()
   case "$leg" in
     musefs-core) args+=(-p musefs-core --features metrics) ;;
     musefs-cli) args+=(-p musefs-cli); tests=("${CLI_TESTS[@]}") ;;
+    musefs-fuse)
+      args+=(-p musefs-fuse --features metrics)
+      tests=(-- -- --include-ignored)
+      ;;
     rest)
       args+=(--exclude 'musefs-core/**' --exclude 'musefs-cli/**'
-        --exclude 'musefs-latencyfs/**')
+        --exclude 'musefs-fuse/**' --exclude 'musefs-latencyfs/**')
       ;;
     *) echo "unknown leg: $leg" >&2; return 1 ;;
   esac
@@ -104,7 +104,7 @@ if [ "${1:-}" = "--in-diff" ]; then
     exit 1
   fi
   diff="$2"; shift 2
-  [ "$#" -eq 0 ] && set -- musefs-core musefs-cli rest
+  [ "$#" -eq 0 ] && set -- musefs-core musefs-cli musefs-fuse rest
   status=0
   for leg in "$@"; do
     in_diff_leg "$diff" "$leg" || status=$?
@@ -164,40 +164,19 @@ crates=("$@")
 for crate in "${crates[@]}"; do
   case "$crate" in
     musefs-db)
-      run_crate musefs-db --test-workspace=true --features mutants \
-        --file musefs-db/src/schema.rs \
-        --file musefs-db/src/lib.rs \
-        --file musefs-db/src/tracks.rs \
-        --file musefs-db/src/art.rs \
-        --file musefs-db/src/tags.rs
+      run_crate musefs-db --test-workspace=true --features mutants
       ;;
     musefs-core)
       # `metrics`: the tests that count reads, and what only they see, need it.
-      run_crate musefs-core --test-workspace=false --features metrics \
-        --file musefs-core/src/reader.rs \
-        --file musefs-core/src/tree.rs \
-        --file musefs-core/src/scan.rs \
-        --file musefs-core/src/byte_budget.rs \
-        --file musefs-core/src/facade.rs \
-        --file musefs-core/src/ogg_index.rs
+      run_crate musefs-core --test-workspace=false --features metrics
       ;;
     musefs-format)
-      run_crate musefs-format --test-workspace=false --features fuzzing \
-        --file musefs-format/src/flac.rs \
-        --file musefs-format/src/mp3.rs \
-        --file musefs-format/src/mp4.rs \
-        --file musefs-format/src/wav.rs \
-        --file musefs-format/src/ogg/mod.rs \
-        --file musefs-format/src/ogg/page.rs \
-        --file musefs-format/src/ogg/crc.rs \
-        --file musefs-format/src/ogg/b64.rs
+      run_crate musefs-format --test-workspace=false --features fuzzing
       ;;
     musefs-fuse)
-      # Mountless: convert.rs's helpers are exercised by plain (non-#[ignore]d)
-      # unit tests, so this leg needs no /dev/fuse or libfuse mount (unlike the
-      # musefs-latencyfs leg). Scoped to the one in-scope file.
-      run_crate musefs-fuse --test-workspace=false \
-        --file musefs-fuse/src/convert.rs
+      # With the tests that mount, which are #[ignore]d. They need /dev/fuse + fusermount3.
+      run_crate musefs-fuse --test-workspace=false --features metrics \
+        -- -- --include-ignored
       ;;
     musefs-cli)
       run_crate musefs-cli "${CLI_TESTS[@]}"
