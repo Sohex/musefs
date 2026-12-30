@@ -35,13 +35,14 @@ fn role_of(key: &str) -> Option<&'static str> {
 
 /// The frames of credits among `binary_tags` as text tags. `None` if there are none, or if
 /// the frames are to stay whole: they would not come back with the same roles and names, or
-/// `tags` has a custom tag that could not be told from a credit.
+/// `tags` has a custom tag that could not be told from a credit, or there are more than `room`.
 ///
 /// For the tags of a whole file, when all of them are merged. A tag that a later one replaces
 /// has no say, and `TIPL` and `TMCL` can come from two.
 pub fn credits_as_text(
     tags: &[(String, String)],
     binary_tags: &[EmbeddedBinaryTag],
+    room: usize,
 ) -> Option<Vec<(String, String)>> {
     let mut frames = binary_tags
         .iter()
@@ -53,7 +54,7 @@ pub fn credits_as_text(
     }
     let mut credits = Vec::new();
     for frame in frames {
-        let people = strings(&frame.payload)?;
+        let people = strings(&frame.payload, 2 * (room - credits.len()))?;
         let (pairs, rest) = people.as_chunks::<2>();
         if !rest.is_empty() {
             return None;
@@ -109,9 +110,22 @@ fn name_and_role(value: &str) -> (&str, &str) {
 }
 
 /// The strings in a frame's body, an encoding and a list that NULs separate. `None` if it does
-/// not decode.
-fn strings(body: &[u8]) -> Option<Vec<String>> {
+/// not decode, or if there are more than `most`. They are counted first: a frame can be 16 MiB of
+/// NULs, and an empty `String` is 24 bytes.
+fn strings(body: &[u8], most: usize) -> Option<Vec<String>> {
     let (&encoding, text) = body.split_first()?;
+    let count = match encoding {
+        1 | 2 => text
+            .as_chunks::<2>()
+            .0
+            .split(|unit| *unit == [0, 0])
+            .count(),
+        _ => text.split(|&b| b == 0).count(),
+    };
+    // One more is what follows the NUL that ends the last one.
+    if count > most.saturating_add(1) {
+        return None;
+    }
     let mut strings: Vec<String> = match encoding {
         0 => text
             .split(|&b| b == 0)
@@ -157,7 +171,7 @@ fn strings(body: &[u8]) -> Option<Vec<String>> {
     if strings.last().is_some_and(String::is_empty) {
         strings.pop();
     }
-    Some(strings)
+    (strings.len() <= most).then_some(strings)
 }
 
 /// The id of a frame, and its body.
@@ -213,7 +227,7 @@ mod tests {
 
     fn text_of(frames: &[(&str, &[u8])]) -> Option<Vec<(String, String)>> {
         let frames: Vec<_> = frames.iter().map(|(k, p)| frame(k, p)).collect();
-        credits_as_text(&[], &frames)
+        credits_as_text(&[], &frames, usize::MAX / 2)
     }
 
     fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -313,11 +327,39 @@ mod tests {
     fn a_custom_tag_named_as_a_credit_keeps_the_frames_whole() {
         let frames = [frame("TIPL", b"\0producer\0Ann\0")];
         for key in ["producer", "performer", "djmixer"] {
-            assert_eq!(credits_as_text(&owned(&[(key, "x")]), &frames), None);
+            assert_eq!(credits_as_text(&owned(&[(key, "x")]), &frames, 9), None);
         }
         for key in ["PRODUCER", "Performer", "title"] {
-            assert!(credits_as_text(&owned(&[(key, "x")]), &frames).is_some());
+            assert!(credits_as_text(&owned(&[(key, "x")]), &frames, 9).is_some());
         }
+    }
+
+    /// In all frames together, and before the strings are made.
+    #[test]
+    fn more_credits_than_there_is_room_for_stay_whole() {
+        let list = |n: usize, end: &[u8]| {
+            let pairs = [&b"guitar\0Ann"[..]].repeat(n).join(&0);
+            [b"\0", &pairs[..], end].concat()
+        };
+        let wide = |n: usize| {
+            let text = "\u{FEFF}guitar\0\u{FEFF}Ann\0".repeat(n);
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            [1].into_iter().chain(units).collect::<Vec<u8>>()
+        };
+        let fits =
+            |frames: &[EmbeddedBinaryTag], room| credits_as_text(&[], frames, room).is_some();
+        for body in [list(3, b"\0"), list(3, b""), wide(3)] {
+            let one = [frame("TMCL", &body)];
+            assert!(
+                fits(&one, 3) && !fits(&one, 2) && !fits(&one, 0),
+                "{body:?}"
+            );
+            let two = [frame("TIPL", &list(2, b"\0")), frame("TMCL", &body)];
+            assert!(fits(&two, 5) && !fits(&two, 4), "{body:?}");
+        }
+        assert_eq!(strings(&vec![0; 1 << 24], 8192), None);
+        assert_eq!(strings(b"\0a\0b\0", 2).unwrap(), ["a", "b"]);
+        assert_eq!(strings(b"\0a\0b\0c", 2), None);
     }
 
     #[test]

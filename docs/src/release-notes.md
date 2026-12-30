@@ -458,33 +458,46 @@ sync that writes them, or a `scan --force`, which replaces the tags you edited.
 
 The arranger, the producer and the other credits of an MP3 or a WAV are text tags now, so an edit in beets or
 Picard replaces the old name, and a path template can use them ([#937](https://github.com/Sohex/musefs/issues/937)).
-A file that is in the store already may need a new scan for it, in two cases:
+What is in the store already may need a new scan for it. There are two cases, and a library can have both.
+In either, **[copy the store first](guide/maintenance.md#copying-the-store-first)**: `scan --force` replaces the
+tags and the art of the files in the store with what is in them, without asking.
 
-- **You want to edit its credits, or use them in a template, and the store has them in the old form.** The
-  second step lists those files. Until then they are served as before, with an edited credit in a custom tag.
-- **You want credits back that 1.3.0 dropped**, which it did with those in ID3v2.4 tags. The store does not know
-  which files had them. New edits take effect in these without a scan.
+**Credits that the store has in the old form.** They are served as before, but an edited one goes to a custom
+tag, and path templates do not see them. To convert them:
 
-1. **[Copy the store](guide/maintenance.md#copying-the-store-first).** The third step replaces the tags and the art
-   of these files in the store with what is in them, without asking.
-2. List the files, and look at the list. If it is empty, you are done:
+1. List the files:
 
    ```bash
-   sqlite3 -readonly library.db "SELECT CAST(backing_path AS TEXT) FROM tracks WHERE id IN (SELECT track_id FROM tags WHERE key IN ('TIPL', 'IPLS', 'TMCL'))" > credits.txt
+   sqlite3 -readonly library.db "SELECT hex(backing_path) FROM tracks WHERE format IN ('mp3', 'wav') AND id IN (SELECT track_id FROM tags WHERE key IN ('TIPL', 'IPLS', 'TMCL'))" | perl -ne 'chomp; $_ = pack("H*", $_); print "$_\0" if -f' > credits.list
    ```
 
-3. Scan those, and not the whole library:
+   and look at them. If there are none, there is nothing to convert:
 
    ```bash
-   tr '\n' '\0' < credits.txt | xargs -0 musefs scan --force --db library.db --
+   tr '\0' '\n' < credits.list
    ```
 
-4. Sync them from beets or Picard. Tags that you edited in another way have to be edited again, or put the copy
+   It takes `perl` as well, so that a file with any name comes out right, and one that is gone, or is a folder
+   by now, is left out.
+2. Scan those, and not the whole library:
+
+   ```bash
+   xargs -0 musefs scan --force --db library.db -- < credits.list
+   ```
+
+3. Sync them from beets or Picard. Tags that you edited in another way have to be edited again, or put the copy
    back.
 
 A few files stay on the list: their credits [cannot be text](formats/mp3.md#credits).
 
-An `arranger` that a plugin wrote goes to the right place at once, if the file is not on the list.
+**Credits that 1.3.0 dropped.** It did so with those in ID3v2.4 tags, which Picard writes unless it is set to
+ID3v2.3. The store does not know which files had them, so they are not on the list above, also if it is empty.
+
+- If you tag with Picard, sync the files from it. That writes all their credits, and needs no scan. A sync from
+  beets writes the arranger, and no others.
+- To take them from the files, run `musefs scan --force --db library.db <file>` on the MP3 and WAV files that you
+  want them for, and then sync those as in step 3. Given a folder, it replaces the tags of everything in it.
+- If you do not need them, there is nothing to do: an edit takes effect in these files without a scan.
 
 **A mount with `--allow-other`, `--owner` or `--group` opens up** ([#943](https://github.com/Sohex/musefs/pull/943)).
 In 1.3.0 these flags let nobody in but the account that mounted. Now they do what they say, and with

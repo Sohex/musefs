@@ -1140,7 +1140,8 @@ fn wav_probed(metadata: &[u8], front: &[u8], bounds: &wav::WavBounds) -> Probed 
 /// replace one (#937). They stay the frames they are if text cannot hold them, or if the file
 /// would be over a limit with them as text and is not without.
 fn with_credits_as_text(mut probed: Probed) -> Probed {
-    let Some(credits) = mp3::credits_as_text(&probed.tags, &probed.binary_tags) else {
+    let room = musefs_db::limits::MAX_TAGS_PER_TRACK.saturating_sub(stored_text(&probed).count());
+    let Some(credits) = mp3::credits_as_text(&probed.tags, &probed.binary_tags, room) else {
         return probed;
     };
     let before = probed.tags.len();
