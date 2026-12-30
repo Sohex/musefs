@@ -50,7 +50,14 @@ fn a_closed_file_and_folder_are_let_go() {
                 (song, std::fs::File::open(&folder).unwrap())
             })
             .collect();
-        assert_eq!(open_handles(mount), [3, 3]);
+        // FreeBSD asks once for all that a process opens of a file, and musefs keeps no
+        // folder open there.
+        let expected = if cfg!(target_os = "freebsd") {
+            [1, 0]
+        } else {
+            [3, 3]
+        };
+        assert_eq!(open_handles(mount), expected);
         drop(open);
         // The kernel tells of a close without waiting for it to be done.
         let end = Instant::now() + Duration::from_secs(30);

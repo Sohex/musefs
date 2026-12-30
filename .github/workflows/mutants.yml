@@ -104,7 +104,8 @@ jobs:
           set -euo pipefail
           git diff "$BASE_SHA...HEAD" -- '*.rs' > mutants.diff
           echo "Changed Rust lines:"; wc -l mutants.diff
-          if [ ! -s mutants.diff ]; then
+          # A file that is only renamed is in the diff, with no line that changed.
+          if ! grep -q '^@@ ' mutants.diff; then
             echo "No in-scope Rust changes; nothing to mutate."
             echo "has_mutants=false" >> "$GITHUB_OUTPUT"
             exit 0

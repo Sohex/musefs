@@ -3056,7 +3056,7 @@ fn migrate_asks_at_a_terminal_and_does_as_it_is_told() {
     let question = "Upgrade ";
 
     let (code, shown) = at_a_terminal(&args, &[(question, "n")]);
-    assert_ne!(code, Some(2), "{shown}");
+    assert_eq!(code, Some(0), "{shown}");
     assert_eq!(user_version(&db), musefs_db::LATEST_VERSION - 1, "{shown}");
 
     let compact = "Compact the store now?";
