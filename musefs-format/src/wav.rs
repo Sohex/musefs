@@ -749,13 +749,6 @@ pub fn read_pictures(buf: &[u8]) -> Vec<EmbeddedPicture> {
 mod tests {
     use super::*;
 
-    /// Regression for the fuzz-discovered WAV OOM vector
-    /// (fuzz/artifacts/wav/oom-4a21767820d5f05328f01d975fb6d3314f3fb902):
-    /// a crafted WAV whose "ID3 " chunk body starts with "RIFF" (not "ID3"),
-    /// but contains a nested ID3v2.3 tag deeper inside with a "TDA " frame
-    /// declaring size 0xF6000000 (~4.1 GiB).  id3::Tag::read_from2 scans
-    /// forward and would OOM on the huge frame, so the chunk body (which does not
-    /// start with "ID3") must never reach it.
     /// Each as it is in the file, with its header and not its pad byte. Only those with tags,
     /// whole ones, and none from before the audio.
     #[test]
@@ -785,6 +778,13 @@ mod tests {
         assert_eq!(tag_chunks_after_audio(&read.metadata), [&info[..], &id3]);
     }
 
+    /// Regression for the fuzz-discovered WAV OOM vector
+    /// (fuzz/artifacts/wav/oom-4a21767820d5f05328f01d975fb6d3314f3fb902):
+    /// a crafted WAV whose "ID3 " chunk body starts with "RIFF" (not "ID3"),
+    /// but contains a nested ID3v2.3 tag deeper inside with a "TDA " frame
+    /// declaring size 0xF6000000 (~4.1 GiB).  id3::Tag::read_from2 scans
+    /// forward and would OOM on the huge frame, so the chunk body (which does not
+    /// start with "ID3") must never reach it.
     #[test]
     fn wav_oom_crash_artifact_is_safe() {
         // Full 181-byte crash artifact.

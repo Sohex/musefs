@@ -1972,10 +1972,10 @@ fn probe_prefix(
 pub enum ChecksumTier {
     /// No checksums (legacy behavior).
     None,
-    /// Compute the cheap fingerprint only. Rides the probe: the hash covers its
-    /// parsed output plus three bounded audio windows read from the descriptor
-    /// the probe already holds (see `audio_sample`), so the extra I/O is a
-    /// per-file constant rather than a pass over the file.
+    /// Compute the cheap fingerprint only. Rides the probe: the hash covers the
+    /// bytes outside the audio, which the probe has read, plus three bounded audio
+    /// windows from the descriptor it already holds (see `audio_sample`), so the
+    /// extra I/O is a per-file constant rather than a pass over the file.
     Fingerprint,
     /// Fingerprint plus an eager full-file SHA-256. A file this tier cannot
     /// hash is failed under `SkipReason::Checksum` rather than ingested one
