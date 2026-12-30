@@ -65,7 +65,8 @@ done and before the rest of this list, since what they find changes the branch.
 2. Confirm `main` is green (CI + coverage). The tag push triggers a fresh
    `ci.yml` and `coverage.yml` run, and the release `gate` job **waits for
    `ci-ok` and `coverage-ok` to be green on the tagged commit** before anything
-   builds or publishes — a red tree blocks the release automatically.
+   builds or publishes — a red tree blocks the release automatically. Neither waits for
+   the `macos` job of `ci.yml`, since GitHub has few macOS runners: look at that one yourself.
 3. `CARGO_REGISTRY_TOKEN` is present in repo secrets.
 4. Smoke-build every cross target so `jemalloc-sys` is known to compile under
    zig before tagging (the release matrix builds with the `jemalloc` feature on).
