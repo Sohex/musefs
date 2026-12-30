@@ -4,16 +4,17 @@ You can move and rename the files of your library, and keep the tags and art you
 short:
 
 1. Before you move anything, make sure that every track has a fingerprint. It does if you scanned with the
-   default settings. After an [upgrade from 1.x](upgrading.md), run `musefs revalidate` once first.
+   default settings, and `MUSEFS_CHECKSUM` is not set to `none`. After an [upgrade from 1.x](upgrading.md), run `musefs revalidate` once first.
 2. Move or rename the files.
 3. Run `musefs scan` on the new places. The tracks of files that it recognises go along with them.
-4. See what a prune would delete, with `--prune --dry-run`. A file that you moved should not be there.
+4. See what a prune would delete, with `--prune --recursive --dry-run`. The old path of a file that you moved should
+   not be there.
 5. If only files that are gone for good are listed, run
    [`musefs revalidate --prune`](maintenance.md#deleting-the-tracks-of-files-that-are-gone).
 
 ```bash
 musefs scan ~/Music --db library.db
-musefs revalidate ~/Music --db library.db --prune --dry-run   # see what would go
+musefs revalidate ~/Music --db library.db --prune --recursive --dry-run   # see what would go
 musefs revalidate ~/Music --db library.db --prune
 ```
 
@@ -22,31 +23,52 @@ musefs revalidate ~/Music --db library.db --prune
 **Do not prune before the scan.** To a prune, a file that moved since the last scan is a file that is gone, and
 its track goes with the tags you gave it.
 
-**The scan does not say which files it recognised**, and it succeeds if it recognised none. The dry run shows it. If
-the old path of a file that you moved is there, its track did not go along:
+**The scan does not say which files it recognised**, and it succeeds if it recognised none. A dry run shows it, with
+`--recursive` so that it also lists files whose whole folder was renamed. If the old path of a file that you moved is
+there, its track did not go along:
 
 ```text
 would prune /home/me/Music/old name.flac: the file is gone
 ```
 
-Its edited tags are still in the store, on that old track, and a second track has the new path. To bring them together:
+Its edited tags are still in the store, on that old track, and a second track has the new path.
 
-1. Move the file back to its old path.
-2. Run `musefs revalidate ~/Music --db library.db --prune --dry-run`. Now only the new path should be listed. If so, run
-   it without `--dry-run`. That deletes the second track, and gives the first one a fingerprint.
-3. Move the file again, and run `musefs scan`.
+### Bringing a track and its file together again
 
-That is for a file that was scanned with `--checksum=none`. One that was rewritten as well is refused in step 2, with
-`another-track`, and nothing is deleted. Edit its new track instead, and prune the old one after that.
+[Copy the store first](maintenance.md#copying-the-store-first). Then:
+
+1. Move the files back to their old paths, and scan. This also takes back the tracks that did go along:
+
+   ```bash
+   musefs scan ~/Music --db library.db --checksum=full
+   ```
+
+2. See what a prune would delete now. It should be only the *new* paths, and files that are gone for good:
+
+   ```bash
+   musefs revalidate ~/Music --db library.db --checksum=full --prune --recursive --dry-run
+   ```
+
+3. If so, run that again without `--dry-run`. It deletes the second tracks, and gives the old ones what they are
+   recognised by.
+4. Move the files again, and scan as in step 1.
+
+**Give `--checksum=full` each time.** Without it, a `MUSEFS_CHECKSUM=none` that is set somewhere goes on applying, and the
+file is not recognised this time either. With `full` it works under `MUSEFS_MATCH=strict` too. It reads every file whole,
+so for a large library name a smaller folder that has both the old and the new paths in it.
+
+**If a file was also rewritten**, by a tagger for example, it depends on the fingerprints. If the old or the new track has
+none, the steps work as above. If both have one, step 2 skips the file as `another-track`, and nothing is deleted. Then
+edit the new track instead, and prune the old one after that.
 
 ## What is not recognised
 
 - **A file that was moved and also rewritten**, even if a tagger wrote the same tags, only in other bytes.
   It gets a new track without the tags you edited, and a prune deletes the old one. So scan between moving
   files and saving them in a tagger.
-- **A file scanned with `--checksum=none`.** It has no fingerprint, and once it has moved nothing can give
-  it one: `revalidate` ignores files at new paths, and the old one is gone. Run a `musefs revalidate` with
-  the default `--checksum` *before* moving the files, while each track still points at its file.
+- **A file scanned with `--checksum=none`**, or with `MUSEFS_CHECKSUM=none` set, be it before the move or after. A
+  track without a fingerprint cannot get one while its file is elsewhere. Run
+  `musefs revalidate --checksum=fingerprint` *before* moving the files, and scan with the same flag afterwards.
 - **A file that several missing tracks match.** Only a unique match is moved.
 - **A file whose size, times or inode have changed** since the scan read it. It gets a track of its own.
 
