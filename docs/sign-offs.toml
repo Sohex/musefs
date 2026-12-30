@@ -1877,7 +1877,7 @@ alternatives = """
   takes a script that asks GitHub.
 - No macOS job: nothing would notice that the build is broken.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "tsan-job-is-required"
@@ -1909,4 +1909,4 @@ alternatives = """
 - Leave out all of SQLite, by its file: simpler, but it also hides a race of ours that is seen inside SQLite.
 - Leave the job optional: a real race is then taken for the usual noise.
 """
-signed_off = ""
+signed_off = "Conor Futro"
