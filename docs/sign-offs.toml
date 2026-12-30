@@ -1964,4 +1964,4 @@ alternatives = """
 - Leave the tests as they are: musefs still stops in both cases, only late or untidily, and nothing would notice.
 - Check only the second: a slow stop is a nuisance, and a dead mountpoint is work.
 """
-signed_off = ""
+signed_off = "Conor Futro"
