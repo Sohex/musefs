@@ -1094,6 +1094,13 @@ remount it looks at all of them, as today. musefs keeps one time for each folder
 mount and is still there. If the clock is set back, the times of folders that change run ahead of it until it
 has caught up. A program that keeps times less exactly than to the nanosecond can take two changes in quick
 succession for one.
+The way back takes time at each refresh. Measured once each, in a release build on a busy machine:
+  - An ordinary refresh pays only for the tracks it touches: about 3 microseconds for one song, and 0.2 to 4
+    milliseconds for 1000, in a library of 200,000.
+  - A full rebuild walks every track of the new tree. With 20,000 tracks that adds 23 to 30 milliseconds to
+    about 0.27 seconds. With 200,000 it adds 0.25 to 0.7 seconds to 1.9 to 3.8 seconds, so 13 to 18 percent.
+    One happens when the change log no longer reaches back to the last refresh, as after a retag of the whole
+    library, or when a refresh was cut short. The mount serves the old tree until it is done.
 It does not help over SMB: see `samba-directory-leases`.
 """
 alternatives = """
@@ -1152,8 +1159,13 @@ proposed = 2026-12-29
 change = """
 The guide names a problem with NFS 3, which stays: if the server drops a file of the mount from its cache while
 a client has it open, the client's next read can fail with "Stale file handle". Opening the file again helps.
-With NFS 4.2 it did not happen in the test. The guide also says that whoever meets this in actual use is welcome
-to open an issue.
+With NFS 4.2 it did not happen in the test. The guide says how to tell:
+  - A song stops, or does not go on after a pause, and the player or its log says "Stale file handle" (`ESTALE`).
+    Playing it again from the start works at once.
+  - The client uses NFS 3: `nfsstat -m` there shows `vers=3` for the share.
+  - musefs is running, and its log says nothing about it, since the server's kernel answers without asking
+    musefs. If every file fails until musefs runs again, it is because musefs was stopped, and not this.
+It also says that whoever meets this in actual use is welcome to open an issue.
 """
 direction = "adds"
 where = [
@@ -1181,6 +1193,12 @@ change = """
 The guide names a limit for libraries on a NAS over NFS 4.2: songs that were copied in through the mount and
 scanned through it can be refused later, because the NFS server of Linux replaces their modification time after
 the scan. The guide says:
+  - The order that leads to it, step by step: a computer mounts the share, copies songs onto the share through
+    that mount, and then scans them on the share, through the same mount, while it still holds them. So it is
+    a scan from the NFS share that is affected. Songs that were on the share before are not, nor is a scan of
+    songs on a local disk.
+  - How to avoid it: scan with a musefs on the NAS itself, or unmount the share after copying, mount it again,
+    and scan then.
   - When it happens: the scan comes before the client has handed the file back to the server (returned its
     delegation). It is then that the server replaces the time. A scan after that sees the time that stays.
   - Which versions: servers with Linux 6.18 or later and delegated timestamps on are known to be affected. 6.14
@@ -1188,7 +1206,6 @@ the scan. The guide says:
   - The remedy: `musefs revalidate`, once the server has settled on the final time. A revalidate before that
     records a time that is replaced again, and has to be repeated. A client has handed its files back once the
     share is unmounted.
-  - That a scan by a musefs on the NAS itself is not affected.
 Nothing in musefs changes.
 """
 direction = "adds"
