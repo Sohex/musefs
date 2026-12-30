@@ -175,6 +175,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The documentation is arranged anew.** Each page has the common case first. Path templates, moved and renamed
+  files, upgrading the store, and drives and network storage have [pages of their own](docs/src/guide/templates.md), and the
+  upgrade notes begin with [a short list of steps](docs/src/release-notes.md#upgrading-from-v130).
+
 - **More tags have a key of their own** ([#886](https://github.com/Sohex/musefs/issues/886)), such as names to sort by and the label.
   A path template with an old name
   [needs the new one](docs/src/release-notes.md#names-of-tags-in-path-templates).

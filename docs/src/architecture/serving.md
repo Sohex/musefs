@@ -1,5 +1,8 @@
 # The serving model
 
+What happens when a program opens, reads or lists something in the mount. The
+[segment model](#the-segment-model) is the heart of it: read that first. The rest can be looked up when you need it.
+
 ## The segment model
 
 A synthesized virtual file is described by a `RegionLayout`
@@ -49,10 +52,14 @@ alike — flows through a single `BackingReader` (`read_append` on the splice pa
 absolute backing offset* in a per-handle adaptive window: a sequential miss reads
 one large `pread` (geometric growth up to a per-stream cap) instead of the
 ≤256 KiB FUSE chunk, so a high-latency backing client (NFS, remote) can pipeline
-the RPCs behind one syscall; a seek resets the window to the floor. All handles
+the RPCs behind one syscall; a seek resets the window to the floor.
+
+All handles
 draw from one process-wide RAM budget (`--read-ahead-budget-mib`, default 64) with
 deadlock-free `try_lock` LRU eviction. Keying on the absolute backing offset (not
-the synthesized output) makes the cache retag-immune. The windows carry no stamp
+the synthesized output) makes the cache retag-immune.
+
+**A window does not outlive a change of its file.** The windows carry no stamp
 of their own, though, and serving validates the held descriptor, not the window:
 a backing file rewritten in place and then restamped (`musefs revalidate`,
 `scan --force`) matches that descriptor again, so a window cached before the
@@ -61,8 +68,9 @@ that re-resolves onto a different stamp therefore drops its windows, and moves
 its prefetch epoch so an in-flight prefetch of the old bytes is refused, before
 it serves the new layout. Every backing byte a read serves was then read under
 the stamp that read validates against, so the cardinal audio-bytes invariant and
-freshness semantics are untouched. An optional Phase-2
-background-prefetch layer (`--read-ahead-prefetch`) exists and is off by default:
+freshness semantics are untouched.
+
+**Prefetch.** An optional background-prefetch layer (`--read-ahead-prefetch`, "Phase 2" in the benchmarks) is off by default:
 amplification alone carries the win on local and low-latency backing, while the
 threads add a measured ~30 % on top of it only once per-read latency is high
 enough for the overlap to hide something (see
@@ -99,6 +107,8 @@ represents the spliced bytes, so passthrough never applies.
 
 ## Directory listings
 
+### One listing, shared
+
 `opendir` builds a directory's entries once and holds them, so a paginated
 `readdir` is a map lookup rather than a fresh tree walk per call — enumeration
 stays O(n) in the directory, not O(n²). Handles are capped at 1024 concurrent
@@ -121,16 +131,22 @@ refresh has just replaced one. `musefs_dir_listings` is the distinct-listing cou
 `musefs_dir_handles`: the gap between them is the sharing, and equality means
 every open handle is on a different directory.
 
+### More than 1024 open folders
+
 Over that cap, `opendir` degrades rather than failing: it returns the stateless
 handle. Listings stay complete — parallel walkers routinely exceed 1024
 concurrent directory handles on a large mount — and they stay stable too. A
 stateless handle cannot tell one enumeration from another, so the first
 `readdir` of an enumeration pins the current generation's listing in a small
 shared cache instead, and tags the cookies it hands out with that generation;
-every later page resolves its cookie back to the same listing. Paging whatever
+every later page resolves its cookie back to the same listing.
+
+Paging whatever
 generation was current, as it used to, let a refresh landing between two pages
 shift entries under the cursor, so one enumeration could return an entry twice
-or skip one ([#695](https://github.com/Sohex/musefs/issues/695)). The cache
+or skip one ([#695](https://github.com/Sohex/musefs/issues/695)).
+
+The cache
 holds 64 listings. Evicting one costs its enumeration nothing while no refresh
 has landed: the same generation's listing is rebuilt and the enumeration resumes
 where it was. If a refresh *has* landed, the listing the cookie points into no
@@ -139,12 +155,16 @@ entries, so that `readdir` fails with `ESTALE` instead. A client sees "stale fil
 handle" for that one directory, and a fresh enumeration of it succeeds. It takes
 more than 64 stateless enumerations in flight at once and a store change
 mid-listing, which is rare even for a large parallel walk; an error it can see
-is the better failure than a listing that is silently wrong. The work
+is the better failure than a listing that is silently wrong.
+
+The work
 runs on the worker pool, like every other blocking operation, not on the single
 fuser dispatch thread. `musefs_dir_handle_rejections_total` counts the opens that took the
 fallback; the `musefs_dir_handles` gauge cannot show this, because
 saturation is bursty enough to read healthy in every sample while thousands of
 opens are degraded between them.
+
+### Listings with attributes (`readdirplus`)
 
 `readdirplus` answers the same listing with each entry's attributes inline, so
 a client that stats what it lists — `ls -l`, and every media scanner — spends
@@ -169,6 +189,8 @@ over-resolved lands in the size cache for the page that does ask for it. Of a ro
 as many are queued at once as there are workers for them, and each that is done queues the
 next, so that other work has its turn in between.
 
+### Entries whose attributes are not known
+
 An entry is never sent with attributes that are not the file's own. A zero TTL
 does not make them harmless: the kernel applies a `readdirplus` entry's
 attributes to the inode it already holds for that name whatever the timeout, so
@@ -185,14 +207,16 @@ the pool is over its admission cap (below), and an entry whose resolution
 failed partway down a page is tried again as the first entry of the next one,
 which is what a transient failure, a blip on an NFS backing, needs. An entry
 that still cannot be resolved as a page's first is listed with the attributes
-musefs last sent the kernel for that inode, and a zero TTL. The mount keeps
+musefs last sent the kernel for that inode, and a zero TTL.
+
+The mount keeps
 those attributes for every file inode from each `lookup`, `getattr` and
 `readdirplus` reply, once the kernel has negotiated `readdirplus` at all, and
 drops them when the kernel forgets the inode or a refresh invalidates it. Linux
 sends that `FORGET` when it evicts the inode, and also for an entry it was sent
 but could not link, so every count a reply hands it comes back. The record
 therefore never outgrows the file inodes the kernel caches, at about 150 to 300
-bytes each against the tree's ~1.3 KB per track. A kernel that never negotiates
+bytes each against the tree's ~1 KB per track. A kernel that never negotiates
 `readdirplus`, such as FreeBSD's, never gets a record, which also matters
 because FreeBSD can answer a `lookup` it then fails to link without sending
 `FORGET`. If the kernel holds
@@ -265,7 +289,7 @@ finds the same bytes under a new ctime or path, leaves both alone
 ([#757](https://github.com/Sohex/musefs/issues/757)), so a revalidate over
 unchanged files does not make them look modified.
 
-Whole seconds are not enough on their own. Every trigger stamps `updated_at`
+**Why the nanoseconds count changes.** Whole seconds are not enough on their own. Every trigger stamps `updated_at`
 with `strftime('%s','now')`, so two metadata edits inside one wall-clock second
 leave the same second behind; if they happen to synthesize to the same length —
 which same-length tag rewrites routinely do — the file looks untouched to

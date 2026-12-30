@@ -1,5 +1,9 @@
 # Releasing
 
+There are two releases, each with its own version and tag: the [Python packages](#releasing-the-python-packages) on `py-v*`,
+and the [Rust crates, binaries and images](#releasing-the-rust-crates-and-binaries) on `v*`. How to write commits and pull
+requests is [at the end](#prs--commits).
+
 ## Releasing the Python packages
 
 The `contrib/` Python packages (`python-musefs`, `beets-musefs`,
@@ -138,7 +142,9 @@ done and before the rest of this list, since what they find changes the branch.
    `## [Unreleased]` above it. Then update each file's footer link definitions:
    point `[Unreleased]` at `compare/vX.Y.Z...HEAD` and add
    `[X.Y.Z]: https://github.com/Sohex/musefs/releases/tag/vX.Y.Z`. Without the
-   definition, GitHub renders the new heading with literal brackets. Finally,
+   definition, GitHub renders the new heading with literal brackets. If the version
+   has a heading already, set its date to the day of the release, in
+   `contrib/CHANGELOG.md` too, and in the link to it in `docs/src/release-notes.md`. Finally,
    confirm `docs/src/release-notes.md` has a `## vX.Y.Z` section, with upgrade
    steps where the release needs any, and that its issue link definitions cover
    every `[#N]` it cites.

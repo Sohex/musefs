@@ -53,12 +53,6 @@ cp -r contrib/picard/musefs ~/.local/share/MusicBrainz/Picard/plugins3/
 Picard 3 can also install a plugin from a git URL. That does not work with the musefs
 repository, because Picard looks for the plugin at the top of it.
 
-The `musefs/_common/` subfolder is the vendored `python-musefs` library, copied
-in so the plugin folder is self-contained (Picard does not install plugin
-dependencies). It is committed; you don't need to do anything to use it. If you
-change the shared library, re-run `python contrib/python-musefs/vendor_to_picard.py`
-and commit the refreshed copy — CI's drift guard enforces it.
-
 Then enable **musefs sync** in Options → Plugins, and configure it in
 Options → musefs sync:
 
@@ -86,29 +80,28 @@ settings (handy for testing).
 
 ## Notes
 
-- **Cover art:** every image Picard holds that can be saved to tags is synced,
-  in Picard's order, with its picture type (front, back, booklet or medium,
-  otherwise Other) and its comment as the description. Images over the store's
-  art size cap are skipped. Picard art wins when present; with none, the art the
-  store already holds for the file is left as it is. To go back to the file's own
-  embedded picture, run `musefs scan --force` on it, then sync again.
-- **Saving a file in Picard changes it on disk**, and the mount refuses a file
-  that changed since it was probed. Sync it after saving, which re-probes it, or
-  run `musefs revalidate` over it.
-- **Tags are fully replaced** with Picard's view on every sync.
-- **Field coverage:** every populated Picard tag is synced under its canonical
-  musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,
-  movement, totals, and any custom field; multi-values expand and per-role
-  performers fold to `Name (Role)`. In an MP3 or a WAV they replace the old credits, unless
-  those are [stored whole](../formats/mp3.md#credits), as in a store from before 2.0.0. Picard's hidden `~` internals (length,
-  rating, …) are never written.
-- **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
-  over the library garbage-collects them. Given single files, it does so only if it
-  deletes a track.
-- **Schema version:** the plugin refuses to run if the DB's `user_version`
-  differs from the version it targets. The message says which side is behind:
-  upgrade the plugin for a store newer than it, or run `musefs migrate` for an
-  older one.
+- **Tags are replaced as a whole.** After a sync, the track has the tags that Picard shows. All of them are synced:
+  MusicBrainz ids, sort names, credits, movements, totals and custom tags, with each value of a tag that has several.
+  Performers are written as `Name (Role)`. Picard's hidden ones, which begin with `~`, are not written.
+- **Credits in an MP3 or a WAV** replace the old ones, unless those are
+  [stored whole](../formats/mp3.md#credits), as in a store from before 2.0.0.
+- **Cover art:** every picture that Picard would save is synced, in its order, with its type (front, back, booklet or
+  medium, and otherwise Other) and its comment. One that is too large for the store is left out. **If Picard has none,
+  those in the store stay.** To go back to the picture in the file, run `musefs scan --force` on it, and sync again.
+- **If you save a file in Picard after all**, it has changed on disk, and the mount refuses it. Sync it again, or run
+  `musefs revalidate` over it.
+- **Art that nothing uses any more** goes with a `musefs revalidate --prune` over the library. Given single files, only
+  if that deletes a track.
+- **If the plugin says that the version does not fit**, the message says which side is behind: upgrade the plugin, or run
+  [`musefs migrate`](../guide/upgrading.md).
+
+## Working on the plugin
+
+The `musefs/_common/` subfolder is the vendored `python-musefs` library, copied
+in so the plugin folder is self-contained (Picard does not install plugin
+dependencies). It is committed; you don't need to do anything to use it. If you
+change the shared library, re-run `python contrib/python-musefs/vendor_to_picard.py`
+and commit the refreshed copy — CI's drift guard enforces it.
 
 ## Tests
 

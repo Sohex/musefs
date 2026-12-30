@@ -1,16 +1,20 @@
-# Ownership, permissions & config
+# Permissions & configuration
 
 ## Ownership and permissions
 
-By default the mount presents the launching process's uid/gid and read-only
-permission bits (`555` dirs, `444` files), and is reachable only by the user who
-performed the mount.
+**By default, only the user who mounted can use the mount.** Not even root can.
 
-To present a different owner — e.g. a media-server service account — and let that
-account actually reach the mount, pass `--owner`/`--group` (or `--allow-other`).
-Either makes musefs mount with `allow_other` and `default_permissions`: other
-users can traverse the mount, and the kernel enforces the presented owner/mode
-bits instead of ignoring them.
+To let others in, such as the account that a media server runs as, use `--allow-other`:
+
+```bash
+musefs mount /mnt/music --db library.db --allow-other
+```
+
+Every account can then read it, as far as the owner and permissions that the mount shows allow. By default those
+are your own user and group, `444` for files and `555` for folders, which lets everyone read.
+
+**If you are not root, `/etc/fuse.conf` needs a line `user_allow_other`.** That is a rule of FUSE, not of musefs.
+musefs checks it first, and says so if the line is missing. The published container images have it.
 
 | Flag | Default | What it does |
 | ---- | ------- | ------------ |
@@ -20,74 +24,58 @@ bits instead of ignoring them.
 | `--file-mode <OCTAL>` | `444` | Permission bits for regular files, in octal. The mount is read-only, so write bits are advertised but writes still fail with `EROFS`. |
 | `--dir-mode <OCTAL>` | `555` | Permission bits for directories, in octal. |
 
-The default `444`/`555` bits are world-readable, so any account can read once
-`allow_other` is on. To restrict the mount to the presented owner/group, drop the
-world bits (e.g. `--file-mode 440 --dir-mode 550`) — only then does
-`--owner`/`--group` gate access rather than merely label it.
+**To let in only one user or group**, take the permissions of everyone else away. `--owner` and `--group` alone
+only change what is shown:
 
-**Non-root mounts need `user_allow_other`.** When you are not root, `fusermount3`
-refuses an `allow_other` mount unless `/etc/fuse.conf` contains a line
-`user_allow_other`. musefs checks this before mounting and fails with an
-explanatory error if it is missing; add the line to `/etc/fuse.conf`, or run
-musefs as root. (This is FUSE system policy, not a musefs restriction.) The
-published container images already include this line, so non-root `allow_other`
-mounts work out of the box there.
+```bash
+musefs mount /mnt/music --db library.db --group 1001 --file-mode 440 --dir-mode 550
+```
 
-**Without `--allow-other`, not even root can use the mount.** The kernel lets in only the
-account that mounted. For root-run tools such as Ansible or boot scripts, `stat` and
-`mountpoint -q` on the mount then fail. Look for it with `findmnt <mnt>` or in
-`/proc/mounts`, and create its directory before mounting. With `--allow-other` root gets
-in, whatever the owner and mode bits say.
+A group is given by its number, as here, or by its name.
+
+**Root and the default mount.** Without `--allow-other`, tools that run as root, such as Ansible or boot scripts,
+cannot `stat` the mount, and `mountpoint -q` fails. Look for it with `findmnt <mnt>` or in `/proc/mounts`, and make
+its folder before mounting. With `--allow-other`, root gets in whatever the permissions say.
 
 ## Configuring with environment variables
 
-Most scalar flags of `mount`, `scan`, `revalidate`, `vacuum` and `migrate` can
-also be set with a `MUSEFS_*` environment variable — uppercase the long flag and
-turn dashes into underscores (e.g. `--poll-interval-ms` → `MUSEFS_POLL_INTERVAL_MS`, the
-`mount` mountpoint → `MUSEFS_MOUNTPOINT`). An explicit flag always overrides
-its env var, which overrides the default. Boolean flags (e.g.
-`MUSEFS_KEEP_CACHE`, `MUSEFS_FOLLOW_SYMLINKS`,
-`MUSEFS_QUIET`, `MUSEFS_ALLOW_OTHER`, `MUSEFS_CASE_INSENSITIVE`,
-`MUSEFS_EXPOSE_METRICS`) accept a
-case-insensitive boolish value — `true`/`false`, `yes`/`no`, `on`/`off`,
-`1`/`0` — and reject anything else. Set to the empty string, the way
-`Environment=MUSEFS_QUIET=` in a systemd unit or `MUSEFS_QUIET=` in an env file
-blanks a variable, a boolean flag's variable counts as unset and the flag keeps
-its default. These are command-line only: the repeatable `--fallback` and `--exclude`, `-v`,
-`mount --dry-run`, `revalidate`'s `--recursive`, `--confirm` and `--dry-run`, the `scan` and
-`revalidate` targets, and `migrate`'s `--snapshot`, `--no-snapshot`, `--repair`,
-`--vacuum` and `--revalidate`. See
-[`contrib/systemd/musefs.conf.example`](../../../contrib/systemd/musefs.conf.example)
-for a commented example covering the common settings.
+Most flags can also be set with a variable, which suits systemd and containers. Take the long flag in capitals,
+with `MUSEFS_` in front and `_` for each dash:
 
-**Retired in 2.0.0.** `MUSEFS_REVALIDATE`, `MUSEFS_FAST` and `MUSEFS_STRICT` no
-longer have a flag to read them, so `scan` refuses to start (exit `1`) while
-any of them is set to a non-empty value, `false` included. Delete the line: use
-the `revalidate` subcommand in place of the first, and `MUSEFS_MATCH=fast` or
-`MUSEFS_MATCH=strict` in place of the others (see the
-[release notes](../release-notes.md#upgrading-from-v130)).
+| Flag | Variable |
+| ---- | -------- |
+| `--db` | `MUSEFS_DB` |
+| `--poll-interval-ms` | `MUSEFS_POLL_INTERVAL_MS` |
+| the folder to mount at | `MUSEFS_MOUNTPOINT` |
 
-These variables are read the same way no matter how musefs is launched:
-exported into the shell before running the binary directly
-(`MUSEFS_DB=… musefs mount`), set via a systemd `EnvironmentFile=` or
-`Environment=` directive, or passed into a container with `-e`/`--env-file`.
-The configuration surface is identical across all three.
+- A flag on the command line wins over the variable, and that over the default.
+- On and off can be written `true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0`, in upper or lower case. Anything
+  else is an error. An empty value counts as not set.
+- An empty value for any other variable is taken as a value, or refused. Leave the variable out instead.
 
-## Running as a systemd user service
+It makes no difference whether they are exported in a shell, set by systemd (`EnvironmentFile=` or
+`Environment=`), or passed to a container with `-e` or `--env-file`. The
+[example file](../../../contrib/systemd/musefs.conf.example) for systemd has the common ones, with comments.
 
-To run musefs on the host at login, drop-in units live in
-[`contrib/systemd/`](../integrations/systemd.md): a `musefs.service` mount daemon, an
-optional `musefs-scan.timer` that runs `musefs scan` and `musefs revalidate` each day
-(adding new files and refreshing changed ones; it deletes no tracks unless you turn that
-on), and a commented
-`musefs.conf.example` holding the common `MUSEFS_*` settings. Copy the units to
-`~/.config/systemd/user/`, copy the config to `~/.config/musefs/musefs.conf`,
-edit `MUSEFS_MOUNTPOINT` and `MUSEFS_DB`, then
-`systemctl --user enable --now musefs.service`. See
-[the systemd integration guide](../integrations/systemd.md) for the full
-walkthrough and the `PATH` / linger gotchas.
+**Only on the command line:**
 
-**Upgrading to 2.0.0.** Stop `musefs.service` and the timer, delete any
-`MUSEFS_REVALIDATE`, `MUSEFS_FAST` or `MUSEFS_STRICT` line from `musefs.conf`,
-and run `musefs migrate` before starting them again. A 2.0.0 `mount` refuses a
-1.x store, so the service fails at every start until the store is upgraded.
+| Command | Flags |
+| ------- | ----- |
+| all | `-v` (use [`RUST_LOG`](troubleshooting.md#raising-log-detail)) |
+| `mount` | `--fallback`, `--dry-run` |
+| `scan` | the targets, `--exclude` |
+| `revalidate` | the targets, `--exclude`, `--recursive`, `--confirm`, `--dry-run` |
+| `migrate` | `--exclude`, `--snapshot`, `--no-snapshot`, `--repair`, `--vacuum`, `--revalidate` |
+
+**Retired in 2.0.0.** `scan` refuses to start, with exit code `1`, while one of these is set to anything but an
+empty value, `false` included. Delete the line:
+
+| Variable | Use instead |
+| -------- | ----------- |
+| `MUSEFS_REVALIDATE` | The command `musefs revalidate` |
+| `MUSEFS_FAST` | `MUSEFS_MATCH=fast` |
+| `MUSEFS_STRICT` | `MUSEFS_MATCH=strict` |
+
+## Running as a service
+
+[systemd](../integrations/systemd.md) has units that mount at login and scan every day.

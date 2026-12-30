@@ -1,5 +1,9 @@
 # MP3
 
+**In short:** the served file has one ID3v2.4 tag with everything from the store, in front of the audio as it is. Tags in
+other places, such as APE or ID3v1, are not served. If a file has several tags,
+[one of them wins](#which-tag-wins).
+
 How musefs scans and synthesizes MP3 files (`.mp3`) and their ID3v2 metadata.
 For the segment model these layouts plug into, see
 [the segment model](../architecture/serving.md#the-segment-model). The ID3v2 builder

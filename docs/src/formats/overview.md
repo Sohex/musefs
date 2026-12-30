@@ -1,8 +1,10 @@
 # Supported formats
 
-musefs synthesizes fresh metadata for each supported container while serving
-the original audio bytes verbatim. Each format has its own page for the exact
-synthesis behavior and lossy edges.
+A served file has new metadata, made from the store, and the audio of the original, byte for byte. Each format has a page
+that begins with what it keeps and loses, and then says how the file is put together.
+
+musefs goes by the extension of the original. If a file with one of these cannot be served, the scan names it
+([which ones](../guide/scanning.md#files-musefs-does-not-serve)).
 
 | Format | Extensions | What is synthesized |
 | ------ | ---------- | ------------------- |

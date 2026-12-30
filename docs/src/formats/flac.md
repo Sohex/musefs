@@ -1,5 +1,8 @@
 # FLAC
 
+**In short:** all tags and pictures are kept. Only a tag whose name a FLAC cannot have is left out. The audio is served as
+it is.
+
 How musefs scans and synthesizes native FLAC files (`.flac`). FLAC inside an
 Ogg container is a different beast — see [Ogg](ogg.md). For the segment
 model these layouts plug into, see

@@ -6,13 +6,17 @@
 
 - [Quick start](guide/quick-start.md)
 - [Installation](guide/installation.md)
-- [Running in containers](guide/containers.md)
+  - [Running in containers](guide/containers.md)
 - [Scanning](guide/scanning.md)
-- [Mounting & path templates](guide/mounting.md)
-- [Tuning & metrics](guide/tuning.md)
+  - [Moved and renamed files](guide/moving-files.md)
+- [Mounting](guide/mounting.md)
+  - [Path templates](guide/templates.md)
+  - [Permissions & configuration](guide/configuration.md)
 - [Maintenance](guide/maintenance.md)
-- [Ownership, permissions & config](guide/configuration.md)
-- [Logging & troubleshooting](guide/troubleshooting.md)
+  - [Upgrading the store](guide/upgrading.md)
+- [Drives & network storage](guide/storage.md)
+- [Tuning & metrics](guide/tuning.md)
+- [Troubleshooting](guide/troubleshooting.md)
 - [FAQ](guide/faq.md)
 
 # Formats
@@ -43,16 +47,16 @@
 # Contributing
 
 - [Getting set up](contributing/setup.md)
-- [Guarantees](contributing/guarantees.md)
-- [Review briefs](contributing/review-briefs.md)
-- [Test tiers](contributing/testing.md)
 - [Conventions & adding a format](contributing/conventions.md)
+- [Guarantees](contributing/guarantees.md)
+- [Test tiers](contributing/testing.md)
 - [Python plugins](contributing/plugins.md)
 - [Releasing](contributing/releasing.md)
+  - [Review briefs](contributing/review-briefs.md)
 
 # Reference
 
-- [Benchmarks](benchmarks.md)
 - [Release notes](release-notes.md)
 - [Changelog](changelog.md)
+- [Benchmarks](benchmarks.md)
 - [Security](security.md)

@@ -1,5 +1,8 @@
 # M4A
 
+**In short:** all tags are kept, those that musefs has no name for as well, and so are chapters and the cover. The audio
+is served as it is. A fragmented file, or one with a video in it, [is not served](#what-is-not-served).
+
 How musefs scans and synthesizes MP4-container audio (`.m4a`, `.m4b`). Only
 unfragmented files with exactly one audio (`soun`) track are accepted; chapter
 tracks (`text`, `sbtl`) may accompany it, and any other track — video above all
@@ -38,7 +41,7 @@ segment model these layouts plug into, see
 - **Atoms that musefs has no name for** are kept under their own, after `mp4:`, as an unknown
   frame of an MP3 is. For an audiobook these are the narrator (`mp4:©nrt`), the publisher
   (`mp4:©pub`) and the descriptions (`mp4:desc`, `mp4:ldes`). Text can be edited like any other
-  tag, and used in a [path template](../guide/mounting.md#path-templates) with one more colon:
+  tag, and used in a [path template](../guide/templates.md) with one more colon:
   `${mp4:©nrt:}`. An atom that is not all text, such as the mark for explicit songs (`rtng`), is a binary
   tag, and is served as it was.
 - **Such an atom with a language code** (a locale other than 0) on any of its values is kept whole as
@@ -100,7 +103,6 @@ original from one to the other changes its path in the mount with the next scan.
   whole file at scan time, counted under reason `oversize`. The size is checked
   before the payload is copied out of a potentially large `moov`, so the
   oversized item is never materialized.
-
 - **Tags appended after the last box** (ID3v2, APE, ID3v1) are neither read nor
   served ([#807](https://github.com/Sohex/musefs/issues/807)). An M4A's tags are
   in its boxes, and players look nowhere else. The tags have to account for every
@@ -249,9 +251,9 @@ patching still changes only offset values.
   floats, along with integers whose length does not fit their type. Localized
   alternatives collapse to the one value chosen above.
 
-### Stores scanned before this change
+### Files scanned before 2.0.0
 
-A store scanned by an older build never ingested keyed values, and a revalidate
+A store scanned by musefs 1.x never took in keyed values, and a revalidate
 does not add them, because a revalidate never rewrites tags. Nothing picks them
 up automatically: telling which stored files carry keyed metadata means reading
 every M4A again, and filling the gaps in on a later pass would bring back tags a

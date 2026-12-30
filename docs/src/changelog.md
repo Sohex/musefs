@@ -326,6 +326,10 @@ see the [Release notes](release-notes.md).
 
 ### Changed
 
+- **The documentation is arranged anew.** Each page has the common case first. Path templates, moved and renamed
+  files, upgrading the store, and drives and network storage have [pages of their own](guide/templates.md), and the
+  upgrade notes begin with [a short list of steps](release-notes.md#upgrading-from-v130).
+
 - **More tags have a key of their own** ([#886](https://github.com/Sohex/musefs/issues/886)), the one that Picard
   uses: names to sort by, label, catalogue number, original date, release country and status, the
   other MusicBrainz and AcoustID ids, and more. A scan of an MP3, a WAV or an M4A stores the label as

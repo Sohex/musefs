@@ -16,8 +16,8 @@ mount shows a clean library while your files stay exactly as they are.
   [Lidarr integration](integrations/lidarr.md)) and the mounted view
   updates live — no remount, no rewrite, no re-rip anxiety.
 - **Lossless-by-construction experimentation.** Change your tags, try a different
-  organization scheme, new cover art — the originals are physically
-  read-only to the mount. Backing up your edits is as easy as copying the db file while nothing has it open.
+  organization scheme, new cover art — the originals are
+  only ever read. Backing up your edits is as easy as [copying one file](guide/maintenance.md#copying-the-store-first).
 - **Hash-stable by construction.** The mount never rewrites a byte, so each
   backing file's checksum is exactly what it was the day it arrived — anything
   verified by hash keeps verifying, and anything you're seeding keeps seeding,
@@ -29,14 +29,19 @@ mount shows a clean library while your files stay exactly as they are.
 >
 > If you disagree, please let me know! I'd love to know where I came up short so I can improve things.
 
-## Status
+## What it supports
 
-All five formats ship with embedded cover art and binary-tag preservation.
-The serve path has been through a performance/concurrency hardening pass for
-real-world player and media-manager access against large libraries on
-HDD/SSD/NFS, and the parsers are continuously fuzzed. beets, Picard, and
-Lidarr plugins ship in [`contrib/`](integrations/overview.md). See the
-[CHANGELOG](changelog.md) for history.
+- **Formats:** FLAC, MP3, M4A/M4B, Ogg (Opus, Vorbis and FLAC) and WAV, with cover art. [Formats](formats/overview.md)
+  has what each can hold.
+- **Systems:** Linux and FreeBSD. It compiles on macOS, where a mount has not been tested yet
+  ([Platform support](guide/installation.md#platform-support)).
+- **Tag editors:** [beets, Picard and Lidarr](integrations/overview.md), or anything that can write to SQLite.
 
-Deeper reading: [the architecture reference](architecture/overview.md) for how it works,
-[the contributor guide](contributing/setup.md) for the development workflow.
+## Where to start
+
+- **New here?** The [quick start](guide/quick-start.md) has your library mounted in a few commands.
+- **Coming from 1.x?** 2.0.0 needs a one-time upgrade of the store. Follow the
+  [release notes](release-notes.md#upgrading-from-v130).
+- **Something is wrong?** [Troubleshooting](guide/troubleshooting.md).
+- **Want to know how it works?** The [architecture overview](architecture/overview.md).
+- **Want to help?** [Getting set up](contributing/setup.md).

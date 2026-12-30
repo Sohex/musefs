@@ -69,6 +69,11 @@ def sync(db_path, files, *, musefs_bin="musefs"):
         conn.close()
 ```
 
+The rest of this section is what to know about each step. On a first read, you can skip to
+[the `Record` shape](#the-record-shape).
+
+#### Scanning
+
 The scan adds rows for files the store does not have and leaves the others alone.
 To re-probe the files that changed on disk, follow the scan with a second call
 passing `revalidate=True`, as our own integrations do. It keeps every tag and picture
@@ -76,27 +81,6 @@ in the store. `force=True` re-seeds the files instead, which replaces all of tho
 other tools' too: pass it only when the user asked for the files' own tags, and only
 for the files they asked about. The mount refuses a changed file until one or the
 other has run.
-
-A user can set `MUSEFS_FORCE` or `MUSEFS_PRUNE` for their own runs. `run_scan` does not
-pass those two on: only its arguments decide whether a scan overwrites or deletes.
-Nor does it pass on `MUSEFS_QUIET`, since it goes by what `musefs` prints. Every other
-`MUSEFS_*` variable is passed on.
-
-You can give `run_scan` any number of files. More than fit on one command line go to
-several, one after the other, and the result is of them all. `timeout` is not how long the
-scan may take, but how long it may show no sign of life: `musefs` prints a line every ten
-seconds while it gets on, or, with a file that takes longer, once that is done, so a large library is not cut
-off.
-
-Pruning is not part of a sync. Deleting the rows of files that are gone takes
-their tags and art along, and storage that is briefly missing looks the same, so
-leave it to a deliberate act: `musefs revalidate --prune`, or `prune_missing` in
-a command the user runs for it.
-
-For a dry run, pass `dry_run=True` to `sync_files` and `conn.rollback()` instead
-of committing — `SyncStats` still reports what *would* change. Each record is
-written and undone, so one the store would reject is reported as rejected. The
-connection holds the write lock until that rollback.
 
 `run_scan` reads the scanner's three-state exit code and returns a `ScanResult`:
 `0` is a clean run, and `2` is a **partial success** — the batch completed and
@@ -111,6 +95,31 @@ scan that seems stuck; a host adapter formats its own user-facing message from t
 `check_schema_version` raises `SchemaMismatch`, whose message already names
 which side is behind and the fix, so the beets and Picard adapters surface it
 verbatim.
+
+You can give `run_scan` any number of files. More than fit on one command line go to
+several, one after the other, and the result is of them all. `timeout` is not how long the
+scan may take, but how long it may show no sign of life: `musefs` prints a line every ten
+seconds while it gets on, or, with a file that takes longer, once that is done, so a large library is not cut
+off.
+
+A user can set `MUSEFS_FORCE` or `MUSEFS_PRUNE` for their own runs. `run_scan` does not
+pass those two on: only its arguments decide whether a scan overwrites or deletes.
+Nor does it pass on `MUSEFS_QUIET`, since it goes by what `musefs` prints. Every other
+`MUSEFS_*` variable is passed on.
+
+#### Dry runs
+
+For a dry run, pass `dry_run=True` to `sync_files` and `conn.rollback()` instead
+of committing — `SyncStats` still reports what *would* change. Each record is
+written and undone, so one the store would reject is reported as rejected. The
+connection holds the write lock until that rollback.
+
+#### Pruning
+
+Pruning is not part of a sync. Deleting the rows of files that are gone takes
+their tags and art along, and storage that is briefly missing looks the same, so
+leave it to a deliberate act: `musefs revalidate --prune`, or `prune_missing` in
+a command the user runs for it.
 
 ### The `Record` shape
 
@@ -307,30 +316,30 @@ for a custom write loop)
   `IHDR` or JPEG start-of-frame header without decoding; `None` for anything
   else, including a malformed header or a zero dimension.
 - `prune_missing(conn, track_ids=None, *, unreadable=None, recursive=False,
-  confirm=False)` → count — delete
-  tracks whose backing file is *confirmed* gone (every track, or just
-  `track_ids`). Only a `FileNotFoundError` from `os.lstat` counts as gone: a path
-  that cannot be stat'd for any other reason (a parent directory's permissions,
-  an unreachable network or removable mount) keeps its row, because the cascade
-  would take that track's plugin-written tags and art with it. Pass a list as
-  `unreadable` to collect `(track_id, backing_path, message)` for every row kept
-  that way, so a pass that pruned nothing can be told from one that could not
-  look. A pass over every track also keeps, and collects there, one whose folder went
-  with its file, because an unmounted drive looks the same: `recursive=True` deletes
-  those whose folder is gone, and `confirm=True` those where only an empty folder is
-  left, or one with only hidden files in it, or one that cannot be listed, or a link in
-  its place. One whose
-  folder is gone, and the folder above empty, takes both. A pass that finds some gone
-  and none there raises `LibraryMissing` and deletes nothing without `confirm=True`. The flags do what `musefs revalidate`'s
-  [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps)
-  do. Tracks named in `track_ids` are yours to judge, and are not held to this.
-  Either way each file is looked at again with the write lock held, and a row that has
-  changed since it was read, by a scan or by a tagger, is kept for the next prune.
-  Called inside a transaction of yours, it takes the write lock first and holds it while
-  it looks at the files.
+  confirm=False)` → count — delete tracks whose file is *confirmed* gone
+  ([more below](#prune_missing)).
 - `delete_tracks(conn, track_ids)` → count — unconditionally delete the given
   track rows (intent-based, unlike `prune_missing`'s on-disk existence check);
   their `tags` and `track_art` rows cascade away.
+
+#### `prune_missing`
+
+It goes over every track, or only those in `track_ids`.
+
+- **Gone** means that `os.lstat` raised `FileNotFoundError`. A path that cannot be looked at for another reason, such as
+  the permissions of a folder or a network mount that does not answer, keeps its row, because deleting that takes its
+  tags and art along.
+- **`unreadable`**: pass a list, and it gets `(track_id, backing_path, message)` for every row that was kept. So you can
+  tell a pass that had nothing to prune from one that could not look.
+- **`recursive` and `confirm`** do what
+  [`--recursive` and `--confirm`](../guide/maintenance.md#what-a-prune-keeps) do. Over every track, a file whose folder
+  is gone as well is kept unless `recursive=True`. One is kept unless `confirm=True` if its folder is empty, has only
+  hidden files, cannot be listed, or has a link in its place. If its folder is gone and the one above is empty, it takes
+  both.
+- **If some are gone and none is there**, it raises `LibraryMissing` and deletes nothing, without `confirm=True`.
+- **Tracks named in `track_ids`** are yours to judge, and are not held to these.
+- **Each file is looked at again** with the write lock held. A row that a scan or a tagger has changed since it was read is
+  kept for the next prune. Inside a transaction of yours, it takes the write lock first and holds it while it looks.
 
 **Reading**
 

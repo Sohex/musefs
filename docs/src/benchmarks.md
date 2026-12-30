@@ -1,5 +1,8 @@
 # Benchmarks
 
+Measurements behind the claims on speed, for those who work on musefs. **To choose settings, read
+[Tuning](guide/tuning.md)**, which has what came out of them.
+
 Every optimization pass re-measured **apples-to-apples on one box** as a
 PR-isolated before/after pair, plus a cumulative `16caba4`→`main` summary. This
 file is **performance only** — correctness gates (byte-identical proptests, FUSE
@@ -20,7 +23,9 @@ Read it in three layers:
 
 ## Results at a glance
 
-### Cumulative — `16caba4` → current `main` (`e02223e`)
+### Cumulative — `16caba4` → `e02223e`
+
+`e02223e` was `main` when this was measured, in the 1.x series. "Current `main`" below means that commit, and not 2.0.0.
 
 Composed from the per-pass isolated deltas below, anchored to current-`main`
 absolutes. **Non-isolating**: a same-harness run at both ends is infeasible (API
