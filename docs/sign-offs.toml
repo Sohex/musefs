@@ -1758,32 +1758,44 @@ FreeBSD.
   3. The docs say that nobody has tried a mount there, and what does not hold:
      - Who can read it: without `--allow-other`, root can as well, and other accounts can get at what macFUSE has cached or
        at a file that another program has open. macFUSE ignores owners and groups, so `--owner`, `--group`, `--file-mode` and
-       `--dir-mode` do not keep anyone out. To keep others out, mount inside a folder that only you can enter (mode 0700).
+       `--dir-mode` cannot reliably restrict access to particular users or groups. To keep others out, mount inside a folder that only you can enter (mode 0700).
      - Edits: macFUSE cannot be told to drop what it has cached, so a file can stay as it was after an edit in the store.
   4. The guarantees page has these as limits, under "After a refresh, a read gets the file as the store now describes it, or
      fails" and "With `--allow-other`, other accounts can use the mount, as far as its modes let them". The part of the guide
      on letting in only one user or group says that it does not work on macOS.
-  5. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
+  5. The help of two flags says the same as the guide:
+     - `--allow-other`: "Mount with `allow_other` + `default_permissions` so accounts other than the mounting user can reach
+       the mount and the presented owner/mode bits are kernel-enforced. Implied by `--owner`/`--group`. Non-root mounts also
+       require `user_allow_other` in `/etc/fuse.conf`." becomes "Mount with `allow_other` + `default_permissions` so accounts
+       other than the mounting user can reach the mount and the presented owner/mode bits are kernel-enforced. Not on macOS:
+       there the bits cannot reliably restrict access to particular users or groups, and a mount without this flag is not
+       reliably private either. Implied by `--owner`/`--group`. On Linux, non-root mounts also require `user_allow_other` in
+       `/etc/fuse.conf`."
+     - `--keep-cache`: after "drops the affected files' cached pages at the mount's next refresh." comes "Not on macOS, where
+       musefs cannot tell the kernel to drop them, so a file can go on being served as it was before a re-tag."
+  6. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
      fuser asked for that by itself until now.
 """
 direction = "loosens"
 where = [
   "musefs-fuse/Cargo.toml",
   "musefs-fuse/src/lib.rs",
+  "musefs-cli/src/lib.rs",
   "musefs-latencyfs/Cargo.toml",
   "README.md",
   "docs/src/introduction.md",
   "docs/src/guide/installation.md",
   "docs/src/guide/configuration.md",
+  "docs/src/guide/tuning.md",
   "docs/src/contributing/setup.md",
   "docs/src/contributing/guarantees.md",
 ]
 reason = """
-The docs let Mac users think that a mount may work, and it never does. With the new fuser it may, but not with all that
+The docs and the help let Mac users think that a mount may work, and it never does. With the new fuser it may, but not with all that
 musefs promises elsewhere, and who mounts there has to know that. No other work goes into macOS for now.
 """
 cost = """
-A Mac that several people use can show the library to all of them, unless its owner has read the docs: nothing in musefs
+A Mac that several people use can show the library to all of them, unless its owner has read the docs or the help: nothing in musefs
 checks or warns. Nobody here has a Mac, and CI does not mount on macOS, so the limits are by fuser's account of macFUSE and
 the first to try it finds what else is wrong.
 """
