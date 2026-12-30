@@ -2040,3 +2040,83 @@ alternatives = """
 - Nothing: a run in two is about a minute slower, and a new version of cargo-mutants can change the result of a pull request.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "more-core-and-format-mutants-are-tested"
+proposed = 2026-12-30
+change = """
+26 more mutants leave the list of what the mutation tests skip (`exclude_re` in `.cargo/mutants.toml`).
+- 18 that tests catch: in `next_page_start`, `probe_body`, `run_pipeline` (3), `revalidate_pass` (2), `apply_changes`, `RefreshGuard`,
+  `force_apply_failure_for_test`, `unparseable` (3), `ingest_unit` (2), `evict_one_coldest` and `BackingReader::serve` (2).
+- 8 that a small rewrite does away with, with no change in what the code does: `truncate_bytes` uses the standard library's
+  `floor_char_boundary` (2), a capacity is written as a number (2) and another as a larger one (1), `parse_picture_block` takes its slices with
+  `get` (2), and `ingest_unit` asks `is_empty` (1).
+"""
+direction = "tightens"
+where = [
+  ".cargo/mutants.toml",
+  "musefs-core/src/tree.rs",
+  "musefs-core/src/reader.rs",
+  "musefs-core/src/scan.rs",
+  "musefs-format/src/flac.rs",
+  "musefs-format/src/ogg/page.rs",
+]
+reason = """
+Their comments say that they hang, or that nothing shows them. Tried one by one on a quiet machine, eight were caught by tests that were there
+already, and the others needed an assertion. One was no small matter: if the switch that makes a refresh fail in tests did nothing,
+every test of the full rebuild would have tested the ordinary way instead, and passed.
+"""
+cost = """
+A pull request that changes these lines has their mutants tested. The one in `probe_body` is caught only with the `metrics` feature, which the mutants
+of `musefs-core` are tested with now.
+"""
+alternatives = """
+- Only the 18: no code changes, and 8 mutants stay on the list that need not be there.
+- Nothing: 26 mutants are skipped for reasons that do not hold.
+"""
+signed_off = ""
+
+[[change]]
+id = "mutants-of-the-mount-code"
+proposed = 2026-12-30
+change = """
+`musefs-fuse/src/lib.rs` and `musefs-fuse/src/platform/**` leave the list of what the mutation tests skip (`exclude_globs`). A pull request that
+changes `musefs-fuse` starts the workflow, and has its changed lines tested in a job of its own, with all tests that mount, so it installs fuse3. The weekly
+run tests the whole crate in the same way.
+
+Two tests on a mount are added, run with `--ignored` like the others there:
+- `musefs-fuse/tests/closing.rs`: a program that asks whether it may read a file is told yes.
+- `musefs-fuse/tests/passthrough.rs`: a closed file is let go by the kernel too, where it reads the file itself. This one needs root, so
+  the step in `ci.yml` that runs the other test of that kind as root runs it as well.
+
+These go on the list one by one, each with its reason:
+- 21 in code for macOS or for systems other than Linux, which is not compiled where the mutation tests run.
+- 4 in the passthrough of reads, which take root to notice. `ci.yml` tests that as root.
+- `setxattr` and `removexattr`: Linux refuses both on a read-only mount and never asks musefs.
+- `forget`: musefs then keeps a record of a few bytes for each file that the kernel has dropped. Only its memory shows it.
+- 21 that hang: a reply that never comes, or a loop with no end.
+"""
+direction = "tightens"
+where = [
+  ".cargo/mutants.toml",
+  "scripts/mutants.sh",
+  ".github/workflows/mutants.yml",
+  ".github/workflows/ci.yml",
+  "musefs-fuse/tests/passthrough.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+The list says that the mutants of this code all survive. Without a mount that is so. With the tests that mount, 540 of the 595 that compile are
+caught, and four tests written since catch five more. This is the code that every read, listing and unmount goes through.
+"""
+cost = """
+A pull request that changes `musefs-fuse` waits for its mutants, and can fail on one. The weekly run gets about twelve more shards. All mutants
+together took 71 minutes here with three at a time. A mutant that leaves a mount hanging costs its whole time limit.
+"""
+alternatives = """
+- Only the weekly run: no pull request waits, but a gap is found up to a week later.
+- Run the passthrough tests as root here too: 4 fewer on the list, for a job that runs test programs as root.
+- Count a mutant that hangs as caught: 21 fewer on the list, but then a slow machine looks like a caught mutant, as it did in this audit.
+- Nothing: the tests stay, and nothing notices if they stop testing anything.
+"""
+signed_off = ""
