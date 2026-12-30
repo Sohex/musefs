@@ -1910,3 +1910,31 @@ alternatives = """
 - Leave the job optional: a real race is then taken for the usual noise.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "closing-tests-need-a-mount"
+proposed = 2026-12-30
+change = """
+Three new tests in a new file, `musefs-fuse/tests/closing.rs`, are left out of a plain run, like the other tests that mount. They
+need `/dev/fuse`, so a plain `cargo test` leaves them out, and the `e2e` job of CI runs them:
+- a file and a folder that were closed are let go: the metrics count no open handle of either any more, also while the
+  metrics are exposed;
+- closing a file gives no error, by `cp`, which reports one;
+- setting an extended attribute is refused as not supported, and not as a read error.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/closing.rs"]
+reason = """
+The audit of the mutants took the body out of `releasedir`, `flush` and `setxattr`, and mixed up two kinds of file in `release`.
+Every test still passed, the mounted ones too. Without `releasedir`, each folder that is listed would stay open until the
+unmount, or until the limit is reached.
+"""
+cost = """
+Who runs only `cargo test` does not run them. The `e2e` job takes a few seconds longer.
+`forget` is not covered: what it lets go of shows nowhere outside, so it stays a known gap.
+"""
+alternatives = """
+- No tests: a leak of that kind would show only in a mount that runs for a long time.
+- Tests without a mount: these functions take a request that only fuser can make, so they would have to be split up first.
+"""
+signed_off = ""
