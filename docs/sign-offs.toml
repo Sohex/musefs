@@ -1271,4 +1271,4 @@ alternatives = """
   who raised it, and the promise gets weaker.
 - Report such a folder as a file: no new variant, but the tests change all the same, and the name would be wrong.
 """
-signed_off = ""
+signed_off = "Conor Futro"
