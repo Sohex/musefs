@@ -18,7 +18,10 @@ Yes. The mount polls the database and picks up external commits
 automatically, and files that are open keep playing.
 
 **I moved or renamed my files. Are my edits lost?**
-No, if you run `musefs scan` before you prune. See [Moved and renamed files](moving-files.md).
+Not if musefs recognises the files. Run `musefs scan` after you move them, and it does so for most, with the default
+settings. [Some it cannot recognise](moving-files.md#what-is-not-recognised), such as those scanned with
+`--checksum=none`, and a prune then deletes your edits. So
+[look at what a prune would delete](moving-files.md#before-you-prune) first.
 
 **Can I write through the mount?**
 No — and it's not planned. Out-of-band editing against the store *is* the

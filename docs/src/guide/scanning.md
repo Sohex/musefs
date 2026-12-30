@@ -226,9 +226,9 @@ as unchanged and stays. Leave the option out to find it.
 
 ## Content checksums and move re-identification
 
-A scan stores a fingerprint of each file. When you move or rename files and scan again, musefs knows them
-by it, and their tracks keep the tags and art you edited. That needs no flag. **Scan after you move files,
-and before you prune.**
+A scan stores a fingerprint of each file, unless you turn that off with `--checksum=none`. When you move or rename
+files and scan again, musefs knows most of them by it, and their tracks keep the tags and art you edited. **Scan
+after you move files, and [see what a prune would delete](moving-files.md#before-you-prune) before you prune.**
 
 A row moves only while its old file is gone. So a copy gets a track of its own, unless the original's
 drive is offline when you scan the copy: then the track goes to the copy, with your edits.

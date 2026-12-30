@@ -49,7 +49,8 @@ you are logged in.
 
 It runs two commands:
 
-- **`musefs scan` adds every new file.** One that was [moved](../guide/moving-files.md) keeps its track.
+- **`musefs scan` adds every new file.** One that was moved keeps its track, if musefs
+  [recognises it](../guide/moving-files.md#what-is-not-recognised).
 - **`musefs revalidate` refreshes the tracks of files that changed.**
 
 It deletes no track, so the mount goes on listing files that are gone.

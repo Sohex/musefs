@@ -25,7 +25,7 @@ will no longer open it, which is why it is not applied automatically
 
 3. **Say yes to the revalidate that it offers.** Make sure first that your drives are connected. Until it has
    run, [moved files are not recognised](moving-files.md#after-an-upgrade-from-1x).
-4. **Mount again.** Once all is well, you can delete the copy, `library.db.v2.bak`.
+4. **Mount again.** Once all is well, you can delete the copy, such as `library.db.v2.bak`.
 
 Going from 1.x to 2.0.0, the [release notes](../release-notes.md#upgrading-from-v130) say what else changes.
 With systemd or containers, see there too: [systemd](../integrations/systemd.md),
@@ -53,18 +53,34 @@ musefs: the store is in use — unmount the filesystem or stop any scan before m
 
 ## Going back
 
-The copy, `library.db.v2.bak`, is your store as it was. To go back to the older musefs, unmount, move
-`library.db` away along with `library.db-wal` and `library.db-shm` if they are there, and copy the `.bak` file
-to `library.db`.
+The copy is your store as it was. The number in its name is the version that the store had: `library.db.v2.bak` if it is
+from musefs 1.1.0 to 1.3.0, and `library.db.v1.bak` if it is from 1.0.0 and no later 1.x opened it. `migrate` says the
+name before it asks.
+
+To go back to the older musefs, unmount, move `library.db` away along with `library.db-wal` and `library.db-shm` if they
+are there, and copy the `.bak` file to `library.db`.
 
 **If `migrate` fails or is interrupted**, the store is whole, and either still the old one or already upgraded:
 
 - **Before the upgrade is written**, nothing has changed, and the older musefs still opens the store.
-- **After it**, as while it compacts the store or revalidates, the store is upgraded, and the older musefs refuses it. To
-  go back, put the copy in its place as above. **With `--no-snapshot` there is no copy, and no way back.**
+- **After it**, as while it compacts the store or revalidates, the store is upgraded. To go back, put the copy in its
+  place as above. **With `--no-snapshot` there is no copy, and no way back.**
 
-To see which it is, run `musefs migrate --db library.db` again. On an upgraded store it says `nothing to migrate`. On an
-old one it asks before it upgrades, or stops because [the copy is there already](#the-snapshot).
+**Never run 1.0.0 on an upgraded store.** It does not notice, and may misread it. 1.1.0 to 1.3.0 refuse one.
+
+To see which it is, ask for the version of the store. This only reads it, and needs `sqlite3`:
+
+```bash
+sqlite3 -readonly library.db 'PRAGMA user_version;'
+```
+
+| Answer | The store is from |
+| ------ | ----------------- |
+| `1` | musefs 1.0.0 |
+| `2` | 1.1.0 to 1.3.0 |
+| `4` | 2.0.0: it is upgraded |
+
+Do not run `musefs migrate` to find out: with `--yes`, or `MUSEFS_YES` set, it upgrades an old store without asking.
 
 ## In scripts
 

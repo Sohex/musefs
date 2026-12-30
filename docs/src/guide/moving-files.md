@@ -6,8 +6,9 @@ short:
 1. Before you move anything, make sure that every track has a fingerprint. It does if you scanned with the
    default settings. After an [upgrade from 1.x](upgrading.md), run `musefs revalidate` once first.
 2. Move or rename the files.
-3. Run `musefs scan` on the new places. Tracks whose files moved go along with them.
-4. When you are ready to drop the tracks of files that are gone for good, run
+3. Run `musefs scan` on the new places. The tracks of files that it recognises go along with them.
+4. See what a prune would delete, with `--prune --dry-run`. A file that you moved should not be there.
+5. If only files that are gone for good are listed, run
    [`musefs revalidate --prune`](maintenance.md#deleting-the-tracks-of-files-that-are-gone).
 
 ```bash
@@ -16,8 +17,27 @@ musefs revalidate ~/Music --db library.db --prune --dry-run   # see what would g
 musefs revalidate ~/Music --db library.db --prune
 ```
 
-**Do not prune first.** To a prune, a file that moved since the last scan is a file that is gone, and its
-track goes with the tags you gave it.
+## Before you prune
+
+**Do not prune before the scan.** To a prune, a file that moved since the last scan is a file that is gone, and
+its track goes with the tags you gave it.
+
+**The scan does not say which files it recognised**, and it succeeds if it recognised none. The dry run shows it. If
+the old path of a file that you moved is there, its track did not go along:
+
+```text
+would prune /home/me/Music/old name.flac: the file is gone
+```
+
+Its edited tags are still in the store, on that old track, and a second track has the new path. To bring them together:
+
+1. Move the file back to its old path.
+2. Run `musefs revalidate ~/Music --db library.db --prune --dry-run`. Now only the new path should be listed. If so, run
+   it without `--dry-run`. That deletes the second track, and gives the first one a fingerprint.
+3. Move the file again, and run `musefs scan`.
+
+That is for a file that was scanned with `--checksum=none`. One that was rewritten as well is refused in step 2, with
+`another-track`, and nothing is deleted. Edit its new track instead, and prune the old one after that.
 
 ## What is not recognised
 

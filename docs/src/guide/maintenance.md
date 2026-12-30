@@ -59,8 +59,8 @@ another description, stays as it is.
 ### When to run it
 
 After files in your library changed on disk. If you also moved or renamed files, **run `scan` first**, so that
-their tracks follow them, and then `revalidate --prune`
-([why](moving-files.md)).
+their tracks follow them. It does not recognise every file, so look at `revalidate --prune --dry-run` before you run
+`revalidate --prune` ([why](moving-files.md#before-you-prune)).
 
 ## Deleting the tracks of files that are gone
 

@@ -105,7 +105,8 @@ musefs migrate --db library.db
 data as it is, so 1.3.0 still opens it until then ([#749]). [Upgrading the store](guide/upgrading.md) goes through it
 step by step, with the flags for scripts. What to know beforehand:
 
-- **Going back.** `migrate` writes a copy, `library.db.v2.bak`, before it changes anything. To go back, stop everything,
+- **Going back.** `migrate` writes a copy, `library.db.v2.bak`, before it changes anything (`.v1.bak` for a
+  store that only 1.0.0 has opened). To go back, stop everything,
   put that in the place of `library.db`, delete `library.db-wal` and `library.db-shm` if they are there, and run 1.3.0.
   With `--no-snapshot` there is no way back.
 - **1.0.x does not notice a newer store.** 1.1.0 to 1.3.0 refuse the upgraded one. Never run 1.0.x on it.
