@@ -941,8 +941,9 @@ see the [Release notes](release-notes.md).
   Directories have even inodes, interned by path as before.
 
 - **`poll_refresh_notify` reports an `Invalidation`** instead of an inode: `File { inode }`
-  for a file whose bytes or attributes changed or that is gone, and `Name { parent, name }`
-  for a directory entry that is gone or leads elsewhere. `TreeSnapshot` gains `lookup`,
+  for a file whose bytes or attributes changed or that is gone, `Name { parent, name }`
+  for a directory entry that is gone or leads elsewhere, and `Folder { inode }` for a
+  directory whose entries changed. `TreeSnapshot` gains `lookup`,
   which says whether a name is the listed one, and `lists`. `ResolvedFile` gains
   `checksums`.
 
@@ -1024,6 +1025,19 @@ see the [Release notes](release-notes.md).
   `musefs_fuse::mount`.
 
 ### Fixed
+
+- **NFS clients of a shared mount see retags and new songs** ([#944](https://github.com/Sohex/musefs/issues/944)). A client that had listed a folder
+  kept the old names until it mounted again. A folder now gets a new modification time when something in it
+  is added, removed or renamed. It used to have the time of the mount for as long as that lasted.
+  `Musefs::folder_time` gives it, and `Musefs::mounted_at` the time of the mount.
+  A refresh reports the folder as `Invalidation::Folder`, and the kernel drops the old time at once.
+  The guide has a section on [sharing the mount](guide/mounting.md#sharing-the-mount-over-the-network),
+  with two limits that stay: with Samba 4.22 or later, clients can go on showing old names unless you turn
+  off its directory leases, and with NFS 3 a song that is open can fail with "Stale file handle".
+
+- **The guide says why songs that were copied to a NAS over NFS 4.2 can be refused** ([#945](https://github.com/Sohex/musefs/issues/945)): the
+  NFS server of Linux can replace their modification time after the scan.
+  [How to avoid it, and what helps](guide/installation.md#songs-copied-to-a-nas-over-nfs-42).
 
 - **`--allow-other` lets other accounts in** ([#943](https://github.com/Sohex/musefs/pull/943)). With it, and with
   `--owner` or `--group`, every account but the one that mounted still got "Permission denied", and

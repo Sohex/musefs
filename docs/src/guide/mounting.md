@@ -52,6 +52,59 @@ beets/Picard/Lidarr sync, raw SQL) and the view refreshes automatically.
 
 Run `musefs <command> --help` for the full flag list.
 
+### Sharing the mount over the network
+
+NFS and Samba can share a mount that was made with `--allow-other`. Retags and new songs then reach
+the clients too, with these exceptions.
+
+#### Over NFS
+
+Give the export an `fsid`, since NFS cannot tell a FUSE mount by itself:
+
+```text
+/mnt/music  192.168.1.0/24(ro,fsid=1,no_subtree_check)
+```
+
+A client goes by the time of a folder to tell whether the list it has is still good, and musefs
+moves that when something in the folder changes. In our tests, clients had the new names within
+seconds. One that keeps file attributes for longer can take as long as that, which is up to a minute with
+the usual mount options of Linux.
+
+**With NFS 3, a song that is open can fail with "Stale file handle".** That can happen if the server
+drops the file from its cache meanwhile, such as when it is short of memory. With NFS 4.2 it did not
+happen in our tests. You are affected if all of this is so:
+
+- A song stops, or does not go on after a pause, and the player or its log says `Stale file handle`
+  (`ESTALE`). Playing it again works at once.
+- The client uses NFS 3: `nfsstat -m` there shows `vers=3` for the share.
+- musefs is running, and its log says nothing about it. If every file fails until musefs runs again,
+  that is because it was stopped, which is something else.
+
+We have only seen this by making a server drop its caches. If you meet it in actual use, please
+[open an issue](https://github.com/Sohex/musefs/issues/new).
+
+#### Over SMB
+
+**With Samba 4.22 or later, a client can go on showing the old names after a retag, and miss new
+songs.** Samba lets clients keep the list of a folder until it tells them of a change (a "directory
+lease"), and it does not learn of the changes that musefs makes. A client that leaves the folder alone
+for a while asks again. One that keeps looking at it may not.
+
+You can turn that off in the `[global]` section of `smb.conf`:
+
+```ini
+smb3 directory leases = no
+```
+
+- **Turn leases off** if clients stay connected, and should see retags and new songs soon. In our tests
+  they did the next time they listed the folder. We cannot promise that for every client, since each
+  has caches of its own.
+- **Leave them on** if your library seldom changes, or if browsing over a slow connection matters more.
+  With leases, clients answer from their cache. Without them they ask the server more often, which
+  shows most with large folders.
+
+**The setting is for the whole Samba server**, so every other share loses its leases as well.
+
 ### Raising log detail
 
 A mount logs at `warn` by default, which means it says nothing while it is

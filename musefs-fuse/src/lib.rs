@@ -1172,17 +1172,17 @@ fn inline_plus_entry(
     kind: FileType,
     expose_metrics: bool,
     style: &AttrStyle,
+    folder_time: impl FnOnce(u64) -> SystemTime,
 ) -> Option<PlusEntry> {
     let attr = if kind == FileType::Directory {
-        // What `getattr` reports for a directory: size 0, and the mount time
-        // standing in for its absent mtime.
+        // What `getattr` reports for a directory.
         make_attr(
             child,
             0,
             (FileType::Directory, style.dir_mode, 2),
             style.uid,
             style.gid,
-            style.mount_time,
+            folder_time(child),
         )
     } else if platform::spotlight::is_marker(child) {
         platform::spotlight::marker_attr(style.uid, style.gid, style.file_mode, style.mount_time)
@@ -1435,7 +1435,8 @@ fn spawn_plus_round(fill: &Arc<PlusFill>, start: usize) {
     let slots: Vec<OnceLock<Resolution>> = (start..end).map(|_| OnceLock::new()).collect();
     let mut pending = Vec::new();
     for (idx, (child, kind, _)) in fill.listing[start..end].iter().enumerate() {
-        match inline_plus_entry(*child, *kind, fill.expose_metrics, &fill.style) {
+        let folder_time = |inode| fill.core.folder_time(inode);
+        match inline_plus_entry(*child, *kind, fill.expose_metrics, &fill.style, folder_time) {
             Some(entry) => {
                 let _ = slots[idx].set(Resolution::Resolved(entry));
             }
@@ -1488,7 +1489,7 @@ fn queue_next_entry(round: &Arc<PlusRound>) {
                     style.gid,
                     style.file_mode,
                     style.dir_mode,
-                    style.mount_time,
+                    round.fill.core.folder_time(child),
                 ),
                 ttl: style.ttl,
             }),
@@ -1654,7 +1655,9 @@ fn drop_cached(notifier: &OnceLock<Notifier>, sent: &SentAttrs, what: &Invalidat
         return;
     };
     let dropped = match what {
-        Invalidation::File { inode } => notifier.inval_inode(INodeNo(*inode), 0, 0),
+        Invalidation::File { inode } | Invalidation::Folder { inode } => {
+            notifier.inval_inode(INodeNo(*inode), 0, 0)
+        }
         Invalidation::Name { parent, name } => {
             notifier.inval_entry(INodeNo(*parent), OsStr::new(&**name))
         }
@@ -1872,6 +1875,7 @@ impl MusefsFs {
     }
 
     fn over(core: Arc<Musefs>, config: FuseConfig) -> MusefsFs {
+        let mount_time = core.mounted_at();
         // Work is I/O-bound (especially on NFS), so the auto default oversizes
         // the pool vs CPUs. An explicit `--workers` wins: besides concurrency,
         // the pool size bounds the per-worker DB connections and their memory
@@ -1905,7 +1909,7 @@ impl MusefsFs {
             closes: CloseLane::new(),
             uid: config.uid,
             gid: config.gid,
-            mount_time: SystemTime::now(),
+            mount_time,
             config,
             notifier: Arc::new(OnceLock::new()),
             poll_pending: Arc::new(AtomicBool::new(false)),
@@ -2082,12 +2086,11 @@ impl Filesystem for MusefsFs {
         };
         let core = Arc::clone(&self.core);
         let sent = Arc::clone(&self.sent_attrs);
-        let (uid, gid, fm, dm, mt, ttl) = (
+        let (uid, gid, fm, dm, ttl) = (
             self.uid,
             self.gid,
             self.config.file_mode,
             self.config.dir_mode,
-            self.mount_time,
             entry_ttl(
                 self.config.ttl,
                 as_listed,
@@ -2106,7 +2109,7 @@ impl Filesystem for MusefsFs {
                 std::panic::AssertUnwindSafe(|| core.getattr(child)),
             ) {
                 Ok(attr) => {
-                    let attr = to_file_attr(&attr, uid, gid, fm, dm, mt);
+                    let attr = to_file_attr(&attr, uid, gid, fm, dm, core.folder_time(child));
                     sent.record(&attr);
                     reply.entry(&ttl, &attr, Generation(0));
                 }
@@ -2136,12 +2139,11 @@ impl Filesystem for MusefsFs {
         }
         let core = Arc::clone(&self.core);
         let sent = Arc::clone(&self.sent_attrs);
-        let (uid, gid, fm, dm, mt, ttl) = (
+        let (uid, gid, fm, dm, ttl) = (
             self.uid,
             self.gid,
             self.config.file_mode,
             self.config.dir_mode,
-            self.mount_time,
             attr_ttl(self.config.ttl, self.config.keep_cache, FORGETS_BY_ENTRY),
         );
         // `reply` stays outside the panic boundary so a residual synthesis panic
@@ -2154,7 +2156,7 @@ impl Filesystem for MusefsFs {
                 std::panic::AssertUnwindSafe(|| core.getattr(ino.0)),
             ) {
                 Ok(attr) => {
-                    let attr = to_file_attr(&attr, uid, gid, fm, dm, mt);
+                    let attr = to_file_attr(&attr, uid, gid, fm, dm, core.folder_time(ino.0));
                     sent.record(&attr);
                     reply.attr(&ttl, &attr);
                 }
@@ -3979,27 +3981,35 @@ mod tests {
     fn inline_plus_entry_covers_dirs_and_synthetic_entries() {
         let style = test_style();
 
-        let dir = inline_plus_entry(7, FileType::Directory, false, &style).expect("dirs are free");
+        let changed = style.mount_time + Duration::from_secs(5);
+        let folder_time = |inode| {
+            assert_eq!(inode, 7);
+            changed
+        };
+        let dir = inline_plus_entry(7, FileType::Directory, false, &style, folder_time)
+            .expect("dirs are free");
         assert_eq!(dir.attr.ino, INodeNo(7));
         assert_eq!(dir.attr.kind, FileType::Directory);
         assert_eq!(dir.attr.perm, style.dir_mode);
         assert_eq!(dir.attr.nlink, 2);
         assert_eq!(dir.attr.size, 0);
-        assert_eq!(dir.attr.mtime, style.mount_time, "no mtime: the mount's");
+        assert_eq!(dir.attr.mtime, changed);
         assert_eq!(dir.ttl, style.ttl);
 
+        let unasked = |_| panic!("only a folder has a folder's time");
         let metrics = inline_plus_entry(
             metrics_dir::METRICS_FILE_INO,
             FileType::RegularFile,
             true,
             &style,
+            unasked,
         )
         .expect("the metrics file has static attrs");
         assert_eq!(metrics.attr.ino, INodeNo(metrics_dir::METRICS_FILE_INO));
         assert_eq!(metrics.ttl, style.ttl);
 
         assert!(
-            inline_plus_entry(9, FileType::RegularFile, true, &style).is_none(),
+            inline_plus_entry(9, FileType::RegularFile, true, &style, unasked).is_none(),
             "a real file needs the DB, so it belongs on the pool"
         );
         assert!(
@@ -4007,7 +4017,8 @@ mod tests {
                 metrics_dir::METRICS_FILE_INO,
                 FileType::RegularFile,
                 false,
-                &style
+                &style,
+                unasked
             )
             .is_none(),
             "without --expose-metrics that inode is not ours to answer for"

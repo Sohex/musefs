@@ -82,6 +82,36 @@ timestamps and stable inode numbers get the full check; see
 [freshness](../architecture/tree-scanning.md) for how it works and the full
 list.
 
+#### Songs copied to a NAS over NFS 4.2
+
+**If you copy songs to a NAS over NFS 4.2 and scan them right away from the same computer, musefs can
+refuse to play them later**, until you revalidate. It takes this order:
+
+1. A computer mounts the share, and copies songs **onto the share** through that mount.
+2. The same computer scans them **on the share**, through the same mount, while it still holds the
+   files it copied.
+3. It hands the files back to the server, at the latest when it unmounts the share. The NFS server of
+   Linux can then replace their modification times. To musefs, they are files that have changed
+   since the scan.
+
+It does not affect songs that were on the share before, or songs that you scan on a local disk.
+
+**To avoid it**, do one of these:
+
+- Scan with a musefs that runs on the NAS itself.
+- After copying, unmount the share and mount it again. Then scan.
+
+**To fix it**, unmount the share, mount it again, and run
+[`musefs revalidate`](maintenance.md#refreshing-the-store-musefs-revalidate) on it. A revalidate only
+helps once the server has settled on the final time. One that runs while the computer still holds
+the files records a time that is replaced again, and you have to repeat it.
+
+This is known to happen with servers that run Linux 6.18 or later with "delegated timestamps" on, as
+Ubuntu 26.04 has them. It happens every time with copies that keep their old time (`cp -p`,
+`rsync -a`), and at certain times with other copies. 6.14 to 6.17 work differently and we have not
+examined them, and we cannot say that earlier versions are safe. The fault is in the kernel, not in
+musefs ([#945](https://github.com/Sohex/musefs/issues/945)).
+
 > **Note:** On Ubuntu 25.04 and later the `fusermount3` AppArmor
 > profile only permits unprivileged mounts under whitelisted prefixes
 > (`$HOME/**`, `/mnt`, `/media`, `/tmp`, …). Mounting elsewhere fails with

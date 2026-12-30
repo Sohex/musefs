@@ -955,9 +955,12 @@ fn poll_refresh_notify_reports_the_file_and_the_old_name_of_a_renaming_retag() {
 
     let changed = refresh_notified(&fs);
     // The file keeps its inode, so its cache holds the old tags and has to go. The
-    // folder is still there, and the new name is one no kernel has heard of.
+    // folder is still there, with a new time, and the new name is one no kernel has heard of.
     assert_eq!(alice_inode(&fs, "Moved.flac"), old_inode);
-    assert_eq!(changed, vec![file(old_inode), name(alice, "Song.flac")]);
+    assert_eq!(
+        changed,
+        vec![file(old_inode), name(alice, "Song.flac"), folder(alice)]
+    );
 }
 
 fn file(inode: u64) -> Invalidation {
@@ -967,6 +970,10 @@ fn file(inode: u64) -> Invalidation {
 fn name(parent: u64, name: &str) -> Invalidation {
     let name = name.into();
     Invalidation::Name { parent, name }
+}
+
+fn folder(inode: u64) -> Invalidation {
+    Invalidation::Folder { inode }
 }
 
 /// One FLAC per title under artist "Alice", scanned into an on-disk store, the
@@ -1051,7 +1058,12 @@ fn a_name_taken_over(prepare: impl FnOnce(&Musefs, &std::path::Path)) {
     assert_eq!(alice_inode(&fs, "X (2).flac"), high);
     assert_eq!(
         changed,
-        vec![file(low), name(alice, "Other.flac"), name(alice, "X.flac")]
+        vec![
+            file(low),
+            name(alice, "Other.flac"),
+            name(alice, "X.flac"),
+            folder(alice)
+        ]
     );
 }
 
@@ -1092,11 +1104,13 @@ fn a_rerank_cascade_reports_every_name_that_changes_track() {
             name(alice, "X (2).flac"),
             name(alice, "X (3).flac"),
             name(alice, "X.flac"),
+            folder(alice),
         ]
     );
 }
 
-/// A folder that empties is gone along with the file that was in it.
+/// A folder that empties is gone along with the file that was in it. What changed is the one
+/// above it.
 #[test]
 fn a_folder_that_vanishes_is_reported() {
     let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
@@ -1111,6 +1125,7 @@ fn a_folder_that_vanishes_is_reported() {
         file(x),
         name(alice, "X.flac"),
         name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
     ];
     want.sort();
     changed.sort();
@@ -1198,6 +1213,7 @@ fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(
         file(x),
         name(alice, "X.flac"),
         name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
     ];
     due.sort();
 
@@ -1286,7 +1302,7 @@ fn a_hidden_track_keeps_its_inode_whatever_its_id() {
                 }
                 let told = refresh_notified(&fs);
                 assert!(told.contains(&file(x)), "{id}: {told:?}");
-                assert_eq!(told.len(), if hiding { 3 } else { 1 });
+                assert_eq!(told.len(), if hiding { 4 } else { 1 });
             }
             assert!(fs.getattr(x).unwrap().size > shown);
             assert!(matches!(
@@ -1327,6 +1343,7 @@ fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
         file(x),
         name(alice, "X.flac"),
         name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
     ];
     gone.sort();
     assert_eq!(refresh_notified(&fs), gone);
@@ -1345,7 +1362,9 @@ fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
 
     retitle_alice(&writer, ids[0], "X");
     prepare(&db_path);
-    assert_eq!(refresh_notified(&fs), [file(x)]);
+    // `Alice` is new, so no kernel has it.
+    let back = [file(x), folder(VirtualTree::ROOT)];
+    assert_eq!(refresh_notified(&fs), back);
     assert_eq!(alice_inode(&fs, "X.flac"), x, "back under the inode it had");
 
     writer
@@ -1396,7 +1415,7 @@ fn a_full_rebuild_knows_what_a_refresh_hid() {
     let writer = musefs_db::Db::open(&db_path).unwrap();
     let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
     writer.replace_tags(ids[0], &[artist_only]).unwrap();
-    let mut gone = vec![file(x), name(alice, "X.flac")];
+    let mut gone = vec![file(x), name(alice, "X.flac"), folder(alice)];
     gone.sort();
     assert_eq!(refresh_notified(&fs), gone);
     force_full_rebuild_refresh(&db_path);
@@ -1460,23 +1479,28 @@ fn add_highest_x(dir: &std::path::Path, db_path: &std::path::Path) {
 /// #778's counterpart: a file that does not change keeps its cache, and a name that
 /// still leads to it is not reported. A track joining a collision group at its end
 /// rebuilds the group, re-inserting every member at the name it already had. Only the
-/// new file is reported, which costs nothing: no kernel has it cached.
+/// new file is reported, which costs nothing, since no kernel has it cached, and the folder
+/// that it is in.
 #[test]
 fn a_collision_rebuild_that_keeps_every_name_on_its_track_invalidates_nothing() {
     let (dir, db_path, fs, _ids) = collision_mount(&["X", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
     add_highest_x(dir.path(), &db_path);
     let changed = refresh_notified(&fs);
-    assert_eq!(changed, vec![file(alice_inode(&fs, "X (3).flac"))]);
+    let added = file(alice_inode(&fs, "X (3).flac"));
+    assert_eq!(changed, vec![added, folder(alice)]);
 }
 
 /// The same, through the full-rebuild notifier, which walks every track.
 #[test]
 fn a_full_rebuild_that_keeps_every_name_on_its_track_invalidates_nothing() {
     let (dir, db_path, fs, _ids) = collision_mount(&["X", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
     add_highest_x(dir.path(), &db_path);
     force_full_rebuild_refresh(&db_path);
     let changed = refresh_notified(&fs);
-    assert_eq!(changed, vec![file(alice_inode(&fs, "X (3).flac"))]);
+    let added = file(alice_inode(&fs, "X (3).flac"));
+    assert_eq!(changed, vec![added, folder(alice)]);
 }
 
 #[test]

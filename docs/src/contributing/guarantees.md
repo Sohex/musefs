@@ -165,6 +165,39 @@ every change that the store records, and are not sent back to files that did not
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind`: compares the mtime
   of every file after each refresh as well.
 
+### A folder's mtime moves when its entries change, and only then
+
+When a refresh adds, removes or renames something in a folder, or puts another file or folder
+under one of its names, the folder gets a time later than any before. So an NFS client that has
+listed it notices that its list is out of date. The kernel drops the old time as soon as the
+refresh is done, however long `--attr-ttl-ms` lets it keep one.
+
+**Limits**
+
+- A new mount starts every folder at the time that it was opened.
+- A retag that changes no name moves the time of the file, in synthesis mode, and not that of its
+  folder.
+- If the clock is set back, the times of folders that change run ahead of it until it has caught up.
+- Two changes in quick succession can be a nanosecond apart. A program that keeps times less
+  exactly can take them for one.
+- If the kernel refuses to drop what it has cached, the old time can last for `--attr-ttl-ms`. The log
+  says so (`the kernel would not drop …`).
+- What a client does with the time is up to it. Over SMB, it can go on listing [the old
+  names](../guide/mounting.md#over-smb).
+
+**Tests**
+
+- `musefs-core/src/facade/tests.rs::a_folders_time_moves_when_what_it_lists_changes_and_only_then`:
+  random edits, with every folder's listing compared before and after.
+- `musefs-core/src/facade/tests.rs::a_song_that_is_only_added_moves_the_time_of_its_folder`
+- `musefs-core/src/facade/tests.rs::a_retag_that_changes_no_name_leaves_the_time_of_the_folder`
+- `musefs-core/src/facade/tests.rs::a_folders_time_is_later_after_each_change_whatever_the_clock_says`
+- `musefs-fuse/tests/folder_times.rs::a_new_song_moves_the_time_of_a_folder_that_the_kernel_has_cached`:
+  with a cache time of a minute.
+- `musefs/tests/network_share.rs::over_nfs_4_2`: a client that had listed the folder sees a retag
+  and a new song.
+- `musefs/tests/network_share.rs::over_nfs_3`
+
 ### A slow disk does not hold up the rest of the mount
 
 While musefs lists, reads or closes files on a disk that takes its time, a file on another

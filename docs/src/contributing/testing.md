@@ -155,6 +155,20 @@ It has to be named: `cargo test -p musefs -- --ignored` leaves it out, and so do
 `cargo clippy --all-targets`, so CI lints it by itself. It starts a Samba of its own, and takes
 back its mounts and its NFS export at the end.
 
+### A mount that is shared
+
+`musefs/tests/network_share.rs` shares a mount over NFS 4.2, NFS 3 and SMB, each with a client that
+has listed it. After a retag and after a new song, the client has to list the new names within 20
+seconds. Samba runs with the setting that [the guide](../guide/mounting.md#over-smb) gives, so this
+shows that the advice still holds. It has to be named too, and needs what `library_filesystems` needs, but for
+the tools for drives.
+
+```bash
+cargo test -p musefs --test network_share -- --ignored
+```
+
+It does not try SMB with directory leases, or files that the server drops from its cache.
+
 ### A mount that other accounts use
 
 `musefs/tests/shared_mount.rs` mounts as you, and reads as you, as root and as `nobody`. It has to be
@@ -167,7 +181,8 @@ cargo test -p musefs --test shared_mount -- --ignored
 
 What it does not see: a NAS of another make, the clients of macOS and FreeBSD, and files that
 are written through the mount. With NFS 4.2 and Linux 7.0 on both sides, such a file can get
-another time when the client is done with it, after it was scanned.
+another time when the client is done with it, after it was scanned
+([more in the guide](../guide/installation.md#songs-copied-to-a-nas-over-nfs-42)).
 
 ### Cache coherence on a real mount
 

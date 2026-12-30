@@ -311,7 +311,8 @@ a precision nobody wrote.
 **A pre-epoch backing file is stored as one.** An archival rip or a restored
 backup can carry an mtime before 1970, and the store accepts it from v4 on
 ([#696](https://github.com/Sohex/musefs/issues/696)). A synthetic directory has
-no row and therefore no timestamp; it reports the mount time. Those two cases
+no row and therefore no timestamp there; it reports [a time of its
+own](#what-a-folders-timestamp-promises). Those two cases
 used to be the same value — zero — so a file whose mtime really was the Unix
 epoch reported the mount time instead.
 
@@ -320,6 +321,25 @@ serves the backing file's own mtime, pre-1970 seconds included. Synthesis mode
 reports the later of that and the row's `updated_at`, the second the store last
 changed the file, which is never before 1970. So there a pre-epoch file reports
 a second after 1970.
+
+## What a folder's timestamp promises
+
+A folder reports when its entries last changed, or when the mount was opened if they have not
+since ([#944](https://github.com/Sohex/musefs/issues/944)). An NFS client goes by that to tell whether the list it has is still good.
+
+A refresh already works out which names are gone, so that the kernel can drop them: it looks up
+the old names of the tracks that moved in the new tree (`names_gone_from`). The same function
+from the new tree to the old one gives the names that came. The parents of both are the
+folders that changed. For that, the tracks that are only in the new tree have to be among those
+it looks at. An ordinary refresh knows which tracks it put somewhere. A full rebuild goes through
+those of both trees.
+
+The times are published with the tree, in the same step, so whoever sees the new time gets the
+new list. The kernel is then told to drop the attributes that it has of each of these folders
+(`Invalidation::Folder`). A song that was only added takes no name away, so nothing else would make it
+ask again before `--attr-ttl-ms` has passed. Each is the time of the clock, or one nanosecond after the last one given if the clock
+has not got that far. So it is later than the one before, also when the clock was set back. They are
+kept in memory only: a new mount starts all folders at its own time.
 
 ## Synthetic telemetry namespace
 

@@ -14,11 +14,16 @@ categories = ["filesystem", "multimedia::audio", "command-line-utilities"]
 name = "musefs"
 path = "src/main.rs"
 
-# These need `sudo`, and the first one servers too. They have to be named, so that
+# These need `sudo`, and the first two servers too. They have to be named, so that
 # `cargo test -p musefs -- --ignored` does not run them.
 [[test]]
 name = "library_filesystems"
 path = "tests/library_filesystems.rs"
+test = false
+
+[[test]]
+name = "network_share"
+path = "tests/network_share.rs"
 test = false
 
 [[test]]

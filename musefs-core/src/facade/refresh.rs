@@ -256,21 +256,26 @@ impl Musefs {
         let old_tree = self.tree.load_full();
         // The old tree has a say too: what a refresh that was cut short took out of the
         // snapshot is still in there.
-        let was_shown = old_tree.track_ids();
+        let mut shown = old_tree.track_ids();
         let stale: Vec<i64> = (snap.ids().chain(snapshot.ids()))
-            .chain(was_shown.iter().copied())
+            .chain(shown.iter().copied())
             .filter(|&id| healing || snap.version(id) != snapshot.version(id))
             .collect();
-        self.queue_invalidations(&old_tree, &tree, &alloc, stale, was_shown);
+        shown.extend(tree.track_ids());
+        let shown: Vec<i64> = shown.into_iter().collect();
+        let changed_folders = self.queue_invalidations(&old_tree, &tree, &alloc, stale, &shown);
         *snap = snapshot;
         alloc.prune_retired(&tree);
-        self.publish_tree(tree);
+        self.publish_tree(tree, &changed_folders);
         Ok(())
     }
 
     /// Put in the queue what a kernel may have cached that is not so once `new` is out: the
-    /// pages and attributes of the `stale` tracks, and the names that led to a `moved` one
-    /// and no longer do.
+    /// pages and attributes of the `stale` tracks, the names that led to a `moved` one
+    /// and no longer do, and the attributes of the folders that changed. Returns the folders whose entries are not the same in both trees.
+    ///
+    /// `moved` has to name every track that has another place in `new`, or none, and also
+    /// those that are only in `new`: a folder to which a song was added has lost no name.
     ///
     /// To be called before `new` is published, and under the locks that the snapshot is
     /// changed under. Once either is done, comparing again finds nothing, so a refresh that
@@ -281,17 +286,29 @@ impl Musefs {
         new: &VirtualTree,
         alloc: &InodeAllocator,
         mut stale: Vec<i64>,
-        moved: impl IntoIterator<Item = i64>,
-    ) {
-        let names = old.names_gone_from(new, moved);
-        let names = (names.into_iter()).map(|(parent, name)| Invalidation::Name { parent, name });
+        moved: &[i64],
+    ) -> Vec<u64> {
+        let gone = old.names_gone_from(new, moved.iter().copied());
+        let came = new.names_gone_from(old, moved.iter().copied());
+        let mut changed_folders: Vec<u64> = (gone.iter().chain(&came))
+            .map(|&(parent, _)| parent)
+            .collect();
+        changed_folders.sort_unstable();
+        changed_folders.dedup();
+        let names = (gone.into_iter()).map(|(parent, name)| Invalidation::Name { parent, name });
         stale.sort_unstable();
         stale.dedup();
         // From the allocator, since a hidden track is in neither tree.
         let files = (stale.into_iter())
             .filter_map(|id| alloc.inode_of(id))
             .map(|inode| Invalidation::File { inode });
-        crate::lock::lock_recover(&self.undelivered, "undelivered").extend(names.chain(files));
+        // Not one that is new, or gone.
+        let folders = (changed_folders.iter())
+            .filter(|&&inode| old.is_dir(inode) && new.is_dir(inode))
+            .map(|&inode| Invalidation::Folder { inode });
+        crate::lock::lock_recover(&self.undelivered, "undelivered")
+            .extend(names.chain(files).chain(folders));
+        changed_folders
     }
 
     /// Full rebuild used to self-heal after a poisoned VFS-state lock: rebuild
@@ -517,12 +534,14 @@ impl Musefs {
                 let tree =
                     VirtualTree::build_with_ci(&entries, &mut alloc, self.config.case_insensitive);
                 // Every track has to be checked, not only those that were to move.
-                (tree, old_tree.track_ids().into_iter().collect())
+                let mut shown = old_tree.track_ids();
+                shown.extend(tree.track_ids());
+                (tree, shown.into_iter().collect())
             }
         };
-        self.queue_invalidations(&old_tree, &tree, &alloc, stale, moved);
+        let changed_folders = self.queue_invalidations(&old_tree, &tree, &alloc, stale, &moved);
         alloc.prune_retired(&tree);
-        self.publish_tree(tree);
+        self.publish_tree(tree, &changed_folders);
         drop(alloc);
         drop(snap);
         Ok(Some(IncrementalOutcome {

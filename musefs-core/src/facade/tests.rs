@@ -2416,3 +2416,236 @@ fn a_track_that_is_not_in_the_tree_is_served_and_not_cached() {
     assert_eq!(fs.getattr(inode).unwrap().size, size);
     assert_eq!(cached(), (1, 1));
 }
+
+/// A mount of `$artist/$title` on a store that has `songs`, and a second connection to it.
+fn mount_of(songs: &[(&str, &str)], case_insensitive: bool) -> (tempfile::TempDir, Db, Musefs) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let db = Db::open(&path).unwrap();
+    for (n, (artist, title)) in songs.iter().enumerate() {
+        add_song(&db, n, artist, title);
+    }
+    let config = MountConfig {
+        template: "$artist/$title".to_string(),
+        poll_interval: std::time::Duration::ZERO,
+        case_insensitive,
+        skip_on_missing: true,
+        ..MountConfig::default()
+    };
+    let fs = Musefs::open(Db::open(&path).unwrap(), config).unwrap();
+    (dir, db, fs)
+}
+
+/// Song number `n`, by the name of its file. One without a title is not shown.
+fn add_song(db: &Db, n: usize, artist: &str, title: &str) -> i64 {
+    let id = add_art_track(std::path::Path::new("/music"), db, &n.to_string(), "");
+    retag(db, id, artist, title);
+    id
+}
+
+fn retag(db: &Db, id: i64, artist: &str, title: &str) {
+    let mut tags = vec![musefs_db::Tag::new("artist", artist, 0)];
+    if !title.is_empty() {
+        tags.push(musefs_db::Tag::new("title", title, 0));
+    }
+    db.replace_tags(id, &tags).unwrap();
+}
+
+/// Every folder below `at`, with what it lists and its time.
+type Folders = HashMap<u64, (Vec<(String, u64, bool)>, std::time::SystemTime)>;
+
+fn folders(fs: &Musefs, at: u64, found: &mut Folders) {
+    let listing = fs.readdir(at).unwrap();
+    for &(_, inode, is_dir) in &listing {
+        if is_dir {
+            folders(fs, inode, found);
+        }
+    }
+    found.insert(at, (listing, fs.folder_time(at)));
+}
+
+fn all_folders(fs: &Musefs) -> Folders {
+    let mut found = HashMap::new();
+    folders(fs, VirtualTree::ROOT, &mut found);
+    found
+}
+
+/// How a refresh comes by the new tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// It changes the old one.
+    Ordinary,
+    /// That fails, and it builds a new one after all.
+    Fallback,
+    /// It does not know what changed, and builds a new one.
+    Full,
+}
+
+const WAYS: [Way; 3] = [Way::Ordinary, Way::Fallback, Way::Full];
+
+/// Refresh by `way`, and return the way it was. After one that was full, the next is too.
+fn refresh(dir: &tempfile::TempDir, fs: &Musefs, way: Way) -> Way {
+    let gaps = fs.gap_fallbacks_for_test();
+    if way == Way::Full {
+        let conn = rusqlite::Connection::open(dir.path().join("m.db")).unwrap();
+        conn.execute("DELETE FROM track_changes", []).unwrap();
+    }
+    fs.force_apply_failure_for_test(way == Way::Fallback);
+    assert!(fs.poll_refresh().unwrap(), "{way:?}");
+    let full = fs.gap_fallbacks_for_test() > gaps;
+    assert!(full || way != Way::Full);
+    if full { Way::Full } else { way }
+}
+
+/// Nothing is gone then, so the old tree has no sign of it (#944).
+#[test]
+fn a_song_that_is_only_added_moves_the_time_of_its_folder() {
+    for way in WAYS {
+        let (dir, db, fs) = mount_of(&[("A", "One"), ("B", "Two")], false);
+        let [a, b] = ["A", "B"].map(|name| fs.lookup(VirtualTree::ROOT, name).unwrap());
+        for folder in [VirtualTree::ROOT, a, b] {
+            assert_eq!(fs.folder_time(folder), fs.mounted_at(), "{way:?}");
+        }
+
+        add_song(&db, 2, "A", "Three");
+        assert_eq!(refresh(&dir, &fs, way), way);
+        let first = fs.folder_time(a);
+        assert!(first > fs.mounted_at(), "{way:?}: a song in a folder");
+        assert_eq!(
+            fs.folder_time(b),
+            fs.mounted_at(),
+            "{way:?}: another folder"
+        );
+        assert_eq!(
+            fs.folder_time(VirtualTree::ROOT),
+            fs.mounted_at(),
+            "{way:?}"
+        );
+
+        add_song(&db, 3, "C", "Four");
+        assert_eq!(refresh(&dir, &fs, way), way);
+        let c = fs.lookup(VirtualTree::ROOT, "C").unwrap();
+        assert!(fs.folder_time(c) > first, "{way:?}: a folder that is new");
+        assert_eq!(
+            fs.folder_time(VirtualTree::ROOT),
+            fs.folder_time(c),
+            "{way:?}"
+        );
+        assert_eq!(fs.folder_time(a), first, "{way:?}: one that stays as it is");
+    }
+}
+
+#[test]
+fn a_retag_that_changes_no_name_leaves_the_time_of_the_folder() {
+    for way in WAYS {
+        let (dir, db, fs) = mount_of(&[("A", "One")], false);
+        let a = fs.lookup(VirtualTree::ROOT, "A").unwrap();
+        let id = db.list_tracks().unwrap()[0].id;
+        let tags = [("artist", "A"), ("title", "One"), ("comment", "new")];
+        db.replace_tags(id, &tags.map(|(k, v)| musefs_db::Tag::new(k, v, 0)))
+            .unwrap();
+        assert_eq!(refresh(&dir, &fs, way), way);
+        assert_eq!(fs.folder_time(a), fs.mounted_at(), "{way:?}");
+    }
+}
+
+#[test]
+fn a_folders_time_is_later_after_each_change_whatever_the_clock_says() {
+    use std::time::Duration;
+    let mounted = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries = [(1, "A/One.flac".into()), (2, "B/Two.flac".into())];
+    let tree = VirtualTree::build(&entries);
+    let [a, b] = ["A", "B"].map(|name| tree.lookup(VirtualTree::ROOT, name).unwrap());
+    let start = FolderTimes::new(mounted);
+
+    // A clock that has not moved since the mount, twice, and then one that was set back.
+    let nanosecond = Duration::from_nanos(1);
+    let once = start.after_change(&[a], &tree, mounted);
+    assert_eq!(once.of(a), mounted + nanosecond);
+    let twice = once.after_change(&[a], &tree, mounted);
+    assert_eq!(twice.of(a), mounted + 2 * nanosecond);
+    let back = twice.after_change(&[b], &tree, mounted - Duration::from_secs(3600));
+    assert_eq!(
+        back.of(b),
+        mounted + 3 * nanosecond,
+        "later than of any folder"
+    );
+    assert_eq!(back.of(a), twice.of(a), "it did not change");
+
+    // One that moves is what counts. A refresh in which no folder changed gives no time.
+    let hour = mounted + Duration::from_secs(3600);
+    let idle = back.after_change(&[], &tree, hour + Duration::from_secs(9));
+    let on = idle.after_change(&[a, b], &tree, hour);
+    assert_eq!([on.of(a), on.of(b)], [hour; 2]);
+    assert_eq!(on.of(VirtualTree::ROOT), mounted);
+}
+
+/// The judge is what the mount lists before and after, folder by folder.
+#[test]
+fn a_folders_time_moves_when_what_it_lists_changes_and_only_then() {
+    let mut taken = Vec::new();
+    for seed in 1..=60_u64 {
+        let folds = seed % 2 == 0;
+        // SplitMix64.
+        let mut state = seed;
+        let mut below = |n: usize| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % n as u64).unwrap()
+        };
+        // Names that clash, that differ in case, and that look like ranks. An empty title
+        // hides the song.
+        let artists = ["A", "a", "B", "B (2)", "C"];
+        let titles = ["One", "one", "One (2)", "Two", ""];
+        let songs: Vec<_> = (0..6)
+            .map(|_| (artists[below(5)], titles[below(5)]))
+            .collect();
+        let (dir, db, fs) = mount_of(&songs, folds);
+        let mut added = songs.len();
+        let mut before = all_folders(&fs);
+        for step in 0..12 {
+            for _ in 0..=below(3) {
+                let tracks = db.list_tracks().unwrap();
+                let (artist, title) = (artists[below(5)], titles[below(5)]);
+                match (below(4), tracks.is_empty()) {
+                    (0, _) | (_, true) => {
+                        add_song(&db, added, artist, title);
+                        added += 1;
+                    }
+                    (1, _) => {
+                        db.delete_track(tracks[below(tracks.len())].id).unwrap();
+                    }
+                    _ => retag(&db, tracks[below(tracks.len())].id, artist, title),
+                }
+            }
+            let way = if folds {
+                // Such a mount never changes the old tree.
+                assert!(fs.poll_refresh().unwrap());
+                Way::Full
+            } else {
+                refresh(&dir, &fs, WAYS[below(3)])
+            };
+            taken.push(way);
+            let after = all_folders(&fs);
+            let latest = before.values().map(|(_, time)| *time).max().unwrap();
+            for (folder, (listing, time)) in &after {
+                let what = format!("seed {seed}, step {step}, {way:?}: {folder} {listing:?}");
+                match before.get(folder) {
+                    Some((old, old_time)) if old == listing => assert_eq!(time, old_time, "{what}"),
+                    _ => assert!(*time > latest, "{what}"),
+                }
+            }
+            assert!(
+                fs.tree.load().folder_times.len() <= after.len(),
+                "seed {seed}, step {step}: a time is kept for a folder that is gone"
+            );
+            before = after;
+        }
+    }
+    for way in WAYS {
+        let times = taken.iter().filter(|&&w| w == way).count();
+        assert!(times > 50, "{way:?} only {times} times");
+    }
+}

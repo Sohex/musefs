@@ -1035,3 +1035,240 @@ alternatives = """
 - Only correct the docs: then the flag has no use.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "folder-times"
+proposed = 2026-12-29
+change = """
+A folder of the mount gets a new modification time when its entries change: when a refresh adds, removes or
+renames something in it, or puts another file or folder under one of its names. Today every folder reports the
+time of the mount for as long as the mount lasts. A folder in which nothing has changed since the mount still
+does, and a remount still resets them all.
+  - A retag that changes no name leaves the folder's time alone. What it does to the file's time stays as it is:
+    in synthesis mode that moves, in structure-only mode it does not.
+  - Each change gives a later time than the one before, and than the time of the mount, also if the clock of the
+    system returns the same value twice or is set back: the new time is the clock's, or one nanosecond after the
+    last one given, whichever is later. A test hands it a clock that stands still and one that goes back.
+  - musefs finds the folders with the function that already finds the names that are gone
+    (`names_gone_from`): run from the old tree to the new one and back, it gives the names that went and those
+    that came, and the folders that these are in are the ones that changed. Their times are kept beside the
+    tree, and published with it.
+  - The way back has to start from the tracks of the new tree. An ordinary refresh passes the ones it added
+    along with those it moved. A full rebuild passes every track of the new tree, and so does an ordinary
+    refresh that falls back to one. Passing only the old tree's tracks, as the code does today for the names
+    that are gone, would miss a song that was added and nothing else. Each of the three ways has a test in
+    which a song is added and nothing else changes.
+  - The guarantees get this promise, with its limits. One test compares the times with a full comparison of
+    the listings after random edits. Another shares a mount over NFS 4.2 and 3 and looks at what a client that
+    had listed the folder sees after a retag and after a new song. It needs `sudo` and an NFS server, so it has
+    to be named, like `shared_mount`, and runs in the same step of the `e2e` job.
+"""
+direction = "adds"
+where = [
+  "musefs-core/src/tree.rs",
+  "musefs-core/src/facade.rs",
+  "musefs-core/src/facade/refresh.rs",
+  "musefs-core/src/facade/tests.rs",
+  "musefs-fuse/src/convert.rs",
+  "musefs-fuse/src/lib.rs",
+  "musefs/tests/network_share.rs",
+  "musefs/Cargo.toml",
+  ".github/workflows/ci.yml",
+  "docs/src/architecture/serving.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever shares the mount over NFS: a client goes by a folder's times to tell whether the list it has is still
+good, so it kept the old names after a retag, and did not see new songs, until it mounted again (#944). In a
+trial on Linux 7.4, with NFS 4.2 and 3, the old names were still there after 64 seconds. With a time that moves
+the new ones were there after one second.
+The way to find the folders was compared with a comparison of every folder, in the tests of the core and FUSE
+crates and in the random edits on a real mount: it agreed in all 1441 refreshes that changed a folder.
+"""
+cost = """
+A program that goes by folder times looks again at the folders that changed, which is the point of it. After a
+remount it looks at all of them, as today. musefs keeps one time for each folder that has changed since the
+mount and is still there. If the clock is set back, the times of folders that change run ahead of it until it
+has caught up. A program that keeps times less exactly than to the nanosecond can take two changes in quick
+succession for one.
+The way back takes time at each refresh. Measured once each, in a release build on a busy machine:
+  - An ordinary refresh pays only for the tracks it touches: about 3 microseconds for one song, and 0.2 to 4
+    milliseconds for 1000, in a library of 200,000.
+  - A full rebuild walks every track of the new tree. With 20,000 tracks that adds 23 to 30 milliseconds to
+    about 0.27 seconds. With 200,000 it adds 0.25 to 0.7 seconds to 1.9 to 3.8 seconds, so 13 to 18 percent.
+    One happens when the change log no longer reaches back to the last refresh, as after a retag of the whole
+    library, or when a refresh was cut short. The mount serves the old tree until it is done.
+It does not help over SMB: see `samba-directory-leases`.
+"""
+alternatives = """
+- Give all folders the time of the last change to the tree: less code, but one retag makes each client list the
+  whole library again, and Navidrome takes every folder for changed.
+- Keep the times in the store, so that they outlast a remount: a new schema, for one listing saved.
+- Only document it: then an NFS client has to mount again after each retag.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "samba-directory-leases"
+proposed = 2026-12-29
+change = """
+The guide says what to expect when the mount is shared over SMB with Samba, and when to set
+`smb3 directory leases = no`. With leases, a client may keep a folder's list until Samba tells it of a change,
+and Samba does not learn of those that musefs makes. So a client that keeps looking at a folder goes on seeing
+the old names. The guide gives both sides:
+  - Turn leases off if clients stay connected and should see retags and new songs soon. In the trial they did
+    the next time they listed the folder. The guide does not promise that for every client: each has caches of
+    its own.
+  - Leave them on if the library seldom changes, or if browsing over a slow connection matters more. Leases let
+    clients answer from their cache. Without them, clients ask the server more often.
+  - The setting is for the whole Samba server: it takes the leases from every share, not only from musefs's.
+The network test also covers SMB with the setting off, so that what the guide says stays true.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/mounting.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+  "musefs/tests/network_share.rs",
+]
+reason = """
+Whoever shares the mount with Samba (#944). In a trial with Samba 4.23.6 and Linux 7.4, a client that listed a
+folder every second still had the old names after 50 and 64 seconds, whether the folder's time moved or not. One
+that left the folder alone for 35 seconds had the new names. With leases off, a client had them the first time
+that it listed the folder after the retag.
+"""
+cost = """
+Whoever follows the advice pays for it on the whole server: clients can no longer keep the folder lists of any
+share under a lease, so browsing sends more requests, which shows most with big folders and slow connections.
+How much was not measured. Whoever does not read it can go on seeing old names.
+"""
+alternatives = """
+- Tell Samba of each change: musefs would need a way to do that for changes of its own, which FUSE does not
+  offer it.
+- Leave it out: then the old names look like a fault of musefs.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "nfs3-stale-handles"
+proposed = 2026-12-29
+change = """
+The guide names a problem with NFS 3, which stays: if the server drops a file of the mount from its cache while
+a client has it open, the client's next read can fail with "Stale file handle". Opening the file again helps.
+With NFS 4.2 it did not happen in the test. The guide says how to tell:
+  - A song stops, or does not go on after a pause, and the player or its log says "Stale file handle" (`ESTALE`).
+    Playing it again from the start works at once.
+  - The client uses NFS 3: `nfsstat -m` there shows `vers=3` for the share.
+  - musefs is running, and its log says nothing about it, since the server's kernel answers without asking
+    musefs. If every file fails until musefs runs again, it is because musefs was stopped, and not this.
+It also says that whoever meets this in actual use is welcome to open an issue.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/mounting.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Found in the trial for #944, by making the server drop its caches. Nobody has reported it. The kernel can find
+such a file again only if a filesystem asks for `FUSE_EXPORT_SUPPORT`, which musefs does not.
+"""
+cost = """
+A song that is paused over NFS 3 can fail to play on, if the server is short of memory.
+"""
+alternatives = """
+- Ask for `FUSE_EXPORT_SUPPORT` and answer the lookups that come with it. In a trial that fixed it. It is a new
+  promise with a test of its own, for something that has not been seen in use.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "nfs42-delegated-times"
+proposed = 2026-12-29
+change = """
+The guide names a limit for libraries on a NAS over NFS 4.2: songs that were copied in through the mount and
+scanned through it can be refused later, because the NFS server of Linux replaces their modification time after
+the scan. The guide says:
+  - The order that leads to it, step by step: a computer mounts the share, copies songs onto the share through
+    that mount, and then scans them on the share, through the same mount, while it still holds them. So it is
+    a scan from the NFS share that is affected. Songs that were on the share before are not, nor is a scan of
+    songs on a local disk.
+  - How to avoid it: scan with a musefs on the NAS itself, or unmount the share after copying, mount it again,
+    and scan then.
+  - When it happens: the scan comes before the client has handed the file back to the server (returned its
+    delegation). It is then that the server replaces the time. A scan after that sees the time that stays.
+  - Which versions: servers with Linux 6.18 or later and delegated timestamps on are known to be affected. 6.14
+    to 6.17 work differently and were not examined, and the guide does not call any earlier version safe.
+  - The remedy: `musefs revalidate`, once the server has settled on the final time. A revalidate before that
+    records a time that is replaced again, and has to be repeated. A client has handed its files back once the
+    share is unmounted.
+Nothing in musefs changes.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/installation.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever copies songs to a NAS with `cp -p` or `rsync -a` and scans them from the same computer (#945). The cause
+is in the kernel, and was still in its source on 2026-12-29. Whether to report it there is
+#946, for after 2.0.0, and not part of this change. It was seen with Linux
+7.0, client and server on one machine. That it starts with 6.18 is from reading the source.
+"""
+cost = """
+A limit that stays until the kernel is fixed, written down. The files are refused until someone revalidates.
+"""
+alternatives = """
+- Accept a file whose modification time changed if its fingerprint is the same. Nobody would notice the problem
+  then, but the fingerprint only samples the audio, so the check for changed files gets weaker on every
+  filesystem.
+- Recommend an older version of NFS: that avoids it, but gives up the rest of 4.2.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "folder-times-cached"
+proposed = 2026-12-30
+change = """
+After a refresh, musefs has the kernel drop the attributes that it keeps of each folder whose entries changed
+and that was there before. So the new time of the folder can be seen as soon as the refresh is done, and not
+only once `--attr-ttl-ms` has passed. This belongs to `folder-times`, which promised the time without a word
+about the kernel's cache.
+  - A refresh reports these folders as it reports files and names, with a new kind of `Invalidation`.
+  - Tests in `musefs-core/tests/facade.rs` compare everything that a refresh reports with an exact list. Where a
+    folder changes, that list gets the folder as well. Nothing is taken off a list, and they stay exact.
+  - A new test mounts with an attribute lifetime of a minute, looks at a folder, adds a song, and wants the
+    folder's new time once the song is listed. It needs `/dev/fuse`, like the others beside it.
+The code and the docs that change along with it are in files that `folder-times` names. They are left out of
+`where` here, because they changed in this pull request before this entry was signed, for that one.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/tests/facade.rs",
+  "musefs-fuse/tests/folder_times.rs",
+]
+reason = """
+Whoever raises `--attr-ttl-ms`, which the guide suggests for library scanners on slow storage, and shares the
+mount over NFS: a song that is added takes no name away, so nothing told the kernel to ask for the folder's time
+again. Found in the review of #947. On a real mount, with a lifetime of a minute, the new song was listed after
+0.05 seconds, and the folder's time was still the old one after 4 seconds, when the trial ended. With the default
+of a second it took 0.94 seconds. After a retag the time was right at once, since dropping the old name drops the
+folder's attributes too.
+"""
+cost = """
+One more message to the kernel for each folder that changed. A refresh that changes every folder sends as many as
+there are folders, beside those that it sends for files and names today.
+`Invalidation` gets another variant, which programs that use `musefs-core` can ignore: it is `non_exhaustive`.
+"""
+alternatives = """
+- Only document that the time can be late by `--attr-ttl-ms`: no code, but new songs come late over NFS for those
+  who raised it, and the promise gets weaker.
+- Report such a folder as a file: no new variant, but the tests change all the same, and the name would be wrong.
+"""
+signed_off = "Conor Futro"
