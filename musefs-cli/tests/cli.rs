@@ -485,3 +485,61 @@ fn config_defaults_are_what_a_bare_mount_parses_to() {
     assert_eq!(fuse_config.expose_metrics, default.expose_metrics);
     assert_eq!(fuse_config.workers, default.workers);
 }
+
+fn mount_args_for(mountpoint: &std::path::Path, db: &std::path::Path) -> MountArgs {
+    let line = [
+        "musefs",
+        "mount",
+        mountpoint.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+    ];
+    match common::parse_from::<Cli>(line).unwrap().command {
+        Command::Mount(args) => args,
+        _ => panic!("expected mount"),
+    }
+}
+
+/// A link to itself, which cannot be looked at, whoever asks: root may enter any folder.
+fn unreachable_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("loop");
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    path
+}
+
+#[test]
+fn a_database_that_cannot_be_looked_at_is_not_reported_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = unreachable_path(dir.path());
+
+    let mut preview = mount_args_for(dir.path(), &db);
+    preview.dry_run = true;
+    for result in [
+        musefs_cli::run_mount(&mount_args_for(dir.path(), &db)),
+        musefs_cli::run_mount(&preview),
+        musefs_cli::run_vacuum(&db),
+    ] {
+        let said = format!("{:#}", result.unwrap_err());
+        assert!(said.contains("cannot tell what is at"), "{said}");
+    }
+}
+
+#[test]
+fn mount_says_what_is_wrong_with_the_mountpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    musefs_db::Db::open(&db).unwrap();
+
+    for (mountpoint, expected) in [
+        (dir.path().join("missing"), "mountpoint does not exist"),
+        (db.clone(), "mountpoint is not a directory"),
+        (
+            unreachable_path(dir.path()),
+            "cannot tell what is at mountpoint",
+        ),
+    ] {
+        let err = musefs_cli::run_mount(&mount_args_for(&mountpoint, &db)).unwrap_err();
+        let said = format!("{err:#}");
+        assert!(said.contains(expected), "{said}");
+    }
+}

@@ -1083,7 +1083,8 @@ fn dir_key(meta: &std::fs::Metadata) -> (u64, u64) {
 /// identity when following symlinks so a real file and a symlink to it (or a
 /// file reached via two symlink paths) are ingested once. `known_meta` is the
 /// already-resolved target metadata when the caller has it (the symlink arm),
-/// avoiding a second `stat`. Dedup is best-effort: if the target cannot be
+/// avoiding a second `stat`. Hard links are one file by that too; why only here is in
+/// `docs/src/architecture/tree-scanning.md`. Dedup is best-effort: if the target cannot be
 /// `stat`ed we push it and let the probe pipeline count it rather than dropping
 /// it silently.
 fn push_file(

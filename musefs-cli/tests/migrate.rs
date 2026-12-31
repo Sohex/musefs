@@ -169,6 +169,17 @@ fn a_missing_store_is_refused() {
     assert!(err.contains("database not found"), "{err}");
 }
 
+#[test]
+fn a_store_that_cannot_be_looked_at_is_not_reported_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    // Not even root can look at what a link to itself leads to.
+    let db = dir.path().join("loop.db");
+    std::os::unix::fs::symlink(&db, &db).unwrap();
+
+    let err = format!("{:#}", run_migrate(&args(&db)).unwrap_err());
+    assert!(err.contains("resolving the store's path"), "{err}");
+}
+
 /// A mount or a scan holding the store means it is not ours to rewrite, and
 /// the refusal has to land before the snapshot, not after.
 #[test]

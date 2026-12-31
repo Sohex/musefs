@@ -118,6 +118,11 @@ judged by the file it points at, not by its own name: a link named `track` or `n
 FLAC is scanned as that FLAC, and one named `song.flac` that points at a text file counts as skipped. The
 track is stored under the path that the link resolves to.
 
+The flag also decides about **hard links**, which are several names for one file. By default each name is a
+track, so a song that is hard-linked from a download folder into your library shows up twice if you scan both.
+With `--follow-symlinks` it gets one track, under the name that the scan finds first. If both have one already,
+both stay. To leave out the downloads instead, [exclude their folder](#leaving-folders-out).
+
 ## Leaving folders out
 
 `--exclude` leaves a folder or a file alone, with all that is in it. Repeat it for more:
