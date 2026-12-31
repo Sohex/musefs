@@ -2248,3 +2248,66 @@ alternatives = """
 - Nothing: the rule stands in the comment on `write_tx`, and depends on being remembered.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "real-lidarr-on-a-bad-day"
+proposed = 2026-12-30
+change = """
+The end-to-end test with a real Lidarr (`scripts/lidarr-e2e/run-e2e.sh`) gets three more parts at its end, in both link modes. What it checks today stays.
+- Syncs that overlap: `--all`, run by hand, with an import that comes while it runs, and an album deleted with its files while its import is synced. The
+  first sync is held inside its scan until the second says that it waits. Then the store and the mount have to be as Lidarr has it.
+- A scan that fails on one of two files: an upgrade of an album in which one file is a fragmented M4A, which Lidarr takes if told which track it is, and
+  musefs refuses. Each of these is checked by itself: the sync exits with 0; it names the refused file; the row of that file's old track is as it was, tags
+  included; and the mount serves the other new file, with its audio and Lidarr's tags. With symlinks the old track still plays too. With hard links Lidarr
+  has deleted its file, so only the row is left. A good download afterwards replaces both, and the mount serves those two and nothing else. The mock
+  metadata has a second track for this part only.
+- A switch of link mode, from symlinks to hard links and back: with a new download, and with the same one again. After each switch the
+  library's entry has to be of the new kind: a symlink that leads to the download, or no symlink and the same inode as the download. The store has to have
+  one row, with the path that goes with that kind (the download's, or the library's), and the mount one file, with the audio of that download.
+  In these switches Lidarr knows the old entry and deletes it before it runs the import script. So they do not meet the script's refusal to put a hard link
+  where a symlink to the same download is, which is for an entry that Lidarr does not delete first. That stays with
+  `test_import_link.py::test_hardlink_mode_refuses_a_symlink_to_the_source`.
+The guarantees page names the test under "Once Lidarr's syncs are done, its tracks are as Lidarr has them" and "The Lidarr plugin removes only what it
+wrote, and keeps what others wrote". What the two promise stays as it is.
+"""
+direction = "adds"
+where = ["scripts/lidarr-e2e/run-e2e.sh", "scripts/lidarr-e2e/mock_metadata.py", "docs/src/contributing/guarantees.md"]
+reason = """
+#924, and the open point "Real Lidarr on a bad day" of #861. These cases are tested with a simulated Lidarr only, or not at all (the switch), and that one does what we
+think the real one does. It differs in one point already: the damaged file of the simulated tests is an RF64 WAV, which the real one does not import.
+Whoever runs `--all` while Lidarr imports, or changes the link mode, meets them. A trial by hand on 2026-12-30 found no fault in the plugin.
+"""
+cost = """
+The test gates the `py-v*` releases, so a failure in the new parts stops one. Each run takes somewhat longer. The new parts come last, so a failure before
+them hides them. Only the overlaps that are named are tested: Lidarr runs its own imports and renames one after the other, so those cannot overlap.
+"""
+alternatives = """
+- Overlaps at random times: may find what nobody thought of, but a failure is hard to repeat, and `test_overlap.py` does so with a simulated Lidarr.
+- A stand-in for `musefs` that fails on one file: no second track needed, but the refusal is not a real one.
+- A script of its own: a failure in one does not hide the other, but Lidarr has to be started twice, and the set-up shared.
+- Nothing: the overlaps and the failing scan stay tested with a simulated Lidarr only, and the switch of link mode not at all.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "a-refused-upgrade-is-noted-on-the-old-row"
+proposed = 2026-12-30
+change = """
+A correction of `real-lidarr-on-a-bad-day`. It says that the row of the refused file's old track is as it was, tags included. One thing in it does change, and
+is meant to: the plugin's own marker, `musefs_lidarr_managed`, notes for each album whether it has left the file, and that goes from `false` to `true`. The
+test expects just this one change, and everything else in the row as it was.
+"""
+direction = "loosens"
+where = ["scripts/lidarr-e2e/run-e2e.sh"]
+reason = """
+Lidarr has another file for the album by then, so the note is right, and the guide describes it under "The ownership marker". The entry was written without
+looking at the marker. The test as signed fails on a plugin that does what it should.
+"""
+cost = """
+None known. A row that lacks the note, or has any other change in the tags or in how many pictures it has, still fails the test.
+"""
+alternatives = """
+- Leave the whole marker out of the comparison: simpler, but a wrong marker would go unnoticed.
+- Do not note it until a good file comes: the test could stay as signed, but the plugin would change, and what goes along with an upgrade depends on the note.
+"""
+signed_off = "Conor Futro"

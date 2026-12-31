@@ -21,6 +21,9 @@
 # Then come the other events: a rename, an upgrade from MP3 to FLAC, an album and an
 # artist deleted with their files, and an album deleted whose files are kept.
 #
+# Last come the rarer ones: syncs that overlap, an upgrade in which musefs refuses one of
+# two files, and a switch to the other link mode and back.
+#
 # Two runs can go side by side, with a LIDARR_HOST_PORT and a MOCK_PORT for each.
 #
 # Usage: [LINK_MODE=symlink|hardlink] scripts/lidarr-e2e/run-e2e.sh /path/to/musefs
@@ -69,7 +72,8 @@ SHA_BEFORE="$(sha256sum "$BACKING" | awk '{print $1}')" || fail "sha256 of backi
 
 # wrappers + env into the bind dir
 cp "$HERE/import_wrapper.sh" "$HERE/sync_wrapper.sh" "$W/bin/"; chmod +x "$W/bin/"*.sh
-printf 'export MUSEFS_LIDARR_API_KEY=%s\nexport MUSEFS_LIDARR_LINK_MODE=%s\n' "$KEY" "$LINK_MODE" > "$W/bin/env.sh"
+# Unbuffered, for sync.log to have what a sync says while it still waits.
+printf 'export MUSEFS_LIDARR_API_KEY=%s\nexport MUSEFS_LIDARR_LINK_MODE=%s\nexport PYTHONUNBUFFERED=1\n' "$KEY" "$LINK_MODE" > "$W/bin/env.sh"
 
 # The sync runs the binary itself. It is linked against the host's glibc and the
 # container is musl, so it goes in with its loader and libraries.
@@ -77,12 +81,19 @@ mkdir "$W/bin/lib"; cp "$MUSEFS" "$W/bin/lib/musefs"
 for l in $(ldd "$MUSEFS" | grep -o '/[^ ]*'); do cp -L "$l" "$W/bin/lib/"; done
 LOADER="$(basename "$(ldd "$MUSEFS" | grep -o '/[^ ]*ld-linux[^ ]*' | head -n1)")"
 [ -n "$LOADER" ] || fail "no glibc loader in ldd $MUSEFS"
-printf '#!/bin/sh\nexec /musefs/bin/lib/%s --library-path /musefs/bin/lib /musefs/bin/lib/musefs "$@"\n' "$LOADER" > "$W/bin/musefs"
+# The first scan after there is a file `hold` waits until `held` is gone. Others go on.
+cat > "$W/bin/musefs" <<EOF
+#!/bin/sh
+if [ "\$1" = scan ] && mv /musefs/bin/hold /musefs/bin/held 2>/dev/null; then
+  while [ -e /musefs/bin/held ]; do sleep 0.1; done
+fi
+exec /musefs/bin/lib/$LOADER --library-path /musefs/bin/lib /musefs/bin/lib/musefs "\$@"
+EOF
 chmod +x "$W/bin/musefs"
 
 # One mount holds the downloads and the library: a hard link cannot cross two.
 echo "=== mocks ==="
-python3 "$HERE/mock_metadata.py" --port "$MOCK_PORT" >"$W/m1.log" 2>&1 & M1=$!
+python3 "$HERE/mock_metadata.py" --port "$MOCK_PORT" --two-tracks-while "$W/two-tracks" >"$W/m1.log" 2>&1 & M1=$!
 python3 "$HERE/mock_indexer.py"  --port $((MOCK_PORT + 1)) >"$W/m2.log" 2>&1 & M2=$!
 python3 "$HERE/mock_qbit.py" --port $((MOCK_PORT + 2)) --hash $BTIH --category music --save-path "$W/downloads" --content-path "$DL" >"$W/m3.log" 2>&1 & M3=$!
 sleep 1
@@ -398,6 +409,225 @@ AFTER="$(store_rows)" || fail "cannot read the store"
 [ "$AFTER" = "$BEFORE" ] || fail "the track changed: $AFTER"
 only_serves "$NOW" "$MP3"; downloads_untouched
 echo "  [ok] its track is still served, with Lidarr's tags"
+
+# Names that no file had yet: Lidarr keeps the records of deleted files for a while, and
+# refuses another file at the same path until then.
+name_files(){
+  local naming
+  naming=$(api "$B/config/naming" | jq1 "json.dumps({**d,'renameTracks':True,'standardTrackFormat':'$1 {track:00} - {Track Title}'})") || fail "no naming settings"
+  api -X PUT "$B/config/naming" -d "$naming" >/dev/null
+}
+sync_log(){ wc -l < "$W/store/sync.log"; }
+logged_after(){ tail -n "+$(($1 + 1))" "$W/store/sync.log"; }
+# Wait for the held sync, and then for another to say that it waits, after line $1 of the log.
+wait_held(){
+  for _ in $(seq 1 150); do [ -e "$W/bin/held" ] && return; sleep 0.2; done
+  fail "no sync got to its scan"
+}
+wait_waiting(){
+  for _ in $(seq 1 150); do
+    grep -q "waiting for another sync to finish" <<< "$(logged_after "$1")" && return; sleep 0.2
+  done
+  fail "the second sync does not wait for the first"
+}
+# The second sync does nothing while the first is held: none is done, a while after.
+none_done(){
+  sleep 3
+  [ "$(events)" = "$1" ] || fail "a sync went ahead of the one that is held: $(tail -n "+$(($1 + 1))" "$W/store/events.log")"
+}
+# The syncs after the first $1 are these, in whatever order they say so, and all succeed.
+wait_syncs(){
+  local seen="$1" got want; shift
+  want="$(printf '%s 0\n' "$@" | sort)"
+  for _ in $(seq 1 60); do [ "$(events)" -ge $((seen + $#)) ] && break; sleep 0.5; done
+  got="$(tail -n "+$((seen + 1))" "$W/store/events.log" | sort)"
+  [ "$got" = "$want" ] || fail "expected the syncs '$want', got '$got'"
+}
+delete_album(){ api -X DELETE "$B/album/$ALBID?deleteFiles=true&addImportListExclusion=false" >/dev/null; }
+
+echo "=== --all, and an import while it runs ==="
+SEEN=$(events); api -X DELETE "$B/artist/$ART_ID?deleteFiles=true&addImportListExclusion=false" >/dev/null; wait_sync ArtistDeleted "$SEEN"
+serves_nothing
+name_files Overlap
+ART_ID=$(api -X POST "$B/artist" -d "$ADD" | jq1 "d['id']") || fail "artist not added again"
+wait_album
+OLD="$W/downloads/overlap-old/01 - The calling.mp3"; stage "$OLD" 0.75
+SEEN=$(events); manual_import "$(dirname "$OLD")"; wait_sync AlbumDownload "$SEEN"
+only_serves "$(library_file)" "$OLD"
+NEW="$W/downloads/overlap-new/01 - The calling.flac"; stage "$NEW" 0.7
+SEEN=$(events); LOGGED=$(sync_log); touch "$W/bin/hold"
+"$DOCKER" exec "$CID" /musefs/bin/sync_wrapper.sh --all & FIRST=$!
+wait_held
+( manual_import "$(dirname "$NEW")" ) & SECOND=$!
+wait_waiting "$LOGGED"; none_done "$SEEN"
+rm "$W/bin/held"
+wait "$FIRST" || fail "--all failed"
+wait "$SECOND" || fail "the import failed"
+wait_syncs "$SEEN" All AlbumDownload
+only_serves "$(library_file)" "$NEW"; downloads_untouched
+echo "  [ok] the mount serves the import, and only it"
+
+echo "=== delete an album while its import is synced ==="
+NEW="$W/downloads/overlap-deleted/01 - The calling.mp3"; stage "$NEW" 0.65
+SEEN=$(events); LOGGED=$(sync_log); touch "$W/bin/hold"
+( manual_import "$(dirname "$NEW")" ) & FIRST=$!
+wait_held
+NOW="$(library_file)"; [ "$NOW" -ef "$NEW" ] || fail "Lidarr did not import $NEW"
+delete_album & SECOND=$!
+wait_waiting "$LOGGED"; none_done "$SEEN"
+rm "$W/bin/held"
+wait "$FIRST" || fail "the import failed"
+wait "$SECOND" || fail "the album was not deleted"
+wait_syncs "$SEEN" AlbumDownload AlbumDeleted
+wait_deleted "$NOW"
+serves_nothing; downloads_untouched
+echo "  [ok] its track is gone, and the downloads are not"
+
+echo "=== an upgrade with a file that musefs refuses ==="
+# Import the folder $1 as a person does who says which track each file is. Lidarr does not
+# find that out by itself from a fragmented M4A.
+import_by_hand(){
+  local cmd
+  curl -sS -G -H "X-Api-Key: $KEY" "$B/manualimport" --data-urlencode "folder=$1" \
+    --data-urlencode "artistId=$ART_ID" --data-urlencode "replaceExistingFiles=true" --data-urlencode "filterExistingFiles=false" > "$W/files.json"
+  api "$B/track?artistId=$ART_ID" > "$W/tracks.json"; api "$B/album?artistId=$ART_ID" > "$W/albums.json"
+  cmd=$(python3 - "$W" "$ART_ID" <<'PY'
+import json,os,sys
+files,tracks,(album,)=(json.load(open(f"{sys.argv[1]}/{n}.json")) for n in ("files","tracks","albums"))
+release,=(r["id"] for r in album["releases"] if r["monitored"])
+ids={t["title"]: t["id"] for t in tracks}
+assert len(files)==len(ids)==2, (files, ids)
+title=lambda path: os.path.splitext(os.path.basename(path))[0].split(" - ")[1]
+print(json.dumps({"name":"ManualImport","importMode":"copy","replaceExistingFiles":True,"files":[
+    {"path":f["path"],"artistId":int(sys.argv[2]),"albumId":album["id"],"albumReleaseId":release,
+     "trackIds":[ids[title(f["path"])]],"quality":f["quality"]} for f in files]}))
+PY
+  ) || fail "Lidarr cannot import $1"
+  lidarr_command "$cmd"
+}
+stage_second(){ # as `stage`, for the track that the mock adds, with more options for ffmpeg
+  # At another volume than the first, or nobody could tell if the two are swapped.
+  local file="$1" volume="$2"; shift 2
+  ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af "volume=$volume" -map_metadata -1 -metadata ARTIST=Komiku \
+    -metadata ALBUM="The adventure goes on, vol.1" -metadata TITLE="The answer" -metadata track=2 "$@" "$file" || fail "ffmpeg $file"
+  sha256sum "$file" >> "$W/downloads.sha256"
+}
+library_track(){ # Lidarr's file of the track $1
+  local id; id=$(api "$B/track?artistId=$ART_ID" | jq1 "[t['trackFileId'] for t in d if t['title']=='$1'][0]") || fail "no track $1"
+  api "$B/trackfile/$id" | jq1 "d['path']"
+}
+# All that the store has of the file $1, as JSON.
+whole_row(){ python3 - "$W/store/store.db" "$1" <<'PY'
+import json,os,sqlite3,sys
+c=sqlite3.connect(sys.argv[1]); c.row_factory=sqlite3.Row
+row,=(r for r in map(dict, c.execute("SELECT * FROM tracks"))
+      if r["backing_path"] in (sys.argv[2], os.fsencode(sys.argv[2])))
+of=lambda table: [dict(r) for r in c.execute(f"SELECT * FROM {table} WHERE track_id=? ORDER BY 1,2,3,4", (row["id"],))]
+print(json.dumps({"track": row, "tags": of("tags"), "art": of("track_art")}, default=repr))
+PY
+}
+# The row $2 is $1, but for the note in the plugin's own marker that the album has left the
+# file. Writing that note raises the version, and sets the time.
+only_noted_left(){ python3 - "$1" "$2" <<'PY'
+import json,sys
+before,after=map(json.loads, sys.argv[1:])
+assert after["track"].pop("content_version") > before["track"].pop("content_version")
+assert after["track"].pop("updated_at") >= before["track"].pop("updated_at")
+notes=[t for t in before["tags"] if t["key"]=="musefs_lidarr_managed" and t["value"].startswith("[")]
+note,=notes
+use=json.loads(note["value"]); assert use[-1] is False, use
+note["value"]=json.dumps([*use[:-1], True], separators=(",",":"))
+for part in before:
+    assert after[part]==before[part], (part, before[part], after[part])
+PY
+}
+# The store has a row for each of these paths, and no other.
+rows_are(){
+  python3 - "$W/store/store.db" "$@" <<'PY' || fail "the store does not have these, and only these: $*"
+import os,sqlite3,sys
+rows=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT backing_path FROM tracks")]
+rows=sorted(r if isinstance(r,bytes) else os.fsencode(r) for r in rows)
+assert rows==sorted(map(os.fsencode, sys.argv[2:])), rows
+PY
+}
+served_files(){ find "$W/mnt" -type f | grep -c .; }
+# One file in the mount has the title $1, with Lidarr's tags, and the audio of $2.
+plays(){
+  local f found=""
+  while IFS= read -r f; do
+    ffprobe -hide_banner -loglevel error -show_format -of json "$f" 2>/dev/null | python3 -c '
+import json,sys
+t={k.lower():v for k,v in json.load(sys.stdin).get("format",{}).get("tags",{}).items()}
+got=(t.get("title"),t.get("artist"),t.get("album_artist") or t.get("albumartist"),(t.get("date") or "")[:10])
+sys.exit(got!=(sys.argv[1],"Komiku","Komiku","2020-05-03"))' "$1" || continue
+    [ -z "$found" ] || fail "$1 is in the mount twice: $found, $f"
+    found="$f"
+  done < <(find "$W/mnt" -type f)
+  [ -n "$found" ] || fail "the mount does not serve $1 with Lidarr's tags"
+  same_audio "$found" "$2" || fail "the mount does not serve the audio of $2"
+}
+name_files Refused; touch "$W/two-tracks"
+lidarr_command "{\"name\":\"RefreshArtist\",\"artistId\":$ART_ID}"; wait_album
+D="$W/downloads/both"; stage "$D/01 - The calling.flac" 0.6; stage_second "$D/02 - The answer.flac" 0.55
+SEEN=$(events); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
+OLD_ROW="$(realpath "$(library_track "The answer")")"
+rows_are "$(realpath "$(library_track "The calling")")" "$OLD_ROW"
+BEFORE="$(whole_row "$OLD_ROW")" || fail "no row for $OLD_ROW"
+
+D="$W/downloads/refused"; stage "$D/01 - The calling.flac" 0.5
+BAD="$D/02 - The answer.m4a"; stage_second "$BAD" 0.45 -c:a aac -movflags frag_keyframe+empty_moov
+SEEN=$(events); LOGGED=$(sync_log); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
+echo "  [ok] the sync succeeds"
+NOW="$(library_track "The answer")"; [ "$NOW" -ef "$BAD" ] || fail "Lidarr did not import $BAD"
+grep -qF "musefs-lidarr-sync: skipped $(realpath "$NOW"):" <<< "$(logged_after "$LOGGED")" || fail "the sync does not name $NOW"
+echo "  [ok] it names the refused file"
+AFTER="$(whole_row "$OLD_ROW")" || fail "the row of the old file is gone"
+only_noted_left "$BEFORE" "$AFTER" || fail "the row of the old file changed: $AFTER"
+rows_are "$(realpath "$(library_track "The calling")")" "$OLD_ROW"
+echo "  [ok] the old track keeps its row"
+remount
+plays "The calling" "$D/01 - The calling.flac"
+echo "  [ok] the mount serves the other new file"
+if [ "$LINK_MODE" = symlink ]; then
+  plays "The answer" "$W/downloads/both/02 - The answer.flac"
+  [ "$(served_files)" = 2 ] || fail "expected two served files"
+  echo "  [ok] and the old one of the track that was refused"
+else
+  [ ! -e "$OLD_ROW" ] || fail "Lidarr did not delete $OLD_ROW"
+fi
+downloads_untouched
+
+D="$W/downloads/good"; stage "$D/01 - The calling.flac" 0.4; stage_second "$D/02 - The answer.flac" 0.45
+SEEN=$(events); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
+rows_are "$(realpath "$(library_track "The calling")")" "$(realpath "$(library_track "The answer")")"
+remount
+plays "The calling" "$D/01 - The calling.flac"; plays "The answer" "$D/02 - The answer.flac"
+[ "$(served_files)" = 2 ] || fail "expected two served files"
+downloads_untouched
+echo "  [ok] a good download replaces both"
+
+echo "=== switch the link mode ==="
+SEEN=$(events); delete_album; wait_sync AlbumDeleted "$SEEN"; serves_nothing
+name_files Switched; rm "$W/two-tracks"
+lidarr_command "{\"name\":\"RefreshArtist\",\"artistId\":$ART_ID}"; wait_album
+switch_mode(){
+  if [ "$LINK_MODE" = symlink ]; then LINK_MODE=hardlink; else LINK_MODE=symlink; fi
+  sed -i "s/^export MUSEFS_LIDARR_LINK_MODE=.*/export MUSEFS_LIDARR_LINK_MODE=$LINK_MODE/" "$W/bin/env.sh"
+}
+import_as_set(){ # the download $1, which has to be there as a link of the mode that is set
+  SEEN=$(events); manual_import "$(dirname "$1")"; wait_sync AlbumDownload "$SEEN"
+  NOW="$(library_file)"; only_serves "$NOW" "$1"
+  if [ "$LINK_MODE" = symlink ]; then rows_are "$1"; else rows_are "$NOW"; fi
+  downloads_untouched
+}
+ONE="$W/downloads/switch-1/01 - The calling.flac"; stage "$ONE" 0.35
+TWO="$W/downloads/switch-2/01 - The calling.flac"; stage "$TWO" 0.3
+THREE="$W/downloads/switch-3/01 - The calling.flac"; stage "$THREE" 0.25
+import_as_set "$ONE"
+switch_mode; import_as_set "$TWO"; echo "  [ok] to $LINK_MODE, with a new download"
+switch_mode; import_as_set "$TWO"; echo "  [ok] to $LINK_MODE, with the same one"
+switch_mode; import_as_set "$TWO"; echo "  [ok] to $LINK_MODE, with the same one"
+switch_mode; import_as_set "$THREE"; echo "  [ok] to $LINK_MODE, with a new download"
 
 BAD="$(grep -vE '^[A-Za-z]+ 0$' "$W/store/events.log")" && fail "a sync failed, or had no event: $BAD"
 echo "lidarr-e2e ($LINK_MODE): PASS"

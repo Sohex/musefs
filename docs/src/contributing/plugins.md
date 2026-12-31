@@ -51,7 +51,10 @@ Gotchas that have bitten before:
     run also deletes the finished download and asserts the file still serves. Then
     come the other events, each checked in the store and at the mount: a rename, an
     upgrade from MP3 to FLAC, an album and an artist deleted with their files, and an
-    album deleted whose files are kept. The downloads have to stay as they were. The two modes can run side by
+    album deleted whose files are kept. Last come the rarer ones: `--all` with an import while
+    it runs, an album deleted while its import is synced, an upgrade in which musefs refuses
+    one of two files, and a switch to the other link mode and back. For the syncs to overlap,
+    the first is held inside its scan until the second says that it waits. The downloads have to stay as they were. The two modes can run side by
     side, with a `LIDARR_HOST_PORT` and a `MOCK_PORT` for each. This
     **gates the Python `py-v*` publish** and closes what used to be the manual
     download-client gap. The vendored CC0 fixture is `scripts/lidarr-e2e/fixtures/`.

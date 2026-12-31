@@ -27,6 +27,10 @@ see the [Release notes](release-notes.md).
   ([#968](https://github.com/Sohex/musefs/issues/968)). What a scan left undone is added up in `ScanStats::undone()`,
   which has a test, and the search for the next Ogg page goes on with `checked_add`.
 
+- **The test with a real Lidarr covers syncs that overlap, a file that musefs refuses, and a switch of link mode**
+  ([#924](https://github.com/Sohex/musefs/issues/924)). Only a simulated Lidarr had the first two before, and nothing the
+  third. It found no fault in the plugin.
+
 ## [2.0.0] - 2026-12-30
 
 ### Added

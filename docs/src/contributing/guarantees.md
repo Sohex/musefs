@@ -529,6 +529,10 @@ stays until none of them does.
 - The syncs have to run on one machine
   ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
 
+Before a release of the Python packages, `scripts/lidarr-e2e/run-e2e.sh` checks it with a real
+Lidarr too: with each event, `--all` with an import while it runs, an album deleted while its
+import is synced, and a switch of link mode and back.
+
 **Tests**
 
 - `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
@@ -567,6 +571,10 @@ mount can open the new one.
 - A change that leaves the text tags as they are, and the pictures with their types and
   descriptions, is not noticed. That is one of a binary tag, which no sync writes, or of a
   picture's MIME type or dimensions.
+
+Before a release of the Python packages, `scripts/lidarr-e2e/run-e2e.sh` has a real Lidarr
+upgrade an album to files of which musefs refuses one. The old track of that one keeps its row
+until a good file comes.
 
 **Tests**
 
