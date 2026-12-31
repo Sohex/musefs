@@ -287,7 +287,14 @@ files move or drives come back.
 - A copy that is scanned while the original's drive is offline looks like a move, and
   takes the track with it ([Copies](../guide/moving-files.md#copies)).
 - A prune takes a renamed file for a deleted one, if no `scan` has come before it
-  ([#889](https://github.com/Sohex/musefs/issues/889)).
+  ([#889](https://github.com/Sohex/musefs/issues/889)) or the scan could not read it. But it keeps the track
+  if one of the audio files that it finds under its target has no track and may be the missing one: it has the same
+  size, and the same modification time or stored inode ([#987](https://github.com/Sohex/musefs/issues/987)).
+  That goes for a file that nobody can read as well. It lasts until the file has a track, whether or not the
+  scan moved the old one to it.
+- It does not see that of a file that was rewritten as well, that has another modification time and no
+  stored inode to go by or is on another filesystem, or that is outside the target, excluded, or in a folder that
+  cannot be read. Another file that happens to match keeps a track too, for good if no scan can take it.
 - A file that was moved, and rewritten before the next scan, gets a new track, also if it was
   rewritten with the same tags in other bytes. A prune then deletes the old one.
 - A later version that finds the start or the end of the audio elsewhere does not recognise the files
@@ -312,6 +319,12 @@ files move or drives come back.
 - `musefs-core/src/scan/second_writer_tests.rs::a_title_survives_whatever_scans_and_prunes_run_beside_it`:
   one program scans, revalidates and prunes without pause while another moves files and
   sets titles.
+- `musefs-core/tests/another_tracks_file.rs::a_prune_keeps_the_track_of_a_moved_file_that_no_scan_could_read`
+- `musefs-core/tests/another_tracks_file.rs::a_prune_keeps_the_track_of_a_moved_file_until_a_scan`
+- `musefs-core/tests/another_tracks_file.rs::an_unrelated_file_without_a_track_keeps_one_only_until_a_scan`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_no_scan_takes_keeps_a_missing_track_for_good`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_may_have_moved_is_no_sign_that_the_library_is_there`
+- `musefs/tests/cli_process.rs::a_prune_that_keeps_a_track_for_a_file_without_one_says_so_and_exits_0`
 - `musefs/tests/cli_process.rs::what_is_excluded_is_neither_updated_nor_pruned`
 - `musefs/tests/cli_process.rs::a_target_in_what_another_leaves_out_is_refused_before_anything_is_written`
 - `musefs/tests/cli_process.rs::a_track_that_is_excluded_does_not_move_to_another_file`
@@ -350,6 +363,12 @@ continue to apply. A prune keeps the track of a missing file while another one i
 file. A file that could not be read for this, and then can be, is not accepted either, nor is one that
 changes in between. Nothing is pruned in such a run.
 
+A changed file that cannot be read at all may be what another track had, if it has the size that the store has for that
+track, and the same modification time or stored inode ([#935](https://github.com/Sohex/musefs/issues/935)).
+That track is then neither updated nor pruned, so that its fingerprint is still there once the file can be read.
+It is updated all the same if that leaves its fingerprint as it is. This only ever holds a track back: it
+never gives one a file.
+
 **Limits**
 
 - Without such evidence a changed file is a new version of the same song. That goes for a file
@@ -363,6 +382,12 @@ changes in between. Nothing is pruned in such a run.
   track yet is not, so `scan` comes first. Nothing is worked out across targets or runs, or with
   other programs that write meanwhile.
 - If only the full hash differs, and not the fingerprint, the track is updated.
+- A file that cannot be read passes for its own track's if it has the size and modification time of the
+  song it replaced, even if its inode says otherwise. Songs of one length whose times were set alike can.
+- It is not known for what it was if its size has changed, or its modification time where no inode is stored or it
+  is on another filesystem, or if its size and times cannot be seen either.
+- If the track that it had has no fingerprint, a prune still keeps that one, but the file is accepted for the
+  other track once it can be read.
 - If two tracks have identical files and one of the files is replaced, that one is refused too.
   If both are changed, one pass that reads both updates them, since neither has the song any
   more. As targets of their own, which is how the plugins name files, each is refused.
@@ -379,6 +404,17 @@ changes in between. Nothing is pruned in such a run.
 - `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_decided_on_is_not_stored`
 - `musefs-core/src/scan/second_writer_tests.rs::nothing_is_pruned_if_a_file_changed_since_it_was_decided_on`
 - `musefs-core/src/scan/second_writer_tests.rs::a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_cannot_be_read_keeps_the_track_it_had`
+- `musefs-core/tests/another_tracks_file.rs::a_chmod_holds_nothing_back`
+- `musefs-core/tests/another_tracks_file.rs::an_unrelated_file_with_the_same_size_and_time_only_delays_a_track`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_was_touched_after_its_rename_is_known_by_its_inode`
+- `musefs-core/tests/another_tracks_file.rs::a_file_with_the_size_and_time_of_the_song_it_replaced_is_not_known`:
+  the limit above.
+- `musefs-core/tests/another_tracks_file.rs::an_update_without_checksums_does_not_clear_what_may_be_needed`
+- `musefs-core/tests/another_tracks_file.rs::a_missing_track_without_a_fingerprint_is_kept_too`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_was_read_and_is_no_song_holds_nothing_back`
+- `musefs-core/tests/another_tracks_file.rs::the_track_of_an_unsupported_file_is_kept_for_one_that_cannot_be_read`
+- `musefs/tests/cli_process.rs::a_revalidate_names_the_file_that_it_could_not_read_and_the_track_it_may_have_had`
 - `musefs/tests/cli_process.rs::a_revalidate_of_swapped_files_names_them_and_exits_2`
 
 ### After `musefs migrate`, there is always a store or a snapshot that opens

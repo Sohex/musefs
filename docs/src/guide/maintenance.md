@@ -88,7 +88,8 @@ musefs revalidate /path/to/music --db library.db --prune
 - art that nothing uses any more.
 
 **It does not look for files that have moved.** One that was renamed since the last `scan` counts as gone
-([#889](https://github.com/Sohex/musefs/issues/889)).
+([#889](https://github.com/Sohex/musefs/issues/889)). It keeps the track only if it comes upon a file without one
+[that may be it](#what-else-keeps-a-track), so scan first.
 
 ### What a prune keeps
 
@@ -177,7 +178,15 @@ nothing else can write to the store. It keeps the track if:
 - the file is back;
 - the track has been tagged, scanned or given another file since the prune of that target began;
 - a folder above the file has become a link, unless you said `--confirm`;
-- another track's file has turned out [to be the missing one](moving-files.md#files-that-took-each-others-names).
+- another track's file has turned out [to be the missing one](moving-files.md#files-that-took-each-others-names), or
+  cannot be read and [may be it](moving-files.md#if-one-of-them-cannot-be-read);
+- a file under the target that has no track may be the missing one: it has the same size, and the same modification time
+  or inode ([#987](https://github.com/Sohex/musefs/issues/987)). Run `scan`, and
+  [see that the track moved along](moving-files.md#if-a-track-was-left-behind) before you prune again. Once the file has
+  a track, its own or a new one, the old one is no longer kept. If no scan can read that file, delete it or
+  [leave it out](scanning.md#leaving-folders-out) with `--exclude` to have the track pruned.
+
+The last of these does not change the exit code, and the other tracks are pruned as usual.
 
 It deletes nothing at all in a run in which another file changed while it was read, or could not be read at
 first: that one may be the missing file. Run it again.

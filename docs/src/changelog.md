@@ -31,6 +31,18 @@ see the [Release notes](release-notes.md).
   served as a JPEG, which players could not show. The track keeps the pictures it had, and the sync names the cover. M4As
   that have such a cover already [need one more step](release-notes.md#upgrading-from-v200).
 
+- **A file that `revalidate` cannot read no longer costs another track its tags**
+  ([#935](https://github.com/Sohex/musefs/issues/935)). After a rename over another song, the file could be unreadable
+  for one run, which updated or pruned the track that it had. The next run then accepted it for the other track, whose
+  title played the wrong song. Now that track stays as it is if the file has its size, and its modification time or
+  inode. An update that is held back counts as failed under `possibly-moved`
+  ([more](guide/moving-files.md#if-one-of-them-cannot-be-read)).
+
+- **`revalidate --prune` keeps the track of a missing file if a file without a track may be it**
+  ([#987](https://github.com/Sohex/musefs/issues/987)), as when a scan could not read it under its new name, or has not
+  come yet. It goes by the same comparison, names both files and says to run `scan`. The other tracks are pruned as before,
+  and the exit code is the same ([more](guide/maintenance.md#what-else-keeps-a-track)).
+
 ### Documentation
 
 - **The guide names the one case in which a prune should wait for another program**: while M4As that you have scanned

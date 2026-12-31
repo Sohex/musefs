@@ -21,6 +21,10 @@ the album a JPEG or PNG cover ([how](integrations/beets.md#what-is-synced)) and 
 embedded in the files instead, run `beet musefs --restore-backing` for the album. That also puts back the files' own tags
 in place of those that other tools wrote to the store.
 
+**Pruning.** There is nothing to do. If you prune without a scan after moving files, more tracks may stay than before: those
+whose file seems to be there under a new name. Run `musefs scan`, and the tracks go along with their files
+([#987](https://github.com/Sohex/musefs/issues/987)).
+
 ## v2.0.0
 
 The first major release. Your songs are served with more of their tags, a mount shows nothing old after an edit, and

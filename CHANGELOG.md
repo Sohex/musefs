@@ -22,6 +22,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `mount` also does this for its mountpoint. If an earlier mount there had crashed, it used to say that the folder does
   not exist. All commands now word this the same way: `cannot access …`.
 
+- **A file that `revalidate` cannot read no longer costs another track its tags**
+  ([#935](https://github.com/Sohex/musefs/issues/935)). If it may be what that track had, going by its size and times, the
+  track stays as it is until the file can be read. Before, a title could end up playing another song.
+
+- **`revalidate --prune` keeps the track of a missing file if a file without a track may be it**
+  ([#987](https://github.com/Sohex/musefs/issues/987)), as when a scan could not read it under its new name. It says to run
+  `scan`. The other tracks are pruned as before, and the exit code is the same.
+
 ### Documentation
 
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are

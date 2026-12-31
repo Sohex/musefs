@@ -37,13 +37,23 @@ If the old path of a file that you moved is there, its track did not go along. T
 store, on that track. **Do not prune until you have
 [brought the two together](#bringing-a-track-and-its-file-together-again)**, or they are deleted.
 
+A track can also be kept for a file that has none yet:
+
+```text
+kept /home/me/Music/old name.flac: it may be /home/me/Music/new name.flac now, which has no track; run `musefs scan`
+```
+
+Then there was no scan since the move, or it could not read that file. See to that, and scan. If the file counts as
+`added` and not as `moved`, its track did not go along. The next prune would then delete the old one.
+
 A folder that is empty now is not listed file by file: its tracks count as `missing`, and the dry run says
 `kept … because … is empty` ([why](maintenance.md#what-a-prune-keeps)). Delete the folder if you emptied it yourself,
 and look again.
 
 If only files that are gone for good are listed, you can
 [delete their tracks](maintenance.md#deleting-the-tracks-of-files-that-are-gone). **Never prune before the scan**: to a
-prune, a file that moved since the last scan is a file that is gone.
+prune, a file that moved since the last scan is a file that is gone. It keeps the track only if the file still has its
+size, and its modification time or inode.
 
 ### If something else is at the old path
 
@@ -136,6 +146,18 @@ with `--checksum=none`. And run `scan` before `revalidate`, so that it knows the
 If two tracks have identical files and you replace one of them, that one is refused too. The same goes
 for both, if you change them alike and their files are targets of their own, as when a plugin updates one
 file at a time. A `revalidate` of the folder with both in it then updates them.
+
+### If one of them cannot be read
+
+`revalidate` cannot tell which song is in a file that it cannot read. It goes by the size, and the modification time or
+inode: if they are those of another track's file, it leaves that other track as it is
+([#935](https://github.com/Sohex/musefs/issues/935)).
+
+```text
+skipping /path/to/music/01.flac: what its track had may be /path/to/music/02.flac now, which cannot be read; it goes by the size and times, so this is not certain
+```
+
+Make the file readable, and run `revalidate` again. It then knows whether that is so.
 
 ## How a moved file is recognised
 

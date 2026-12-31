@@ -1096,6 +1096,76 @@ fn a_revalidate_of_swapped_files_names_them_and_exits_2() {
     assert_eq!(run(&["revalidate"]).0, Some(0));
 }
 
+/// It says which file it may be, and does not fail for it, so a prune that runs by itself
+/// goes on (#987). To leave the file out lets the track go.
+#[test]
+fn a_prune_that_keeps_a_track_for_a_file_without_one_says_so_and_exits_0() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = ["a.flac", "b.flac", "c.flac"];
+    let library = Excluding::new(&files);
+    library.set_times(&files);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let [a, b, moved] = ["a.flac", "b.flac", "moved.flac"].map(|name| library.root.join(name));
+    std::fs::rename(&a, &moved).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    std::fs::set_permissions(&moved, PermissionsExt::from_mode(0o000)).unwrap();
+    let line = format!(
+        "kept {}: it may be {} now, which has no track; run `musefs scan`",
+        a.display(),
+        moved.display()
+    );
+    let prune = ["revalidate", ".", "--prune"];
+    for (extra, counts) in [
+        (&["--dry-run"][..], "1 missing, 1 would be pruned"),
+        (&[], "1 missing, 1 pruned"),
+        (&[], "1 missing, 0 pruned"),
+    ] {
+        let (code, said) = library.run(&[&prune[..], extra].concat());
+        assert_eq!(code, Some(0), "{said}");
+        for wanted in [&line, counts, "before you prune again"] {
+            assert!(said.contains(wanted), "{wanted}: {said}");
+        }
+    }
+    assert_eq!(library.tracks(), ["a.flac", "c.flac"]);
+    let (code, said) = library.run(&[&prune[..], &["--exclude", "moved.flac"]].concat());
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("kept"), "{said}");
+    assert_eq!(library.tracks(), ["c.flac"]);
+}
+
+/// Both files are named, and what is said of another song is not said of this one (#935).
+#[test]
+fn a_revalidate_names_the_file_that_it_could_not_read_and_the_track_it_may_have_had() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = ["a.flac", "b.flac", "c.flac"];
+    let library = Excluding::new(&files);
+    library.set_times(&files);
+    assert_eq!(library.run(&["scan", "."]).0, Some(0));
+    let [a, b] = ["a.flac", "b.flac"].map(|name| library.root.join(name));
+    std::fs::rename(&a, &b).unwrap();
+    std::fs::set_permissions(&b, PermissionsExt::from_mode(0o000)).unwrap();
+    // Root reads it all the same.
+    if std::fs::File::open(&b).is_ok() {
+        return;
+    }
+    let may_be = |what: &str| {
+        format!(
+            "{what} {}: what its track had may be {} now, which cannot be read",
+            a.display(),
+            b.display()
+        )
+    };
+    let (code, said) = library.run(&["revalidate", ".", "--prune"]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains(&may_be("kept")), "{said}");
+    std::fs::write(&a, make_flac(&["TITLE=New"], &[9; 50])).unwrap();
+    let (code, said) = library.run(&["revalidate", "."]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains(&may_be("skipping")), "{said}");
+    assert!(said.contains("possibly-moved=1"), "{said}");
+    assert!(!said.contains("--force"), "{said}");
+}
+
 /// A mistyped path made an empty store there, and said that all was well with it.
 #[test]
 fn a_revalidate_of_a_store_that_is_not_there_fails_and_makes_none() {
@@ -2280,6 +2350,18 @@ impl Excluding {
             _dir: dir,
             root,
             db,
+        }
+    }
+
+    /// A time of its own for each of these. They are of one size, and may have been written
+    /// within one tick of the clock.
+    fn set_times(&self, files: &[&str]) {
+        for (n, file) in (1..).zip(files) {
+            let file = std::fs::File::options()
+                .append(true)
+                .open(self.root.join(file));
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(n);
+            file.unwrap().set_modified(time).unwrap();
         }
     }
 

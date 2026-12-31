@@ -9,12 +9,17 @@ use musefs_core::{
     read_at, revalidate_with, scan_directory_with,
 };
 use musefs_db::{Db, Tag};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 struct Library {
     _dir: tempfile::TempDir,
     root: PathBuf,
     db: Db,
+    /// How many files were written: each gets a time of its own. Files that are written
+    /// within one tick of the clock share theirs.
+    written: std::cell::Cell<u64>,
 }
 
 fn options() -> ScanOptions {
@@ -40,6 +45,7 @@ impl Library {
             _dir: dir,
             root,
             db: Db::open_in_memory().unwrap(),
+            written: std::cell::Cell::default(),
         };
         for song in 1..=songs {
             lib.write(&song.to_string(), song);
@@ -48,7 +54,11 @@ impl Library {
         lib
     }
 
+    /// Of a FLAC, or of a file by its whole name.
     fn path(&self, name: &str) -> PathBuf {
+        if name.contains('.') {
+            return self.root.join(name);
+        }
         self.root.join(format!("{name}.flac"))
     }
 
@@ -57,6 +67,9 @@ impl Library {
         let mut audio = song.to_be_bytes().repeat(8_000 + 100 * (song as usize % 3));
         audio[..2].copy_from_slice(&[0xFF, 0xF8]);
         common::write_flac(&self.path(name), &[&format!("TITLE=file {song}")], &audio);
+        self.written.set(self.written.get() + 1);
+        let time = Duration::from_secs(1_000_000_000 + self.written.get());
+        self.set_time(name, SystemTime::UNIX_EPOCH + time);
     }
 
     fn rename(&self, from: &str, to: &str) {
@@ -105,6 +118,56 @@ impl Library {
             assert_eq!(gone, deleted);
         }
         stats
+    }
+
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.path(name)).unwrap();
+    }
+
+    fn mode(&self, name: &str, mode: u32) {
+        std::fs::set_permissions(self.path(name), PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    /// Nobody can read the file from now on. False for root, who can all the same.
+    fn lock(&self, name: &str) -> bool {
+        self.mode(name, 0o000);
+        std::fs::File::open(self.path(name)).is_err()
+    }
+
+    fn unlock(&self, name: &str) {
+        self.mode(name, 0o644);
+    }
+
+    fn time(&self, name: &str) -> SystemTime {
+        let meta = std::fs::metadata(self.path(name)).unwrap();
+        meta.modified().unwrap()
+    }
+
+    fn set_time(&self, name: &str, time: SystemTime) {
+        let file = std::fs::File::options()
+            .append(true)
+            .open(self.path(name))
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// Three songs, and a WAV without a title.
+    fn with_wav() -> Library {
+        let lib = Library::with(3);
+        common::write_wav(&lib.path("a.wav"), &[1; 400]);
+        scan_directory_with(&lib.db, &lib.root, &options()).unwrap();
+        assert_eq!(lib.names(), ["1", "2", "3", "a"]);
+        lib
+    }
+
+    /// Something that is no song that musefs serves, as large as `like` and with its time.
+    fn write_other(&self, name: &str, start: &[u8], like: &str) {
+        let size = std::fs::metadata(self.path(like)).unwrap().len();
+        let time = self.time(like);
+        let mut bytes = start.to_vec();
+        bytes.resize(usize::try_from(size).unwrap(), 0);
+        std::fs::write(self.path(name), bytes).unwrap();
+        self.set_time(name, time);
     }
 
     fn title(&self, id: i64) -> String {
@@ -505,4 +568,297 @@ fn no_title_plays_another_song_whatever_is_renamed() {
         refused > 100 && updated > 50 && pruned > 10,
         "{refused} {updated} {pruned}"
     );
+}
+
+const RF64: &[u8] = b"RF64\xFF\xFF\xFF\xFFWAVEds64";
+
+/// A file is renamed over another song and cannot be read (#935). What tells it is the
+/// track that it had, which stays until it can be read.
+#[test]
+fn a_file_that_cannot_be_read_keeps_the_track_it_had() {
+    for (replaced, opts) in [
+        (false, options()),
+        (false, pruning()),
+        (true, options()),
+        (true, pruning()),
+    ] {
+        let lib = Library::with(3);
+        lib.rename("1", "2");
+        if replaced {
+            lib.write("1", 5);
+        }
+        if !lib.lock("2") {
+            return;
+        }
+        let failed = 1 + u64::from(replaced);
+        for _ in 0..2 {
+            let stats = lib.revalidate(&opts);
+            did(&stats, 0, 1, failed);
+            assert_eq!((stats.pruned, stats.missing), (0, u64::from(!replaced)));
+            assert_eq!(lib.plays("1"), mine(1, None));
+        }
+        lib.unlock("2");
+        for _ in 0..2 {
+            let stats = lib.revalidate(&opts);
+            did(&stats, 0, 1, failed);
+            assert_eq!(stats.pruned, 0);
+            assert_eq!(lib.plays("1"), mine(1, None));
+            assert_eq!(lib.plays("2"), mine(2, None));
+        }
+        lib.rename("2", "1");
+        lib.write("2", 2);
+        did(&lib.revalidate(&opts), 2, 1, 0);
+        for song in 1..=3 {
+            assert_eq!(lib.plays(&song.to_string()), mine(song, Some(song)));
+        }
+    }
+}
+
+/// A file that nobody can read, and that is still its own track's, holds back nothing.
+#[test]
+fn a_chmod_holds_nothing_back() {
+    let lib = Library::with(4);
+    for name in ["1", "2", "3", "4"] {
+        lib.mode(name, 0o600);
+    }
+    did(&lib.revalidate(&pruning()), 4, 0, 0);
+    lib.remove("4");
+    lib.write("1", 1);
+    if !lib.lock("2") {
+        return;
+    }
+    let stats = lib.revalidate(&pruning());
+    did(&stats, 1, 1, 1);
+    assert_eq!(stats.pruned, 1);
+    lib.remove("1");
+    lib.lock("3");
+    let stats = lib.revalidate(&pruning());
+    did(&stats, 0, 0, 2);
+    assert_eq!(stats.pruned, 1);
+}
+
+/// It delays the other track, and nothing is lost by that.
+#[test]
+fn an_unrelated_file_with_the_same_size_and_time_only_delays_a_track() {
+    let lib = Library::with(4);
+    let time = lib.time("1");
+    let audio = [&[0xFF, 0xF8, 0, 1][..], &1u32.to_be_bytes().repeat(9_000)].concat();
+    common::write_flac(&lib.path("1"), &["TITLE=a new version"], &audio);
+    // Another file than it was, or its inode would say that it is its own track's.
+    lib.write("aside", 4);
+    lib.set_time("aside", time);
+    lib.rename("aside", "4");
+    if !lib.lock("4") {
+        return;
+    }
+    did(&lib.revalidate(&pruning()), 0, 2, 2);
+    lib.unlock("4");
+    did(&lib.revalidate(&pruning()), 2, 2, 0);
+    for song in 1..=4 {
+        assert_eq!(lib.plays(&song.to_string()), mine(song, Some(song)));
+    }
+}
+
+/// The inode still tells it, where the store has one, unless its size is another one too.
+#[test]
+fn a_file_that_was_touched_after_its_rename_is_known_by_its_inode() {
+    for grown in [false, true] {
+        let lib = Library::with(3);
+        let track = lib.db.get_track_by_path(&lib.path("1")).unwrap().unwrap();
+        if track.backing_ino.is_none() {
+            return;
+        }
+        lib.rename("1", "2");
+        if grown {
+            use std::io::Write;
+            let file = std::fs::File::options().append(true).open(lib.path("2"));
+            file.unwrap().write_all(&[0; 7]).unwrap();
+        }
+        lib.set_time("2", SystemTime::UNIX_EPOCH);
+        if !lib.lock("2") {
+            return;
+        }
+        assert_eq!(lib.revalidate(&pruning()).pruned, u64::from(grown));
+        lib.unlock("2");
+        let refused = lib.revalidate(&pruning());
+        did(&refused, u64::from(grown), 1, u64::from(!grown));
+    }
+}
+
+/// A limit: such a file passes for the one its own track had, whatever its inode says.
+#[test]
+fn a_file_with_the_size_and_time_of_the_song_it_replaced_is_not_known() {
+    let lib = Library::with(4);
+    lib.set_time("4", lib.time("1"));
+    did(&lib.revalidate(&options()), 1, 3, 0);
+    lib.rename("1", "4");
+    if !lib.lock("4") {
+        return;
+    }
+    assert_eq!(lib.revalidate(&pruning()).pruned, 1);
+    lib.unlock("4");
+    did(&lib.revalidate(&pruning()), 1, 2, 0);
+    assert_eq!(lib.plays("4"), mine(4, Some(1)));
+}
+
+/// An update without checksums can clear the fingerprint of a file that still has it.
+#[test]
+fn an_update_without_checksums_does_not_clear_what_may_be_needed() {
+    for (tier, updated) in [(ChecksumTier::None, 0), (ChecksumTier::Fingerprint, 1)] {
+        let lib = Library::with(3);
+        let time = lib.time("1");
+        std::fs::copy(lib.path("1"), lib.path("2")).unwrap();
+        lib.set_time("2", time);
+        lib.mode("1", 0o600);
+        if !lib.lock("2") {
+            return;
+        }
+        let mut opts = options();
+        opts.checksum = tier;
+        did(&lib.revalidate(&opts), updated, 1, 2 - updated);
+        lib.unlock("2");
+        did(&lib.revalidate(&options()), 1 - updated, 1 + updated, 1);
+        assert_eq!(lib.plays("1"), mine(1, Some(1)));
+        assert_eq!(lib.plays("2"), mine(2, None));
+    }
+}
+
+#[test]
+fn a_missing_track_without_a_fingerprint_is_kept_too() {
+    let lib = Library::with(3);
+    lib.mode("1", 0o600);
+    let mut opts = options();
+    opts.checksum = ChecksumTier::None;
+    did(&lib.revalidate(&opts), 1, 2, 0);
+    let track = lib.db.get_track_by_path(&lib.path("1")).unwrap().unwrap();
+    assert_eq!(track.fingerprint, None);
+    lib.rename("1", "2");
+    if !lib.lock("2") {
+        return;
+    }
+    assert_eq!(lib.revalidate(&pruning()).pruned, 0);
+}
+
+/// One that was read is known not to be a song, so it keeps no other track. A prune goes on
+/// deleting the track of one that musefs does not serve.
+#[test]
+fn a_file_that_was_read_and_is_no_song_holds_nothing_back() {
+    for (start, own) in [(&b"garbage"[..], 0), (RF64, 1)] {
+        let lib = Library::with_wav();
+        lib.write_other("a.wav", start, "1");
+        lib.remove("1");
+        let stats = lib.revalidate(&pruning());
+        did(&stats, 0, 2, 1);
+        assert_eq!(stats.pruned, 1 + own);
+    }
+}
+
+/// What a file that cannot be read may have had stays, also if a file that musefs does not
+/// serve has taken its place.
+#[test]
+fn the_track_of_an_unsupported_file_is_kept_for_one_that_cannot_be_read() {
+    let lib = Library::with_wav();
+    lib.rename("a.wav", "2");
+    lib.write_other("a.wav", RF64, "3");
+    if !lib.lock("2") {
+        return;
+    }
+    let stats = lib.revalidate(&pruning());
+    did(&stats, 0, 2, 2);
+    assert_eq!(stats.pruned, 0);
+}
+
+/// The scan could not read a file under its new name (#987). The other tracks go.
+#[test]
+fn a_prune_keeps_the_track_of_a_moved_file_that_no_scan_could_read() {
+    let lib = Library::with(4);
+    lib.rename("1", "9");
+    lib.remove("3");
+    if !lib.lock("9") {
+        return;
+    }
+    lib.scan();
+    let stats = lib.revalidate(&pruning());
+    did(&stats, 0, 2, 0);
+    assert_eq!((stats.pruned, stats.missing, stats.kept), (1, 1, 0));
+    assert_eq!(lib.names(), ["1", "2", "4"]);
+    lib.unlock("9");
+    lib.scan();
+    assert_eq!(lib.plays("9"), mine(1, Some(1)));
+    assert_eq!(lib.revalidate(&pruning()).pruned, 0);
+    assert_eq!(lib.names(), ["2", "4", "9"]);
+}
+
+/// It lasts until the file has a track, also if that is a new one.
+#[test]
+fn a_prune_keeps_the_track_of_a_moved_file_until_a_scan() {
+    for tier in [ChecksumTier::Fingerprint, ChecksumTier::None] {
+        let lib = Library::with(2);
+        lib.rename("1", "9");
+        for _ in 0..2 {
+            let stats = lib.revalidate(&pruning());
+            assert_eq!((stats.pruned, stats.missing), (0, 1));
+        }
+        let mut opts = options();
+        opts.checksum = tier;
+        scan_directory_with(&lib.db, &lib.root, &opts).unwrap();
+        let moved = tier == ChecksumTier::Fingerprint;
+        assert_eq!(lib.revalidate(&pruning()).pruned, u64::from(!moved));
+        assert_eq!(lib.names(), ["2", "9"]);
+        let title = if moved { "mine 1" } else { "file 1" };
+        assert_eq!(lib.plays("9"), (title.to_owned(), Some(1)));
+    }
+}
+
+/// It takes the same size and the same time, and a scan lets the track go.
+#[test]
+fn an_unrelated_file_without_a_track_keeps_one_only_until_a_scan() {
+    for (song, kept) in [(4, 1), (5, 0)] {
+        let lib = Library::with(2);
+        lib.write("9", song);
+        lib.set_time("9", lib.time("1"));
+        lib.remove("1");
+        let stats = lib.revalidate(&pruning());
+        assert_eq!((stats.pruned, stats.missing), (1 - kept, kept), "{song}");
+        lib.scan();
+        assert_eq!(lib.revalidate(&pruning()).pruned, kept);
+        assert_eq!(lib.names(), ["2", "9"]);
+    }
+}
+
+/// No scan gives such a file a track. The one that it keeps is that of a missing file, not of
+/// one that musefs does not serve.
+#[test]
+fn a_file_that_no_scan_takes_keeps_a_missing_track_for_good() {
+    let lib = Library::with_wav();
+    lib.write_other("b.wav", RF64, "1");
+    lib.remove("1");
+    scan_directory_with(&lib.db, &lib.root, &options()).unwrap();
+    assert_eq!(lib.revalidate(&pruning()).pruned, 0);
+    lib.write_other("c.wav", b"garbage", "a.wav");
+    lib.write_other("a.wav", RF64, "3");
+    assert_eq!(lib.revalidate(&pruning()).pruned, 1);
+    assert_eq!(lib.names(), ["1", "2", "3"]);
+    lib.remove("b.wav");
+    assert_eq!(lib.revalidate(&pruning()).pruned, 1);
+    assert_eq!(lib.names(), ["2", "3"]);
+}
+
+/// A file without a track does not show that the storage is there.
+#[test]
+fn a_file_that_may_have_moved_is_no_sign_that_the_library_is_there() {
+    let lib = Library::with(3);
+    lib.rename("1", "9");
+    lib.remove("2");
+    lib.remove("3");
+    let mut opts = pruning();
+    opts.prune_confirmed = false;
+    let refused = revalidate_with(&lib.db, &lib.root, &opts);
+    assert!(matches!(
+        refused,
+        Err(musefs_core::CoreError::LibraryMissing { tracks: 3, .. })
+    ));
+    assert_eq!(lib.names(), ["1", "2", "3"]);
+    assert_eq!(lib.revalidate(&pruning()).pruned, 2);
+    assert_eq!(lib.names(), ["1"]);
 }

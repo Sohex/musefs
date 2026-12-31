@@ -553,6 +553,12 @@ for the update. Its size cannot stand in for that: a tag after the audio changes
 fingerprint. The stamp that a file had then goes into the pipeline with it: one with
 another stamp when it is probed for the update counts as changed while being read.
 
+A file that cannot be read has no fingerprint to go by, only its stamp ([#935](https://github.com/Sohex/musefs/issues/935)).
+`Lookalikes` matches that with the stamps in the store: the same size, and the same mtime or stored inode. If
+it is not that of its own track and is that of another, the other one is not updated, unless that
+leaves its fingerprint as it is: with `--checksum=none` it may not. A prune keeps it as well. It only counts if opening
+or reading the file failed, not if what was read is no song that musefs serves.
+
 ### `--prune`
 
 Deletion is opt-in via `--prune`, which removes tracks under the scanned
@@ -572,7 +578,9 @@ folders, and each once more after its folder, so a drive that comes or goes duri
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at
 the file and the folders above it one last time, and requires the row to be as it was when
 the pass began, since another scan may have pointed it at a moved file or a plugin tagged
-it. A root, or a target inside it, that has become a link by the start of its pass fails
+it. A missing file's track is also kept if `Lookalikes` finds it among the files of the walk that have no
+track ([#987](https://github.com/Sohex/musefs/issues/987)). Those are not opened, and they do not count as a sign that
+the storage is there. It changes no exit code, so that one such file does not stop a prune that runs by itself. A root, or a target inside it, that has become a link by the start of its pass fails
 the pass. `ingest_unit` looks
 at the file again as well, and stores nothing of one that has been replaced since it was
 read: no update, no new track, and no move of another track to it. `--dry-run` (`preview_prune`)
