@@ -2631,3 +2631,68 @@ alternatives = """
 - Nothing, until the size is a problem.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "the-archive-workflow-keeps-its-branch"
+proposed = 2026-12-31
+change = """
+This changes one part of `old-sign-offs-are-archived`: what the workflow does if the branch for the archive file is there already. It said that it does nothing.
+  - If a pull request was ever opened from that branch, open, closed or merged, it does nothing, as before.
+  - If there was none, it opens one from the branch as it is. It does not push to the branch.
+  - It never deletes a branch. If the pull request cannot be opened, the job fails and the branch stays, so the next run can go on from there. The next run comes
+    with the next change of this file on the main branch, or is started by hand.
+"""
+direction = "adds"
+where = [".github/workflows/archive-sign-offs.yml"]
+reason = """
+As it was built, the workflow deletes the branch if the pull request cannot be opened, since the next run would do nothing otherwise. Deleting remote branches
+needs the maintainer's permission, and the signed entry does not mention it. It could also take away the branch of a pull request that was opened, if only the
+answer of GitHub was lost.
+"""
+cost = """
+- A branch can stay behind without a pull request until the next run.
+- A pull request that is opened later is from the state of the main branch at the time of the first run, so it can need an update before it is merged.
+- Once its pull request was closed without a merge, the workflow does not propose that move again. The closed one has to be opened again by hand.
+"""
+alternatives = """
+- Never delete, and do nothing if the branch is there, as signed: simplest, but after a failure someone has to open the pull request by hand.
+- Allow the workflow to delete the branch that it has just pushed: nothing stays behind, but it is an exception to the rule, and a lost answer can close a good
+  pull request.
+- A new branch name for each run: no failure is in the way of the next run, but there can be several pull requests for one move.
+"""
+signed_off = ""
+
+[change.found_during_work]
+discovered = "The workflow deletes a remote branch when `gh pr create` fails. Nobody had allowed that, and the signed entry left no other way to try again."
+not_apparent = "The entry was written without looking at what happens between the push of the branch and the opening of the pull request. A review of #979 found it."
+commit = "1125fd45b54e665090f294eaa5e04c8593a4b839"
+
+[[change]]
+id = "sign-off-check-skips-the-archive-for-markers"
+proposed = 2026-12-31
+change = """
+Point 4 of `sign-off-check` does not look for markers in the files of the archive, `docs/sign-offs/` with four digits and `.toml`, as it does not in this file
+since `sign-off-check-looks-for-markers-in-their-own-language`. All other checks of the archive stay: every entry in it has to be word for word as it was signed.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
+reason = """
+An entry that mentions `shellcheck disable`, `yamllint disable` or `ignore = ` passes here, but when it is archived its lines are new in the other file, and
+the check fails. The pull request of the workflow could then only be merged with an entry of its own. Tried with such an entry, it failed. The first move
+is not affected.
+"""
+cost = """
+None known. These files only hold entries, and nothing reads them but the check.
+"""
+alternatives = """
+- Leave out only lines that were in this file before: narrower, but more code for text that has no effect in either place.
+- Nothing, and reword such entries before they are signed: that depends on being remembered, and a signed one cannot be changed.
+"""
+signed_off = ""
+
+[change.found_during_work]
+discovered = "An entry whose text mentions a marker of no certain language makes the check fail once it is archived."
+not_apparent = """
+The exemption of this file was decided before the archive was, and it was not looked at again when the archive was added. The rehearsal of the first move passed,
+since no entry in it has such a text. A review of #979 found it."""
+commit = "1125fd45b54e665090f294eaa5e04c8593a4b839"
