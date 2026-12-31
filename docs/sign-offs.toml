@@ -2288,3 +2288,26 @@ alternatives = """
 - Nothing: the overlaps and the failing scan stay tested with a simulated Lidarr only, and the switch of link mode not at all.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "a-refused-upgrade-is-noted-on-the-old-row"
+proposed = 2026-12-30
+change = """
+A correction of `real-lidarr-on-a-bad-day`. It says that the row of the refused file's old track is as it was, tags included. One thing in it does change, and
+is meant to: the plugin's own marker, `musefs_lidarr_managed`, notes for each album whether it has left the file, and that goes from `false` to `true`. The
+test expects just this one change, and everything else in the row as it was.
+"""
+direction = "loosens"
+where = ["scripts/lidarr-e2e/run-e2e.sh"]
+reason = """
+Lidarr has another file for the album by then, so the note is right, and the guide describes it under "The ownership marker". The entry was written without
+looking at the marker. The test as signed fails on a plugin that does what it should.
+"""
+cost = """
+None known. A row that lacks the note, or has any other change in the tags or in how many pictures it has, still fails the test.
+"""
+alternatives = """
+- Leave the whole marker out of the comparison: simpler, but a wrong marker would go unnoticed.
+- Do not note it until a good file comes: the test could stay as signed, but the plugin would change, and what goes along with an upgrade depends on the note.
+"""
+signed_off = ""
