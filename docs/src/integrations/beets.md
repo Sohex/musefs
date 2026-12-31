@@ -138,7 +138,7 @@ your own files, so a player shows the tags in those and not the ones in the moun
 ```yaml
 smartplaylist:
   dest_regen: yes
-  relative_to: /path/to/music    # the same folder as `directory:`
+  relative_to: /path/to/music    # the same folder as `directory:`; from beets 2.15 on, `library` will do
   prefix: /path/to/mount/        # the full path, with a / at the end
   # and your playlist_dir and playlists, as usual
 ```
@@ -150,8 +150,8 @@ beet musefs
 beet splupdate
 ```
 
-The other way round, a playlist can name a path that the mount does not have yet. Do not count on `smartplaylist` to
-update them by itself: with beets 2.14 and 2.15 it did not when we tried it.
+The other way round, a playlist can name a path that the mount does not have yet. `smartplaylist` is meant to
+update the playlists by itself too, but up to beets 2.15.0 [it does not](https://github.com/beetbox/beets/issues/7280).
 
 `smartplaylist` works the paths out by itself and does not look at the mount, so some tracks do not match:
 
