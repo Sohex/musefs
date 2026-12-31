@@ -755,7 +755,7 @@ mod tags_for_tracks_tests {
         let a = db.upsert_track(&new_track("/a.flac")).unwrap();
         // 4097 text rows -> TooManyValues on get_tags.
         {
-            let tx = db.conn.unchecked_transaction().unwrap();
+            let tx = db.write_tx().unwrap();
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO tags (track_id, key, value, ordinal) VALUES (?1, 'k', 'v', ?2)",

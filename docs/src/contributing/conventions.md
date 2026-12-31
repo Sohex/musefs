@@ -20,6 +20,13 @@
 - **Lint policy.** `clippy::pedantic` minus a few intentional/noisy groups,
   defined in the root `Cargo.toml` under `[workspace.lints]`. The hook and
   CI deny all warnings.
+- **Transactions say which kind they are.** To write, start one with
+  `Db::write_tx`, or with `TransactionBehavior::Immediate` where there is no
+  `Db`: it takes the write lock before the first read. Only to read, say
+  `Deferred`. `clippy.toml` refuses rusqlite's `transaction()` and
+  `unchecked_transaction()`, which start without the lock and do not show it.
+  It does not see a write that says `Deferred`, a transaction started as SQL
+  text, or a read and a write with no transaction around them.
 - **Unsafe code.** `unsafe_code = "deny"` is set for the workspace members in
   the root `Cargo.toml` (`[workspace.lints.rust]`); the standalone `fuzz/`
   crate is outside the workspace and is not covered. A genuinely-necessary

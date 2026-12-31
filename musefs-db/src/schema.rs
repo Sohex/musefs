@@ -1,5 +1,5 @@
 use crate::Result;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 const MIGRATION_V1: &str = r"
 CREATE TABLE tracks (
@@ -2347,7 +2347,7 @@ fn columns(conn: &Connection, table: &str) -> crate::Result<Vec<String>> {
 pub(crate) fn check_before_open(conn: &Connection) -> crate::Result<bool> {
     // One read, or a store that another process is creating could show its old version
     // with its new tables.
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
     let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if found > LATEST_VERSION {
         return Err(crate::error::DbError::StoreTooNew {
