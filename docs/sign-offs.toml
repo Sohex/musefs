@@ -2317,11 +2317,19 @@ id = "beets-m4a-covers-are-jpeg-or-png"
 proposed = 2026-12-31
 change = """
 The beets plugin no longer gives an M4A (or M4B) a cover that is neither JPEG nor PNG, going by the type that it finds for the picture today. Such a track
-keeps the pictures that the store has for it, and its tags are synced as before. The sync warns once for each such cover, names it, and says that
-`cover_format: JPEG` under `fetchart` has beets convert the covers it fetches. All other formats get the cover as they do today, WebP included.
+keeps the pictures that the store has for it, and its tags are synced as before. All other formats get the cover as they do today, WebP included.
+The sync says so once for each distinct cover that it skips, however many tracks share it: which cover, and that `cover_format: JPEG` under `fetchart` has
+beets convert the covers it fetches. That shows at beets' normal verbosity, without `-v`, for `beet musefs` and for the sync at the end of another command.
+It is printed as the summary is (`ui.print_`), not logged as a plugin warning. A sync that skips no cover prints nothing more than today.
 In the guarantee "The beets plugin changes only the tags that it wrote", the limit "beets art replaces a track's pictures, when the album has any" gets
-this exception. A new test syncs a WebP cover to an M4A with a PNG embedded, to one with none, and to a FLAC and an MP3, and reads the served files with
-mutagen, which musefs shares no code with. The guide says the same under "What is synced".
+this exception. The guide says the same under "What is synced". New tests run the real beets and `musefs`, and read the served files with mutagen, which
+musefs shares no code with:
+  - A WebP cover is synced to an M4A with a PNG embedded, to one with none, and to a FLAC and an MP3. The first M4A serves its PNG, the second no picture,
+    and the other two the WebP.
+  - A JPEG cover is synced to M4As that have another picture embedded, or none. Then the album's cover becomes a WebP and a tag is edited in beets, and it
+    is synced again. Each M4A serves the JPEG of the first sync, byte for byte and as its only picture, with the new tag.
+  - Several M4As share the skipped cover: the output without `-v` names it exactly once in each sync, and again in the next. Two albums with a cover each
+    give two messages. A sync that is run by another beets command gives it too, and one with only JPEG and PNG covers gives none.
 """
 direction = "loosens"
 where = [
@@ -2340,7 +2348,7 @@ cost = """
 - An M4A without a picture in the store shows no cover until the user converts it. A player that goes by the bytes and not by the stated type may show the
   WebP today, and will not any more.
 - If the album's cover changes from a JPEG to a WebP, the M4A keeps the old one.
-- The warning comes with each sync of such an album until the cover is converted.
+- The message comes with each sync of such an album until the cover is converted, also after an import or another command, and cannot be turned off.
 - A store that has a WebP for an M4A already keeps it, until a JPEG or PNG cover is synced or `--restore-backing` puts back what the file has. That also puts
   back the file's own tags in place of what other tools wrote.
 - Other tools that write a WebP for an M4A to the store are not covered. Nor is a GIF or BMP that is named `.jpg`, which the plugin takes for a JPEG.
