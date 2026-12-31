@@ -689,3 +689,43 @@ signed_off = "Conor Futro"
 discovered = "That the new sentence in the guide is a promise, which needs an entry in the guarantees."
 not_apparent = "It could have been seen before. It was missed when the first entry was written, and came up when the docs were."
 commit = "025b4a64891f3fbd67def68312254cf17b017f71"
+
+[[change]]
+id = "beets-a-folder-in-place-of-a-file-during-a-run"
+proposed = 2026-12-31
+change = """
+A limit is documented that both beets guarantees have, today as well. In the guarantees, under "The beets plugin changes only the tags that it wrote", this is
+added to the limits, word for word:
+
+- If a folder, or a link to one, takes the place of a file while `musefs` runs, all that is in it is taken. With `--restore-backing`, the tags and
+  pictures of its tracks are then replaced by what is in the files. The plugin looks before each run, but not during one.
+
+And under "A beets sync adds only the files that beets knows":
+
+- If a folder, or a link to one, takes the place of a file while `musefs` runs, the files in it can be added.
+
+In the guide for beets, under "Tags you remove", after what `--restore-backing` replaces:
+
+Do not put a folder in the place of one of the files while it runs: the tags of the songs in it would be replaced too.
+"""
+direction = "loosens"
+where = ["docs/src/contributing/guarantees.md", "docs/src/integrations/beets.md"]
+reason = """
+Found in a review of #989 and reproduced. The plugin gives `musefs` paths, and `musefs` takes a folder whole. The plugin now looks before each run, which leaves the
+time of the run itself. Nobody is known to have met it, and it takes a song's exact path turning into a folder in that time. The maintainer decided in the
+review that it is to be documented.
+"""
+cost = """
+The two promises have an exception more. How long the time is depends on how many files the run has.
+"""
+alternatives = """
+- An option of `scan` and `revalidate` to refuse folders: closes it, but is a flag, a promise and a newest version to ask for in the plugins, for a case that has to be
+  constructed. The maintainer decided against it.
+- Leave it undocumented: the promises then say more than what is so.
+"""
+signed_off = ""
+
+[change.found_during_work]
+discovered = "That a file can become a folder between the plugin's look and the run of `musefs`, whose tracks are then taken."
+not_apparent = "The guarantee has a test for a folder that is there from the start. That one can come later was seen only in the review."
+commit = "b550eff766dd271a1719887505b574cbfd6c569d"
