@@ -369,6 +369,46 @@ fn nothing_is_pruned_if_a_refused_file_changed_since_it_was_decided_on() {
     }
 }
 
+/// A pass says once how many tracks were kept or refused, and what to do. One with none of
+/// them does not say it of 0.
+#[test]
+fn how_many_tracks_were_kept_or_refused_is_said_only_if_there_are_any() {
+    use crate::warn_limit::log_capture::{install, messages_containing};
+    install();
+    // No other test has as many, and all of them share what is captured.
+    let names: Vec<String> = (0..29).map(|n| format!("old/{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let lib = Library::with(&names);
+    lib.write("stays", 99);
+    scan_directory(&lib.db, &lib.root).unwrap();
+    let mut opts = ScanOptions {
+        prune: true,
+        prune_recursive: true,
+        ..ScanOptions::default()
+    };
+    revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+    std::fs::rename(lib.place("old"), lib.place("new")).unwrap();
+    for follow_symlinks in [false, true] {
+        opts.follow_symlinks = follow_symlinks;
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        assert_eq!((stats.missing, stats.pruned), (29, 0));
+    }
+    let said = messages_containing("29 track(s) were kept because their files may have moved");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("run `musefs scan`, and"), "{said:?}");
+    assert!(
+        said[1].contains("run `musefs scan` without --follow-symlinks, and"),
+        "{said:?}"
+    );
+    for none in [
+        "0 track(s) were kept because their files may have moved",
+        "0 track(s) were not updated, because",
+    ] {
+        let said = messages_containing(none);
+        assert!(!said.iter().any(|line| line.starts_with(none)), "{said:?}");
+    }
+}
+
 /// One that is replaced by a file that musefs does not serve has changed as well. A prune
 /// does not go by that before the next run has looked at it.
 #[test]
