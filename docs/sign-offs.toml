@@ -2310,4 +2310,4 @@ alternatives = """
 - Leave the whole marker out of the comparison: simpler, but a wrong marker would go unnoticed.
 - Do not note it until a good file comes: the test could stay as signed, but the plugin would change, and what goes along with an upgrade depends on the note.
 """
-signed_off = ""
+signed_off = "Conor Futro"
