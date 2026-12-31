@@ -860,3 +860,31 @@ not_apparent = """
 #990 is about a mount that nobody uses, and its entry left it as it was when a request may try again. The gap showed once the ways for a refresh to fail were gone through
 for the timer. By then the work on #990 had changed files that this entry names."""
 commit = "504919fd0855d5e6c4ec9431499b1c4f87a37365"
+
+[[change]]
+id = "sign-off-for-an-issue-that-joins-a-pull-request"
+proposed = 2026-12-31
+change = """
+In `CLAUDE.md`, under "Material Changes", this follows the sentence that ends in "Go on with it only once it is signed off.":
+"If an issue joins a pull request that has already changed files its entry names, and it was found during that work, the entry needs `found_during_work`."
+Nothing else changes: not when a sign-off is needed, not what the check fails for, and not that the note has to be true.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+`CLAUDE.md` has several issues of a session go into one pull request, and the check goes by file over all of it. It does not say what follows for an entry that is written when the
+pull request has changed the same files already. With #996 in #997, Claude read "comes up during the work" as work on the same issue and left the note out. The maintainer
+signed, and the check failed once the fix was tried. The entry had to be written and signed again. The maintainer and Claude have this problem, users of musefs do not.
+"""
+cost = """
+- One more sentence to read and to follow.
+- It does not say what to do with an issue that was not found during that work. That one still fails the check, and has to go into another pull request, as the entry
+  `sign-off-check` says.
+"""
+alternatives = """
+- Also say that such an issue goes into another pull request: it covers both cases, but it is an exception to "Several issues in one session go into one pull request".
+- Say it in the head of `docs/sign-offs.toml` instead: it is next to the fields, but it was the reading of `CLAUDE.md` that went wrong.
+- Have the check name `found_during_work` when it fails for the order: it cannot be missed, but it comes after the signature, and could invite a note that is not true.
+- Nothing: what is there can be read that way already, and the check finds it before a merge.
+"""
+signed_off = ""
