@@ -83,6 +83,17 @@ impl Idle {
         self.core.telemetry().refresh_generation
     }
 
+    /// Wait until no request can have a look left that would find the next edit.
+    ///
+    /// A request starts its look before it is answered, and only one is queued or under way at
+    /// a time. So the first to end from now on is the last that a request can have started.
+    fn await_the_look_of_a_request(&self) {
+        let answered = Instant::now();
+        await_that("the mount never looked for edits", || {
+            self.core.last_look_for_test() > answered
+        });
+    }
+
     fn await_refresh_after(&self, before: u64) {
         await_that("the idle mount never took up the edit", || {
             self.refreshes() > before
@@ -100,8 +111,7 @@ fn await_that(or_else: &str, done: impl Fn() -> bool) {
 
 fn the_first_listing_after_an_edit_is_right(interval: Duration) {
     let mount = Idle::mount(interval, false);
-    // A listing can start a look that is still under way, and that must not find the edit.
-    std::thread::sleep(Duration::from_millis(300));
+    mount.await_the_look_of_a_request();
     let before = mount.refreshes();
     mount.retitle("after");
     mount.await_refresh_after(before);

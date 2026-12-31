@@ -929,6 +929,12 @@ impl Musefs {
         last.failed.then_some(last.ended)
     }
 
+    /// When the last look for edits ended, whether it failed or not.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_look_for_test(&self) -> Instant {
+        crate::lock::lock_recover(&self.last_look, "last_look").ended
+    }
+
     /// Backdates `last_poll` so the next `poll_refresh` is past the debounce
     /// window, letting tests cross the window deterministically without sleeping.
     #[cfg(any(test, feature = "test-support"))]
