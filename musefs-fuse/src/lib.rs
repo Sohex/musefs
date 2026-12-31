@@ -1760,6 +1760,18 @@ impl Refresher {
     /// thread and the pool, so the refresh lane may wait for them, and neither of those
     /// two may ever wait for the refresh.
     fn fire(&self) {
+        self.fire_if(|| true);
+    }
+
+    /// [`fire`](Self::fire) for the timer, which keeps its pause where a request need not:
+    /// after some failures `poll_due` lets one try again at once.
+    fn fire_when_idle(&self) {
+        self.fire_if(|| self.core.until_next_look().is_zero());
+    }
+
+    /// `still_due` is asked once the gate is taken. No refresh can end from then on, so one that
+    /// a request started, and that failed since the caller looked, is not missed.
+    fn fire_if(&self, still_due: impl FnOnce() -> bool) {
         if !self.core.poll_due() {
             return;
         }
@@ -1775,6 +1787,9 @@ impl Refresher {
         // un-run closure drops the guard and clears `pending`, so the gate
         // can't stick `true` forever and silently disable refresh (#369).
         let guard = PollPendingGuard(Arc::clone(&self.pending));
+        if !still_due() {
+            return;
+        }
         let core = Arc::clone(&self.core);
         let notifier = Arc::clone(&self.notifier);
         let sent = Arc::clone(&self.sent_attrs);
@@ -1858,7 +1873,7 @@ fn look_when_due(refresher: &Refresher, told: &Receiver<Idle>) {
         // A request may have looked in the meantime, and then it is not time yet.
         wait = refresher.core.until_next_look();
         if wait.is_zero() {
-            refresher.fire();
+            refresher.fire_when_idle();
             wait = refresher.core.look_again_after();
         }
     }
@@ -3505,6 +3520,48 @@ mod tests {
         drop(fs);
         assert!(!pending.load(Ordering::SeqCst), "it did not wait");
         refresh.join().unwrap();
+    }
+
+    /// A request's refresh can fail after the timer saw that it was time, and before it takes the
+    /// gate. The interval is zero, so a request may try again at once.
+    #[test]
+    fn the_timer_keeps_its_pause_if_a_refresh_failed_since_it_looked() {
+        let (_d, fs) = test_fs();
+        let refresher = &fs.refresher;
+        fs.core.force_rebuild_errors_for_test(true);
+        fs.core.mark_needs_rebuild_for_test();
+        let last_failure = || {
+            refresher.lane.join();
+            fs.core.last_failed_look_for_test()
+        };
+        assert!(last_failure().is_none());
+
+        // The timer has seen that it is time. Then the request comes.
+        fs.fire_poll_refresh();
+        let failed = last_failure();
+        assert!(failed.is_some());
+        assert!(fs.core.poll_due(), "a request may try again at once");
+        refresher.fire_when_idle();
+        assert_eq!(last_failure(), failed, "the timer tried again at once");
+
+        // It gave the gate back, and tries again once the pause is over.
+        std::thread::sleep(fs.core.until_next_look());
+        refresher.fire_when_idle();
+        assert!(last_failure() > failed);
+    }
+
+    /// Asked any earlier, the answer could be out of date by the time the gate is taken.
+    #[test]
+    fn whether_it_is_still_time_is_asked_with_the_gate_taken() {
+        let (_d, fs) = test_fs();
+        let pending = || fs.refresher.pending.load(Ordering::SeqCst);
+        let mut asked = false;
+        fs.refresher.fire_if(|| {
+            asked = pending();
+            false
+        });
+        assert!(asked);
+        assert!(!pending(), "the gate stays taken");
     }
 
     #[test]

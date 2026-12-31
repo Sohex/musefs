@@ -28,10 +28,11 @@ no tracks and a prune only those of files that are gone. To be rid of them, move
 makes a new one. **That loses every tag and picture that you edited in the store with something other than beets.** Files outside
 `directory`, and symlinked ones, are now added too ([#989](https://github.com/Sohex/musefs/issues/989)).
 
-**Edits in an idle mount.** There is nothing to do. A mount now looks for edits in the store every `--poll-interval-ms`, also
-while nobody uses it, so the first listing after an edit has the new names. If you set a very low value, that now costs a
-little all the time, and more while a long scan runs ([how it works](guide/tuning.md#how-soon-edits-show-up)). If a script
-of yours lists the mount twice for this, once is enough, but it still has to wait for the interval and the refresh
+**Edits in an idle mount.** There is nothing to do. A mount now looks for edits in the store every
+`--poll-interval-ms`, also while nobody uses it, so the first listing after an edit has the new names once that time
+and the refresh are over. If you set a very low value, that now costs a little all the time, and more while a long
+scan runs ([how it works](guide/tuning.md#how-soon-edits-show-up)). If a script of yours lists the mount twice for
+this, once is enough, but it still has to wait for the interval and the refresh
 ([#990](https://github.com/Sohex/musefs/issues/990)).
 
 **Pruning.** There is nothing to do. If you prune without a scan after moving files, more tracks may stay than before: those

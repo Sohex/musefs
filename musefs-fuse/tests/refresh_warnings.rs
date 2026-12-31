@@ -33,6 +33,7 @@ impl log::Log for Logger {
 }
 
 const REFRESH: &str = "poll_refresh_notify failed";
+const SLOW_WAY: &str = "incremental tree mutation failed";
 const READ: &str = "read(";
 
 /// The lines at `level` that begin with `what`.
@@ -108,8 +109,21 @@ fn failed_refreshes_and_failed_reads_have_a_limit_each() {
         if !core.telemetry().refresh_needs_rebuild && !core.refresh_in_progress_for_test() {
             break lines(Level::Debug, REFRESH).len();
         }
-        assert!(begun.elapsed() < Duration::from_secs(25));
+        assert!(begun.elapsed() < Duration::from_secs(20));
     };
+    // A refresh that takes the slow way warns out of the same limit, which is used up.
+    core.force_apply_failure_for_test(true);
+    let changed = rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("UPDATE tags SET value = 'New' WHERE key = 'title'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    while lines(Level::Debug, SLOW_WAY).is_empty() {
+        assert_eq!(lines(Level::Warn, SLOW_WAY), [""; 0]);
+        assert!(begun.elapsed() < Duration::from_secs(25));
+        assert!(!mountpoint.path().join("no such name").exists());
+    }
+    let left_out = left_out + lines(Level::Debug, SLOW_WAY).len();
     std::thread::sleep(Duration::from_secs(32).saturating_sub(begun.elapsed()));
     while core.telemetry().serve_warns_suppressed < 5 {
         assert!(begun.elapsed() < Duration::from_mins(1));
