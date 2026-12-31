@@ -136,7 +136,7 @@ appending `-v` to the command after the image name. If the container exits with 
 | `warning: N track(s) have not been re-probed since the store was upgraded …` | Run [`musefs revalidate`](upgrading.md#the-revalidate-afterwards). |
 | `upgrading store schema at …; this is irreversible …` | The store is being [upgraded](upgrading.md). Older versions will not open it. |
 | `the kernel would not drop …` | The kernel goes on using an old name or old contents. The name can stay until its cache time is over, the contents under `--keep-cache` for longer. Mount again to be rid of it, and please report it. |
-| `incremental tree mutation failed …; falling back to full rebuild`, `poll_refresh failed` | A refresh took the slow way, or will be tried again. |
+| `incremental tree mutation failed …; falling back to full rebuild`, `poll_refresh_notify failed` | A refresh took the slow way, or will be tried again. |
 
 At `error` there is only what should not happen: a bug that was caught, a scan that was cut short, or
 `track N is not shown: …`, which means a bug or a damaged store. Please report those.
@@ -179,3 +179,8 @@ read(1042) failed: backing file changed since scan: /music/a.flac (317 similar s
 
 **Those 317 are not necessarily the same failure**, nor of the same file. To see them all, use `-vv`. To count them,
 watch `musefs_serve_warns_suppressed_total` in the [metrics](tuning.md#metrics).
+
+**Refreshes have a limit of their own**, also 10 in 30 seconds, for `poll_refresh_notify failed …` and
+`incremental tree mutation failed …` together. If the store cannot be read, a mount tries again about once a second, also
+while nobody uses it. Those warnings leave room for the ones above, and say `similar refresh warnings suppressed`. The
+metric does not count them.

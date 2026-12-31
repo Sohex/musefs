@@ -248,7 +248,13 @@ successful rebuild; failures arm a retry backoff.
 ### What the kernel is told
 
 The FUSE layer fires `poll_refresh` on metadata ops (`lookup`, `readdir`,
-…) off the dispatch thread, so external edits appear **without remounting**.
+…) off the dispatch thread, so external edits appear **without remounting**. The op that
+fires it is answered from the old tree. It cannot wait: dropping a name takes a lock that the
+kernel holds until the op is answered. So a timer (`IdleLooks`) fires it as well, on the same
+lane, and a mount that nobody uses is up to date before the next listing
+([#990](https://github.com/Sohex/musefs/issues/990)). When it is due is up to
+`Musefs::until_next_look`: an interval after the last look, or a pause of at most a second after
+one that failed, of which the lane tells it.
 Polling is debounced (`--poll-interval-ms`) and rebuilds are single-flighted:
 a metadata-op storm costs at most one rebuild per interval. What a refresh reports
 is passed on to the kernel, which drops the cached attributes and pages of a file

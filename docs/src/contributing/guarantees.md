@@ -80,8 +80,10 @@ cached too, with `--keep-cache` and without.
 
 - Between a writer's commit and the end of the refresh that picks it up, a read may get
   either version, and one large read may get part of each: some of its pages can be in the
-  kernel's cache from before, while the rest are read anew. The refresh follows the first lookup or listing that reaches musefs once
-  `--poll-interval-ms` has passed.
+  kernel's cache from before, while the rest are read anew. The mount checks for edits every
+  `--poll-interval-ms`, even when idle, counted from the end of the last successful check. With `0`, an idle mount
+  checks once a second. After a failed check it tries again within about a second. A running refresh or a scheduling
+  delay can postpone a check.
 - It is about changes that the store records. A backing file that is rewritten is
   noticed when musefs next checks it, which is on every read that reaches musefs, but not
   on one that the kernel answers from its cache.
@@ -119,6 +121,13 @@ cached too, with `--keep-cache` and without.
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_the_change_log_ran_out`
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden`
 - `musefs-fuse/tests/coherence.rs::a_refresh_leaves_nothing_old_behind_when_tracks_are_hidden_and_the_log_ran_out`
+- `musefs-fuse/tests/idle_mount.rs::the_first_listing_after_an_edit_has_the_new_name`: nothing touches the mount until
+  the refresh is over.
+- `musefs-fuse/tests/idle_mount.rs::the_first_listing_after_an_edit_has_the_new_name_with_an_interval_of_zero`
+- `musefs-fuse/tests/idle_mount.rs::an_idle_mount_looks_as_often_as_it_is_told_to`
+- `musefs-fuse/tests/idle_mount.rs::an_idle_mount_tries_a_failed_refresh_again`
+- `musefs-fuse/tests/idle_mount.rs::an_idle_mount_that_folds_case_tries_a_failed_refresh_again`
+- `musefs-fuse/tests/idle_mount.rs::an_idle_mount_tries_the_rebuild_after_a_poisoned_lock_again`
 - `musefs-fuse/tests/held_dir_refresh.rs::a_held_directory_reread_after_a_refresh_cannot_point_a_name_at_another_track`
 - `musefs-core/tests/facade.rs::a_handle_is_ahead_of_the_notifications_of_a_refresh`
 - `musefs-core/tests/facade.rs::a_handle_is_ahead_of_the_notifications_of_a_full_rebuild`

@@ -529,7 +529,7 @@ exclude_re = [
     # guard: count=2
     'replace \+ with - in queue_next_entry',
     # guard: op="+" fn="queue_next_entry" rows=1
-    'musefs-fuse/src/lib\.rs:1477:50: replace \+ with \* in queue_next_entry',
+    'musefs-fuse/src/lib\.rs:1479:50: replace \+ with \* in queue_next_entry',
     # guard: count=2
     'replace \+ with \* in finish_plus_round',
     # guard: count=2
@@ -538,7 +538,7 @@ exclude_re = [
     'replace StatelessListings::with_cap -> StatelessListings with Default::default',
     'replace > with < in StatelessListings::insert',
     # and tests that wait for a refresh wait for ever, if there is none.
-    'replace MusefsFs::fire_poll_refresh with \(\)',
+    'replace Refresher::fire with \(\)',
     # guard: count=1
-    'musefs-fuse/src/lib\.rs:\d+:12: delete ! in MusefsFs::fire_poll_refresh',
+    'musefs-fuse/src/lib\.rs:\d+:12: delete ! in Refresher::fire',
 ]

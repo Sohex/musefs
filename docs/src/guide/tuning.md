@@ -22,7 +22,7 @@ All the flags:
 | [`--keep-cache <true\|false>`](#the-kernels-cache) | `true` (FreeBSD: `false`) | Keeps files in the kernel's cache after they are closed. |
 | [`--attr-ttl-ms`](#names-sizes-and-times) | `1000` | How long the kernel may go by a name, size or time that it knows. |
 | [`--trust-backing-mtime`](#names-sizes-and-times) | off | Answers `stat` without asking the disk again. |
-| `--poll-interval-ms` | `1000` | How long musefs waits before it looks for edits in the store again. |
+| [`--poll-interval-ms`](#how-soon-edits-show-up) | `1000` | How often musefs looks for edits in the store. |
 | [`--workers`](#workers) | `0` (two for each CPU) | How many things musefs does at once. |
 | [`--max-readahead-kib`](#two-that-seldom-help) | `512` | How far the kernel reads ahead. |
 | [`--max-background`](#two-that-seldom-help) | `64` | How many requests the kernel sends in the background. |
@@ -62,6 +62,22 @@ disk or NFS.
   be out of date until it is opened. Every open, and every read that reaches musefs, still checks the file's size, times and
   inode, and refuses it if one changed. A rewrite that changes none of them is not noticed, nor is what the kernel has
   cached checked ([above](#the-kernels-cache)).
+
+### How soon edits show up
+
+musefs looks for edits in the store every `--poll-interval-ms`, whether or not the mount is in use, and then refreshes the
+mount. The interval counts from the end of the last look that went well. If a look or a refresh fails, musefs tries again
+within about a second.
+
+- **A script that looks at the mount right after a sync** has to wait for the interval and for the refresh itself. A look
+  that comes too early gets the old names, and is not held up.
+- **With `0`**, each listing, lookup or `stat` that reaches musefs can have it look at once, but is itself answered as
+  things were before. A mount that nobody uses looks once a second.
+- **A higher value** saves work while a long scan or sync writes to the store. The mount refreshes up to once per interval
+  then, and with `--case-insensitive` each refresh goes through the whole library.
+
+What the kernel has cached of an edited file or name is dropped at the refresh, except
+[on FreeBSD](installation.md#freebsd) and [macOS](installation.md#macos), where it can stay for longer.
 
 ### Workers
 

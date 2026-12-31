@@ -534,6 +534,8 @@ pub struct Musefs {
     last_poll: Mutex<std::time::Instant>,
     /// Timestamp of the last failed refresh attempt; used to prevent tight retry loops.
     last_failed_refresh: Mutex<Option<std::time::Instant>>,
+    /// How and when the last look for edits ended: what [`Musefs::until_next_look`] goes by.
+    last_look: Mutex<refresh::LastLook>,
     /// Minimum time between `data_version` polls (`Duration::ZERO` disables debouncing).
     poll_interval: std::time::Duration,
     refresh_retry_backoff: std::time::Duration,
@@ -660,6 +662,7 @@ impl Musefs {
             size_cache: dashmap::DashMap::new(),
             last_poll: Mutex::new(std::time::Instant::now()),
             last_failed_refresh: Mutex::new(None),
+            last_look: Mutex::new(refresh::LastLook::now(false)),
             poll_interval,
             refresh_retry_backoff: refresh::retry_backoff_for(poll_interval),
             refreshing: AtomicBool::new(false),

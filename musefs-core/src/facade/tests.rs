@@ -2661,3 +2661,118 @@ fn a_folders_time_moves_when_what_it_lists_changes_and_only_then() {
         assert!(times > 50, "{way:?} only {times} times");
     }
 }
+
+/// The timer's schedule (#990), from given times.
+#[test]
+fn an_idle_mount_looks_when_its_interval_or_its_pause_is_over() {
+    use super::refresh::{LastLook, until_next_look};
+    use std::time::{Duration, Instant};
+    const HOUR: u64 = 3_600_000;
+    let ended = Instant::now();
+    // The interval, then the wait after a look that went well, and after one that failed.
+    for (interval, good, failed) in [
+        (0, 1000, 1000),
+        (1, 1, 100),
+        (99, 99, 100),
+        (100, 100, 100),
+        (101, 101, 101),
+        (999, 999, 999),
+        (1000, 1000, 1000),
+        (1001, 1001, 1000),
+        (HOUR, HOUR, 1000),
+    ] {
+        for (failed, wait) in [(false, good), (true, failed)] {
+            let left = |ms| {
+                let now = ended + Duration::from_millis(ms);
+                until_next_look(
+                    Duration::from_millis(interval),
+                    LastLook { ended, failed },
+                    now,
+                )
+            };
+            let what = format!("an interval of {interval} ms, failed: {failed}");
+            assert_eq!(left(0), Duration::from_millis(wait), "{what}");
+            assert_eq!(left(wait - 1), Duration::from_millis(1), "{what}");
+            assert_eq!(left(wait), Duration::ZERO, "{what}");
+            assert_eq!(left(wait + 5000), Duration::ZERO, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_look_that_is_under_way_is_asked_about_again_within_a_second() {
+    for (interval, again) in [(0, 1000), (1, 1), (200, 200), (1000, 1000), (60_000, 1000)] {
+        let (_d, fs) = fs_with_poll_interval(std::time::Duration::from_millis(interval));
+        assert_eq!(
+            fs.look_again_after(),
+            std::time::Duration::from_millis(again)
+        );
+    }
+}
+
+/// Whoever made the mount look, the timer counts from then.
+#[test]
+fn a_look_that_a_request_made_puts_off_the_timer() {
+    use std::time::Duration;
+    let interval = Duration::from_mins(1);
+    let (_d, fs) = fs_with_poll_interval(interval);
+    let long_ago = Duration::from_secs(50);
+    let left = Duration::from_secs(10);
+    let backdate = |fs: &Musefs| {
+        let ended = std::time::Instant::now().checked_sub(long_ago).unwrap();
+        *fs.last_look.lock().unwrap() = super::refresh::LastLook {
+            ended,
+            failed: false,
+        };
+    };
+    backdate(&fs);
+    assert!(!fs.poll_refresh().unwrap(), "too early to look");
+    assert!(
+        fs.until_next_look() <= left,
+        "one that did not look does not count"
+    );
+    fs.expire_poll_debounce_for_test();
+    assert!(!fs.poll_refresh().unwrap(), "it looked, and found nothing");
+    assert!(fs.until_next_look() > left);
+}
+
+/// Every way to fail has the timer wait, also those after which a request need not (#996).
+#[test]
+fn every_failed_look_has_the_timer_pause() {
+    use std::time::Duration;
+    type Fail = fn(&Musefs);
+    let ways: [(&str, Fail); 2] = [
+        ("the store cannot be read", |fs| {
+            fs.force_poll_read_errors_for_test(true);
+        }),
+        ("the rebuild after a poisoned lock", |fs| {
+            fs.mark_needs_rebuild_for_test();
+            fs.force_rebuild_errors_for_test(true);
+        }),
+    ];
+    for (what, fail) in ways {
+        let (_d, fs) = fs_with_poll_interval(Duration::from_hours(1));
+        fs.expire_poll_debounce_for_test();
+        fail(&fs);
+        assert!(fs.last_failed_look_for_test().is_none(), "{what}");
+        assert!(fs.poll_refresh().is_err(), "{what}");
+        assert!(fs.last_failed_look_for_test().is_some(), "{what}");
+        let wait = fs.until_next_look();
+        assert!(!wait.is_zero() && wait <= Duration::from_secs(1), "{what}");
+    }
+}
+
+/// A panic is caught on the refresh lane, so the timer goes on after it.
+#[test]
+fn a_look_that_panics_has_the_timer_pause() {
+    let (dir, fs) = fs_with_poll_interval(std::time::Duration::ZERO);
+    let audio = dir.path().join("a.mp3");
+    std::fs::write(&audio, [0xFF, 0xFB, 1, 2, 3, 4]).unwrap();
+    let db = musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    crate::scan::scan_directory(&db, dir.path()).unwrap();
+    let look = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs.poll_refresh_notify(|_| panic!("on purpose"))
+    }));
+    assert!(look.is_err());
+    assert!(fs.last_failed_look_for_test().is_some());
+}

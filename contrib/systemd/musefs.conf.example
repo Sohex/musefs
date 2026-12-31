@@ -38,7 +38,7 @@ MUSEFS_DB=/home/youruser/.local/share/musefs/library.db
 
 # --- Mount: tuning ----------------------------------------------------------
 
-# Debounce window (ms) for picking up external DB edits.
+# How often (ms) to look for edits in the store, also while the mount is idle.
 #MUSEFS_POLL_INTERVAL_MS=1000
 # Entry/attr cache TTL (ms) the kernel may trust before re-validating.
 #MUSEFS_ATTR_TTL_MS=1000

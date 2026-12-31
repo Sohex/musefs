@@ -23,6 +23,13 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **A mount takes up edits while nobody uses it** ([#990](https://github.com/Sohex/musefs/issues/990)). It only looked for them when
+  something used it, and that first listing still had the old names. It now looks every `--poll-interval-ms`, or once a second
+  if that is `0`. [More in the guide](guide/tuning.md#how-soon-edits-show-up).
+
+- **Warnings about failed refreshes are limited to 10 in 30 seconds** ([#990](https://github.com/Sohex/musefs/issues/990)), apart from
+  the limit for failed reads. The rest show with `-vv`.
+
 - **The beets and Picard plugins check for files that have become folders before each step of a sync**, and leave them out.
   Picard did not check at all, and beets only once, at the start. A file that becomes a folder during a step can still be
   missed ([the limit](integrations/beets.md#tags-you-remove)).

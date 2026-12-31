@@ -46,6 +46,8 @@ musefs-db = { path = "../musefs-db", features = ["test-support"] }
 musefs-format = { path = "../musefs-format", features = ["fuzzing"] }
 ogg = "0.9"
 sha2 = "0.11"
+# Edits a store as another program would.
+rusqlite = { version = "0.44", features = ["bundled"] }
 memmap2 = "0.9"
 base64 = "0.23"
 
