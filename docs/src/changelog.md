@@ -31,6 +31,9 @@ see the [Release notes](release-notes.md).
   served as a JPEG, which players could not show. The track keeps the pictures it had, and the sync names the cover. M4As
   that have such a cover already [need one more step](release-notes.md#upgrading-from-v200).
 
+- **`~` works in the beets plugin's `bin`**, as it does in `db` ([#992](https://github.com/Sohex/musefs/issues/992)). The
+  program was reported as not found.
+
 - **A file that `revalidate` cannot read no longer costs another track its tags**
   ([#935](https://github.com/Sohex/musefs/issues/935)). After a rename over another song, the file could be unreadable
   for one run, which updated or pruned the track that it had. The next run then accepted it for the other track, whose

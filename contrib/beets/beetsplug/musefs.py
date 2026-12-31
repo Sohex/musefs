@@ -212,7 +212,8 @@ class MusefsPlugin(BeetsPlugin):
         return bool(self.config["restore_backing"].get(bool))
 
     def _bin(self):
-        return self.config["bin"].get(str) or "musefs"
+        # Not as_filename(), which makes a plain name a path, and it is to be found on $PATH.
+        return os.path.expanduser(self.config["bin"].get(str) or "musefs")
 
     def _refresh(self, db_path, targets):
         """Bring the store up to date with the files, and leave every tag in it: a scan

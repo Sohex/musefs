@@ -25,6 +25,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   get it. M4As that have such a cover already
   [need one more step](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200).
 
+- **`~` works in the beets plugin's `bin`**, as it does in `db`
+  (musefs [#992](https://github.com/Sohex/musefs/issues/992)). The program was reported as not found.
+
 ### Documentation
 
 - **The beets guide says how to have `smartplaylist` name the files in a mount**, and which tracks that leaves out

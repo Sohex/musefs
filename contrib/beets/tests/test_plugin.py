@@ -626,3 +626,26 @@ def test_restore_backing_skips_deletes(db_path, tmp_path, monkeypatch):
     tags = _text_tags(db_path, tid)
     assert tags["grouping"] == "frombacking"  # backing value left in place
     assert json.loads(item.musefs_managed_keys) == ["title"]  # tombstones cleared
+
+
+@pytest.mark.parametrize("configured", ["~/tools/musefs", "musefs"])
+def test_bin_is_found_in_the_home_folder_and_on_path(tmp_path, monkeypatch, configured):
+    """`~` in `bin` is the home folder, as it is in `db`, and a plain name is still looked
+    up on `$PATH` (#992)."""
+    home, on_path = tmp_path / "home" / "tools", tmp_path / "on_path"
+    for folder in (home, on_path):
+        folder.mkdir(parents=True)
+        program = folder / "musefs"
+        program.write_text('#!/bin/sh\necho "$0" > "$RAN"\n')
+        program.chmod(0o755)
+    ran = tmp_path / "ran"
+    monkeypatch.setenv("RAN", str(ran))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(on_path), prepend=os.pathsep)
+    plugin = MusefsPlugin()
+    monkeypatch.setattr(plugin, "config", FakeConfigView({"bin": configured}), raising=False)
+
+    plugin._run_scan(str(tmp_path / "store.db"), [str(tmp_path)])
+
+    expected = home if configured.startswith("~") else on_path
+    assert ran.read_text().strip() == str(expected / "musefs")
