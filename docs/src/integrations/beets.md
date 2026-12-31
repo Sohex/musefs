@@ -25,7 +25,7 @@ musefs:
 | Option | Default | What it does |
 | ------ | ------- | ------------ |
 | `db` | — | The store. Required. |
-| `bin` | `musefs` | The musefs program |
+| `bin` | `musefs` | The musefs program: a name on `$PATH`, or a full path, which can begin with `~` |
 | `autoscan` | `yes` | Runs `musefs scan` and `musefs revalidate` before a sync. With `no`, run `musefs scan` yourself first. |
 | `fields` | — | More beets fields to sync, and the names to give them, as in `comments: comment` |
 | `write_path` | `yes` | Writes [`beets_path`](#the-same-folders-as-in-beets) |

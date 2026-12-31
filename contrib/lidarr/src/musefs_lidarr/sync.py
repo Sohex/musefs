@@ -104,17 +104,18 @@ def _env_bool(value: str | None, *, default: bool) -> bool:
 def config_from_env(environ: dict[str, str] | None = None) -> SyncConfig:
     """Build a :class:`SyncConfig` from ``MUSEFS_*`` env vars.
 
-    Raises ``ConfigError`` if ``MUSEFS_DB`` is unset.
+    A leading ``~`` in ``MUSEFS_DB`` or ``MUSEFS_BIN`` is the home folder. Raises
+    ``ConfigError`` if ``MUSEFS_DB`` is unset.
     """
     env = os.environ if environ is None else environ
     db_path = env.get("MUSEFS_DB")
     if not db_path:
         raise ConfigError("MUSEFS_DB is required")
     return SyncConfig(
-        db_path=db_path,
+        db_path=os.path.expanduser(db_path),
         link_mode=parse_link_mode(env),
         autoscan=_env_bool(env.get("MUSEFS_LIDARR_AUTOSCAN"), default=True),
-        musefs_bin=env.get("MUSEFS_BIN") or "musefs",
+        musefs_bin=os.path.expanduser(env.get("MUSEFS_BIN") or "musefs"),
         tags=parse_tag_mode(env),
     )
 

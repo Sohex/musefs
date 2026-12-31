@@ -547,3 +547,25 @@ alternatives = """
 - Only name it as a limit: no code, but the edited tags are still lost.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "same-bug-in-sibling-code-is-in-scope"
+proposed = 2026-12-31
+change = """
+This paragraph is added at the end of Scope Discipline in CLAUDE.md, word for word:
+
+The same bug in sibling code is not a wider scope. An issue names where a bug was noticed: look for it in the other plugins, formats and crates before writing the fix, and fix every place in the same pull request, with tests and docs. Ask only if a place needs a different kind of fix, a choice between options, or a material change.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+In #992 the same gap was seen in the Picard and Lidarr plugins, and twice reported instead of fixed. The maintainer had to ask each time.
+"""
+cost = """
+Pull requests can get larger than their issue, and each fix takes a search of the sibling code first.
+"""
+alternatives = """
+- Only a note in one agent's memory: no new rule, but no other agent sees it, nor the same one on another machine.
+- Nothing: the scope rule can be misread the same way again.
+"""
+signed_off = "Conor Futro"

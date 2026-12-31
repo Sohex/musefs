@@ -8,6 +8,7 @@ holds the Picard adapter (actions, options page, registration).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from ._common.sync import ArtImage
@@ -184,11 +185,17 @@ def parse_field_map(text):
 def resolve_config(settings, environ):
     """Resolve plugin options from Picard settings (a dict-like) with env
     overrides. ``MUSEFS_DB``/``MUSEFS_BIN`` take precedence over the page;
-    autoscan and the field map are page-only."""
+    autoscan and the field map are page-only. A leading ``~`` in either path is
+    the home folder."""
     db = environ.get("MUSEFS_DB") or (settings.get("musefs_db") or None)
     binary = environ.get("MUSEFS_BIN") or (settings.get("musefs_bin") or "musefs")
     autoscan = bool(settings.get("musefs_autoscan", True))
     fields = settings.get("musefs_fields") or {}
     if isinstance(fields, str):
         fields = parse_field_map(fields)
-    return Opts(db=db, bin=binary, autoscan=autoscan, fields=fields)
+    return Opts(
+        db=os.path.expanduser(db) if db else None,
+        bin=os.path.expanduser(binary),
+        autoscan=autoscan,
+        fields=fields,
+    )
