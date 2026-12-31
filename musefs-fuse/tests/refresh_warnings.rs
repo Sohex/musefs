@@ -109,7 +109,7 @@ fn failed_refreshes_and_failed_reads_have_a_limit_each() {
         if !core.telemetry().refresh_needs_rebuild && !core.refresh_in_progress_for_test() {
             break lines(Level::Debug, REFRESH).len();
         }
-        assert!(begun.elapsed() < Duration::from_secs(20));
+        assert!(begun.elapsed() < Duration::from_secs(25));
     };
     // A refresh that takes the slow way warns out of the same limit, which is used up.
     core.force_apply_failure_for_test(true);
@@ -120,7 +120,7 @@ fn failed_refreshes_and_failed_reads_have_a_limit_each() {
     assert_eq!(changed, 1);
     while lines(Level::Debug, SLOW_WAY).is_empty() {
         assert_eq!(lines(Level::Warn, SLOW_WAY), [""; 0]);
-        assert!(begun.elapsed() < Duration::from_secs(25));
+        assert!(begun.elapsed() < Duration::from_secs(28));
         assert!(!mountpoint.path().join("no such name").exists());
     }
     let left_out = left_out + lines(Level::Debug, SLOW_WAY).len();

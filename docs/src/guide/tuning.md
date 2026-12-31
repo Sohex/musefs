@@ -70,7 +70,7 @@ mount. The interval counts from the end of the last look that went well. If a lo
 within about a second.
 
 - **A script that looks at the mount right after a sync** has to wait for the interval and for the refresh itself. A look
-  that comes too early gets the old names, and is not held up.
+  that comes too early may get the old names, and is not held up.
 - **With `0`**, each listing, lookup or `stat` that reaches musefs can have it look at once, but is itself answered as
   things were before. A mount that nobody uses looks once a second.
 - **A higher value** saves work while a long scan or sync writes to the store. The mount refreshes up to once per interval

@@ -253,7 +253,7 @@ fires it is answered from the old tree. It cannot wait: dropping a name takes a 
 kernel holds until the op is answered. So a timer (`IdleLooks`) fires it as well, on the same
 lane, and a mount that nobody uses takes up edits too
 ([#990](https://github.com/Sohex/musefs/issues/990)). A listing that comes before that refresh is
-over still has the old names. When it is due is up to
+over may still have the old names. When it is due is up to
 `Musefs::until_next_look`: an interval after the last look, or a pause of at most a second after
 one that failed, of which the lane tells it.
 Polling is debounced (`--poll-interval-ms`) and rebuilds are single-flighted:
