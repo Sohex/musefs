@@ -733,8 +733,7 @@ still answered from the old tree.
   - With `--poll-interval-ms 0`, a lookup, a listing or a `stat` can make the mount look without waiting for an interval, as today, and the timer looks once a second. That
     is the floor for `0` only: any other value is taken as it is.
   - After a look or a refresh that failed, whatever started it and in whichever way it failed, the timer tries again after the interval, but after at least 100 ms and at
-    most a second, counted from the end of the failed one. With `0` that is a second. This is the timer's own schedule. When a request may try again stays as it is today: after
-    the same pause for most failures, but at once for a failed full rebuild on a case-insensitive mount, or after a poisoned lock.
+    most a second, counted from the end of the failed one. With `0` that is a second. This is the timer's own schedule. When a request may try again stays as it is today.
   - Requests go on making the mount look, as today, and none of them waits for it. Reads and opens still do not. The timer uses the refresh, the thread and the limit of
     one at a time that are there already. It stops at the unmount.
   - The warnings about refreshes, `poll_refresh_notify failed` and `incremental tree mutation failed`, get a limit of their own: 10 in 30 seconds for both together. The
