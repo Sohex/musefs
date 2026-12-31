@@ -492,3 +492,44 @@ alternatives = """
 - Only name it as a limit: no code, but edited tags can still be lost.
 """
 signed_off = ""
+
+[[change]]
+id = "a-prune-keeps-a-track-whose-file-may-be-there-without-one"
+proposed = 2026-12-31
+change = """
+`revalidate --prune` keeps the track of a missing file if a file under the same target that has no track may be that file (#987). It goes by the comparison of
+`revalidate-keeps-the-track-an-unreadable-file-may-have-had`: the same size, and the same modification time or stored inode. Whether the file can be read is not asked.
+  - Only the tracks that such a file matches are kept. All others are pruned as now.
+  - It does not change the exit code: a run in which nothing else is wrong exits `0`. The track counts as `missing`, and a warning names both files and says to run `scan`.
+  - It ends by itself. Once a scan has read the file, the track has moved to it, or the file has a track of its own, and the next prune no longer keeps the old one for it.
+  - If the file stays unreadable, its one track stays as long. To have it pruned all the same, delete the file or leave it out with `--exclude`, which this respects.
+  - `--dry-run` shows the same. `scan`, and `revalidate` without `--prune`, do not change.
+Limits, to be named in the guarantees: a file that was rewritten as well, or that has another modification time and no stored inode to go by or is on another filesystem; and a file
+outside the target, excluded, or in a folder that cannot be read.
+Tests: the case of #987, up to the edited title being on the file under its new name; other missing tracks go in the same run, with exit `0`; a move that was not scanned; a file
+that stays unreadable and is then excluded; an unrelated file with the same size and time, whose scan lets the track go; and that the dry run lists what the prune deletes.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/scan.rs",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/maintenance.md",
+  "docs/src/guide/moving-files.md",
+  "docs/src/architecture/tree-scanning.md",
+]
+reason = """
+If a file was moved and the scan could not read it, a prune deletes its track with the edited tags and exits `0`. Reproduced on 563f8cc7. The line for the systemd timer is safe, since it
+prunes only after a scan without failures. It is for those who run the two commands one after the other, or who forget the scan after a move.
+"""
+cost = """
+- After a move without a scan, a prune no longer deletes the old tracks of files that match. It takes a scan first.
+- An unrelated file without a track that has the same size and time keeps a deleted file's track until the next scan, or for as long as it cannot be read.
+- No extra reads: the sizes and times of these files are read already.
+"""
+alternatives = """
+- Exit `2` when a track is kept for this: more noticeable, but one unreadable file would then make every automatic prune fail.
+- Keep only for files that cannot be read: fewer tracks stay, but it has to open each file without a track, and a forgotten scan still loses the tags.
+- Prune nothing while such a file is there: simpler to explain, but it stops automatic prunes.
+- Only name it as a limit: no code, but the edited tags are still lost.
+"""
+signed_off = ""
