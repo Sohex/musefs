@@ -317,6 +317,204 @@ def test_a_test_ignored_or_a_lint_allowed_needs_an_entry(repo, check, path, line
     assert check() == ""
 
 
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("a.py", '#[ignore = "slow"]'),
+        ("a.sh", "#[ignore]"),
+        ("a.toml", "#[allow(dead_code)]"),
+        ("a.rs", "@pytest.mark.skip"),
+        ("a.sh", "# noqa: F401"),
+        (c.PAGE, "# with `#[ignore]`, `# noqa` and ignore = 1"),
+    ],
+)
+def test_a_marker_counts_only_in_its_own_language(repo, check, path, line):
+    repo.commit({path: f"# None.\n{line}\n"})
+    assert check() == ""
+
+
+@pytest.fixture
+def listed(repo, capsys):
+    """What a check that passes lists of skipped tests."""
+
+    def run():
+        code = c.main(["check", "main"])
+        out = capsys.readouterr()
+        assert (code, out.err) == (0, "")
+        return out.out
+
+    return run
+
+
+def rust(name="slow", *attributes):
+    return "\n".join(["", "#[test]", *attributes, f"fn {name}() {{", "    work();", "}", ""])
+
+
+def python(name="test_slow", *decorators, body="work()"):
+    return "\n".join([*decorators, f"def {name}():", f"    {body}", "", ""])
+
+
+IGNORE = '#[ignore = "needs a mount"]'
+SKIPIF = '@pytest.mark.skipif(ROOT, reason="root may")'
+
+# A file's tests, and the same with one that is skipped in addition.
+NEW_TESTS = [
+    ("a.rs", rust("old"), rust("slow", IGNORE), f"a.rs: slow: {IGNORE}"),
+    ("a.rs", "", rust("slow", "#[ignore]"), "a.rs: slow: #[ignore]"),
+    (
+        "a.rs",
+        rust("old", IGNORE),
+        rust("slow", "#[cfg_attr(", "    not(unix),", '    ignore = "unix"', ")]"),
+        'a.rs: slow: #[cfg_attr( not(unix), ignore = "unix" )]',
+    ),
+    (
+        "a.py",
+        python("test_old"),
+        python("test_slow", SKIPIF),
+        "a.py: test_slow: pytest.mark.skipif(",
+    ),
+    ("a.py", "", python(body='pytest.skip("why")'), "a.py: test_slow: pytest.skip('why')"),
+    (
+        "a.py",
+        "",
+        'pytest.importorskip("beets")\n' + python(),
+        "a.py: the whole file: pytest.import",
+    ),
+]
+
+
+@pytest.mark.parametrize(("path", "old", "new", "line"), NEW_TESTS)
+def test_a_new_test_that_is_skipped_is_listed(repo, listed, path, old, new, line):
+    if old:
+        repo.commit({path: old})
+        repo.git("branch", "-f", "main", "work")
+    repo.commit({path: old + new})
+    assert line in listed()
+
+
+@pytest.mark.parametrize(("path", "old", "new", "line"), NEW_TESTS)
+def test_a_skipped_test_that_can_be_a_removed_one_fails(repo, check, path, old, new, line):
+    other = "b" + path[1:]
+    repo.commit({path: old, other: rust("gone") if path == "a.rs" else python("test_gone")})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({path: old + new, other: None})
+    error = check()
+    assert line in error
+    assert "gone" in error or "the file was there before" in error
+
+
+@pytest.mark.parametrize(
+    ("path", "test", "skipped"),
+    [
+        ("a.rs", rust(), rust("slow", IGNORE)),
+        ("a.py", python(), python("test_slow", SKIPIF)),
+        ("a.py", python(), python(body='pytest.skip("why")')),
+        ("a.py", python(), 'pytest.importorskip("beets")\n' + python()),
+        ("a.py", python(), "pytestmark = pytest.mark.skip\n" + python()),
+    ],
+)
+def test_a_test_that_was_there_and_is_now_skipped_fails(repo, check, path, test, skipped):
+    repo.commit({path: test})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({path: skipped})
+    assert "is newly skipped" in check()
+    # With an entry that names the file it passes.
+    repo.git("reset", "-q", "--hard", "main")
+    repo.sign(where=[path])
+    repo.commit({path: skipped})
+    assert check() == ""
+
+
+def test_an_ignore_that_goes_from_one_test_to_another_fails(repo, check):
+    repo.commit({"a.rs": rust("one", IGNORE) + rust("two")})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.rs": rust("one") + rust("two", IGNORE)})
+    assert f"a.rs: two: {IGNORE}: is newly skipped" in check()
+
+
+def test_a_skipped_test_whose_name_was_in_another_file_fails(repo, check):
+    # As the argument of a macro, where it cannot be seen that it is a test.
+    repo.commit({"b.rs": "tests! {\n    slow: 1,\n}\n"})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.rs": rust("slow", IGNORE)})
+    assert "its name was in b.rs before" in check()
+
+
+def test_a_skipped_test_that_a_macro_names_fails(repo, check):
+    repo.commit({"a.rs": rust("$name", IGNORE)})
+    assert f"a.rs: `{IGNORE}` is new" in check()
+
+
+def test_two_tests_of_one_name_go_by_lines(repo, check):
+    repo.commit({"a.rs": rust("slow", IGNORE) + rust("slow")})
+    assert f"a.rs: `{IGNORE}` is new" in check()
+    repo.commit({"a.rs": None, "a.py": python("test_slow", SKIPIF) + python()})
+    assert f"a.py: `{SKIPIF}` is new" in check()
+
+
+def test_a_skip_in_a_helper_fails(repo, check):
+    repo.commit({"a.py": python("helper", body='pytest.skip("why")')})
+    assert 'a.py: `pytest.skip("why")` is new' in check()
+
+
+def test_a_new_class_that_is_skipped_fails(repo, check):
+    repo.commit({"a.py": "@pytest.mark.skip\nclass TestIt:\n    def test_a(self): pass\n"})
+    assert "a.py: TestIt: pytest.mark.skip: is newly skipped" in check()
+
+
+def test_a_test_that_moves_to_a_file_that_is_skipped_fails(repo, check):
+    whole = 'pytest.importorskip("beets")\n' + python("test_old")
+    repo.commit({"a.py": python(), "b.py": whole})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.py": "", "b.py": whole + python()})
+    assert "(it was in a.py before)" in check()
+
+
+def test_a_file_that_moves_and_is_skipped_now_fails(repo, check):
+    repo.commit({"a.py": python()})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.py": None, "b.py": 'pytest.importorskip("beets")\n' + python()})
+    assert "it could have tests that were in another file" in check()
+
+
+def test_a_lint_beside_a_skip_still_fails(repo, check):
+    line = 'pytest.importorskip("beets")  # noqa: E402'
+    repo.commit({"a.py": f"{line}\n"})
+    assert f"a.py: `{line}` is new" in check()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "passes"),
+    [
+        (IGNORE, '#[ignore = "needs \\"/dev/fuse\\""]', True),
+        (IGNORE, "#[ignore]", False),
+        (IGNORE, '#[cfg_attr(unix, ignore = "needs a mount")]', False),
+        ("#[cfg_attr(unix, ignore)]", "#[cfg_attr(windows, ignore)]", False),
+    ],
+)
+def test_only_a_new_reason_for_an_ignore_is_listed(repo, capsys, before, after, passes):
+    repo.commit({"a.rs": rust("slow", before)})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.rs": rust("slow", after)})
+    assert c.main(["check", "main"]) == (0 if passes else 1)
+    out = capsys.readouterr()
+    assert f"a.rs: slow: {after}, before: {before}" in (out.out if passes else out.err)
+
+
+def test_a_new_condition_or_text_in_python_fails(repo, check):
+    repo.commit({"a.py": python("test_slow", SKIPIF)})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.py": python("test_slow", SKIPIF.replace("ROOT", "True"))})
+    assert "is newly skipped" in check()
+
+
+def test_a_test_that_is_no_longer_skipped_passes(repo, check):
+    repo.commit({"a.rs": rust("slow", IGNORE), "a.py": python("test_slow", SKIPIF)})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.rs": rust(), "a.py": python()})
+    assert check() == ""
+
+
 def test_changed_assertions_are_listed_and_do_not_fail(repo, capsys):
     repo.commit({"t.rs": "assert_eq!(a, 1);\nassert!(b);\n"})
     repo.git("branch", "-f", "main", "work")
