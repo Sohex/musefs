@@ -13,6 +13,9 @@ from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_m
 MANAGED_FLEXATTR = "musefs_managed_keys"
 # Where the releases before 2.0.0 kept theirs, in a form that does not tell from this one.
 OLD_MANAGED_FLEXATTR = "musefs_managed"
+# An M4A states the type of a cover as a number, and has none for WebP and most others. musefs
+# serves those as JPEG, which a player then cannot decode. beets embeds only these two.
+M4A_COVER_TYPES = ("image/jpeg", "image/png")
 
 
 def _fold(key):
@@ -378,10 +381,11 @@ def _album_art_path(item):
 
 
 def _read_album_art(item, cache, stats):
-    """Return ``(data, mime)`` for the item's album cover, or None. Reads each
-    distinct cover once (cached by realpath). An unreadable or over-cap cover is
-    counted into ``stats.skipped_art`` once and cached as None (matches the
-    legacy ``_prepare_art`` counting before the python-musefs split).
+    """Return ``(path, data, mime)`` for the item's album cover, the path being the
+    canonical one that was read, or None. Reads each distinct cover once (cached by
+    realpath). An unreadable or over-cap cover is counted into
+    ``stats.skipped_art`` once and cached as None (matches the legacy ``_prepare_art``
+    counting before the python-musefs split).
 
     Also size-capped here (not only in sync_one) so a shared over-cap cover is
     counted once per distinct file — the double enforcement is intentional, not
@@ -406,9 +410,14 @@ def _read_album_art(item, cache, stats):
         stats.skipped_art += 1
         cache[key] = None
         return None
-    art = (data, sniff_mime(data, key))
+    art = (key, data, sniff_mime(data, key))
     cache[key] = art
     return art
+
+
+def _fits(mime, track):
+    """Whether the file at ``track`` can hold a cover of the type ``mime``."""
+    return mime in M4A_COVER_TYPES or not track.lower().endswith((".m4a", ".m4b"))
 
 
 def _computed_path(item):
@@ -441,7 +450,9 @@ def _computed_path_or_skip(item, log):
         return ""
 
 
-def build_records(items, *, fields=None, stats, write_path=True, restored=(), log=None):
+def build_records(
+    items, *, fields=None, stats, write_path=True, restored=(), log=None, skipped_covers=None
+):
     """Build ``Record``s for beets items and the parallel managed-key writes.
 
     Returns ``(records, managed_writes)`` where ``managed_writes`` is a list of
@@ -453,11 +464,15 @@ def build_records(items, *, fields=None, stats, write_path=True, restored=(), lo
     ``prev | keys(M)``, so a key dropped from M stays a tombstone and keeps getting
     re-deleted on every sync until it re-enters M. For an item whose path is in
     ``restored``, whose own tags are back in the store, no keys are deleted and the set is
-    reset to ``keys(M)`` (tombstones forgotten), so that they stay visible."""
+    reset to ``keys(M)`` (tombstones forgotten), so that they stay visible.
+
+    A cover that an M4A cannot hold is left out of its record. The path of each such cover is
+    added to ``skipped_covers``, and it counts once in ``stats.skipped_art``."""
     records = []
     unclear = 0
     managed_writes = []
     art_cache = {}
+    skipped = set()
     for item in items:
         cover = _read_album_art(item, art_cache, stats)
         pairs = map_fields(item, fields)
@@ -477,15 +492,27 @@ def build_records(items, *, fields=None, stats, write_path=True, restored=(), lo
             written = {_fold(key) for key in keys_now}
             delete_keys = sorted(key for key in prev if _fold(key) not in written)
             managed = sorted(prev | keys_now)
+        key = realpath_key(item.path)
+        art = None
+        if cover:
+            cover_path, data, mime = cover
+            if _fits(mime, key):
+                art = [ArtImage(data, mime)]
+            else:
+                # No art in the record leaves the pictures that the store has.
+                skipped.add(cover_path)
         records.append(
             Record(
-                key=realpath_key(item.path),
+                key=key,
                 pairs=pairs,
-                art=[ArtImage(*cover)] if cover else None,
+                art=art,
                 delete_keys=delete_keys,
             )
         )
         managed_writes.append((item, managed))
+    stats.skipped_art += len(skipped)
+    if skipped_covers is not None:
+        skipped_covers.update(skipped)
     if unclear and log is not None:
         log.warning(
             "musefs: the list of the tags that the plugin wrote is not clear for {} track(s), "

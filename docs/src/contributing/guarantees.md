@@ -460,7 +460,8 @@ all others, whatever is set in the environment.
   one with another name for the same place in the file: the `key` that Picard wrote to an MP3,
   where beets has `initialkey`. In an M4A, `ORIGINAL YEAR` goes with the original date, since
   beets writes both.
-- beets art replaces a track's pictures, when the album has any.
+- beets art replaces a track's pictures, when the album has any. An M4A or M4B keeps its pictures if the album's
+  cover is neither JPEG nor PNG.
 
 **Tests**
 
@@ -470,6 +471,8 @@ all others, whatever is set in the environment.
   for each name that the plugins know as another of a field, against where mutagen finds it.
 - `contrib/beets/tests/test_foreign_tags.py::test_a_sync_leaves_what_others_wrote`:
   random runs of edits, syncs and another tool's tags, with the real `musefs` and beets.
+- `contrib/beets/tests/test_e2e.py::test_e2e_a_webp_cover_is_not_given_to_an_m4a` and
+  `::test_e2e_an_m4a_keeps_the_synced_jpeg_when_the_cover_becomes_a_webp`: what mutagen reads from the mount.
 - `contrib/python-musefs/tests/test_scan.py::test_what_would_delete_or_overwrite_is_not_inherited`
 - `contrib/beets/tests/test_managed_state.py::test_read_managed_reads_an_old_list_whole_or_not_at_all`
 - `contrib/beets/tests/test_plugin.py::test_a_folder_in_the_place_of_a_file_is_not_a_file`

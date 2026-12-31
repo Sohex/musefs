@@ -709,3 +709,130 @@ def test_e2e_full_fields_sticky_delete_and_restore(tmp_path):
     with _mounted(mnt, db, template):
         ft = FLAC(str(next(mnt.rglob("*.flac"))))
         assert ft["comment"][0] == "from file"
+
+
+def _library_of(tmp_path, tracks):
+    """Import ``tracks``, each ``(album, title, extension, embedded picture or None)``, with
+    fetchart taking covers from the album's folder. Returns (cfg, env, db, mnt, library)."""
+    src, library, mnt = tmp_path / "src", tmp_path / "library", tmp_path / "mnt"
+    for d in (src, library, mnt):
+        d.mkdir()
+    db = tmp_path / "musefs.db"
+    env = _env(tmp_path)
+    for n, (album, title, ext, embedded) in enumerate(tracks):
+        (src / album).mkdir(exist_ok=True)
+        path = src / album / f"{n}.{ext}"
+        _ffmpeg_gen(path, 330 + n, title=title, artist="A", album=album, album_artist="AA")
+        if embedded is not None:
+            _embed_cover(path, embedded, "image/png")
+    cfg = _write_config(tmp_path, library, db, fetchart=True)
+    _beet(cfg, env, "import", "-A", "-q", str(src))
+    return cfg, env, db, mnt, library
+
+
+def _set_cover(cfg, env, library, album, name, data):
+    """Make ``data`` the cover of ``album``, in place of the one it has."""
+    folder = library / "AA" / album
+    for old in folder.glob("cover.*"):
+        old.unlink()
+    (folder / name).write_bytes(data)
+    _beet(cfg, env, "fetchart", f"album:{album}")
+    assert _beet(cfg, env, "ls", "-a", "-f", "$artpath", f"album:{album}").strip() == str(
+        folder / name
+    )
+
+
+def _skip_messages(out):
+    return [line for line in out.splitlines() if "neither JPEG nor PNG" in line]
+
+
+def test_e2e_a_webp_cover_is_not_given_to_an_m4a(tmp_path):
+    png = _make_cover(tmp_path / "embed.png", "red")
+    webp = _make_cover(tmp_path / "ext.webp", "blue")
+    cfg, env, db, mnt, library = _library_of(
+        tmp_path,
+        [
+            ("Mixed", "Has PNG", "m4a", png),
+            ("Mixed", "Has none", "m4a", None),
+            ("Mixed", "Flac", "flac", png),
+            ("Mixed", "Mp3", "mp3", png),
+        ],
+    )
+    _set_cover(cfg, env, library, "Mixed", "cover.webp", webp)
+    _beet(cfg, env, "musefs")
+    with _mounted(mnt, db, "$title"):
+        assert _served_covers(mnt / "Has PNG.m4a") == [(png, "image/png", None, None)]
+        assert _served_covers(mnt / "Has none.m4a") == []
+        assert _served_covers(mnt / "Flac.flac") == [(webp, "image/webp", 3, "")]
+        assert _served_covers(mnt / "Mp3.mp3") == [(webp, "image/webp", 3, "")]
+
+
+def test_e2e_an_m4a_keeps_the_synced_jpeg_when_the_cover_becomes_a_webp(tmp_path):
+    png = _make_cover(tmp_path / "embed.png", "red")
+    jpeg = _make_cover(tmp_path / "ext.jpg", "green")
+    webp = _make_cover(tmp_path / "ext.webp", "blue")
+    cfg, env, db, mnt, library = _library_of(
+        tmp_path, [("Album", "Has PNG", "m4a", png), ("Album", "Has none", "m4a", None)]
+    )
+    _set_cover(cfg, env, library, "Album", "cover.jpg", jpeg)
+    _beet(cfg, env, "musefs")
+    served = [(jpeg, "image/jpeg", None, None)]
+    with _mounted(mnt, db, "$title"):
+        for title in ("Has PNG", "Has none"):
+            assert _served_covers(mnt / f"{title}.m4a") == served
+            assert "\xa9gen" not in MP4(str(mnt / f"{title}.m4a")).tags
+
+    _set_cover(cfg, env, library, "Album", "cover.webp", webp)
+    _beet(cfg, env, "modify", "-y", "-W", "genres=Edited")
+    out = _beet(cfg, env, "musefs")
+    assert len(_skip_messages(out)) == 1, out
+    with _mounted(mnt, db, "$title"):
+        for title in ("Has PNG", "Has none"):
+            assert _served_covers(mnt / f"{title}.m4a") == served
+            assert MP4(str(mnt / f"{title}.m4a")).tags["\xa9gen"] == ["Edited"]
+
+    # The release notes give this as the way back to the pictures in the files.
+    _beet(cfg, env, "musefs", "--restore-backing")
+    with _mounted(mnt, db, "$title"):
+        assert _served_covers(mnt / "Has PNG.m4a") == [(png, "image/png", None, None)]
+        assert _served_covers(mnt / "Has none.m4a") == []
+
+
+def test_e2e_a_skipped_cover_is_named_once_in_each_sync(tmp_path):
+    """Without ``-v``: a message that beets hides helps nobody."""
+    webp = {a: _make_cover(tmp_path / f"{a}.webp", a) for a in ("red", "blue")}
+    jpeg = _make_cover(tmp_path / "ext.jpg", "green")
+    cfg, env, _db, _mnt, library = _library_of(
+        tmp_path,
+        [(a, f"{a} {n}", "m4a", None) for a in ("red", "blue") for n in range(3)]
+        + [("flacs", "f", "flac", None)],
+    )
+
+    def names(out, *albums):
+        lines = _skip_messages(out)
+        assert len(lines) == len(albums), out
+        for album in albums:
+            cover = str(library / "AA" / album / "cover.webp")
+            (line,) = [line for line in lines if cover in line]
+            assert "cover_format: JPEG" in line
+
+    names(_beet(cfg, env, "musefs"))
+    _set_cover(cfg, env, library, "red", "cover.webp", webp["red"])
+    for _ in range(2):
+        names(_beet(cfg, env, "musefs"), "red")
+    _set_cover(cfg, env, library, "blue", "cover.webp", webp["blue"])
+    names(_beet(cfg, env, "musefs"), "red", "blue")
+    # A FLAC takes it, so nothing is skipped.
+    _set_cover(cfg, env, library, "flacs", "cover.webp", webp["red"])
+    names(_beet(cfg, env, "musefs"), "red", "blue")
+    for album in ("red", "blue"):
+        _set_cover(cfg, env, library, album, "cover.jpg", jpeg)
+    names(_beet(cfg, env, "musefs"))
+
+    # The sync at the end of another command, here an import that finds the cover.
+    new = tmp_path / "new"
+    new.mkdir()
+    for n in range(2):
+        _ffmpeg_gen(new / f"{n}.m4a", 500 + n, title=f"n{n}", album="new", album_artist="AA")
+    (new / "cover.webp").write_bytes(webp["red"])
+    names(_beet(cfg, env, "import", "-A", "-q", str(new)), "new")
