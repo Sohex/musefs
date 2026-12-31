@@ -294,7 +294,9 @@ files move or drives come back.
   scan moved the old one to it.
 - It does not see that of a file that was rewritten as well, that has another modification time and no
   stored inode to go by or is on another filesystem, or that is outside the target, excluded, or in a folder that
-  cannot be read. Another file that happens to match keeps a track too, for good if no scan can take it.
+  cannot be read. A link that leads out of the target does not change that. Another file that happens to match keeps a
+  track too, for good if no scan can take it. That goes for a renamed hard link as well, if every scan is with
+  `--follow-symlinks`, which takes all names of a file for one.
 - A file that was moved, and rewritten before the next scan, gets a new track, also if it was
   rewritten with the same tags in other bytes. A prune then deletes the old one.
 - A later version that finds the start or the end of the audio elsewhere does not recognise the files
@@ -321,6 +323,8 @@ files move or drives come back.
   sets titles.
 - `musefs-core/tests/another_tracks_file.rs::a_prune_keeps_the_track_of_a_moved_file_that_no_scan_could_read`
 - `musefs-core/tests/another_tracks_file.rs::a_prune_keeps_the_track_of_a_moved_file_until_a_scan`
+- `musefs-core/tests/another_tracks_file.rs::a_prune_that_follows_links_keeps_the_track_of_a_renamed_hard_link`
+- `musefs-core/tests/another_tracks_file.rs::a_file_that_a_link_leads_to_outside_the_target_keeps_no_track`
 - `musefs-core/tests/another_tracks_file.rs::an_unrelated_file_without_a_track_keeps_one_only_until_a_scan`
 - `musefs-core/tests/another_tracks_file.rs::a_file_that_no_scan_takes_keeps_a_missing_track_for_good`
 - `musefs-core/tests/another_tracks_file.rs::a_file_that_may_have_moved_is_no_sign_that_the_library_is_there`

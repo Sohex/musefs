@@ -810,6 +810,48 @@ fn a_prune_keeps_the_track_of_a_moved_file_until_a_scan() {
     }
 }
 
+/// With links followed, a file with several names is taken for one, and the name that no track
+/// has is left out of the pass. It counts all the same, whichever name comes first.
+#[test]
+fn a_prune_that_follows_links_keeps_the_track_of_a_renamed_hard_link() {
+    for renamed in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        let lib = Library::with(0);
+        lib.write("a", 1);
+        std::fs::hard_link(lib.path("a"), lib.path("b")).unwrap();
+        lib.scan();
+        assert_eq!(lib.names(), ["a", "b"]);
+        lib.rename("a", renamed);
+        let mut opts = pruning();
+        opts.follow_symlinks = true;
+        let stats = lib.revalidate(&opts);
+        assert_eq!((stats.pruned, stats.missing), (0, 1), "{renamed}");
+        lib.scan();
+        assert_eq!(lib.plays(renamed), mine(1, Some(1)));
+        assert_eq!(lib.revalidate(&opts).pruned, 0);
+        assert_eq!(lib.names(), [renamed, "b"]);
+        // One that is deleted goes, though the file is there under the other name.
+        lib.remove(renamed);
+        assert_eq!(lib.revalidate(&opts).pruned, 1);
+    }
+}
+
+/// A limit: a file outside the target keeps no track, also if a link leads there.
+#[test]
+fn a_file_that_a_link_leads_to_outside_the_target_keeps_no_track() {
+    let lib = Library::with(2);
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = outside.path().join("9.flac");
+    let time = lib.time("1");
+    std::fs::copy(lib.path("1"), &elsewhere).unwrap();
+    let file = std::fs::File::options().append(true).open(&elsewhere);
+    file.unwrap().set_modified(time).unwrap();
+    lib.remove("1");
+    std::os::unix::fs::symlink(&elsewhere, lib.path("9")).unwrap();
+    let mut opts = pruning();
+    opts.follow_symlinks = true;
+    assert_eq!(lib.revalidate(&opts).pruned, 1);
+}
+
 /// It takes the same size and the same time, and a scan lets the track go.
 #[test]
 fn an_unrelated_file_without_a_track_keeps_one_only_until_a_scan() {

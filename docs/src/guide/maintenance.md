@@ -184,7 +184,8 @@ nothing else can write to the store. It keeps the track if:
   or inode ([#987](https://github.com/Sohex/musefs/issues/987)). Run `scan`, and
   [see that the track moved along](moving-files.md#if-a-track-was-left-behind) before you prune again. Once the file has
   a track, its own or a new one, the old one is no longer kept. If no scan can read that file, delete it or
-  [leave it out](scanning.md#leaving-folders-out) with `--exclude` to have the track pruned.
+  [leave it out](scanning.md#leaving-folders-out) with `--exclude` to have the track pruned. For a hard link that you
+  renamed, scan without `--follow-symlinks`: with it, a scan [takes all names of a file for one](scanning.md#symlinks).
 
 The last of these does not change the exit code, and the other tracks are pruned as usual.
 

@@ -860,14 +860,25 @@ fn collect_audio_with(
 /// more than one of them has a track, each is a row of its own to keep up to date. And
 /// where one has, the file is in the store: another name for it is not to get a second
 /// track, whichever of them the folder happens to list first.
-fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>) -> Result<()> {
+///
+/// Returns the names without a track that are left out.
+fn prefer_tracked<M>(
+    db: &Db<M>,
+    files: &mut Vec<PathBuf>,
+    doubles: Vec<Double>,
+) -> Result<HashSet<PathBuf>> {
     if doubles.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut stored_otherwise = HashSet::new();
+    let mut untracked = Vec::new();
     for Double { path, of } in doubles {
-        if !is_supported_audio(&path) || db.get_track_by_path(&path)?.is_none() {
+        if !is_supported_audio(&path) {
+            continue;
+        }
+        if db.get_track_by_path(&path)?.is_none() {
+            untracked.push(path);
             continue;
         }
         if let Some(of) = of
@@ -880,7 +891,8 @@ fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>)
         }
     }
     files.retain(|path| !stored_otherwise.contains(path));
-    Ok(())
+    stored_otherwise.extend(untracked);
+    Ok(stored_otherwise)
 }
 
 fn collect_audio_inner(
@@ -4467,6 +4479,7 @@ fn revalidate_pass<M>(
         db.list_tracks()?
     };
     let mut files = Vec::new();
+    let mut other_names = HashSet::new();
     let failures = Arc::new(FailureTally::default());
     if single {
         if is_supported_audio(root) {
@@ -4482,7 +4495,7 @@ fn revalidate_pass<M>(
             opts.progress.as_ref(),
             &failures,
         )?;
-        prefer_tracked(db, &mut files, doubles)?;
+        other_names = prefer_tracked(db, &mut files, doubles)?;
     }
     if let Some(writer) = writer {
         writer.apply_bulk_pragmas_self()?;
@@ -4543,8 +4556,14 @@ fn revalidate_pass<M>(
     let mut skip_failed = 0u64;
     let mut changed: Vec<Changed> = Vec::new();
     // The files without a track. One can be a missing file under a new name, which no scan has
-    // read there (#987).
+    // read there (#987). With links followed the walk leads out of `root`, and a prune does not
+    // (#840).
     let mut untracked = Lookalikes::default();
+    let mut without_track = |path: &Path, meta: &std::fs::Metadata| {
+        if opts.prune && path.starts_with(root) {
+            untracked.add(path, BackingStamp::from_metadata(meta));
+        }
+    };
     let looked = || {
         if let Some(p) = &opts.progress {
             p.emit(ScanProgress::Looked);
@@ -4614,8 +4633,13 @@ fn revalidate_pass<M>(
                 live,
                 stored: stamp,
             });
-        } else if opts.prune {
-            untracked.add(&path, BackingStamp::from_metadata(&meta));
+        } else {
+            without_track(&path, &meta);
+        }
+    }
+    for path in &other_names {
+        if let Ok(meta) = std::fs::metadata(path) {
+            without_track(path, &meta);
         }
     }
 
@@ -4882,9 +4906,15 @@ fn revalidate_pass<M>(
             })?;
         }
         if unscanned > 0 {
+            // Such a scan takes the names of a hard-linked file for one, and moves no track.
+            let how = if opts.follow_symlinks {
+                " without --follow-symlinks"
+            } else {
+                ""
+            };
             log::warn!(
                 "{unscanned} track(s) were kept because their files may have moved; run `musefs \
-                 scan`, and see that their tracks moved along before you prune again, or the tags \
+                 scan`{how}, and see that their tracks moved along before you prune again, or the tags \
                  you edited go with them"
             );
         }
