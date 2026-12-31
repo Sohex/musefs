@@ -24,7 +24,7 @@ fn helper() -> usize {
 """
 
 
-def entry(name="faster", signed="", where=("CLAUDE.md",), **other):
+def entry(name="faster", signed="", where=("CLAUDE.md",), found=None, **other):
     fields = {
         "id": name,
         "change": "It is faster.",
@@ -37,6 +37,8 @@ def entry(name="faster", signed="", where=("CLAUDE.md",), **other):
     }
     lines = [f'{key} = "{value}"' for key, value in fields.items() if value is not None]
     lines += ["proposed = 2026-12-28", f"where = {list(where)}"]
+    if found:
+        lines += ["[change.found_during_work]", *(f'{k} = "{v}"' for k, v in found.items())]
     return "\n".join(["[[change]]", *lines, ""])
 
 
@@ -54,6 +56,12 @@ class Repo:
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.path, check=True, capture_output=True)
+
+    def head(self):
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.path, check=True, capture_output=True, text=True
+        )
+        return done.stdout.strip()
 
     def commit(self, files, message="work"):
         for name, text in files.items():
@@ -180,6 +188,90 @@ def test_work_on_a_branch_that_did_not_have_the_signature_fails(repo, check):
     repo.sign()
     repo.git("merge", "-q", "--no-edit", "side")
     assert "before entry `faster` was signed" in check()
+
+
+def found(commit, **other):
+    return {"discovered": "It is slow.", "not_apparent": "It was fast.", "commit": commit, **other}
+
+
+def test_work_up_to_the_discovery_is_listed(repo, capsys):
+    repo.commit({"CLAUDE.md": "new rules\n"})
+    early = repo.head()
+    repo.commit({"a.rs": "fn b() {}\n"})
+    repo.sign(found=found(repo.head()))
+    repo.commit({"CLAUDE.md": "newer rules\n"})
+    late = repo.head()
+    assert c.main(["check", "main"]) == 0
+    out = capsys.readouterr().out
+    assert "discovered: It is slow." in out
+    assert "not apparent before: It was fast." in out
+    assert f"CLAUDE.md changed in {early[:10]}" in out
+    assert late[:10] not in out
+
+
+def test_work_between_the_discovery_and_the_signature_fails(repo, check):
+    repo.commit({"CLAUDE.md": "new rules\n"})
+    discovery = repo.head()
+    repo.commit({"CLAUDE.md": "newer rules\n"})
+    late = repo.head()
+    repo.sign(found=found(discovery))
+    error = check()
+    assert f"CLAUDE.md changed in {late[:10]}, before entry `faster` was signed" in error
+    assert f"CLAUDE.md changed in {discovery[:10]}" not in error
+
+
+def test_work_beside_the_discovery_fails(repo, check):
+    repo.git("switch", "-q", "-c", "side")
+    repo.commit({"CLAUDE.md": "new rules\n"})
+    repo.git("switch", "-q", "work")
+    repo.commit({"a.rs": "fn b() {}\n"})
+    repo.sign(found=found(repo.head()))
+    repo.git("merge", "-q", "--no-edit", "side")
+    assert "before entry `faster` was signed" in check()
+
+
+def test_a_discovery_in_another_pull_request_fails(repo, check):
+    repo.sign(found=found(repo.head()))
+    assert "is no commit of this pull request" in check()
+
+
+def test_a_discovery_after_the_signature_fails(repo, check):
+    # The commit cannot be known beforehand, so it is one of a branch that is merged later.
+    repo.git("switch", "-q", "-c", "side")
+    repo.commit({"a.rs": "fn b() {}\n"})
+    discovery = repo.head()
+    repo.git("switch", "-q", "work")
+    repo.sign(found=found(discovery))
+    repo.git("merge", "-q", "--no-edit", "side")
+    assert "does not come before its signature" in check()
+
+
+@pytest.mark.parametrize(
+    ("told", "problem"),
+    [
+        (found("abc1234"), "is not the full id"),
+        (found("a" * 40, discovered=" "), "has no `discovered`"),
+        (found("a" * 40, not_apparent=""), "has no `not_apparent`"),
+        (found("a" * 40, note="x"), "`found_during_work.note` is not known"),
+        ({"commit": "a" * 40}, "has no `discovered`"),
+    ],
+)
+def test_a_discovery_of_the_wrong_form_fails(repo, check, told, problem):
+    repo.sign(found=told)
+    assert problem in check()
+
+
+def test_a_discovery_that_is_no_table_fails(repo, check):
+    repo.sign(found_during_work="yes")
+    assert "`found_during_work` is not a table" in check()
+
+
+def test_a_discovery_that_changed_once_signed_fails(repo, check):
+    repo.commit({"CLAUDE.md": "new rules\n"})
+    told = found(repo.head())
+    repo.sign(found=told)
+    repo.commit({c.PAGE: entry(signed="yes", found={**told, "discovered": "Else."})})
+    assert "it is not as it was signed" in check()
 
 
 def test_what_came_from_the_base_branch_is_not_work(repo, check):

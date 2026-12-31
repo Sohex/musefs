@@ -26,6 +26,9 @@ WATCHED = re.compile(
 )
 TEXTS = ("id", "change", "reason", "cost", "alternatives", "signed_off")
 FIELDS = {*TEXTS, "proposed", "direction", "where"}
+# Optional: that the change was found during the work, and at which commit.
+FOUND = "found_during_work"
+FOUND_FIELDS = ("discovered", "not_apparent", "commit")
 DIRECTIONS = ("removes", "loosens", "adds", "tightens")
 
 # Where a change of versions alone needs no entry, and what a version is. The glibc of a build
@@ -119,7 +122,7 @@ def problems_of_form(text: str) -> list[str]:
     for n, entry in enumerate(page.get("change", []), 1):
         name = f"entry `{entry.get('id') or n}`"
         found += [f"{name} has no `{f}`" for f in sorted(FIELDS - entry.keys())]
-        found += [f"{name}: `{f}` is not known" for f in sorted(entry.keys() - FIELDS)]
+        found += [f"{name}: `{f}` is not known" for f in sorted(entry.keys() - FIELDS - {FOUND})]
         for f in TEXTS:
             if f in entry and not (isinstance(entry[f], str) and entry[f].strip()):
                 found.append(
@@ -134,9 +137,23 @@ def problems_of_form(text: str) -> list[str]:
             isinstance(where, list) and where and all(isinstance(w, str) and w for w in where)
         ):
             found.append(f"{name}: `where` is not a list of files")
+        if FOUND in entry:
+            found += [f"{name}: {problem}" for problem in problems_of_found(entry[FOUND])]
         if entry.get("id") in seen:
             found.append(f"{name} is there twice")
         seen.add(entry.get("id"))
+    return found
+
+
+def problems_of_found(told: object) -> list[str]:
+    if not isinstance(told, dict):
+        return [f"`{FOUND}` is not a table"]
+    found = [f"`{FOUND}.{f}` is not known" for f in sorted(told.keys() - set(FOUND_FIELDS))]
+    for f in FOUND_FIELDS:
+        if not (isinstance(told.get(f), str) and told[f].strip()):
+            found.append(f"`{FOUND}` has no `{f}`")
+        elif f == "commit" and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", told[f]):
+            found.append(f"`{FOUND}.commit` is not the full id of a commit")
     return found
 
 
@@ -452,20 +469,39 @@ def problems_of_changes(
 
 def problems_of_order(
     base: str, head: str, new: dict[str, dict], signed: dict[str, tuple[str, dict]]
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
+    """What fails, and what an entry says was found during the work."""
     commits = git("rev-list", "--reverse", f"{base}..{head}").split()
     files = {commit: set(touched(commit)) for commit in commits}
-    found = []
+    found, told = [], []
     for name in new.keys() & signed.keys():
         signature = signed[name][0]
+        during = new[name].get(FOUND)
+        discovery = during["commit"] if during else ""
+        if during:
+            told += [
+                f"entry `{name}`, at {discovery[:10]}",
+                f"  discovered: {' '.join(during['discovered'].split())}",
+                f"  not apparent before: {' '.join(during['not_apparent'].split())}",
+            ]
+            if discovery not in files:
+                found.append(f"entry `{name}`: {discovery[:10]} is no commit of this pull request")
+                continue
+            if not is_before(discovery, signature):
+                found.append(f"entry `{name}`: {discovery[:10]} does not come before its signature")
+                continue
         for commit in commits:
             for path in sorted(files[commit] & set(new[name]["where"])):
-                if not is_before(signature, commit):
-                    found.append(
-                        f"{path} changed in {commit[:10]}, before entry `{name}` was signed "
-                        f"in {signature[:10]}"
-                    )
-    return found
+                if is_before(signature, commit):
+                    continue
+                if during and (commit == discovery or is_before(commit, discovery)):
+                    told.append(f"  {path} changed in {commit[:10]}")
+                    continue
+                found.append(
+                    f"{path} changed in {commit[:10]}, before entry `{name}` was signed "
+                    f"in {signature[:10]}" + (f", and after {discovery[:10]}" if during else "")
+                )
+    return found, told
 
 
 def changed_assertions(base: str, head: str) -> list[str]:
@@ -508,7 +544,11 @@ def main(argv: list[str]) -> int:
         if listed:
             print("Tests that are newly skipped, or have a new reason. Is each what was meant?")
             print("\n".join(f"  {skipped}" for skipped in listed))
-        found += problems_of_order(base, head, new, signed)
+        of_order, told = problems_of_order(base, head, new, signed)
+        found += of_order
+        if told:
+            print("Found during the work, with what was changed before the signature:")
+            print("\n".join(f"  {line}" for line in told))
 
     asserts = changed_assertions(base, head)
     if asserts:

@@ -5,6 +5,8 @@
 #   1. Whoever wants the change adds an entry here with `signed_off = ""`, and nothing else.
 #   2. The maintainer fills in `signed_off`, or removes the entry, and commits that.
 #   3. Only then does work on the change begin.
+# If the change only comes up during the work, that part of the work stops at once, and the entry
+# says so in `found_during_work`. It goes on once the entry is signed.
 #
 # Only the maintainer writes in `signed_off`. Nobody adds an entry to make a check pass.
 # An entry that was signed stays as it is. If the decision changes, that is a new entry.
@@ -19,6 +21,14 @@
 #   cost          what it costs, or what is lost
 #   alternatives  what else could be done, doing less or nothing included
 #   signed_off    the maintainers name, with notes if any
+#
+# Optional, for a change that was found during the work, and with all three fields:
+#   [change.found_during_work]
+#   discovered    what was discovered
+#   not_apparent  why it was not apparent before the work began
+#   commit        the full id of the last commit on the branch when it was discovered
+# What was changed up to that commit is listed by the check and does not fail. A rebase gives the
+# commit another id, and then the entry needs a new one in its place.
 
 [[change]]
 id = "sign-off-check"
