@@ -553,19 +553,19 @@ id = "same-bug-in-sibling-code-is-in-scope"
 proposed = 2026-12-31
 change = """
 Scope Discipline in CLAUDE.md gets a paragraph: the same bug in sibling code is not a wider scope. It is looked for in the other plugins, formats and
-crates before the fix is written, and fixed everywhere in the same pull request, with tests and docs. Claude asks only if a place needs a different kind
+crates before the fix is written, and fixed everywhere in the same pull request, with tests and docs. The maintainer is asked only if a place needs a different kind
 of fix, a choice between options, or a material change.
 """
 direction = "adds"
 where = ["CLAUDE.md"]
 reason = """
-In #992 Claude saw the same gap in the Picard and Lidarr plugins, and twice reported it instead of fixing it. The maintainer had to ask each time.
+In #992 the same gap was seen in the Picard and Lidarr plugins, and twice reported instead of fixed. The maintainer had to ask each time.
 """
 cost = """
 Pull requests can get larger than their issue, and each fix takes a search of the sibling code first.
 """
 alternatives = """
-- Only a note in Claude's memory: no new rule, but it helps on one machine only.
+- Only a note in one agent's memory: no new rule, but no other agent sees it, nor the same one on another machine.
 - Nothing: the scope rule can be misread the same way again.
 """
 signed_off = ""
