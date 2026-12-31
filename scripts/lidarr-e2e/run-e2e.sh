@@ -499,6 +499,7 @@ PY
   lidarr_command "$cmd"
 }
 stage_second(){ # as `stage`, for the track that the mock adds, with more options for ffmpeg
+  # At another volume than the first, or nobody could tell if the two are swapped.
   local file="$1" volume="$2"; shift 2
   ffmpeg -hide_banner -loglevel error -y -i "$BACKING" -af "volume=$volume" -map_metadata -1 -metadata ARTIST=Komiku \
     -metadata ALBUM="The adventure goes on, vol.1" -metadata TITLE="The answer" -metadata track=2 "$@" "$file" || fail "ffmpeg $file"
@@ -508,7 +509,31 @@ library_track(){ # Lidarr's file of the track $1
   local id; id=$(api "$B/track?artistId=$ART_ID" | jq1 "[t['trackFileId'] for t in d if t['title']=='$1'][0]") || fail "no track $1"
   api "$B/trackfile/$id" | jq1 "d['path']"
 }
-store_row(){ store_rows | grep -F "'$1')"; }
+# All that the store has of the file $1, as JSON.
+whole_row(){ python3 - "$W/store/store.db" "$1" <<'PY'
+import json,os,sqlite3,sys
+c=sqlite3.connect(sys.argv[1]); c.row_factory=sqlite3.Row
+row,=(r for r in map(dict, c.execute("SELECT * FROM tracks"))
+      if r["backing_path"] in (sys.argv[2], os.fsencode(sys.argv[2])))
+of=lambda table: [dict(r) for r in c.execute(f"SELECT * FROM {table} WHERE track_id=? ORDER BY 1,2,3,4", (row["id"],))]
+print(json.dumps({"track": row, "tags": of("tags"), "art": of("track_art")}, default=repr))
+PY
+}
+# The row $2 is $1, but for the note in the plugin's own marker that the album has left the
+# file. Writing that note raises the version, and sets the time.
+only_noted_left(){ python3 - "$1" "$2" <<'PY'
+import json,sys
+before,after=map(json.loads, sys.argv[1:])
+assert after["track"].pop("content_version") > before["track"].pop("content_version")
+assert after["track"].pop("updated_at") >= before["track"].pop("updated_at")
+notes=[t for t in before["tags"] if t["key"]=="musefs_lidarr_managed" and t["value"].startswith("[")]
+note,=notes
+use=json.loads(note["value"]); assert use[-1] is False, use
+note["value"]=json.dumps([*use[:-1], True], separators=(",",":"))
+for part in before:
+    assert after[part]==before[part], (part, before[part], after[part])
+PY
+}
 # The store has a row for each of these paths, and no other.
 rows_are(){
   python3 - "$W/store/store.db" "$@" <<'PY' || fail "the store does not have these, and only these: $*"
@@ -536,23 +561,21 @@ sys.exit(got!=(sys.argv[1],"Komiku","Komiku","2020-05-03"))' "$1" || continue
 }
 name_files Refused; touch "$W/two-tracks"
 lidarr_command "{\"name\":\"RefreshArtist\",\"artistId\":$ART_ID}"; wait_album
-D="$W/downloads/both"; stage "$D/01 - The calling.flac" 0.6; stage_second "$D/02 - The answer.flac" 0.6
+D="$W/downloads/both"; stage "$D/01 - The calling.flac" 0.6; stage_second "$D/02 - The answer.flac" 0.55
 SEEN=$(events); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
 OLD_ROW="$(realpath "$(library_track "The answer")")"
 rows_are "$(realpath "$(library_track "The calling")")" "$OLD_ROW"
-BEFORE="$(store_row "$OLD_ROW")" || fail "no row for $OLD_ROW"
+BEFORE="$(whole_row "$OLD_ROW")" || fail "no row for $OLD_ROW"
 
 D="$W/downloads/refused"; stage "$D/01 - The calling.flac" 0.5
-BAD="$D/02 - The answer.m4a"; stage_second "$BAD" 0.5 -c:a aac -movflags frag_keyframe+empty_moov
+BAD="$D/02 - The answer.m4a"; stage_second "$BAD" 0.45 -c:a aac -movflags frag_keyframe+empty_moov
 SEEN=$(events); LOGGED=$(sync_log); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
 echo "  [ok] the sync succeeds"
 NOW="$(library_track "The answer")"; [ "$NOW" -ef "$BAD" ] || fail "Lidarr did not import $BAD"
 grep -qF "musefs-lidarr-sync: skipped $(realpath "$NOW"):" <<< "$(logged_after "$LOGGED")" || fail "the sync does not name $NOW"
 echo "  [ok] it names the refused file"
-AFTER="$(store_row "$OLD_ROW")" || fail "the row of the old file is gone"
-# But for the note in the plugin's own marker that the album has left the file.
-NOTED=',false]'; [ "${BEFORE//"$NOTED"/}" != "$BEFORE" ] || fail "the row does not note who uses the file: $BEFORE"
-[ "$AFTER" = "${BEFORE/"$NOTED"/,true]}" ] || fail "the row of the old file changed: $AFTER"
+AFTER="$(whole_row "$OLD_ROW")" || fail "the row of the old file is gone"
+only_noted_left "$BEFORE" "$AFTER" || fail "the row of the old file changed: $AFTER"
 rows_are "$(realpath "$(library_track "The calling")")" "$OLD_ROW"
 echo "  [ok] the old track keeps its row"
 remount
@@ -567,7 +590,7 @@ else
 fi
 downloads_untouched
 
-D="$W/downloads/good"; stage "$D/01 - The calling.flac" 0.4; stage_second "$D/02 - The answer.flac" 0.4
+D="$W/downloads/good"; stage "$D/01 - The calling.flac" 0.4; stage_second "$D/02 - The answer.flac" 0.45
 SEEN=$(events); import_by_hand "$D"; wait_sync AlbumDownload "$SEEN"
 rows_are "$(realpath "$(library_track "The calling")")" "$(realpath "$(library_track "The answer")")"
 remount

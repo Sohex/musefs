@@ -529,14 +529,15 @@ stays until none of them does.
 - The syncs have to run on one machine
   ([One sync at a time](../integrations/lidarr.md#one-sync-at-a-time)).
 
+Before a release of the Python packages, `scripts/lidarr-e2e/run-e2e.sh` checks it with a real
+Lidarr too: with each event, `--all` with an import while it runs, an album deleted while its
+import is synced, and a switch of link mode and back.
+
 **Tests**
 
 - `contrib/lidarr/tests/test_overlap.py::test_the_store_ends_as_lidarr_has_it`: a simulated
   Lidarr that upgrades, renames, deletes and adds again, and changes the names of artists,
   without waiting for its syncs, with the real `musefs`.
-- `scripts/lidarr-e2e/run-e2e.sh`: a real Lidarr, with each event, `--all` with an import while
-  it runs, an album deleted while its import is synced, and a switch of link mode and back.
-  It runs before a release of the Python packages.
 - `contrib/lidarr/tests/test_shared.py::test_a_file_stays_as_long_as_an_album_uses_it`: a
   simulated Lidarr whose albums use each other's downloads, with another tool that edits the
   tracks in between, and the real `musefs`. It keeps its own account of who uses what.
@@ -571,14 +572,16 @@ mount can open the new one.
   descriptions, is not noticed. That is one of a binary tag, which no sync writes, or of a
   picture's MIME type or dimensions.
 
+Before a release of the Python packages, `scripts/lidarr-e2e/run-e2e.sh` has a real Lidarr
+upgrade an album to files of which musefs refuses one. The old track of that one keeps its row
+until a good file comes.
+
 **Tests**
 
 - `contrib/lidarr/tests/test_ownership.py::test_what_another_tool_wrote_is_kept`: a simulated
   Lidarr that upgrades, also to files that musefs refuses, renames, deletes and adds again,
   with another tool that edits tags and pictures in between and within a sync, albums that
   have one recording on all their tracks, and the real `musefs`.
-- `scripts/lidarr-e2e/run-e2e.sh`: a real Lidarr upgrades an album, and musefs refuses one of
-  the two files. The old track of that one keeps its row until a good file comes.
 - `contrib/lidarr/tests/test_shared.py::test_an_album_that_has_a_file_no_more_does_not_keep_the_edits_from_the_other`
 - `contrib/lidarr/tests/test_shared.py::test_what_was_changed_goes_to_one_other_file_only`
 - `contrib/lidarr/tests/test_shared.py::test_a_track_without_the_mark_itself_is_not_the_plugins`
