@@ -56,9 +56,9 @@ repository, because Picard looks for the plugin at the top of it.
 Then enable **musefs sync** in Options → Plugins, and configure it in
 Options → musefs sync:
 
-- **musefs DB path** — path to the musefs SQLite store (required).
-- **musefs binary** — the `musefs` executable (PATH name or full path), used to
-  auto-create rows. Default `musefs`.
+- **musefs DB path** — path to the musefs SQLite store (required). It can begin with `~`.
+- **musefs binary** — the `musefs` executable (PATH name, or full path, which can
+  begin with `~`), used to auto-create rows. Default `musefs`.
 - **Run `musefs scan` and `musefs revalidate` before syncing** — autoscan toggle
   (default on). With it off, run `musefs scan` yourself first or the sync errors
   on a missing DB, and `musefs revalidate` after a file changes on disk.

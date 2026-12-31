@@ -34,6 +34,9 @@ see the [Release notes](release-notes.md).
 - **`~` works in the beets plugin's `bin`**, as it does in `db` ([#992](https://github.com/Sohex/musefs/issues/992)). The
   program was reported as not found.
 
+- **`~` works in the Picard plugin's "musefs DB path" and "musefs binary"**, and in `MUSEFS_DB` and `MUSEFS_BIN` where it
+  reads them ([#992](https://github.com/Sohex/musefs/issues/992)). It was taken as part of the name.
+
 - **A file that `revalidate` cannot read no longer costs another track its tags**
   ([#935](https://github.com/Sohex/musefs/issues/935)). After a rename over another song, the file could be unreadable
   for one run, which updated or pruned the track that it had. The next run then accepted it for the other track, whose
