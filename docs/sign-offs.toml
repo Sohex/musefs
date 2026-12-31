@@ -2247,4 +2247,4 @@ alternatives = """
 - The same without the message: whoever meets the error may write `Deferred` to be rid of it, for a write too.
 - Nothing: the rule stands in the comment on `write_tx`, and depends on being remembered.
 """
-signed_off = ""
+signed_off = "Conor Futro"
