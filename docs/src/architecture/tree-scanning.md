@@ -345,6 +345,73 @@ display casing of a merged one (#305). Retired paths are pruned once they outnum
 live ones, which bounds the allocator; a folder that returns after that gets a fresh
 inode.
 
+## Paths, missing files and links
+
+How musefs stores paths, decides that a file is missing, and treats symlinks and hard links.
+
+### Stored paths
+
+`backing_path` is an absolute path with all symlinks resolved. If a file can be reached through several symlinks, it
+still has one path, and so one track. `python-musefs` resolves paths the same way (`realpath_key`).
+
+The folder or file you pass to `scan` is always resolved, even without `--follow-symlinks`. The flag only controls
+symlinks found inside it.
+
+Because stored paths contain no symlinks, finding one there later means that the original file or folder was replaced.
+
+### When a file counts as missing
+
+musefs checks the stored path itself and does not follow a symlink there. There are three possible results:
+
+| Result | When | Effect |
+| ------ | ---- | ------ |
+| **Present** (`is_there`) | A regular file is at the path, and no parent folder is a symlink. | Shows that the drive is mounted. |
+| **Missing** (`is_gone`) | The system reports "not found". | `--prune` may delete the track, and a scan may match it to a moved file. |
+| **Unknown** | Anything else. | The track is kept. |
+
+The result is unknown when:
+
+- there is a symlink at the path, even a broken one, since it may point to a drive that is not mounted;
+- there is a folder or another kind of non-file at the path;
+- the path cannot be checked, for example because permission is denied;
+- the file is only reachable because a parent folder is now a symlink (`linked_folder`). It may be a different file on a
+  different drive.
+
+A missing file alone is not enough for `--prune` to delete a track, because files on an unmounted drive look missing
+too. [`--prune`](#--prune) therefore also checks the folder. If a parent folder is now a symlink, it needs `--confirm`.
+
+`python-musefs` follows the same rules in `store.py`. Both are tested against the same cases, in
+`musefs-core/tests/data/prune_cases.json`.
+
+### Hard links
+
+Hard links are several names for the same file. How many tracks they get depends on `--follow-symlinks`:
+
+- **Without the flag, each name gets its own track.** The scan does not check whether two names are the same file.
+- **With the flag, the names get one track between them**, if they are in the same scan target. When following symlinks,
+  a scan can reach the same file more than once, so it recognises files by device and inode number. Hard links share
+  those numbers, so they are recognised too. The track gets whichever name the scan finds first.
+
+Each target is scanned separately. Hard links in two separate targets, such as `music/downloads` and `music/artist`,
+get one track each, even with the flag.
+
+With the flag, names that already have a track take priority (`prefer_tracked`):
+
+- If one of the names in the target already has a track, the others do not get one.
+- If several already have tracks, all are kept, and `revalidate` and `scan --force` update each of them.
+
+It is deliberate that a flag about symlinks also affects hard links
+([#894](https://github.com/Sohex/musefs/issues/894)). The alternatives are worse:
+
+- **Never combining hard links** would add duplicate tracks to existing stores on the next scan with the flag. The
+  duplicates would not have the user's edited tags.
+- **Always combining them** would make every scan slower, since each file needs an extra `stat`. Users who want both
+  names in the mount would get only one, chosen by the order of the folder listing.
+
+If you delete the name that has the track, the next scan can move the track to a remaining name, as for any
+[moved file](../guide/moving-files.md#how-a-moved-file-is-recognised). This needs a fingerprint. Without one, as with
+`--checksum none`, the remaining name gets a new track, and the edited tags stay on the old one.
+
 ## Scanning
 
 `scan_directory_with` (`musefs-core/src/scan.rs`) ingests a backing directory:
@@ -436,11 +503,8 @@ directory-symlink cycles. Passing `--follow-symlinks` resolves them — symlinke
 audio files and directories are scanned — guarded by a visited `(dev, ino)` set
 so symlink cycles terminate, and by a second file-level `(dev, ino)` set so a
 file reached via both a real path and a symlink is ingested once rather than
-upserting its canonical track row twice. Because that set keys on `(dev, ino)`,
-multiple hardlinks to the same inode are likewise collapsed to a single track
-under `--follow-symlinks`. Those that have a track of their own already, from a
-scan without the flag, are still each updated by `revalidate` and `scan --force`, and
-another name of a file that has a track gets none of its own (`prefer_tracked`). Broken or looping symlinks are logged and counted as
+upserting its canonical track row twice. That makes [hard links](#hard-links) one
+track as well. Broken or looping symlinks are logged and counted as
 `symlink` walk errors without aborting the scan. The `root` argument is always
 followed regardless of the flag; only links encountered during recursion are
 gated.
@@ -501,9 +565,8 @@ only a gone file whose folder still has something in it is taken for deleted. If
 folder is gone too the track is kept unless `--recursive` is given; if the highest
 folder that vanished with it is still there but empty, or has only hidden files in it, as
 an unmounted drive's does, unless `--confirm` is. When every track under the root is gone
-the pass fails and deletes nothing, unless `--confirm` is given. A file that cannot be
-looked at, or has a folder or a link in its place, counts neither as gone nor as there.
-One that is missing below a folder that is a link now takes `--confirm`. A folder that was named as
+the pass fails and deletes nothing, unless `--confirm` is given. When a file counts
+as missing is [explained above](#when-a-file-counts-as-missing). A folder that was named as
 a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at

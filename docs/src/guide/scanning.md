@@ -118,6 +118,16 @@ judged by the file it points at, not by its own name: a link named `track` or `n
 FLAC is scanned as that FLAC, and one named `song.flac` that points at a text file counts as skipped. The
 track is stored under the path that the link resolves to.
 
+The flag also affects **hard links** (several names for the same file). This matters if your download folder and your
+library contain hard links to the same songs:
+
+- **By default**, each name gets its own track, so those songs show up twice.
+- **With `--follow-symlinks`**, they show up once, if you scan one folder that contains both: `musefs scan music/`. If
+  you list the folders separately, as in `musefs scan music/downloads music/artist`, they still show up twice.
+  Duplicates that are already in the store stay there.
+
+To avoid the duplicates without the flag, [exclude the download folder](#leaving-folders-out).
+
 ## Leaving folders out
 
 `--exclude` leaves a folder or a file alone, with all that is in it. Repeat it for more:

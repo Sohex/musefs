@@ -22,6 +22,8 @@ below.
 | After a remount or a clock change, *every* song on a drive fails | See [Drives & network storage](storage.md). |
 | `store schema version … needs an explicit upgrade` | The store is from an older version. [Upgrade it](upgrading.md). |
 | `database does not exist` | Run `musefs scan` first, or check `--db`. `mount` never makes a store. |
+| `Permission denied` for the database or the mountpoint | You do not have access to one of the folders in its path. Fix the folder's permissions, or run musefs as a user who has access. |
+| `Transport endpoint is not connected` for the mountpoint | An earlier mount there crashed or was killed. Run `fusermount3 -u <mnt>`, then mount again. |
 | `the store is in use` | Unmount, and stop scans and plugins, before `vacuum` or `migrate`. |
 | `fusermount3: mount failed: Permission denied` | [AppArmor](mounting.md#where-you-can-mount), or in a container [missing flags](containers.md#required-flags). |
 | Another user, a media server or root cannot see into the mount | [`--allow-other`](configuration.md#ownership-and-permissions) |

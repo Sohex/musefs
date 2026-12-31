@@ -610,12 +610,17 @@ fn outermost(targets: &[PathBuf], prune: bool, looked: impl Fn()) -> Result<Vec<
         .collect())
 }
 
+/// Whether there is no database at `db`. If the check itself fails, for example because
+/// permission is denied, this is false, and opening the database then reports the real error.
+fn is_missing(db: &Path) -> bool {
+    !db.try_exists().unwrap_or(true)
+}
+
 /// Refuse to revalidate a store that is not there. To open it would make an empty one at what
 /// is a mistyped path, and that has nothing to refresh, so all would seem well.
 fn ensure_there_to_revalidate(db_path: &Path) -> Result<()> {
-    // Why it cannot be told is for the open to say.
     anyhow::ensure!(
-        db_path.try_exists().unwrap_or(true),
+        !is_missing(db_path),
         "database not found: {} (nothing to revalidate; `musefs scan` creates one)",
         db_path.display()
     );
@@ -924,7 +929,7 @@ fn mountpoint_is_nonempty(mountpoint: &std::path::Path) -> bool {
 /// database path is a configuration error (a typo would otherwise silently
 /// mount an empty view), so it is rejected before any FUSE setup.
 pub fn run_mount(args: &MountArgs) -> Result<()> {
-    if !args.db.exists() {
+    if is_missing(&args.db) {
         anyhow::bail!("database does not exist: {}", args.db.display());
     }
     // `--dry-run` previews a template and never mounts, so it needs no
@@ -934,14 +939,18 @@ pub fn run_mount(args: &MountArgs) -> Result<()> {
             .mountpoint
             .as_deref()
             .expect("clap requires a mountpoint unless --dry-run");
-        if !mountpoint.is_dir() {
-            if mountpoint.exists() {
-                anyhow::bail!("mountpoint is not a directory: {}", mountpoint.display());
-            }
-            anyhow::bail!(
+        match std::fs::metadata(mountpoint) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => anyhow::bail!("mountpoint is not a directory: {}", mountpoint.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
                 "mountpoint does not exist (create it first): {}",
                 mountpoint.display()
-            );
+            ),
+            // For example `ENOTCONN`, if an earlier mount there crashed.
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot access mountpoint {}", mountpoint.display()));
+            }
         }
         // The mountpoint help says "Empty directory", but FUSE happily mounts over a
         // populated one and shadows its contents for the mount's lifetime. Warn so a
@@ -1054,7 +1063,7 @@ fn vacuum_summary(path: &Path, before: u64, after: u64) -> String {
 /// even one idle between reads, or a scan — is refused with
 /// `DbError::StoreInUse`'s actionable message before anything is rewritten.
 pub fn run_vacuum(db: &Path) -> Result<()> {
-    if !db.exists() {
+    if is_missing(db) {
         anyhow::bail!("database not found: {} (nothing to vacuum)", db.display());
     }
     let before = store_footprint(db);
@@ -1388,7 +1397,7 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
         anyhow::bail!("--snapshot names a snapshot path; it cannot be combined with --no-snapshot");
     }
     let db = args.db.as_path();
-    if !db.exists() {
+    if is_missing(db) {
         anyhow::bail!(
             "database not found: {} (nothing to migrate; `musefs scan` creates one)",
             db.display()
@@ -1396,8 +1405,8 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
     // SQLite puts its files beside the store itself, so its size and the free space are
     // looked up there if `db` is a link to it.
-    let real_db = std::fs::canonicalize(db)
-        .with_context(|| format!("resolving the store's path {}", db.display()))?;
+    let real_db =
+        std::fs::canonicalize(db).with_context(|| format!("cannot access {}", db.display()))?;
     let real_db = real_db.as_path();
     let pending =
         PendingMigration::open(db).with_context(|| format!("opening store {}", db.display()))?;
