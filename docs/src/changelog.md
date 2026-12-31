@@ -33,6 +33,10 @@ see the [Release notes](release-notes.md).
 
 ### Documentation
 
+- **The guide names the one case in which a prune should wait for another program**: while M4As that you have scanned
+  are being replaced in place ([#910](https://github.com/Sohex/musefs/issues/910),
+  [more](guide/maintenance.md#what-else-keeps-a-track)).
+
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
   stored in different ways ([more](guide/mounting.md#upper-and-lower-case)).
 
