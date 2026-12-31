@@ -2196,3 +2196,27 @@ alternatives = """
 - Nothing: some shards of the weekly run may end without a result.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "mutants-left-for-after-2-0-0"
+proposed = 2026-12-30
+change = """
+Three mutants that are neither equivalent nor out of reach go on the list of what the mutation tests skip, until #968 is done:
+- in `run_scan`, `stats.failed + stats.raced` with `-` for `+`;
+- in `serve_ogg_window`, `search_from = Some(pos + 1)` after a page that is refused for its header, with `-` and with `*` for `+`.
+A fourth goes on it as equivalent, which needs no sign-off: the same `pos + 1` after a page with a wrong CRC, with `*` for `+`.
+"""
+direction = "loosens"
+where = [".cargo/mutants.toml"]
+reason = """
+The mutation run over the whole branch for 2.0.0 (#754) fails on them. The code is right as it is, and no code is to change this close to the release.
+"""
+cost = """
+Until #968 is done, no mutation test shows that the exit code of a scan counts files that changed while they were read, which no test of the command
+line covers. For the two in `serve_ogg_window` little is lost: the tests hang if one is real, so a run of the tests still shows it.
+"""
+alternatives = """
+- `ScanStats::undone()` with a unit test, and `checked_add` in `serve_ogg_window`: nothing is skipped, but the code changes just before the release.
+- Nothing: the mutation run of #754 stays red. It is not a required check.
+"""
+signed_off = ""
