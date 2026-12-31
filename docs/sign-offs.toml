@@ -2220,3 +2220,31 @@ alternatives = """
 - Nothing: the mutation run of #754 stays red. It is not a required check.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "transactions-say-which-kind"
+proposed = 2026-12-30
+change = """
+Clippy refuses `rusqlite::Connection::transaction` and `unchecked_transaction`, in all crates of the workspace, tests too (`disallowed-methods` in a new
+`clippy.toml`). Whoever starts a transaction has to use `Db::write_tx`, or to write `Immediate` or `Deferred`. The error says so:
+  it starts without the write lock (#855): to write, use `Db::write_tx`, or `Immediate` where there is no `Db`; only to read, say `Deferred`
+"""
+direction = "adds"
+where = ["clippy.toml", "docs/src/contributing/conventions.md"]
+reason = """
+#922. A write that reads the store first has to take the write lock before it reads, or it fails when another program writes in between (#855). All such
+writes do so today, but these two calls start without the lock and do not show it, so the next one is easily written wrong. Whoever scans while another
+program writes to the store would have the problem, and only now and then, so tests can miss it.
+"""
+cost = """
+Seven calls have to change, and none needs an exception: two that only read (`changelog_since`, `check_before_open`) say `Deferred`, and five in tests take
+the lock. It is a guard against the easy mistake, not a proof. It does not see a write that says `Deferred`, a transaction started as SQL text
+(`execute_batch("BEGIN")`), a read and a write with no transaction around them, or the Python plugins.
+"""
+alternatives = """
+- More: refuse every way to start a transaction but `write_tx`. Then any other start shows as an exception with a reason, but nine calls are hit, and
+  `write_tx` itself, the migration and the reads need exceptions or a new helper for reads.
+- The same without the message: whoever meets the error may write `Deferred` to be rid of it, for a write too.
+- Nothing: the rule stands in the comment on `write_tx`, and depends on being remembered.
+"""
+signed_off = ""
