@@ -7,7 +7,7 @@
 //!   * VFS state -> `lock_or_flag` (schedule a full rebuild via `poll_refresh`)
 //!   * scalars -> `lock_recover`   (replace-only writes can't be half-written)
 //!
-//! Audit (every serving-path `std::sync::Mutex`):
+//! Audit (every serving-path `std::sync::Mutex` of this crate; those of `musefs-fuse` are below):
 //!   facade.rs `inodes`            -> cat 2 (flag): InodeAllocator, rebuilt by build_full from the DB.
 //!   facade.rs `snapshot`          -> cat 2 (flag): per-track render state, rebuilt by rebuild_full from the DB.
 //!   facade.rs `undelivered`       -> cat 3 (recover): queue of invalidations, one push or pop at a time.
@@ -15,13 +15,29 @@
 //!   facade.rs `last_failed_refresh` -> cat 3 (recover): `Option<Instant>`, replace-only single write.
 //!   reader.rs HeaderCache         -> n/a since #136: backed by quick_cache's own
 //!                                    internal locking; no std::sync::Mutex to poison.
-//!   ResolvedFile::last_page (reader.rs:32, locked in ogg_index.rs as LastPageMemo)
+//!   ResolvedFile::last_page (reader.rs, locked in ogg_index.rs as LastPageMemo)
 //!                                 -> cat 1 (clear): deterministic one-entry cache, re-derived.
+//!   facade.rs `HeldBacking::readahead` -> cat 1 (clear), by `readahead::lock_buf_or_clear`,
+//!                                    which also takes what it clears off the budget.
+//!   readahead.rs `streams`        -> cat 3 (recover): one insert or remove at a time.
+//!   reader.rs `builds`            -> recovered without a log line: one insert or remove at a time.
+//!   reader.rs `Build::state`      -> recovered without a log line: replace-only, and `Builder`
+//!                                    sets it when it is dropped, also by a panic.
 //! Off the serving path but on the same policy since #618:
 //!   byte_budget.rs `state`        -> cat 3 (recover + `wait_recover`): in-flight
 //!                                    total and the shutdown flag, both replace-only.
-//! Out of scope (handled elsewhere): db_pool.rs (#94), scan.rs work-queue
-//! (scan-internal, not on the FUSE serving path).
+//! Out of scope (handled elsewhere): db_pool.rs (#94), and what only a scan locks
+//! (scan.rs, `InodeKeeping` in freshness.rs), which is not on the FUSE serving path.
+//!
+//! `musefs-fuse` does not use these helpers. It recovers with a plain `into_inner`, which
+//! neither logs nor clears the poison. None of its locks needs a reset:
+//!   lib.rs `dir_handles`          -> inserts and removes in maps (#194).
+//!   lib.rs `stateless_listings`   -> a cache of whole listings, and the tag of the newest.
+//!   lib.rs `metrics_handles`, `SentAttrs::attrs` -> one insert or remove at a time.
+//!   lib.rs `PlusFill::reply`      -> an `Option`, taken or put back whole.
+//!   lib.rs `MOUNT_SETUP`          -> guards an order, and no state.
+//!   jobs.rs `queue`               -> two queues and their counters; jobs run without the lock.
+//!   platform/passthrough.rs `backing` -> one insert or remove at a time.
 //!
 //! Recovery is one-shot: each helper calls `Mutex::clear_poison` after restoring
 //! the guarded state to a known-good value, so normal (non-clearing) operation

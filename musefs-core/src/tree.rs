@@ -3,9 +3,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Case-fold a name for case-insensitive comparison. Unicode-aware lowercasing;
-/// ASCII is the floor. Applied identically to every comparison (collision,
-/// disambiguation, lookup) - never compare a folded value against an unfolded one.
+/// The form in which names are compared where case does not count: Unicode lowercase.
+/// That is not Unicode case folding, and nothing is normalized: `ß` and `ss` stay two
+/// names, and so do an `é` of one character and one of two. APFS takes each pair for one
+/// name. The guide says so (guide/mounting.md), and asks to hear of it if it matters.
+/// Applied identically to every comparison (collision, disambiguation, lookup) - never
+/// compare a folded value against an unfolded one.
 fn fold(name: &str) -> String {
     name.to_lowercase()
 }
@@ -1265,6 +1268,14 @@ fn is_suffix_shaped(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::refresh_diff::TrackRenderState;
+
+    /// What the guide says of `--case-insensitive` (guide/mounting.md).
+    #[test]
+    fn names_are_compared_in_lowercase_and_not_folded_or_normalized() {
+        assert_eq!(fold("BJÖRK"), fold("Björk"));
+        assert_ne!(fold("Straße"), fold("STRASSE"));
+        assert_ne!(fold("Beyonc\u{e9}"), fold("Beyonce\u{301}"));
+    }
 
     fn trs(path: &str) -> TrackRenderState {
         TrackRenderState {
