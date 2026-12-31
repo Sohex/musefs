@@ -735,12 +735,15 @@ still answered from the old tree.
   - After a refresh that failed, the timer waits as long as requests do today: the interval, but at least 100 ms and at most a second. With `0` it waits its second.
   - Requests go on making the mount look, as today, and none of them waits for it. Reads and opens still do not. The timer uses the refresh, the thread and the limit of
     one at a time that are there already. It stops at the unmount.
+  - The warnings about refreshes, `poll_refresh_notify failed` and `incremental tree mutation failed`, get a limit of their own: 10 in 30 seconds for both together. The
+    rest go to `debug`, and the next warning says how many there were. Today they have no limit. The limit for failed reads and the like stays as it is, and
+    neither uses up the other. `musefs_serve_warns_suppressed_total` goes on counting only what that other limit leaves out.
 There is no new flag, and the default stays 1000. The help of `--poll-interval-ms`, now "Debounce window (ms) for picking up external DB edits", becomes: "How often (ms) to look
 for edits in the store, also while the mount is idle. With 0, metadata requests can look without waiting, and an idle mount looks once a second".
 In the guarantee "After a refresh, a read gets the file as the store now describes it, or fails", the sentence "The refresh follows the first lookup or listing that
 reaches musefs once `--poll-interval-ms` has passed" becomes: "The mount checks for edits every `--poll-interval-ms`, even when idle, counted from the end of the last check.
 With `0`, an idle mount checks once a second. A running refresh, the pause after a failed one or a scheduling delay can postpone the next check."
-The FAQ and the tuning page say the same, and that a script which looks at the mount right after a sync has to allow for that time and for the refresh itself.
+The troubleshooting page describes the limit on warnings. The FAQ and the tuning page give the schedule, and that a script which looks at the mount right after a sync has to allow for that time and for the refresh itself.
 Tests. Those on a real mount read the names with the standard library, make the edit over a connection to SQLite of their own, and fail after a stated time limit:
   - With the default interval, an edit changes a name, and nothing touches the mount until the core reports the refresh as done. The first listing has the new
     name and not the old one. The same with an interval of 0.
@@ -749,6 +752,8 @@ Tests. Those on a real mount read the names with the standard library, make the 
   - When the timer looks next, worked out from given times and without sleeping: an interval after the last look, a look that a request made included, a second after it with
     `0`, and after a failure at the end of the pause, for intervals below 100 ms, between, and above a second.
   - A refresh that is made to fail is tried again by an idle mount, and shows the edit once it can succeed.
+  - More than 10 failed refreshes within 30 seconds log 10 warnings, the rest at `debug`, and the first one after that says how many were left out. A failed read is still
+    logged as a warning meanwhile, and with the limit for reads used up, so is a failed refresh.
   - After an unmount with the timer idle and no refresh under way, the timer's thread is gone and the store is closed, also with an interval of an hour. A refresh that is
     under way is waited for up to five seconds, as today, and can outlive that.
 No condition of an existing test changes. If one has to, that gets an entry of its own.
@@ -757,12 +762,14 @@ direction = "tightens"
 where = [
   "musefs-fuse/src/lib.rs",
   "musefs-core/src/facade/refresh.rs",
+  "musefs-core/src/warn_limit.rs",
   "musefs-cli/src/lib.rs",
   "musefs-fuse/tests/",
   "docs/src/contributing/guarantees.md",
   "docs/src/architecture/tree-scanning.md",
   "docs/src/guide/faq.md",
   "docs/src/guide/tuning.md",
+  "docs/src/guide/troubleshooting.md",
   "CHANGELOG.md",
   "docs/src/changelog.md",
   "docs/src/release-notes.md",
@@ -779,8 +786,8 @@ cost = """
   `--case-insensitive`, the default on macOS, each one builds the whole tree again. A mount that is in use does this today. How much it slows a scan was not measured.
 - A higher `--poll-interval-ms` lowers both, but edits then show up later in a mount that is in use as well.
 - A look right after an edit can still be too early: by the interval and the refresh, and by more if a refresh was already running.
-- As long as the store cannot be read, an idle mount logs a warning for each failed refresh, about one a second. Today that takes requests. Whether to limit those
-  warnings is a decision of its own, and not part of this entry.
+- As long as the store cannot be read, an idle mount logs up to 10 warnings in 30 seconds, where it logs none today. A mount in use logs fewer than today if it had
+  more than that, and the rest only show with `-vv`. There is a second limit to explain, and no metric counts what it leaves out.
 """
 alternatives = """
 - A slower timer, or a flag of its own for it: less work while idle, but `--poll-interval-ms` would still not say when an edit shows up.
@@ -789,6 +796,9 @@ alternatives = """
   mount, since the kernel holds a lock that the refresh needs until the request is answered.
 - A signal or a command that refreshes a running mount: nothing to do while idle, but the caller has to find the right process, also across containers and users,
   and an edit by plain SQL or a player's own scan gains nothing.
+- For the warnings, no limit: nothing is hidden, but a broken store fills the log with about 86,000 lines a day on an idle mount, and more with a short interval.
+- For the warnings, the limit that failed reads have: less code, but at one failed refresh a second they use it up in 10 seconds of each 30, and hide failed reads.
+- For the warnings, only the first failure and the recovery: the least to read, but a long outage is easy to miss in the latest lines of the log.
 - Only document it: no risk, and a script can list twice, but a player's scan cannot.
 - Nothing.
 """
