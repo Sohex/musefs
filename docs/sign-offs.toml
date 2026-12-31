@@ -805,4 +805,4 @@ alternatives = """
 - Only document it: no risk, and a script can list twice, but a player's scan cannot.
 - Nothing.
 """
-signed_off = ""
+signed_off = "Conor Futro"
