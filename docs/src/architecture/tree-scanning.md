@@ -243,7 +243,10 @@ in a store written with its constraints off,
 [#760](https://github.com/Sohex/musefs/issues/760)), it
 falls back to a full tree rebuild — correct by construction, and a bulk
 change wants one anyway. The new version stamp is committed **only after** a
-successful rebuild; failures arm a retry backoff.
+successful rebuild. After any look or refresh that failed, a panic included, metadata ops start no
+other for the poll interval, but at least 100 ms and at most a second
+([#996](https://github.com/Sohex/musefs/issues/996)). There is no such pause with an interval of `0`,
+or while a rebuild after a poisoned lock is still to be done.
 
 ### What the kernel is told
 

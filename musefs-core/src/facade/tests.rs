@@ -2736,7 +2736,7 @@ fn a_look_that_a_request_made_puts_off_the_timer() {
     assert!(fs.until_next_look() > left);
 }
 
-/// Every way to fail has the timer wait, also those after which a request need not (#996).
+/// Every way to fail has the timer wait, also those after which a request need not.
 #[test]
 fn every_failed_look_has_the_timer_pause() {
     use std::time::Duration;
@@ -2775,4 +2775,86 @@ fn a_look_that_panics_has_the_timer_pause() {
     }));
     assert!(look.is_err());
     assert!(fs.last_failed_look_for_test().is_some());
+}
+
+/// A mount whose store has an edit that it has not looked for yet, though it is time to.
+fn fs_with_an_edit(
+    interval: std::time::Duration,
+    case_insensitive: bool,
+) -> (tempfile::TempDir, Musefs) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.mp3"), [0xFF, 0xFB, 1, 2, 3, 4]).unwrap();
+    let store = || musefs_db::Db::open(dir.path().join("m.db")).unwrap();
+    let cfg = MountConfig {
+        poll_interval: interval,
+        case_insensitive,
+        ..MountConfig::default()
+    };
+    let fs = Musefs::open(store(), cfg).unwrap();
+    crate::scan::scan_directory(&store(), dir.path()).unwrap();
+    fs.expire_poll_debounce_for_test();
+    assert!(fs.poll_due());
+    (dir, fs)
+}
+
+/// Ways for a refresh to fail: what to call it, whether the mount folds case, and what has
+/// it fail.
+type WayToFail = (&'static str, bool, fn(&std::path::Path, &Musefs));
+
+const WAYS_TO_FAIL: [WayToFail; 4] = [
+    ("a rebuild", false, |_, fs| {
+        fs.force_rebuild_errors_for_test(true);
+        assert!(fs.poll_refresh().is_err());
+    }),
+    ("a rebuild that folds case", true, |_, fs| {
+        fs.force_rebuild_errors_for_test(true);
+        assert!(fs.poll_refresh().is_err());
+    }),
+    ("the read after a changelog gap", false, |dir, fs| {
+        let db = musefs_db::Db::open(dir.join("m.db")).unwrap();
+        let last = db.changelog_since(0).unwrap().max_seq;
+        db.delete_changelog_through_for_test(last).unwrap();
+        fs.force_gap_read_errors_for_test(true);
+        assert!(fs.poll_refresh().is_err());
+        assert_eq!(fs.gap_fallbacks_for_test(), 1);
+    }),
+    ("a panic", false, |_, fs| {
+        let look = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fs.poll_refresh_notify(|_| panic!("on purpose"))
+        }));
+        assert!(look.is_err());
+    }),
+];
+
+/// Else each request starts another one, for as long as they fail (#996).
+#[test]
+fn a_request_waits_after_every_failed_refresh() {
+    for (what, case_insensitive, fail) in WAYS_TO_FAIL {
+        let (dir, fs) = fs_with_an_edit(std::time::Duration::from_hours(1), case_insensitive);
+        fail(dir.path(), &fs);
+        assert!(!fs.needs_rebuild_is_set_for_test(), "{what}");
+        assert!(!fs.poll_due(), "{what}: a request may try again at once");
+        fs.expire_refresh_backoff_for_test();
+        assert!(fs.poll_due(), "{what}: the pause does not end");
+    }
+}
+
+#[test]
+fn a_request_waits_after_no_failure_with_an_interval_of_zero() {
+    for (what, case_insensitive, fail) in WAYS_TO_FAIL {
+        let (dir, fs) = fs_with_an_edit(std::time::Duration::ZERO, case_insensitive);
+        fail(dir.path(), &fs);
+        assert!(fs.poll_due(), "{what}");
+    }
+}
+
+#[test]
+fn a_failed_rebuild_after_a_poisoned_lock_has_no_request_wait() {
+    for case_insensitive in [false, true] {
+        let (_d, fs) = fs_with_an_edit(std::time::Duration::from_hours(1), case_insensitive);
+        fs.mark_needs_rebuild_for_test();
+        fs.force_rebuild_errors_for_test(true);
+        assert!(fs.poll_refresh().is_err());
+        assert!(fs.poll_due());
+    }
 }

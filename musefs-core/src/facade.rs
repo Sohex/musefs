@@ -532,9 +532,8 @@ pub struct Musefs {
     size_cache: dashmap::DashMap<i64, SizeEntry>,
     /// Timestamp of the last `data_version` poll; gated by `poll_interval`.
     last_poll: Mutex<std::time::Instant>,
-    /// Timestamp of the last failed refresh attempt; used to prevent tight retry loops.
-    last_failed_refresh: Mutex<Option<std::time::Instant>>,
-    /// How and when the last look for edits ended: what [`Musefs::until_next_look`] goes by.
+    /// How and when the last look for edits ended: what [`Musefs::until_next_look`] goes by,
+    /// and what keeps requests from trying a failed one again in a tight loop.
     last_look: Mutex<refresh::LastLook>,
     /// Minimum time between `data_version` polls (`Duration::ZERO` disables debouncing).
     poll_interval: std::time::Duration,
@@ -554,6 +553,9 @@ pub struct Musefs {
     /// Forces the poll `data_version` read to fail, so a test can exercise the
     /// read-error backoff stamp without a really-broken poll connection (#369).
     force_poll_read_error: AtomicBool,
+    /// Has the read of the changelog's last number fail, before the full rebuild after a gap.
+    #[cfg(test)]
+    force_gap_read_error: AtomicBool,
     force_apply_fail: AtomicBool,
     /// Forces the next N binary-tag `content_version` guard checks in
     /// `read_into` to report a stale layout, simulating a writer committing to
@@ -661,7 +663,6 @@ impl Musefs {
             handles_open: std::sync::atomic::AtomicUsize::new(0),
             size_cache: dashmap::DashMap::new(),
             last_poll: Mutex::new(std::time::Instant::now()),
-            last_failed_refresh: Mutex::new(None),
             last_look: Mutex::new(refresh::LastLook::now(false)),
             poll_interval,
             refresh_retry_backoff: refresh::retry_backoff_for(poll_interval),
@@ -671,6 +672,8 @@ impl Musefs {
             undelivered: Mutex::default(),
             force_rebuild_error: AtomicBool::new(false),
             force_poll_read_error: AtomicBool::new(false),
+            #[cfg(test)]
+            force_gap_read_error: AtomicBool::new(false),
             force_apply_fail: AtomicBool::new(false),
             #[cfg(test)]
             force_version_mismatch: AtomicU64::new(0),

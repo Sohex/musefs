@@ -229,7 +229,7 @@ exclude_re = [
     'musefs-core/src/ogg_index\.rs:501:15: replace < with <= in serve_ogg_window',
 
     # Phase 4 poll debounce (#89) — equivalent `<`->`<=` on the two wall-clock
-    # gates (`last_poll.elapsed() < poll_interval`, `last_failed.elapsed() <
+    # gates (`last_poll.elapsed() < poll_interval`, `last.ended.elapsed() <
     # refresh_retry_backoff`), now shared by `poll_due` (advisory pre-check) and
     # `poll_refresh_notify` (authoritative) via the `poll_debounced` helper. The
     # operators differ only when `Instant::elapsed()` equals the bound at the exact

@@ -194,7 +194,7 @@ fn an_idle_mount_tries_a_failed_refresh_again() {
     a_failed_refresh_is_tried_again(&mount);
 }
 
-/// A request may try again at once there (#996). The timer may not.
+/// With an interval of zero, a request may try again at once. The timer may not.
 #[test]
 #[ignore = "requires /dev/fuse; run with: cargo test -p musefs-fuse -- --ignored"]
 fn an_idle_mount_that_folds_case_tries_a_failed_refresh_again() {
