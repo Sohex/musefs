@@ -1,5 +1,7 @@
-use crate::art::{set_track_art_in, upsert_art_in};
-use crate::models::{BinaryTag, NewArt, NewTrack, StructuralBlock, Tag, Track, TrackArt};
+use crate::art::{refresh_embedded_art_in, set_track_art_in, upsert_art_in};
+use crate::models::{
+    BinaryTag, ChecksumWrite, EmbeddedArt, NewArt, NewTrack, StructuralBlock, Tag, Track, TrackArt,
+};
 use crate::structural::set_structural_blocks_in;
 use crate::tags::{replace_tags_in, set_binary_tags_in};
 use crate::tracks::{
@@ -7,7 +9,7 @@ use crate::tracks::{
     upsert_track_in,
 };
 use crate::{Db, DbError, ReadWrite, Result};
-use rusqlite::Transaction;
+use rusqlite::{Transaction, TransactionBehavior};
 
 impl Db<ReadWrite> {
     /// Apply the bulk-write pragmas to an open connection. WAL is left untouched
@@ -25,11 +27,26 @@ impl Db<ReadWrite> {
         Self::apply_bulk_pragmas(&self.conn)
     }
 
-    /// Begin a batch transaction. All writes go through the returned handle and
-    /// land atomically on `commit()`.
+    /// Begin a transaction that writes, taking the write lock now (`BEGIN IMMEDIATE`).
+    ///
+    /// Left to begin with a read, a transaction is refused its first write if another
+    /// connection has committed in between (`SQLITE_BUSY_SNAPSHOT`), and the busy timeout
+    /// does not apply to that (#855). With the lock held from the start it waits its turn,
+    /// and what it reads is still so when it writes.
+    pub(crate) fn write_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Begin a batch transaction, which holds the write lock until it is committed or
+    /// dropped. All writes go through the returned handle and land atomically on
+    /// `commit()`.
     pub fn bulk_writer(&self) -> Result<BulkWriter<'_>> {
         Ok(BulkWriter {
-            tx: self.conn.unchecked_transaction()?,
+            tx: self.write_tx()?,
+            verified_art: std::collections::HashSet::new(),
         })
     }
 }
@@ -41,11 +58,25 @@ impl Db<ReadWrite> {
 /// on a single caller-held transaction so a whole batch commits with one fsync.
 pub struct BulkWriter<'c> {
     tx: Transaction<'c>,
+    /// `art` rows this writer has already verified hold the bytes their digest
+    /// names (#724), so a cover shared by every track of an album is compared
+    /// once per batch rather than once per track.
+    verified_art: std::collections::HashSet<i64>,
 }
 
 impl BulkWriter<'_> {
     pub fn upsert_track(&mut self, t: &NewTrack) -> Result<i64> {
-        upsert_track_in(&self.tx, t)
+        upsert_track_in(&self.tx, t, ChecksumWrite::Keep, ChecksumWrite::Keep)
+    }
+
+    /// See [`crate::Db::upsert_track_with_checksums`].
+    pub fn upsert_track_with_checksums(
+        &mut self,
+        t: &NewTrack,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
+    ) -> Result<i64> {
+        upsert_track_in(&self.tx, t, fingerprint, content_hash)
     }
 
     pub fn tracks_by_fingerprint(&self, fp: &str) -> Result<Vec<Track>> {
@@ -55,8 +86,8 @@ impl BulkWriter<'_> {
     pub fn set_track_checksums(
         &self,
         id: i64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
     ) -> Result<()> {
         set_track_checksums_in(&self.tx, id, fingerprint, content_hash)
     }
@@ -65,14 +96,15 @@ impl BulkWriter<'_> {
     pub fn retarget_track(
         &self,
         id: i64,
-        new_backing_path: &str,
+        new_backing_path: &std::path::Path,
         backing_size: u64,
         backing_mtime_ns: i64,
         backing_ctime_ns: i64,
+        backing_ino: Option<u64>,
         audio_offset: u64,
         audio_length: u64,
-        fingerprint: Option<&str>,
-        content_hash: Option<&str>,
+        fingerprint: ChecksumWrite<'_>,
+        content_hash: ChecksumWrite<'_>,
     ) -> Result<()> {
         retarget_track_in(
             &self.tx,
@@ -81,6 +113,7 @@ impl BulkWriter<'_> {
             backing_size,
             backing_mtime_ns,
             backing_ctime_ns,
+            backing_ino,
             audio_offset,
             audio_length,
             fingerprint,
@@ -88,7 +121,7 @@ impl BulkWriter<'_> {
         )
     }
 
-    pub fn get_track_by_path(&self, path: &str) -> Result<Option<Track>> {
+    pub fn get_track_by_path(&self, path: &std::path::Path) -> Result<Option<Track>> {
         get_track_by_path_in(&self.tx, path)
     }
 
@@ -109,11 +142,19 @@ impl BulkWriter<'_> {
     }
 
     pub fn upsert_art(&mut self, a: &NewArt) -> Result<i64> {
-        upsert_art_in(&self.tx, a)
+        upsert_art_in(&self.tx, a, &mut self.verified_art)
     }
 
     pub fn set_track_art(&mut self, track_id: i64, items: &[TrackArt]) -> Result<()> {
         set_track_art_in(&self.tx, track_id, items)
+    }
+
+    pub fn refresh_embedded_art(
+        &mut self,
+        track_id: i64,
+        pictures: &[EmbeddedArt],
+    ) -> Result<usize> {
+        refresh_embedded_art_in(&self.tx, track_id, pictures)
     }
 
     /// Run one item's writes inside a `SAVEPOINT`, so an error discards only
@@ -143,7 +184,8 @@ impl BulkWriter<'_> {
                 Ok(v)
             }
             Err(e) => {
-                self.batch("ROLLBACK TO musefs_item; RELEASE musefs_item")?;
+                self.batch("ROLLBACK TO musefs_item")?;
+                self.batch("RELEASE musefs_item")?;
                 Err(e)
             }
         }
@@ -152,7 +194,9 @@ impl BulkWriter<'_> {
     /// One savepoint statement, with its error mapped into the caller's type.
     fn batch<E: From<DbError>>(&self, sql: &str) -> std::result::Result<(), E> {
         self.tx
-            .execute_batch(sql)
+            .prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([]))
+            .map(drop)
             .map_err(|e| E::from(DbError::from(e)))
     }
 
@@ -167,6 +211,124 @@ mod tests {
     use crate::Db;
     use crate::models::{Format, NewArt, NewTrack, Tag, TrackArt};
 
+    /// Every write a scan or a revalidate makes for one file.
+    fn write_everything_for(bw: &mut super::BulkWriter<'_>, n: u8) {
+        use crate::models::{BinaryTag, ChecksumWrite, EmbeddedArt, StructuralBlock};
+        let track = |name: String| NewTrack {
+            backing_path: std::path::PathBuf::from(name),
+            format: Format::Flac,
+            audio_offset: 100,
+            audio_length: 200,
+            backing_size: 300,
+            backing_mtime_ns: 1,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        };
+        let sum = format!("{n:064x}");
+        let set = ChecksumWrite::Set(&sum);
+        bw.item(|bw| -> crate::Result<()> {
+            let song = track(format!("/m/{n}.flac"));
+            assert!(bw.get_track_by_path(&song.backing_path)?.is_none());
+            assert!(bw.tracks_by_fingerprint(&sum)?.is_empty());
+            let id = bw.upsert_track_with_checksums(&song, set, set)?;
+            bw.set_track_checksums(id, set, ChecksumWrite::Clear)?;
+            bw.replace_tags(id, &[Tag::new("title", "t", 0)])?;
+            bw.set_binary_tags(
+                id,
+                &[BinaryTag {
+                    key: "PRIV".into(),
+                    payload: vec![n],
+                    ordinal: 0,
+                }],
+            )?;
+            // The second one finds the first, and compares it.
+            let cover = NewArt { data: vec![n; 4] };
+            let art_id = bw.upsert_art(&cover)?;
+            assert_eq!(bw.upsert_art(&cover)?, art_id);
+            bw.set_track_art(
+                id,
+                &[TrackArt {
+                    art_id,
+                    picture_type: 3,
+                    description: String::new(),
+                    mime: "image/png".into(),
+                    width: None,
+                    height: None,
+                    depth: 0,
+                    colors: 0,
+                    ordinal: 0,
+                }],
+            )?;
+            let picture = EmbeddedArt {
+                data: cover.data,
+                mime: "image/jpeg".into(),
+                picture_type: 3,
+                description: String::new(),
+                width: None,
+                height: None,
+                depth: 0,
+                colors: 0,
+            };
+            assert_eq!(bw.refresh_embedded_art(id, &[picture])?, 1);
+            for body in [vec![n], vec![n], vec![n, n]] {
+                bw.set_structural_blocks(
+                    id,
+                    &[StructuralBlock {
+                        kind: "STREAMINFO".into(),
+                        ordinal: 0,
+                        body,
+                    }],
+                )?;
+            }
+            let to = std::path::PathBuf::from(format!("/moved/{n}.flac"));
+            bw.retarget_track(id, &to, 300, 2, 0, None, 100, 200, set, set)
+        })
+        .unwrap();
+        let refused = bw.item(|bw| -> crate::Result<()> {
+            bw.upsert_track(&track(format!("/refused/{n}.flac")))?;
+            Err(rusqlite::Error::QueryReturnedNoRows.into())
+        });
+        assert!(refused.is_err());
+    }
+
+    /// Compiling a statement costs more than running it, so a scan compiles each
+    /// once and not once for every file (#957). SQLite calls the authorizer when it
+    /// compiles a statement, and never when it runs one.
+    #[test]
+    fn a_later_file_compiles_no_statement() {
+        use std::sync::{Arc, Mutex};
+        let mut db = Db::open_in_memory().unwrap();
+        let compiled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&compiled);
+        db.conn
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                seen.lock().unwrap().push(format!("{:?}", ctx.action));
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .unwrap();
+        let mut bw = db.bulk_writer().unwrap();
+        write_everything_for(&mut bw, 1);
+        assert!(!std::mem::take(&mut *compiled.lock().unwrap()).is_empty());
+        // SQLite may compile a query once more when it is given its second values.
+        write_everything_for(&mut bw, 2);
+        compiled.lock().unwrap().clear();
+        write_everything_for(&mut bw, 3);
+        assert_eq!(*compiled.lock().unwrap(), [] as [String; 0]);
+        bw.commit().unwrap();
+        // All are there, and nothing of the refused ones.
+        let mut paths: Vec<_> = db
+            .list_tracks()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.backing_path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["/moved/1.flac", "/moved/2.flac", "/moved/3.flac"].map(std::path::PathBuf::from)
+        );
+    }
+
     #[test]
     fn bulk_writer_persists_a_batch_in_one_commit() {
         let db = Db::open_in_memory().unwrap();
@@ -175,22 +337,20 @@ mod tests {
             for i in 0..3 {
                 let id = bw
                     .upsert_track(&NewTrack {
-                        backing_path: format!("/m/{i}.flac"),
+                        backing_path: std::path::PathBuf::from(format!("/m/{i}.flac")),
                         format: Format::Flac,
                         audio_offset: 100,
                         audio_length: 200,
                         backing_size: 300,
                         backing_mtime_ns: 1,
                         backing_ctime_ns: 0,
+                        backing_ino: None,
                     })
                     .unwrap();
                 bw.replace_tags(id, &[Tag::new("title", &format!("t{i}"), 0)])
                     .unwrap();
                 let art_id = bw
                     .upsert_art(&NewArt {
-                        mime: "image/png".into(),
-                        width: None,
-                        height: None,
                         data: vec![1, 2, 3, 4],
                     })
                     .unwrap();
@@ -200,6 +360,11 @@ mod tests {
                         art_id,
                         picture_type: 3,
                         description: String::new(),
+                        mime: "image/png".into(),
+                        width: None,
+                        height: None,
+                        depth: 0,
+                        colors: 0,
                         ordinal: 0,
                     }],
                 )
@@ -246,6 +411,7 @@ mod tests {
             backing_size: 0,
             backing_mtime_ns: 0,
             backing_ctime_ns: 0,
+            backing_ino: None,
         }
     }
 
@@ -271,7 +437,7 @@ mod tests {
             bw.upsert_track(&new_track("/m/after.flac")).unwrap();
             bw.commit().unwrap();
         }
-        let paths: Vec<String> = db
+        let paths: Vec<std::path::PathBuf> = db
             .list_tracks()
             .unwrap()
             .into_iter()
@@ -282,7 +448,10 @@ mod tests {
             2,
             "the doomed item must leave nothing: {paths:?}"
         );
-        assert!(!paths.iter().any(|p| p.contains("doomed")), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.to_string_lossy().contains("doomed")),
+            "{paths:?}"
+        );
     }
 
     /// A successful item releases its savepoint rather than rolling it back, and
@@ -323,7 +492,7 @@ mod tests {
             }
             bw.commit().unwrap();
         }
-        let paths: Vec<String> = db
+        let paths: Vec<std::path::PathBuf> = db
             .list_tracks()
             .unwrap()
             .into_iter()
@@ -367,13 +536,14 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let tid = db
             .upsert_track(&crate::NewTrack {
-                backing_path: "/a.mp3".into(),
+                backing_path: std::path::PathBuf::from("/a.mp3"),
                 format: crate::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.set_binary_tags(
@@ -409,13 +579,14 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let tid = db
             .upsert_track(&crate::NewTrack {
-                backing_path: "/a.mp3".into(),
+                backing_path: std::path::PathBuf::from("/a.mp3"),
                 format: crate::Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         {
@@ -443,6 +614,38 @@ mod tests {
         );
     }
 
+    /// The skip lives in the shared body, so the scanner's batch path gets it.
+    #[test]
+    fn bulk_set_structural_blocks_leaves_an_identical_set_alone() {
+        use crate::StructuralBlock;
+        let db = Db::open_in_memory().unwrap();
+        let blocks = [StructuralBlock {
+            kind: "STREAMINFO".into(),
+            ordinal: 0,
+            body: vec![1, 2],
+        }];
+        let id = db
+            .upsert_track(&NewTrack {
+                backing_path: std::path::PathBuf::from("/a.flac"),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 1,
+                backing_size: 1,
+                backing_mtime_ns: 0,
+                backing_ctime_ns: 0,
+                backing_ino: None,
+            })
+            .unwrap();
+        db.set_structural_blocks(id, &blocks).unwrap();
+        let before = db.track_content_version(id).unwrap();
+
+        let mut bw = db.bulk_writer().unwrap();
+        bw.set_structural_blocks(id, &blocks).unwrap();
+        bw.commit().unwrap();
+
+        assert_eq!(db.track_content_version(id).unwrap(), before);
+    }
+
     #[test]
     fn bulk_set_structural_blocks_round_trips() {
         use crate::StructuralBlock;
@@ -451,13 +654,14 @@ mod tests {
             let mut bw = db.bulk_writer().unwrap();
             let id = bw
                 .upsert_track(&NewTrack {
-                    backing_path: "/a.flac".into(),
+                    backing_path: std::path::PathBuf::from("/a.flac"),
                     format: Format::Flac,
                     audio_offset: 0,
                     audio_length: 1,
                     backing_size: 1,
                     backing_mtime_ns: 0,
                     backing_ctime_ns: 0,
+                    backing_ino: None,
                 })
                 .unwrap();
             bw.set_structural_blocks(
@@ -492,13 +696,14 @@ mod tests {
         {
             let mut bw = db.bulk_writer().unwrap();
             bw.upsert_track(&NewTrack {
-                backing_path: "/m/ghost.flac".into(),
+                backing_path: std::path::PathBuf::from("/m/ghost.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
             // Dropped here without `commit()` → Transaction rolls back.

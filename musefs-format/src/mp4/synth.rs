@@ -1,6 +1,11 @@
+use std::borrow::Cow;
+
+use std::ops::Range;
+
 use super::{
-    ArtInput, BinaryTagInput, FormatError, Mp4Scan, RegionLayout, Result, Segment, TagInput,
-    child_boxes, child_boxes_lenient, find_path, read_box, read_u32_be, read_u64_be, size,
+    ArtInput, BinaryTagInput, BoxRef, FormatError, Mp4Scan, RegionLayout, Result, Segment,
+    TagInput, child_boxes, child_boxes_lenient, find_path, is_keyed_meta, offsets, read_box,
+    read_u32_be, read_u64_be, size,
 };
 
 pub(super) fn boxed(kind: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
@@ -44,7 +49,7 @@ fn number_atom(kind: &[u8; 4], number: u16, total: u16, width: usize) -> Result<
     boxed(kind, &boxed(b"data", &data)?)
 }
 
-/// Emit an iTunes integer atom (`tmpo`/`cpil`/`pgap`): a `data` sub-box of type
+/// Emit an iTunes integer atom (`tmpo`/`cpil`/`pgap`/`stik`): a `data` sub-box of type
 /// code 21 (signed big-endian integer) carrying the low `width` bytes of `n`.
 fn integer_atom(kind: &[u8; 4], n: u64, width: usize) -> Result<Vec<u8>> {
     debug_assert!(
@@ -57,12 +62,64 @@ fn integer_atom(kind: &[u8; 4], n: u64, width: usize) -> Result<Vec<u8>> {
     boxed(kind, &boxed(b"data", &data)?)
 }
 
-/// Parse a canonical `tracknumber`/`discnumber` value into `(number, total)`.
-/// Accepts `"N"` or `"N/M"` (the ID3 `TRCK`/`TPOS` shape). A missing/unparseable
-/// number yields `None` (caller drops the atom); a missing/unparseable total is 0.
-fn parse_number_total(raw: &str) -> (Option<u16>, u16) {
-    let (num_str, total_str) = raw.split_once('/').unwrap_or((raw, ""));
-    (num_str.parse().ok(), total_str.parse().unwrap_or(0))
+/// Parse a canonical `tracknumber`/`discnumber` value into `(number, total)`:
+/// `"N"` or `"N/M"` (the ID3 `TRCK`/`TPOS` shape), a missing total being 0. `None`
+/// when either part is not a number the atom can hold.
+fn parse_number_total(raw: &str) -> Option<(u16, u16)> {
+    let (number, total) = raw.split_once('/').unwrap_or((raw, ""));
+    let total = if total.is_empty() {
+        0
+    } else {
+        total.parse().ok()?
+    };
+    Some((number.parse().ok()?, total))
+}
+
+/// Parse a value for an integer atom `width` bytes wide, `None` when it is not a
+/// number or needs more bytes than that.
+fn parse_integer(raw: &str, width: usize) -> Option<u64> {
+    let n: u64 = raw.parse().ok()?;
+    n.to_be_bytes()[..8 - width]
+        .iter()
+        .all(|&b| b == 0)
+        .then_some(n)
+}
+
+/// The key a scan gives the item that `key` is written to.
+fn item_key(key: &str) -> Cow<'_, str> {
+    crate::tagmap::mp4_freeform_to_key("com.apple.iTunes", key)
+        .unwrap_or(key)
+        .into()
+}
+
+/// Emit an atom that holds a single number: `atom` over the first of `tags` whose
+/// value it accepts. Every other value follows as a `----` freeform under its own
+/// key, so none is dropped (#776).
+fn single_value_atom(
+    tags: &[&TagInput],
+    atom: impl Fn(&str) -> Option<Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut taken = false;
+    let mut rest: Vec<&TagInput> = Vec::new();
+    for tag in tags {
+        match atom(&tag.value) {
+            Some(bytes) if !taken => {
+                out.extend(bytes?);
+                taken = true;
+            }
+            _ => rest.push(tag),
+        }
+    }
+    for same_key in rest.chunk_by(|a, b| a.key == b.key) {
+        let values: Vec<&str> = same_key.iter().map(|t| t.value.as_str()).collect();
+        out.extend(freeform_atom(
+            "com.apple.iTunes",
+            &same_key[0].key,
+            &values,
+        )?);
+    }
+    Ok(out)
 }
 
 /// Emit a `----` freeform atom: a `mean` and `name` sub-box (each with a 4-byte
@@ -145,39 +202,37 @@ pub(super) fn build_udta(
     arts: &[ArtInput],
     chpl: Option<&[u8]>,
 ) -> Result<(Vec<Segment>, u64)> {
-    // Group consecutive same-key text values (the DB returns tags ordered by key).
-    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
-    for t in tags {
-        match groups.last_mut() {
-            Some(g) if g.0 == t.key => g.1.push(&t.value),
-            _ => groups.push((&t.key, vec![&t.value])),
-        }
-    }
+    let tags = crate::tagmap::join_totals(tags, item_key);
+    let groups = crate::tagmap::group_by_field(&*tags, item_key);
 
     // ilst content: text atoms first (materialized), then opaque `----` (streamed),
     // then cover art (streamed). `ilst_inline` accumulates framing until a streamed
     // segment forces a flush.
     let mut ilst_inline: Vec<u8> = Vec::new();
-    for (key, values) in &groups {
+    for (key, tags) in &groups {
+        let values: Vec<&str> = tags.iter().map(|t| t.value.as_str()).collect();
         match crate::tagmap::key_to_mp4(key) {
             Some(crate::tagmap::Mp4Slot::Text(atom)) => {
-                ilst_inline.extend(text_atom(atom, values)?);
+                ilst_inline.extend(text_atom(atom, &values)?);
             }
             Some(crate::tagmap::Mp4Slot::Number(atom, width)) => {
-                let (number, total) = parse_number_total(values.first().copied().unwrap_or(""));
-                if let Some(n) = number {
-                    ilst_inline.extend(number_atom(atom, n, total, width)?);
-                }
+                ilst_inline.extend(single_value_atom(tags, |value| {
+                    let (n, total) = parse_number_total(value)?;
+                    Some(number_atom(atom, n, total, width))
+                })?);
             }
             Some(crate::tagmap::Mp4Slot::Integer(atom, width)) => {
-                if let Ok(n) = values.first().copied().unwrap_or("").parse::<u64>() {
-                    ilst_inline.extend(integer_atom(atom, n, width)?);
-                }
+                ilst_inline.extend(single_value_atom(tags, |value| {
+                    Some(integer_atom(atom, parse_integer(value, width)?, width))
+                })?);
             }
             Some(crate::tagmap::Mp4Slot::Freeform(mean, name)) => {
-                ilst_inline.extend(freeform_atom(mean, name, values)?);
+                ilst_inline.extend(freeform_atom(mean, name, &values)?);
             }
-            None => ilst_inline.extend(freeform_atom("com.apple.iTunes", key, values)?),
+            None => ilst_inline.extend(match super::unlisted_atom(key) {
+                Some(atom) => text_atom(&atom, &values)?,
+                None => freeform_atom("com.apple.iTunes", key, &values)?,
+            }),
         }
     }
 
@@ -185,11 +240,17 @@ pub(super) fn build_udta(
     let mut streamed_total: u64 = 0;
 
     for bt in binary_tags {
-        let Some((mean, name)) = parse_freeform_key(&bt.key) else {
-            // Not a `----:<mean>:<name>` key; skip defensively (no double-store path).
+        if let Some(atom) = super::unlisted_atom(&bt.key) {
+            let size = size::checked_add(8, bt.len.get())?;
+            let size = u32::try_from(size).map_err(|_| FormatError::TooLarge)?;
+            ilst_inline.extend_from_slice(&size.to_be_bytes());
+            ilst_inline.extend_from_slice(&atom);
+        } else if let Some((mean, name)) = parse_freeform_key(&bt.key) {
+            ilst_inline.extend_from_slice(&freeform_binary_prefix(mean, name, bt.len.get())?);
+        } else {
+            // A key that no scan of an M4A gives; skip defensively (no double-store path).
             continue;
-        };
-        ilst_inline.extend_from_slice(&freeform_binary_prefix(mean, name, bt.len.get())?);
+        }
         ilst_segments.push(Segment::Inline(std::mem::take(&mut ilst_inline)));
         ilst_segments.push(Segment::BinaryTag {
             payload_id: bt.payload_id,
@@ -302,8 +363,55 @@ pub(super) fn build_udta(
     Ok((segments, streamed_total))
 }
 
-/// Patch every `stco` (4-byte) or `co64` (8-byte) chunk offset in `kept` (moov
-/// children minus udta) by `delta`. Errors if a 32-bit offset would overflow.
+/// Re-emit a `trak` or `mdia` box (`b`, parsed from `container`) without the
+/// QuickTime keyed-metadata `meta` children it holds, descending into `mdia`
+/// when `descend` is set, so the track and media levels are both covered and
+/// nothing deeper (#771). The size is rewritten in the header width the box was
+/// written with — 8-byte, or 16-byte largesize.
+///
+/// The walk is lenient, the same walk `keyed_metas` reads with: the well-formed
+/// prefix of children is re-emitted (minus keyed `meta`s) and everything from the
+/// first unreadable child on is copied through verbatim. A strict walk would fail a
+/// file for a garbled box in one of several `mdia`, and a verbatim copy would serve a keyed
+/// `meta` the scan ingested. The scan refuses a track with several (#859), but that is not
+/// for this to rely on.
+fn without_keyed_meta(container: &[u8], b: BoxRef, descend: bool) -> Result<Vec<u8>> {
+    let payload = b.payload(container);
+    let children = child_boxes_lenient(payload);
+    let mut body = Vec::with_capacity(payload.len());
+    for c in &children {
+        if &c.kind == b"meta" && is_keyed_meta(c.payload(payload)) {
+            continue;
+        }
+        if descend && &c.kind == b"mdia" {
+            body.extend(without_keyed_meta(payload, *c, false)?);
+        } else {
+            body.extend_from_slice(&payload[c.start..c.end()]);
+        }
+    }
+    body.extend_from_slice(&payload[children.last().map_or(0, BoxRef::end)..]);
+
+    let total = b.header_len + body.len();
+    let mut out = Vec::with_capacity(total);
+    if b.header_len == 16 {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&b.kind);
+        out.extend_from_slice(&(total as u64).to_be_bytes());
+    } else {
+        out.extend_from_slice(
+            &u32::try_from(total)
+                .map_err(|_| FormatError::TooLarge)?
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(&b.kind);
+    }
+    out.extend(body);
+    Ok(out)
+}
+
+/// Patch every `stco` (4-byte) or `co64` (8-byte) chunk offset in `kept` (the
+/// moov children synthesis keeps) by `delta`. Errors if a 32-bit offset would
+/// overflow.
 ///
 /// Every track is walked, not just the first. A chaptered `.m4b` carries its
 /// chapter text track's chunks in the same (single) `mdat` as the audio, so they
@@ -312,36 +420,11 @@ pub(super) fn build_udta(
 /// is rejected rather than skipped — `stbl` requires one, and silently leaving a
 /// track unpatched is corruption.
 pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
-    // Locate every table first: `find_path` borrows `kept` immutably, and the
-    // patch loop below needs it mutably.
-    let mut tables: Vec<(usize, usize, usize)> = Vec::new();
-    for t in child_boxes(kept)?
-        .into_iter()
-        .filter(|b| &b.kind == b"trak")
-    {
-        let base = t.payload_start();
-        let trak = t.payload(kept);
-        let (range, entry) = match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"])? {
-            Some(r) => (r, 4usize),
-            None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])? {
-                Some(r) => (r, 8usize),
-                None => return Err(FormatError::Malformed),
-            },
-        };
-        let (start, len) = range;
-        tables.push((base + start, len, entry));
-    }
-    if tables.is_empty() {
-        return Err(FormatError::Malformed);
-    }
-
-    for (start, len, entry) in tables {
-        let count = read_u32_be(kept, start + 4)? as usize;
-        for i in 0..count {
-            let pos = start + 8 + i * entry;
-            if pos + entry > start + len {
-                return Err(FormatError::Malformed);
-            }
+    let mut tables = chunk_offset_tables(kept)?;
+    // Sample auxiliary information is in the `mdat` too: the scan made sure (#822).
+    tables.extend(offsets::saio_tables(kept)?);
+    for (entries, entry) in tables {
+        for pos in entries.step_by(entry) {
             if entry == 4 {
                 let v = i64::from(read_u32_be(kept, pos)?) + delta;
                 let new_val = u32::try_from(v).map_err(|_| FormatError::TooLarge)?;
@@ -360,12 +443,71 @@ pub(super) fn patch_chunk_offsets(kept: &mut [u8], delta: i64) -> Result<()> {
     Ok(())
 }
 
+/// Where each track's chunk offsets are in a `moov` payload, and how wide each is:
+/// 4 bytes in an `stco`, 8 in a `co64`. The scan asks too, so that it refuses a file synthesis could
+/// not serve.
+pub(super) fn chunk_offset_tables(kept: &[u8]) -> Result<Vec<(Range<usize>, usize)>> {
+    // A box on the way to the table that cannot be read leaves it as unusable.
+    let unusable = |_| FormatError::Mp4ChunkOffsets;
+    let mut tables = Vec::new();
+    for t in child_boxes(kept)?
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+    {
+        let base = t.payload_start();
+        let trak = t.payload(kept);
+        let (range, entry) =
+            match find_path(trak, &[b"mdia", b"minf", b"stbl", b"stco"]).map_err(unusable)? {
+                Some(r) => (r, 4usize),
+                None => match find_path(trak, &[b"mdia", b"minf", b"stbl", b"co64"])
+                    .map_err(unusable)?
+                {
+                    Some(r) => (r, 8usize),
+                    None => return Err(FormatError::Mp4ChunkOffsets),
+                },
+            };
+        let (start, len) = range;
+        let count = read_u32_be(trak, start + 4).map_err(unusable)? as usize;
+        let entries_len = count.saturating_mul(entry);
+        if entries_len.saturating_add(8) > len {
+            return Err(FormatError::Mp4ChunkOffsets);
+        }
+        let entries = base + start + 8;
+        tables.push((entries..entries + entries_len, entry));
+    }
+    if tables.is_empty() {
+        return Err(FormatError::Mp4ChunkOffsets);
+    }
+    Ok(tables)
+}
+
+/// Write the size of the box that fills `whole`, where it says 0 for "to the end": it
+/// would take in what synthesis puts after it.
+fn state_size(whole: &mut [u8]) -> Result<()> {
+    let len = u32::try_from(whole.len()).map_err(|_| FormatError::TooLarge)?;
+    if let Some(size) = whole.first_chunk_mut::<4>()
+        && *size == [0; 4]
+    {
+        *size = len.to_be_bytes();
+    }
+    Ok(())
+}
+
 /// Regenerate a re-tagged `moov` and produce the serving layout
 /// `[ftyp][regenerated moov][mdat header][mdat payload]`. The mdat payload is
 /// served verbatim, merely relocated, so every chunk offset shifts by a constant
-/// `delta`. Patching only offset VALUES (never box sizes) means `new_moov_size`
-/// is computable before `delta` — no circular dependency. Cover art (every non-empty art row, in input order) and opaque `----`
-/// binary tags stream from the DB at read time, splicing into the layout.
+/// `delta`. Every box size synthesis changes — the rebuilt `udta`, and a `trak`
+/// or `mdia` a keyed `meta` was removed from — is settled into `kept` and the
+/// `udta` segments before `new_moov_size` is summed, and patching then touches
+/// only offset VALUES, so `delta` is computed from the final layout with no
+/// circular dependency. Cover art (every non-empty art row, in input order) and
+/// opaque `----` binary tags stream from the DB at read time, splicing into the
+/// layout.
+///
+/// The served file carries one metadata system, the store's: besides the old
+/// `udta`, every QuickTime keyed-metadata `meta` (handler `mdta`) at the movie,
+/// track and media levels is dropped (#771). A `meta` under any other handler,
+/// and every box the store does not model, passes through untouched.
 pub fn synthesize_layout(
     scan: &Mp4Scan,
     tags: &[TagInput],
@@ -377,20 +519,30 @@ pub fn synthesize_layout(
     let mut kept = Vec::new();
     let mut chpl: Option<Vec<u8>> = None;
     for b in child_boxes(moov_payload)? {
-        if &b.kind != b"udta" {
-            kept.extend_from_slice(&moov_payload[b.start..b.end()]);
-            continue;
-        }
-        // The old udta is dropped — the store is the source of truth for tags and
-        // art — except its Nero chapter list, which the store does not model and
-        // which is carried through verbatim (#672). The walk is lenient: a garbled
-        // sibling in a metadata box must not fail synthesis of the audio.
-        let udta = b.payload(moov_payload);
-        if let Some(c) = child_boxes_lenient(udta)
-            .into_iter()
-            .find(|c| &c.kind == b"chpl")
-        {
-            chpl = Some(udta[c.start..c.end()].to_vec());
+        match &b.kind {
+            b"udta" => {
+                // The old udta is dropped — the store is the source of truth for
+                // tags and art — except its Nero chapter list, which the store
+                // does not model and which is carried through verbatim (#672).
+                // The walk is lenient: a garbled sibling in a metadata box must
+                // not fail synthesis of the audio.
+                let udta = b.payload(moov_payload);
+                if let Some(c) = child_boxes_lenient(udta)
+                    .into_iter()
+                    .find(|c| &c.kind == b"chpl")
+                {
+                    let mut copy = udta[c.start..c.end()].to_vec();
+                    state_size(&mut copy)?;
+                    chpl = Some(copy);
+                }
+            }
+            b"meta" if is_keyed_meta(b.payload(moov_payload)) => {}
+            b"trak" => kept.extend(without_keyed_meta(moov_payload, b, true)?),
+            _ => {
+                let at = kept.len();
+                kept.extend_from_slice(&moov_payload[b.start..b.end()]);
+                state_size(&mut kept[at..])?;
+            }
         }
     }
 
@@ -414,6 +566,7 @@ pub fn synthesize_layout(
 
     let mut head = Vec::new();
     head.extend_from_slice(&scan.ftyp);
+    state_size(&mut head)?;
     head.extend_from_slice(&new_moov_size_u32.to_be_bytes());
     head.extend_from_slice(b"moov");
     head.extend_from_slice(&kept);
@@ -442,4 +595,82 @@ pub fn synthesize_layout(
         len: scan.mdat_payload_len,
     });
     Ok(RegionLayout::validated(segments)?)
+}
+
+#[cfg(test)]
+mod single_value_tests {
+    use super::*;
+
+    /// The text tags a synthesized `udta` holding `tags` scans back to.
+    fn served(tags: &[(&str, &str)]) -> Vec<(String, String)> {
+        let inputs: Vec<TagInput> = tags.iter().map(|(k, v)| TagInput::new(k, v)).collect();
+        let (segments, _) = build_udta(&inputs, &[], &[], None).unwrap();
+        let udta: Vec<u8> = segments
+            .iter()
+            .flat_map(|s| match s {
+                Segment::Inline(b) => b.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        crate::mp4::read_tags(&boxed(b"moov", &udta).unwrap())
+    }
+
+    #[track_caller]
+    fn assert_served(tags: &[(&str, &str)], expected: &[(&str, &str)]) {
+        let got = served(tags);
+        let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
+        assert_eq!(got, expected);
+    }
+
+    /// A freeform's native name joins the key it stands for, in one atom.
+    #[test]
+    fn a_native_freeform_name_shares_its_keys_atom() {
+        assert_served(
+            &[
+                ("MusicBrainz Album Id", "two"),
+                ("musicbrainz_albumid", "one"),
+            ],
+            &[
+                ("musicbrainz_albumid", "one"),
+                ("musicbrainz_albumid", "two"),
+            ],
+        );
+    }
+
+    /// #776: a number atom takes the first value it can hold, and every other
+    /// value is served as a freeform under its own key.
+    #[test]
+    fn values_a_number_atom_cannot_hold_are_served_as_freeforms() {
+        assert_served(
+            &[("bpm", "119.98"), ("bpm", "120"), ("bpm", "121")],
+            &[("bpm", "120"), ("bpm", "119.98"), ("bpm", "121")],
+        );
+        assert_served(
+            &[("BPM", "119.98"), ("bpm", "120")],
+            &[("bpm", "120"), ("BPM", "119.98")],
+        );
+        assert_served(
+            &[("BPM", "fast"), ("bpm", "slow"), ("bpm", "slower")],
+            &[("bpm", "slow"), ("bpm", "slower"), ("BPM", "fast")],
+        );
+        assert_served(
+            &[("tracknumber", "A3"), ("discnumber", "1/B")],
+            &[("tracknumber", "A3"), ("discnumber", "1/B")],
+        );
+        assert_served(&[("tracknumber", "03/12")], &[("tracknumber", "3/12")]);
+        assert_served(&[("tracknumber", "3/")], &[("tracknumber", "3")]);
+    }
+
+    /// A number wider than its atom is not cut down to it.
+    #[test]
+    fn a_number_wider_than_its_atom_is_not_truncated() {
+        for value in ["65535", "65536", "70000"] {
+            assert_served(&[("bpm", value)], &[("bpm", value)]);
+        }
+        assert_eq!(parse_integer("65535", 2), Some(65535));
+        assert_eq!(parse_integer("65536", 2), None);
+        assert_eq!(parse_integer("255", 1), Some(255));
+        assert_eq!(parse_integer("256", 1), None);
+        assert_eq!(parse_integer("yes", 1), None);
+    }
 }

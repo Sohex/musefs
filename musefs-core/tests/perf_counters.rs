@@ -2,8 +2,7 @@
 
 mod common;
 use common::corpus::{ALL_FORMATS, CorpusParams, Format, format_token, prepare_format};
-use musefs_core::{Mode, MountConfig, Musefs, VirtualTree, metrics, scan_directory};
-use std::collections::BTreeMap;
+use musefs_core::{MountConfig, Musefs, VirtualTree, metrics, scan_directory};
 use std::sync::Mutex;
 
 /// The `metrics` counters are global statics; serialize every measured region.
@@ -15,21 +14,15 @@ const AUDIO_BYTES_USIZE: usize = 4 * 1024 * 1024;
 const CHUNK: u64 = 128 * 1024;
 
 fn config() -> MountConfig {
-    MountConfig {
-        template: "$artist/$album/$title".to_string(),
-        fallbacks: BTreeMap::new(),
-        default_fallback: "Unknown".to_string(),
-        mode: Mode::Synthesis,
-        poll_interval: std::time::Duration::ZERO,
-        case_insensitive: false,
-        // Read-ahead off: these goldens are exact per-format pread counts that
-        // detect synthesis-path regressions; read amplification would collapse
-        // and mask them. Read-ahead's own effects are covered in readahead.rs.
-        read_ahead_budget: 0,
-        read_ahead_prefetch: false,
-        skip_on_missing: false,
-        trust_backing_mtime: false,
-    }
+    let mut config = MountConfig::default();
+    config.template = "$artist/$album/$title".to_string();
+    config.poll_interval = std::time::Duration::ZERO;
+    config.case_insensitive = false;
+    // Read-ahead off: these goldens are exact per-format pread counts that
+    // detect synthesis-path regressions; read amplification would collapse
+    // and mask them. Read-ahead's own effects are covered in readahead.rs.
+    config.read_ahead_budget = 0;
+    config
 }
 
 /// Recursively collect every file inode (non-FLAC corpus tracks render under
@@ -115,8 +108,8 @@ fn audio_only_read_emits_no_art_or_tag_chunks() {
 fn goldens(fmt: Format) -> (u64, u64, u64, u64) {
     match fmt {
         Format::Mp3 => (33, 4_194_306, 1, 131_072),
-        Format::Ogg => (194, 4_221_658, 9, 262_250),
-        Format::OggVorbis => (4_503, 4_829_368, 143, 215_911),
+        Format::Ogg => (225, 4_222_042, 10, 262_272),
+        Format::OggVorbis => (4_535, 4_842_682, 144, 216_335),
         Format::Flac | Format::M4aMoovFirst | Format::M4aMoovLast | Format::Wav => {
             (33, 4_194_304, 1, 131_072)
         }
@@ -183,7 +176,10 @@ fn read_preads_and_seek_match_goldens() {
 
 /// Ingest of files LARGER than the ~64 KiB bounded metadata window: the scanner
 /// reads only a bounded prefix, never the whole file. A reintroduced slurp shows
-/// up as `scan_bytes_read` jumping toward `tracks * 2 MiB`. Counts frozen below.
+/// up as `scan_bytes_read` jumping toward `tracks * 2 MiB`. Counts frozen below,
+/// at the default `fingerprint` tier: per file, one 64 KiB prefix read plus the
+/// fingerprint's three 8 KiB audio windows (#691) — four reads of 88 KiB, which
+/// is still a bounded constant rather than a pass over the 2 MiB file.
 #[test]
 fn ingest_reads_bounded_prefix_not_whole_file() {
     let _g = METRICS_LOCK
@@ -191,7 +187,8 @@ fn ingest_reads_bounded_prefix_not_whole_file() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     const TRACKS: usize = 3;
     const BYTES_PER_TRACK: usize = 2 * 1024 * 1024; // > 64 KiB scan window
-    let (exp_opens, exp_preads, exp_bytes): (u64, u64, u64) = (3, 3, 196_608); // 3 × 64 KiB
+    // 3 × (64 KiB prefix + 3 × 8 KiB audio sample)
+    let (exp_opens, exp_preads, exp_bytes): (u64, u64, u64) = (3, 12, 270_336);
 
     let base = tempfile::tempdir().unwrap();
     let params = CorpusParams {
@@ -220,4 +217,47 @@ fn ingest_reads_bounded_prefix_not_whole_file() {
         "scan read {} bytes — looks like a whole-file slurp",
         s.scan_bytes_read,
     );
+}
+
+/// A revalidate probes a changed file twice, once to see whether it is the song of its track
+/// and once for the update, and any other not at all (#890).
+#[test]
+fn a_revalidate_opens_a_file_twice_at_most() {
+    let _guard = METRICS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for song in 0..9u8 {
+        let audio = vec![song; 10_000];
+        common::write_flac(&root.join(format!("{song}.flac")), &["TITLE=T"], &audio);
+    }
+    let db = musefs_db::Db::open_in_memory().unwrap();
+    scan_directory(&db, root).unwrap();
+    let opens = || {
+        metrics::reset();
+        let stats = musefs_core::revalidate(&db, root).unwrap();
+        (
+            (stats.updated, stats.failed),
+            metrics::snapshot().scan_opens,
+        )
+    };
+    assert_eq!(opens(), ((0, 0), 0), "nothing has changed");
+
+    // As if on another drive: the same files, with other inodes and times.
+    let files: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let aside = root.join("aside");
+    for file in &files {
+        std::fs::copy(file, &aside).unwrap();
+        std::fs::rename(&aside, file).unwrap();
+    }
+    assert_eq!(opens(), ((9, 0), 18));
+    assert_eq!(opens(), ((0, 0), 0));
+
+    // A file that is refused is not opened for an update.
+    std::fs::copy(root.join("5.flac"), root.join("4.flac")).unwrap();
+    assert_eq!(opens(), ((0, 1), 1));
 }

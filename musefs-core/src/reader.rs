@@ -1,14 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use musefs_db::convert::usize_from;
 use musefs_db::{Db, Format};
 use musefs_format::flac::{self, MetadataBlock};
 use musefs_format::{BinaryTagInput, RegionLayout, Segment, mp3, mp4, wav};
-use quick_cache::Weighter;
-use quick_cache::sync::Cache;
+use quick_cache::sync::{Cache, DefaultLifecycle};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::error::{CoreError, Result};
 use crate::facade::Mode;
@@ -28,8 +28,18 @@ pub struct ResolvedFile {
     pub track_id: i64,
     pub content_version: i64,
     pub backing_path: PathBuf,
+    /// What the backing file has to match to be read through this layout: the
+    /// row's stamp, or that stamp at a later ctime once
+    /// the file's fingerprint has vouched for the bytes (#830).
     pub stamp: BackingStamp,
-    pub mtime_secs: i64,
+    /// The row's own stamp, which says whether this entry still describes the row.
+    pub row_stamp: BackingStamp,
+    /// The row's fingerprint and full hash, which say whether two entries read the same
+    /// bytes even where their stamps are equal (#837).
+    pub checksums: [Option<String>; 2],
+    /// The timestamp this file reports, both halves derived together in
+    /// `build`'s `match self.mode` so they cannot describe different things.
+    pub mtime: crate::VirtualMtime,
     /// One-entry memo of the last patched Ogg page, so consecutive reads skip
     /// re-patching the page straddling a chunk boundary. Empty for non-Ogg files
     /// and reset whenever this resolved entry is rebuilt. (Concrete type spelled
@@ -43,6 +53,31 @@ pub struct ResolvedFile {
     /// `content_version` guard in the read fast path so plain Inline/BackingAudio
     /// layouts pay no per-read cost (#502).
     pub streams_db_rowid: bool,
+    /// Counts `cache_bytes` for as long as anything holds this.
+    pub held: HeldBytes,
+}
+
+/// Bytes counted in a total for as long as this lives.
+#[derive(Debug, Default)]
+pub struct HeldBytes {
+    total: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl HeldBytes {
+    fn new(total: &Arc<AtomicU64>, bytes: u64) -> HeldBytes {
+        total.fetch_add(bytes, Ordering::Relaxed);
+        HeldBytes {
+            total: Arc::clone(total),
+            bytes,
+        }
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Weighs an entry by its resident inline bytes. The `.max(1)` is load-bearing:
@@ -64,6 +99,79 @@ impl Weighter<i64, Arc<ResolvedFile>> for CacheBytesWeighter {
 pub struct HeaderCache {
     cache: Cache<i64, Arc<ResolvedFile>, CacheBytesWeighter>,
     mode: Mode,
+    /// The layouts that are being built right now (#865).
+    builds: Mutex<HashMap<BuildKey, Arc<Build>>>,
+    /// The `cache_bytes` of every layout there is, in the cache or held by an open file.
+    held: Arc<AtomicU64>,
+}
+
+/// Parts the cache is split into, each with a lock and a share of the budget. An entry
+/// that is larger than a share is not kept at all, and by itself quick_cache makes more
+/// parts the more CPUs there are: with 32 of them, no M4A longer than an hour was kept
+/// (#865). The lock is only held to look an entry up or put one in, so a few will do.
+const CACHE_PARTS: usize = 4;
+
+/// What a layout is built from. A row that has changed since, to another file for one, is
+/// another build: nobody waits for the disk of a file that it does not need.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BuildKey {
+    track_id: i64,
+    content_version: i64,
+    row_stamp: BackingStamp,
+    backing_path: PathBuf,
+}
+
+/// A layout one request builds and others wait for.
+#[derive(Default)]
+struct Build {
+    state: Mutex<BuildState>,
+    over: Condvar,
+}
+
+#[derive(Default)]
+enum BuildState {
+    #[default]
+    Running,
+    Built(Arc<ResolvedFile>),
+    Failed,
+}
+
+impl Build {
+    fn wait(&self) -> Option<Arc<ResolvedFile>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .over
+            .wait_while(state, |state| matches!(state, BuildState::Running))
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            BuildState::Built(file) => Some(Arc::clone(file)),
+            BuildState::Running | BuildState::Failed => None,
+        }
+    }
+}
+
+/// The request that builds the layout of `key`. When it is done, or gives up, or
+/// panics, the others stop waiting.
+struct Builder<'a> {
+    cache: &'a HeaderCache,
+    key: BuildKey,
+    build: Arc<Build>,
+    built: Option<Arc<ResolvedFile>>,
+}
+
+impl Drop for Builder<'_> {
+    fn drop(&mut self) {
+        self.cache.builds().remove(&self.key);
+        *self
+            .build
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = match self.built.take() {
+            Some(file) => BuildState::Built(file),
+            None => BuildState::Failed,
+        };
+        self.build.over.notify_all();
+    }
 }
 
 /// Default resident-bytes budget for the header cache (64 MiB).
@@ -88,7 +196,7 @@ fn read_front(path: &Path, n: u64) -> crate::Result<Vec<u8>> {
         });
     }
     crate::metrics::on_open();
-    let mut f = std::fs::File::open(path).map_err(|e| CoreError::backing_io(path, e))?;
+    let mut f = crate::freshness::open_backing(path).map_err(|e| CoreError::backing_io(path, e))?;
     let mut buf = vec![0u8; usize_from(n)];
     f.read_exact(&mut buf)
         .map_err(|e| CoreError::backing_io(path, e))?;
@@ -100,10 +208,26 @@ impl HeaderCache {
         HeaderCache::with_budget(mode, DEFAULT_CACHE_BUDGET)
     }
     pub fn with_budget(mode: Mode, budget: u64) -> HeaderCache {
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(CACHE_ESTIMATED_ITEMS)
+            .weight_capacity(budget)
+            .shards(CACHE_PARTS)
+            .build()
+            .expect("both capacities are given");
         HeaderCache {
-            cache: Cache::with_weighter(CACHE_ESTIMATED_ITEMS, budget, CacheBytesWeighter),
+            cache: Cache::with_options(
+                options,
+                CacheBytesWeighter,
+                DefaultHashBuilder::default(),
+                DefaultLifecycle::default(),
+            ),
             mode,
+            builds: Mutex::default(),
+            held: Arc::default(),
         }
+    }
+    fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<BuildKey, Arc<Build>>> {
+        self.builds.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Drop cached resolutions for tracks no longer present (`live` = current ids).
     pub fn retain(&self, live: &HashSet<i64>) {
@@ -124,10 +248,12 @@ impl HeaderCache {
         // Always validate the backing file first — a stale file is an error even
         // on a cache hit, because the audio region may have shifted.
         crate::metrics::on_stat();
-        let stamp = BackingStamp::from_track(&track);
+        let row_stamp = BackingStamp::from_track(&track);
         let meta = std::fs::metadata(&track.backing_path)
             .map_err(|e| CoreError::backing_io(&track.backing_path, e))?;
-        if BackingStamp::from_metadata(&meta) != stamp {
+        let live = BackingStamp::from_metadata(&meta);
+        let as_scanned = row_stamp.matches_live(&live);
+        if !as_scanned && row_stamp.at_ctime_of(&live).is_none() {
             return Err(CoreError::BackingChanged(track.backing_path.clone()));
         }
 
@@ -137,25 +263,85 @@ impl HeaderCache {
         // alone — and an entry accepted on it alone carries the pre-move path
         // and stamp, which `open_handle` would open and validate against
         // verbatim (#679).
-        if let Some(hit) = self.cache.get(&track_id)
-            && hit.content_version == track.content_version
-            && hit.stamp == stamp
-            && hit.backing_path.as_os_str() == std::ffi::OsStr::new(&track.backing_path)
-        {
+        let fits = |hit: &Arc<ResolvedFile>| {
+            hit.content_version == track.content_version
+                // Stored against stored (the cache entry and the row it was built
+                // from), so ordinary equality — see the note in `facade`'s
+                // size-cache hit.
+                && hit.row_stamp == row_stamp
+                && hit.backing_path.as_os_str() == std::ffi::OsStr::new(&track.backing_path)
+                // The entry's own stamp against the file: it may be one vouched for at
+                // a ctime the file has since moved on from.
+                && hit.stamp.matches_live(&live)
+        };
+        if let Some(hit) = self.cache.get(&track_id).filter(fits) {
             return Ok(hit);
         }
-        let resolved = self.build(db, &track, &meta)?;
+        // Several requests for one track at once build its layout once (#865). If that
+        // fails, or its row changed in between, each goes on by itself, so that it gets the
+        // error of its own attempt, and none waits for the attempts of all the others.
+        let mut builder = match self.join_build(BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp,
+            backing_path: track.backing_path.clone(),
+        }) {
+            Ok(builder) => Some(builder),
+            Err(other) => match other.wait().filter(fits) {
+                Some(built) => return Ok(built),
+                None => None,
+            },
+        };
+        // It may have been finished since the look above.
+        if let Some(hit) = self.cache.peek(&track_id).filter(fits) {
+            if let Some(builder) = &mut builder {
+                builder.built = Some(Arc::clone(&hit));
+            }
+            return Ok(hit);
+        }
+        // Only ctime moved. Removing the file's other hard link does that and
+        // leaves the bytes alone, so probe it once and serve it if it is still the
+        // file the row describes (#830). The answer lives in the entry.
+        let stamp = if as_scanned {
+            row_stamp
+        } else {
+            crate::scan::same_content(&track, &row_stamp)
+                .ok_or_else(|| CoreError::BackingChanged(track.backing_path.clone()))?
+        };
+        let resolved = self.build(db, &track, stamp, &meta)?;
         self.cache.insert(track_id, resolved.clone());
+        if let Some(builder) = &mut builder {
+            builder.built = Some(Arc::clone(&resolved));
+        }
         Ok(resolved)
+    }
+    /// Be the one who builds the layout of `key`, or get the build to wait for.
+    fn join_build(&self, key: BuildKey) -> std::result::Result<Builder<'_>, Arc<Build>> {
+        use std::collections::hash_map::Entry;
+        match self.builds().entry(key) {
+            Entry::Occupied(other) => Err(Arc::clone(other.get())),
+            Entry::Vacant(place) => {
+                let build = Arc::default();
+                let key = place.key().clone();
+                place.insert(Arc::clone(&build));
+                Ok(Builder {
+                    cache: self,
+                    key,
+                    build,
+                    built: None,
+                })
+            }
+        }
     }
     /// Build a `ResolvedFile` for `track` (synthesis or passthrough). No lock held.
     fn build<M>(
         &self,
         db: &Db<M>,
         track: &musefs_db::Track,
+        stamp: BackingStamp,
         meta: &std::fs::Metadata,
     ) -> Result<Arc<ResolvedFile>> {
-        let (layout, total_len, mtime_secs_val) = match self.mode {
+        let (layout, total_len, mtime) = match self.mode {
             Mode::StructureOnly => {
                 // Pure passthrough: the synthesized "file" is the backing file itself.
                 // The stored audio bounds are irrelevant here — the whole file is served
@@ -168,7 +354,17 @@ impl HeaderCache {
                 (
                     layout,
                     meta.len(),
-                    BackingStamp::from_track(track).display_secs(),
+                    crate::VirtualMtime {
+                        secs: BackingStamp::from_track(track).display_secs(),
+                        // No sub-second signal in passthrough, and deliberately
+                        // not `content_version` (#725). These bytes *are* the
+                        // backing file, so a tag or art edit does not change
+                        // them — reporting a moved mtime for one would tell
+                        // every size-plus-mtime consumer to re-copy a file that
+                        // is byte-identical. The version is the right answer
+                        // only where the served bytes are synthesized from it.
+                        content_version: 0,
+                    },
                 )
             }
             Mode::Synthesis => {
@@ -222,7 +418,7 @@ impl HeaderCache {
                                     .collect();
                                 (structural, &binary_tag_inputs)
                             };
-                        for key in invalid_vorbis_keys(&inputs) {
+                        for key in invalid_vorbis_keys(&inputs, key_rule(track.format)) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -253,7 +449,7 @@ impl HeaderCache {
                         // to reach it. The resulting layout's leading inline `head` ends
                         // in a deliberately truncated `mdat` header whose payload is the
                         // backing-audio tail.
-                        let mut f = std::fs::File::open(&track.backing_path)
+                        let mut f = crate::freshness::open_backing(&track.backing_path)
                             .map_err(|e| CoreError::backing_io(&track.backing_path, e))?;
                         // `meta` was validated against the tracked size/mtime above,
                         // so reuse it rather than issuing a second fstat.
@@ -308,7 +504,7 @@ impl HeaderCache {
                             .map(|meta| musefs_format::ogg::OggArt { meta })
                             .collect();
                         let src = crate::mapping::DbArtSource(db);
-                        for key in invalid_vorbis_keys(&inputs) {
+                        for key in invalid_vorbis_keys(&inputs, key_rule(track.format)) {
                             crate::serve_warn!(
                                 "track {}: dropping tag key {key:?} from Vorbis \
                                  synthesis (not a valid field name)",
@@ -324,14 +520,27 @@ impl HeaderCache {
                             &src,
                         )?
                     }
+                    // `Format` is `#[non_exhaustive]` (#708), so the compiler no
+                    // longer flags a format this dispatch forgot. A stored format
+                    // with no arm is a bug here, not in the file;
+                    // `a_new_format_must_be_wired_into_the_dispatch` fails first.
+                    _ => {
+                        return Err(musefs_format::FormatError::ProducerBug(
+                            "stored format has no synthesis arm",
+                        )
+                        .into());
+                    }
                 };
                 let total = layout.total_len();
                 (
                     layout,
                     total,
-                    BackingStamp::from_track(track)
-                        .display_secs()
-                        .max(track.updated_at),
+                    crate::VirtualMtime {
+                        secs: BackingStamp::from_track(track)
+                            .display_secs()
+                            .max(track.updated_at),
+                        content_version: track.content_version,
+                    },
                 )
             }
         };
@@ -367,12 +576,15 @@ impl HeaderCache {
             // invariant (served bytes are byte-identical to the named file)
             // still holds — the served bytes are simply *some* file's, not a
             // guaranteed-intended one. Documented, not enforced (#551).
-            backing_path: PathBuf::from(&track.backing_path),
-            stamp: BackingStamp::from_track(track),
-            mtime_secs: mtime_secs_val,
+            backing_path: track.backing_path.clone(),
+            stamp,
+            row_stamp: BackingStamp::from_track(track),
+            checksums: [track.fingerprint.clone(), track.content_hash.clone()],
+            mtime,
             last_page: Mutex::new(None),
             cache_bytes,
             streams_db_rowid,
+            held: HeldBytes::new(&self.held, cache_bytes),
         }))
     }
     /// Current number of cached resolved-file entries.
@@ -382,6 +594,11 @@ impl HeaderCache {
     /// Current resident inline-byte weight.
     pub fn weight_bytes(&self) -> u64 {
         self.cache.weight()
+    }
+    /// The inline bytes of all layouts, those in the cache and those that only open files
+    /// still hold.
+    pub fn held_bytes(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
     }
     /// Configured resident-byte budget.
     pub fn budget_bytes(&self) -> u64 {
@@ -412,27 +629,16 @@ pub fn read_at_into<M>(
         .segments()
         .iter()
         .any(|s| matches!(s, Segment::BackingAudio { .. } | Segment::OggAudio { .. }));
-    // Open and re-validate the backing fd against the stamp the layout was
-    // resolved from (#503): between the resolve-time stat and this open the file
-    // can be rename-replaced or rewritten in place, which would otherwise splice
-    // bytes from a different/modified file behind the stamped header (or
-    // short-read against a stale size). The handle fast path validates per read
-    // via `validate_opened_backing`; this stateless fallback must too.
+    // The backing fd is validated against the stamp the layout was resolved
+    // from after the read below, not here (#682).
     let file = if needs_file {
         crate::metrics::on_open();
         // Opens the semi-trusted DB path verbatim — see the trust-boundary note
         // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
-        let f = std::fs::File::open(&resolved.backing_path)
-            .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
-        let f_meta = f
-            .metadata()
-            .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
-        if BackingStamp::from_metadata(&f_meta) != resolved.stamp {
-            return Err(CoreError::BackingChanged(
-                resolved.backing_path.to_string_lossy().into_owned(),
-            ));
-        }
-        Some(f)
+        Some(
+            crate::freshness::open_backing(&resolved.backing_path)
+                .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?,
+        )
     } else {
         None
     };
@@ -441,15 +647,13 @@ pub fn read_at_into<M>(
     // snapshot with a `content_version` recheck so a concurrent rowid-reuse
     // (delete + reinsert reusing a freed rowid) can't splice a wrong blob
     // mid-read (#502). Only the rare rowid-streaming layout pays this cost.
-    if resolved.streams_db_rowid {
+    let served = if resolved.streams_db_rowid {
         db.begin_read()?;
         let res = (|| {
             if db.track_content_version(resolved.track_id)? != resolved.content_version {
                 // Stale resolve: the layout no longer matches the live row.
                 // Surface a retryable error rather than risk wrong bytes.
-                return Err(CoreError::BackingChanged(
-                    resolved.backing_path.to_string_lossy().into_owned(),
-                ));
+                return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
             }
             read_with_optional_backing(resolved, db, file.as_ref(), offset, size, out)
         })();
@@ -457,7 +661,29 @@ pub fn read_at_into<M>(
         res
     } else {
         read_with_optional_backing(resolved, db, file.as_ref(), offset, size, out)
+    };
+    #[cfg(test)]
+    crate::facade::fire_after_backing_read();
+    // Validate the fd against the stamp the layout was resolved from (#503):
+    // between the resolve-time stat and the read the file can be rename-replaced
+    // or rewritten in place, which would splice bytes from a different or
+    // modified file behind the stamped header, or short-read against a stale
+    // size. After the read rather than before it (#682), so a rewrite that lands
+    // mid-read fails that read instead of the next one — and ahead of whatever
+    // the read reported, since such a rewrite can surface as a short read first.
+    // The handle fast path does the same through `validate_opened_backing`.
+    if let Some(f) = &file {
+        let meta = f
+            .metadata()
+            .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
+        if !resolved
+            .stamp
+            .matches_live(&BackingStamp::from_metadata(&meta))
+        {
+            return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
+        }
     }
+    served
 }
 
 /// Build the optional `BackingReader` from an already-validated `file` and run
@@ -486,16 +712,27 @@ fn read_with_optional_backing<M>(
     }
 }
 
+/// What `format`, one with Vorbis comments, takes for a field name.
+fn key_rule(format: Format) -> fn(&str) -> bool {
+    match format {
+        Format::Flac | Format::OggFlac => musefs_format::is_valid_flac_key,
+        _ => musefs_format::is_valid_vorbis_key,
+    }
+}
+
 /// The distinct user-defined keys in `inputs` that the Vorbis synthesis path
-/// drops because they are not valid field names. Pure and unit-tested; the
-/// caller logs them so a silently-dropped key is observable. Deduped so a
-/// multi-valued bad key warns once, not once per value.
-fn invalid_vorbis_keys(inputs: &[musefs_format::TagInput]) -> Vec<&str> {
+/// drops because `is_valid`, the format's own rule, says they are not field
+/// names. Pure and unit-tested; the caller logs them so a silently-dropped key is
+/// observable. Deduped so a multi-valued bad key warns once, not once per value.
+fn invalid_vorbis_keys(
+    inputs: &[musefs_format::TagInput],
+    is_valid: fn(&str) -> bool,
+) -> Vec<&str> {
     let mut seen = HashSet::new();
     inputs
         .iter()
         .map(|t| t.key.as_str())
-        .filter(|k| !musefs_format::is_valid_vorbis_key(k))
+        .filter(|k| !is_valid(k))
         .filter(|k| seen.insert(*k))
         .collect()
 }
@@ -543,9 +780,7 @@ fn read_segments_into<M>(
                 }
                 Segment::BackingAudio { offset: bo, .. } => {
                     let br = backing.expect("backing segment requires an open backing reader");
-                    let start = out.len();
-                    out.resize(start + n, 0);
-                    br.read_exact_at(&mut out[start..], bo + within)?;
+                    br.read_append(out, n, bo + within)?;
                 }
                 Segment::ArtImage { art_id, .. } => {
                     let db = db.expect("art segment requires a DB connection");
@@ -565,6 +800,7 @@ fn read_segments_into<M>(
                     offset: ao,
                     seq_delta,
                     len,
+                    serial,
                 } => {
                     let br = backing.expect("ogg-audio segment requires an open backing reader");
                     serve_ogg_window(
@@ -572,6 +808,7 @@ fn read_segments_into<M>(
                         *ao,
                         *len,
                         *seq_delta,
+                        *serial,
                         within,
                         within + n as u64,
                         &mut *out,
@@ -593,7 +830,7 @@ fn read_segments_into<M>(
                         crate::metrics::on_art_chunk();
                         let slice = musefs_format::ogg::encode_b64_slice(&raw, w.skip, n)
                             .ok_or_else(|| {
-                                CoreError::BackingChanged(format!(
+                                CoreError::DerivedStateStale(format!(
                                     "art {} shorter than its indexed base64 window",
                                     *art_id
                                 ))
@@ -644,6 +881,38 @@ pub fn read_at_with_file<M>(
 }
 
 #[cfg(test)]
+mod format_dispatch_tests {
+    use musefs_db::Format;
+    use strum::IntoEnumIterator;
+
+    /// A tripwire standing in for the check the compiler made before `Format`
+    /// became `#[non_exhaustive]` (#708) and `HeaderCache::resolve`'s dispatch
+    /// took a wildcard. It cannot see the dispatch: what it checks is that every
+    /// variant is one this list names, so a new variant fails here — naming the
+    /// dispatch to wire it into — rather than reaching a mount as an unservable
+    /// track. The list is only as honest as whoever extends it.
+    #[test]
+    fn a_new_format_must_be_wired_into_the_dispatch() {
+        for format in Format::iter() {
+            assert!(
+                matches!(
+                    format,
+                    Format::Flac
+                        | Format::Mp3
+                        | Format::M4a
+                        | Format::Wav
+                        | Format::Opus
+                        | Format::Vorbis
+                        | Format::OggFlac
+                ),
+                "{format:?} has no arm in HeaderCache::resolve's synthesis dispatch; \
+                 add one there, then add it here"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod ogg_serve_tests {
     use super::*;
     use musefs_format::Segment;
@@ -673,6 +942,7 @@ mod ogg_serve_tests {
                 offset: audio_offset,
                 len: audio.len() as u64,
                 seq_delta: 1, // 3->4, 4->5
+                serial: 0x99,
             },
         ])
         .unwrap();
@@ -686,10 +956,16 @@ mod ogg_serve_tests {
             // Stamp the real file so the fallback's backing-fd re-validation
             // (#503) passes; a dummy stamp would now read as a changed backing.
             stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
-            mtime_secs: 0,
+            row_stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 8,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
 
         // Read the whole virtual file; needs a Db only for ArtImage (unused here).
@@ -756,13 +1032,14 @@ mod resolve_ogg_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let track_id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Opus,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(track_id, &[Tag::new("title", "Telephasic Workshop", 0)])
@@ -798,7 +1075,21 @@ mod resolve_ogg_tests {
             TagInput::new("title", "S"),
         ];
         // Only the out-of-grammar key, deduped; valid keys are not flagged.
-        assert_eq!(invalid_vorbis_keys(&inputs), vec!["a=b"]);
+        assert_eq!(
+            invalid_vorbis_keys(&inputs, musefs_format::is_valid_vorbis_key),
+            vec!["a=b"]
+        );
+        // `~` is in FLAC's grammar and not in Vorbis's (#825).
+        let tilde = [TagInput::new("a~b", "c")];
+        for (format, dropped) in [
+            (Format::Flac, 0),
+            (Format::OggFlac, 0),
+            (Format::Opus, 1),
+            (Format::Vorbis, 1),
+        ] {
+            let bad = invalid_vorbis_keys(&tilde, key_rule(format));
+            assert_eq!(bad.len(), dropped, "{format:?}");
+        }
     }
 
     #[test]
@@ -811,13 +1102,14 @@ mod resolve_ogg_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let track_id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Opus,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         // `a=b` passes the DB floor but is not a valid Vorbis field name. Without the
@@ -854,13 +1146,14 @@ mod resolve_ogg_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let track_id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Opus,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         let cache = HeaderCache::new(Mode::Synthesis);
@@ -916,13 +1209,14 @@ mod resolve_ogg_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let track_id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Wav,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(track_id, &[Tag::new("title", "Wave One", 0)])
@@ -956,13 +1250,14 @@ mod resolve_ogg_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Opus,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         let cache = HeaderCache::new(Mode::Synthesis);
@@ -1003,9 +1298,6 @@ mod ogg_art_serve_tests {
         let db = musefs_db::Db::open_in_memory().unwrap();
         let art_id = db
             .upsert_art(&musefs_db::NewArt {
-                mime: "image/png".to_string(),
-                width: Some(1),
-                height: Some(1),
                 data: image.clone(),
             })
             .unwrap();
@@ -1033,11 +1325,23 @@ mod ogg_art_serve_tests {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
-            mtime_secs: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
 
         // Full read.
@@ -1060,9 +1364,6 @@ mod ogg_art_serve_tests {
         let db = musefs_db::Db::open_in_memory().unwrap();
         let art_id = db
             .upsert_art(&musefs_db::NewArt {
-                mime: "image/png".to_string(),
-                width: None,
-                height: None,
                 data: image.clone(),
             })
             .unwrap();
@@ -1085,11 +1386,23 @@ mod ogg_art_serve_tests {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
-            mtime_secs: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
         let got = read_at(&resolved, &db, 10, 50).unwrap();
         assert_eq!(got, image[10..60]);
@@ -1101,6 +1414,56 @@ mod cache_bound_tests {
     use super::*;
     use musefs_db::{Db, Format, NewTrack};
     use std::os::unix::fs::MetadataExt;
+
+    /// Whoever wants what a slow build makes waits for it. Whoever wants the track as it is
+    /// now does not.
+    #[test]
+    fn a_build_from_an_old_row_holds_up_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let stamp = BackingStamp::from_metadata(&meta);
+        let db_path = dir.path().join("m.db");
+        let db = Db::open(&db_path).unwrap();
+        let track_id = db
+            .upsert_track(&NewTrack {
+                backing_path: path.clone(),
+                format: Format::Flac,
+                audio_offset: 0,
+                audio_length: 10,
+                backing_size: stamp.size,
+                backing_mtime_ns: stamp.mtime_ns,
+                backing_ctime_ns: stamp.ctime_ns,
+                backing_ino: stamp.ino,
+            })
+            .unwrap();
+        let cache = HeaderCache::new(Mode::StructureOnly);
+        let track = db.get_track(track_id).unwrap().unwrap();
+        let key = BuildKey {
+            track_id,
+            content_version: track.content_version,
+            row_stamp: BackingStamp::from_track(&track),
+            backing_path: path,
+        };
+        let slow = cache.join_build(key.clone()).ok().unwrap();
+        assert!(cache.join_build(key).is_err(), "the same is built once");
+        db.replace_tags(track_id, &[musefs_db::Tag::new("title", "new", 0)])
+            .unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let resolved = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let db = Db::open(&db_path).unwrap();
+                done.send(cache.resolve(&db, track_id).unwrap()).unwrap();
+            });
+            let resolved = wait.recv_timeout(std::time::Duration::from_secs(5));
+            drop(slow);
+            resolved
+        });
+        let resolved = resolved.expect("it waited for the old build");
+        assert_ne!(resolved.content_version, track.content_version);
+        assert!(cache.builds().is_empty());
+    }
 
     #[test]
     fn header_cache_exposes_budget_and_starts_empty() {
@@ -1124,13 +1487,14 @@ mod cache_bound_tests {
             let meta = std::fs::metadata(&path).unwrap();
             ids.push(
                 db.upsert_track(&NewTrack {
-                    backing_path: path.to_string_lossy().into_owned(),
+                    backing_path: path.clone(),
                     format: Format::Flac,
                     audio_offset,
                     audio_length,
                     backing_size: meta.len(),
                     backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                     backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                    backing_ino: None,
                 })
                 .unwrap(),
             );
@@ -1160,11 +1524,23 @@ mod cache_bound_tests {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
-            mtime_secs: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: inline_len as u64,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         })
     }
 
@@ -1177,13 +1553,14 @@ mod cache_bound_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Flac,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         let cache = HeaderCache::new(Mode::Synthesis); // NOTE: not `mut` — resolve is &self now
@@ -1206,13 +1583,14 @@ mod cache_bound_tests {
             let db = Db::open(&db_path).unwrap();
             let meta = std::fs::metadata(&flac_path).unwrap();
             db.upsert_track(&NewTrack {
-                backing_path: flac_path.to_string_lossy().into_owned(),
+                backing_path: flac_path.clone(),
                 format: Format::Flac,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap()
         };
@@ -1243,13 +1621,14 @@ mod cache_bound_tests {
             let (audio_offset, audio_length) = write_flac_local(&path);
             let meta = std::fs::metadata(&path).unwrap();
             db.upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Flac,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap()
         };
@@ -1276,13 +1655,14 @@ mod cache_bound_tests {
             let (audio_offset, audio_length) = write_flac_local(&path);
             let meta = std::fs::metadata(&path).unwrap();
             db.upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: Format::Flac,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap()
         };
@@ -1324,13 +1704,14 @@ mod cache_bound_tests {
         let meta = std::fs::metadata(path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.to_path_buf(),
                 format: Format::Flac,
                 audio_offset,
                 audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         (db, id)
@@ -1347,13 +1728,14 @@ mod cache_bound_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let db = musefs_db::Db::open_in_memory().unwrap();
         let rejected = db.upsert_track(&musefs_db::NewTrack {
-            backing_path: path.to_string_lossy().into_owned(),
+            backing_path: path.clone(),
             format: musefs_db::Format::Flac,
             audio_offset: meta.len(),
             audio_length: 5,
             backing_size: meta.len(),
             backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
             backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+            backing_ino: None,
         });
         assert!(
             rejected.is_err(),
@@ -1529,13 +1911,14 @@ mod binary_tag_serve_tests {
         let meta = std::fs::metadata(&path).unwrap();
         let tid = db
             .upsert_track(&musefs_db::NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: musefs_db::Format::Mp3,
                 audio_offset: bounds.audio_offset,
                 audio_length: bounds.audio_length,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         db.set_binary_tags(
@@ -1562,13 +1945,14 @@ mod binary_tag_serve_tests {
         let db = Db::open_in_memory().unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x.mp3".into(),
+                backing_path: std::path::PathBuf::from("/x.mp3"),
                 format: Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.set_binary_tags(
@@ -1598,11 +1982,23 @@ mod binary_tag_serve_tests {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
-            mtime_secs: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,
+            held: HeldBytes::default(),
         };
         // No BackingAudio segment, so read_at opens no file.
         let got = read_at(&resolved, &db, 1, 2).unwrap();
@@ -1633,10 +2029,16 @@ mod binary_tag_serve_tests {
             content_version: 0,
             backing_path: path.clone(),
             stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
-            mtime_secs: 0,
+            row_stamp: BackingStamp::from_metadata(&std::fs::metadata(&path).unwrap()),
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 3,
             streams_db_rowid: false,
+            held: HeldBytes::default(),
         };
         // Matching stamp: the read succeeds.
         assert!(read_at(&resolved, &db, 0, total).is_ok());
@@ -1654,20 +2056,18 @@ mod binary_tag_serve_tests {
         let db = Db::open_in_memory().unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/y.mp3".into(),
+                backing_path: std::path::PathBuf::from("/y.mp3"),
                 format: Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         let art_id = db
             .upsert_art(&musefs_db::NewArt {
-                mime: "image/png".into(),
-                width: None,
-                height: None,
                 data: vec![1, 2, 3, 4],
             })
             .unwrap();
@@ -1687,11 +2087,23 @@ mod binary_tag_serve_tests {
                 size: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
+                ino: None,
             },
-            mtime_secs: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 0,
+            },
+            checksums: [None, None],
             last_page: Mutex::new(None),
             cache_bytes: 0,
             streams_db_rowid: true,
+            held: HeldBytes::default(),
         };
         // Live content_version: art bytes are served.
         assert_eq!(read_at(&mk(live_cv), &db, 0, 4).unwrap(), vec![1, 2, 3, 4]);
@@ -1726,13 +2138,14 @@ mod serve_cap_tests {
         let meta = std::fs::metadata(path).unwrap();
         let stamp = BackingStamp::from_metadata(&meta);
         db.upsert_track(&NewTrack {
-            backing_path: path.to_string_lossy().into_owned(),
+            backing_path: path.to_path_buf(),
             format,
             audio_offset: CAP + 1,
             audio_length: 1,
             backing_size: meta.len(),
             backing_mtime_ns: stamp.mtime_ns,
             backing_ctime_ns: stamp.ctime_ns,
+            backing_ino: None,
         })
         .unwrap()
     }
@@ -1860,13 +2273,14 @@ mod readahead_differential_tests {
         use std::os::unix::fs::MetadataExt;
         let track_id = db
             .upsert_track(&musefs_db::NewTrack {
-                backing_path: path.to_string_lossy().into_owned(),
+                backing_path: path.clone(),
                 format: musefs_db::Format::Wav,
                 audio_offset,
                 audio_length: audio_data.len() as u64,
                 backing_size: meta.len(),
                 backing_mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 backing_ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                backing_ino: None,
             })
             .unwrap();
         let cache = HeaderCache::new(Mode::Synthesis);
@@ -2008,5 +2422,69 @@ mod warn_target_tests {
         let probe = format!("serve-warn target probe from {}", module_path!());
         super::serve_warn_target_probe(&probe);
         assert_eq!(target_of(&probe), "musefs_core::reader");
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    fn key(track_id: i64) -> BuildKey {
+        BuildKey {
+            track_id,
+            content_version: 0,
+            row_stamp: BackingStamp {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                ino: None,
+            },
+            backing_path: PathBuf::new(),
+        }
+    }
+
+    /// The others get what the one has built, or go on by themselves if it has failed.
+    #[test]
+    fn a_build_is_shared_and_a_failure_is_not() {
+        let cache = HeaderCache::new(Mode::Synthesis);
+        for fails in [false, true] {
+            let mut builder = cache.join_build(key(7)).ok().expect("the first builds");
+            assert!(
+                cache.join_build(key(8)).is_ok(),
+                "another track has its own"
+            );
+            let other = cache.join_build(key(7)).err().expect("the second waits");
+            std::thread::scope(|threads| {
+                let waiting = threads.spawn(|| other.wait().map(|file| file.track_id));
+                if !fails {
+                    builder.built = Some(Arc::new(empty_file(7)));
+                }
+                drop(builder);
+                assert_eq!(waiting.join().unwrap(), (!fails).then_some(7));
+            });
+            assert!(cache.join_build(key(7)).is_ok(), "it is over");
+        }
+    }
+
+    fn empty_file(track_id: i64) -> ResolvedFile {
+        let stamp = BackingStamp::from_metadata(&std::fs::metadata("/").unwrap());
+        ResolvedFile {
+            layout: RegionLayout::validated(vec![Segment::Inline(vec![1])]).unwrap(),
+            total_len: 1,
+            track_id,
+            content_version: 1,
+            backing_path: PathBuf::new(),
+            stamp,
+            row_stamp: stamp,
+            checksums: [None, None],
+            mtime: crate::VirtualMtime {
+                secs: 0,
+                content_version: 1,
+            },
+            last_page: Mutex::new(None),
+            cache_bytes: 1,
+            streams_db_rowid: false,
+            held: HeldBytes::default(),
+        }
     }
 }

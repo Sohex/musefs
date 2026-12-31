@@ -1,16 +1,23 @@
-# Ownership, permissions & config
+# Permissions & configuration
 
 ## Ownership and permissions
 
-By default the mount presents the launching process's uid/gid and read-only
-permission bits (`555` dirs, `444` files), and is reachable only by the user who
-performed the mount (and root).
+**By default, only the user who mounted can use the mount.** Not even root can.
 
-To present a different owner — e.g. a media-server service account — and let that
-account actually reach the mount, pass `--owner`/`--group` (or `--allow-other`).
-Either makes musefs mount with `allow_other` and `default_permissions`: other
-users can traverse the mount, and the kernel enforces the presented owner/mode
-bits instead of ignoring them.
+> **On macOS, none of this reliably keeps anyone out**, with or without these flags. If others use your Mac,
+> [mount inside a private folder](installation.md#macos).
+
+To let others in, such as the account that a media server runs as, use `--allow-other`:
+
+```bash
+musefs mount /mnt/music --db library.db --allow-other
+```
+
+Every account can then read it, as far as the owner and permissions that the mount shows allow. By default those
+are your own user and group, `444` for files and `555` for folders, which lets everyone read.
+
+**On Linux, if you are not root, `/etc/fuse.conf` needs a line `user_allow_other`.** That is a rule of FUSE, not of musefs.
+musefs checks it first, and says so if the line is missing. The published container images have it.
 
 | Flag | Default | What it does |
 | ---- | ------- | ------------ |
@@ -20,64 +27,58 @@ bits instead of ignoring them.
 | `--file-mode <OCTAL>` | `444` | Permission bits for regular files, in octal. The mount is read-only, so write bits are advertised but writes still fail with `EROFS`. |
 | `--dir-mode <OCTAL>` | `555` | Permission bits for directories, in octal. |
 
-The default `444`/`555` bits are world-readable, so any account can read once
-`allow_other` is on. To restrict the mount to the presented owner/group, drop the
-world bits (e.g. `--file-mode 440 --dir-mode 550`) — only then does
-`--owner`/`--group` gate access rather than merely label it.
+**`--owner` or `--group` alone lets everyone in**, not just that user or group: each implies `--allow-other`, and `444`
+and `555` let every account read. To let in only one user or group, take the permissions of everyone else away. This does not work on macOS:
 
-**Non-root mounts need `user_allow_other`.** When you are not root, libfuse
-refuses an `allow_other` mount unless `/etc/fuse.conf` contains a line
-`user_allow_other`. musefs checks this before mounting and fails with an
-explanatory error if it is missing; add the line to `/etc/fuse.conf`, or run
-musefs as root. (This is libfuse/system policy, not a musefs restriction.) The
-published container images already include this line, so non-root `allow_other`
-mounts work out of the box there.
+```bash
+musefs mount /mnt/music --db library.db --group 1001 --file-mode 440 --dir-mode 550
+```
 
-**`--allow-other` grants other users — but not root.** A FUSE mount made with
-`allow_other` (not `allow_root`) is reachable by other unprivileged users, yet
-**root specifically cannot traverse or stat it** when it is owned by another
-user. This surprises root-run tooling (Ansible, boot scripts):
+A group is given by its number, as here, or by its name.
 
-- `mountpoint -q <mnt>` / `stat <mnt>` run as root report it as *not a
-  mountpoint* — they try to stat *through* the mount and get EACCES. Detect the
-  mount from root with `findmnt <mnt>` or `/proc/mounts` instead, which read the
-  mount table rather than the filesystem.
-- Don't have root manage the mountpoint **directory** while it is mounted: a
-  root task that re-asserts the directory (e.g. Ansible `file: state=directory`)
-  fails with EACCES/EEXIST on every run after the first. Create the directory
-  before mounting, or run such tasks as the mounting user.
+**Root and the default mount.** Without `--allow-other`, tools that run as root, such as Ansible or boot scripts,
+cannot `stat` the mount, and `mountpoint -q` fails. Look for it with `findmnt <mnt>` or in `/proc/mounts`, and make
+its folder before mounting. With `--allow-other`, root gets in whatever the permissions say.
 
 ## Configuring with environment variables
 
-Every scalar `mount` and `scan` flag can also be set with a `MUSEFS_*`
-environment variable — uppercase the long flag and turn dashes into
-underscores (e.g. `--poll-interval-ms` → `MUSEFS_POLL_INTERVAL_MS`, the
-`mount` mountpoint → `MUSEFS_MOUNTPOINT`). An explicit flag always overrides
-its env var, which overrides the default. Boolean flags (e.g.
-`MUSEFS_KEEP_CACHE`, `MUSEFS_REVALIDATE`, `MUSEFS_FOLLOW_SYMLINKS`,
-`MUSEFS_QUIET`, `MUSEFS_ALLOW_OTHER`, `MUSEFS_CASE_INSENSITIVE`,
-`MUSEFS_EXPOSE_METRICS`, `MUSEFS_FAST`, `MUSEFS_STRICT`) accept a
-case-insensitive boolish value — `true`/`false`, `yes`/`no`, `on`/`off`,
-`1`/`0` — and reject anything else. The repeatable `--fallback` and the
-`scan` targets are command-line only. See
-[`contrib/systemd/musefs.conf.example`](../../../contrib/systemd/musefs.conf.example)
-for a commented example covering the common settings.
+Most flags can also be set with a variable, which suits systemd and containers. Take the long flag in capitals,
+with `MUSEFS_` in front and `_` for each dash:
 
-These variables are read the same way no matter how musefs is launched:
-exported into the shell before running the binary directly
-(`MUSEFS_DB=… musefs mount`), set via a systemd `EnvironmentFile=` or
-`Environment=` directive, or passed into a container with `-e`/`--env-file`.
-The configuration surface is identical across all three; the sections below
-just show the per-deployment wiring.
+| Flag | Variable |
+| ---- | -------- |
+| `--db` | `MUSEFS_DB` |
+| `--poll-interval-ms` | `MUSEFS_POLL_INTERVAL_MS` |
+| the folder to mount at | `MUSEFS_MOUNTPOINT` |
 
-## Running as a systemd user service
+- A flag on the command line wins over the variable, and that over the default.
+- On and off can be written `true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0`, in upper or lower case. Anything
+  else is an error. An empty value counts as not set.
+- An empty value for any other variable is taken as a value, or refused. Leave the variable out instead.
 
-To run musefs on the host at login, drop-in units live in
-[`contrib/systemd/`](../integrations/systemd.md): a `musefs.service` mount daemon, an
-optional `musefs-scan.timer` for periodic re-scans, and a commented
-`musefs.conf.example` holding every `MUSEFS_*` setting. Copy the units to
-`~/.config/systemd/user/`, copy the config to `~/.config/musefs/musefs.conf`,
-edit `MUSEFS_MOUNTPOINT` and `MUSEFS_DB`, then
-`systemctl --user enable --now musefs.service`. See
-[the systemd integration guide](../integrations/systemd.md) for the full
-walkthrough and the `PATH` / linger gotchas.
+It makes no difference whether they are exported in a shell, set by systemd (`EnvironmentFile=` or
+`Environment=`), or passed to a container with `-e` or `--env-file`. The
+[example file](https://github.com/Sohex/musefs/blob/main/contrib/systemd/musefs.conf.example) for systemd has the common ones, with comments.
+
+**Only on the command line:**
+
+| Command | Flags |
+| ------- | ----- |
+| all | `-v` (use [`RUST_LOG`](troubleshooting.md#raising-log-detail)) |
+| `mount` | `--fallback`, `--dry-run` |
+| `scan` | the targets, `--exclude` |
+| `revalidate` | the targets, `--exclude`, `--recursive`, `--confirm`, `--dry-run` |
+| `migrate` | `--exclude`, `--snapshot`, `--no-snapshot`, `--repair`, `--vacuum`, `--revalidate` |
+
+**Retired in 2.0.0.** `scan` refuses to start, with exit code `1`, while one of these is set to anything but an
+empty value, `false` included. Delete the line:
+
+| Variable | Use instead |
+| -------- | ----------- |
+| `MUSEFS_REVALIDATE` | The command `musefs revalidate` |
+| `MUSEFS_FAST` | `MUSEFS_MATCH=fast` |
+| `MUSEFS_STRICT` | `MUSEFS_MATCH=strict` |
+
+## Running as a service
+
+[systemd](../integrations/systemd.md) has units that mount at login and scan every day.

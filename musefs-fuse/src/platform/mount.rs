@@ -1,16 +1,26 @@
 //! Per-OS FUSE mount options. The common set (read-only, filesystem name) is
 //! shared; macOS adds a volume name and suppresses AppleDouble sidecar noise.
 
-use fuser::MountOption;
+use fuser::{Config, MountOption, SessionACL};
+
+/// How to mount `fs_name`. With `allow_other`, an account other than the mounting
+/// user can reach the mount. It is asked for as an ACL and not as a mount option:
+/// fuser passes it on to the kernel, but by default also refuses every other
+/// account itself, whatever the options say.
+pub fn config(fs_name: &str, allow_other: bool) -> Config {
+    let mut config = Config::default();
+    config.mount_options = options(fs_name, allow_other);
+    if allow_other {
+        config.acl = SessionACL::All;
+    }
+    config
+}
 
 /// Read-only mount options for `fs_name`, plus any per-OS additions. With
-/// `allow_other`, also mount `allow_other` + `default_permissions` so an account
-/// other than the mounting user can reach the mount and the presented owner/mode
-/// bits are kernel-enforced.
-pub fn options(fs_name: &str, allow_other: bool) -> Vec<MountOption> {
+/// `allow_other`, the kernel enforces the presented owner/mode bits.
+fn options(fs_name: &str, allow_other: bool) -> Vec<MountOption> {
     let mut opts = vec![MountOption::RO, MountOption::FSName(fs_name.to_string())];
     if allow_other {
-        opts.push(MountOption::CUSTOM("allow_other".to_string()));
         opts.push(MountOption::DefaultPermissions);
     }
     extend_os_specific(&mut opts, fs_name);
@@ -73,7 +83,7 @@ fn preflight_decision(allow_other: bool, is_root: bool, conf: Option<&str>) -> R
 
 #[cfg(target_os = "macos")]
 fn extend_os_specific(opts: &mut Vec<MountOption>, fs_name: &str) {
-    // fuser 0.17 has no `VolName` variant; macOS-specific options go through
+    // fuser has no `VolName` variant; macOS-specific options go through
     // CUSTOM. `noappledouble` stops Finder writing ._ sidecar files.
     opts.push(MountOption::CUSTOM(format!("volname={fs_name}")));
     opts.push(MountOption::CUSTOM("noappledouble".to_string()));
@@ -95,14 +105,20 @@ mod tests {
 
     #[test]
     fn allow_other_adds_allow_other_and_default_permissions() {
-        let opts = options("musefs", true);
-        assert!(opts.contains(&MountOption::CUSTOM("allow_other".to_string())));
-        assert!(opts.contains(&MountOption::DefaultPermissions));
+        let config = config("musefs", true);
+        assert_eq!(config.acl, SessionACL::All);
+        assert!(
+            config
+                .mount_options
+                .contains(&MountOption::DefaultPermissions)
+        );
     }
 
     #[test]
     fn no_allow_other_omits_allow_other_and_default_permissions() {
-        let opts = options("musefs", false);
+        let config = config("musefs", false);
+        assert_eq!(config.acl, SessionACL::Owner);
+        let opts = config.mount_options;
         assert!(!opts.contains(&MountOption::CUSTOM("allow_other".to_string())));
         assert!(!opts.contains(&MountOption::DefaultPermissions));
     }
@@ -148,6 +164,24 @@ mod preflight_tests {
     fn preflight_passes_when_not_requested_or_root() {
         assert!(preflight_decision(false, false, None).is_ok());
         assert!(preflight_decision(true, true, None).is_ok());
+    }
+
+    /// Before the mount it is asked of this process and this machine.
+    #[test]
+    fn the_guard_goes_by_the_user_and_the_file() {
+        assert!(check_allow_other(false).is_ok());
+        let allowed = rustix::process::geteuid().is_root()
+            || std::fs::read_to_string("/etc/fuse.conf").is_ok_and(|conf| {
+                conf.lines().any(|line| {
+                    let setting = line.split_once('#').map_or(line, |(before, _)| before);
+                    setting.trim() == "user_allow_other"
+                })
+            });
+        let checked = check_allow_other(true);
+        assert_eq!(checked.is_ok(), allowed, "{checked:?}");
+        if let Err(e) = checked {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]

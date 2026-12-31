@@ -1,22 +1,14 @@
 mod common;
 use common::make_flac;
 use common::{streaminfo_body, vorbis_comment_body};
-use musefs_core::{CoreError, MountConfig, Musefs, VirtualTree, scan_directory};
-use std::collections::BTreeMap;
+use musefs_core::{CoreError, Invalidation, MountConfig, Musefs, VirtualTree, scan_directory};
 
 fn config() -> MountConfig {
-    MountConfig {
-        template: "$artist/$title".to_string(),
-        fallbacks: BTreeMap::new(),
-        default_fallback: "Unknown".to_string(),
-        mode: musefs_core::Mode::Synthesis,
-        poll_interval: std::time::Duration::ZERO,
-        case_insensitive: false,
-        read_ahead_budget: 64 * 1024 * 1024,
-        read_ahead_prefetch: false,
-        skip_on_missing: false,
-        trust_backing_mtime: false,
-    }
+    let mut config = MountConfig::default();
+    config.template = "$artist/$title".to_string();
+    config.poll_interval = std::time::Duration::ZERO;
+    config.case_insensitive = false;
+    config
 }
 
 fn scanned_db(dir: &std::path::Path) -> musefs_db::Db {
@@ -66,6 +58,56 @@ fn lookup_getattr_readdir_and_read_through_the_facade() {
             .map(std::vec::Vec::as_slice),
         Some(["Song".to_string()].as_slice())
     );
+}
+
+/// The names of the formats in the store will not do: no player looks for a `.vorbis` or an
+/// `.oggflac` file (#923).
+#[test]
+fn each_format_is_served_with_the_extension_that_players_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let audio = [0x11; 64];
+    let picture = common::picture_block_body(b"picture");
+    common::write_flac(&at("a.flac"), &[], &audio);
+    common::write_mp3(
+        &at("a.mp3"),
+        musefs_format::fuzz_check::fixtures::MP3_FIXTURE_AUDIO,
+    );
+    common::write_m4a(&at("a.m4a"), &audio);
+    // Each Ogg file under a name that is right for another codec: the codec decides.
+    common::write_ogg(&at("opus.ogg"), &audio);
+    common::write_ogg_vorbis(&at("vorbis.oga"), &[], None, &audio);
+    common::write_oggflac_with_art(&at("flac.opus"), &[], &picture, &audio);
+    common::write_wav(&at("a.wav"), &audio);
+    // An M4A too, and only its name tells it apart (#929).
+    common::write_m4a(&at("book.M4B"), &audio);
+
+    // The two ways to render a path.
+    for skip_on_missing in [false, true] {
+        let db = musefs_db::Db::open_in_memory().unwrap();
+        scan_directory(&db, dir.path()).unwrap();
+        let mut config = config();
+        config.template = "song".to_string();
+        config.skip_on_missing = skip_on_missing;
+        let fs = Musefs::open(db, config).unwrap();
+
+        let entries = fs.readdir(VirtualTree::ROOT).unwrap();
+        let mut names: Vec<_> = entries.iter().map(|(name, ..)| name.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "song.flac",
+                "song.m4a",
+                "song.m4b",
+                "song.mp3",
+                "song.oga",
+                "song.ogg",
+                "song.opus",
+                "song.wav"
+            ]
+        );
+    }
 }
 
 #[test]
@@ -290,13 +332,14 @@ fn poll_refresh_picks_up_external_db_edits() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -315,13 +358,14 @@ fn poll_refresh_picks_up_external_db_edits() {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -417,13 +461,14 @@ fn poll_refresh_keeps_unchanged_entries_and_prunes_vanished() {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/ghost.mp3".to_string(),
+                backing_path: std::path::PathBuf::from("/x/ghost.mp3"),
                 format: Format::Mp3,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -448,13 +493,14 @@ fn poll_refresh_debounces_within_interval() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -463,22 +509,21 @@ fn poll_refresh_debounces_within_interval() {
         )
         .unwrap();
     }
-    let cfg = MountConfig {
-        poll_interval: std::time::Duration::from_hours(1),
-        ..config()
-    };
+    let mut cfg = config();
+    cfg.poll_interval = std::time::Duration::from_hours(1);
     let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap();
     {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -500,13 +545,14 @@ fn unchanged_refresh_poll_consumes_debounce_window() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -518,10 +564,8 @@ fn unchanged_refresh_poll_consumes_debounce_window() {
     // A generous interval keeps the DB-mutation gap below reliably within the
     // debounce window; the window is crossed via the test hook, not a sleep, so
     // the assertions don't race wall-clock jitter on a loaded CI runner.
-    let cfg = MountConfig {
-        poll_interval: std::time::Duration::from_secs(30),
-        ..config()
-    };
+    let mut cfg = config();
+    cfg.poll_interval = std::time::Duration::from_secs(30);
     let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap();
     fs.expire_poll_debounce_for_test();
     assert!(!fs.poll_refresh().unwrap());
@@ -529,13 +573,14 @@ fn unchanged_refresh_poll_consumes_debounce_window() {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -561,13 +606,14 @@ fn failed_refresh_retries_after_backoff_not_every_call() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -576,23 +622,22 @@ fn failed_refresh_retries_after_backoff_not_every_call() {
         )
         .unwrap();
     }
-    let cfg = MountConfig {
-        poll_interval: std::time::Duration::from_millis(20),
-        ..config()
-    };
+    let mut cfg = config();
+    cfg.poll_interval = std::time::Duration::from_millis(20);
     let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(25));
     {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".to_string(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -621,13 +666,14 @@ fn poll_refresh_single_flights_concurrent_callers() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -636,22 +682,21 @@ fn poll_refresh_single_flights_concurrent_callers() {
         )
         .unwrap();
     }
-    let cfg = MountConfig {
-        poll_interval: std::time::Duration::ZERO,
-        ..config()
-    };
+    let mut cfg = config();
+    cfg.poll_interval = std::time::Duration::ZERO;
     let fs = Arc::new(Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap());
     {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -682,13 +727,14 @@ fn inode_is_stable_across_refresh() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -697,10 +743,8 @@ fn inode_is_stable_across_refresh() {
         )
         .unwrap();
     }
-    let cfg = MountConfig {
-        poll_interval: std::time::Duration::ZERO,
-        ..config()
-    };
+    let mut cfg = config();
+    cfg.poll_interval = std::time::Duration::ZERO;
     let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), cfg).unwrap();
     let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
     let (_, song_before, _) = fs.readdir(alice).unwrap().into_iter().next().unwrap();
@@ -708,13 +752,14 @@ fn inode_is_stable_across_refresh() {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -787,8 +832,8 @@ fn poll_refresh_notify_reports_changed_track_inode() {
     }
 
     let mut changed = Vec::new();
-    assert!(fs.poll_refresh_notify(|ino| changed.push(ino)).unwrap());
-    assert_eq!(changed, vec![alice_song], "only Alice's inode changed");
+    assert!(fs.poll_refresh_notify(|what| changed.push(what)).unwrap());
+    assert_eq!(changed, vec![file(alice_song)], "only Alice's file changed");
     // Inode stayed stable across the refresh.
     assert_eq!(
         fs.lookup(fs.lookup(VirtualTree::ROOT, "Alice").unwrap(), "Song.flac")
@@ -851,27 +896,24 @@ fn poll_refresh_notify_reports_changed_inode_on_full_rebuild_fallback() {
         .unwrap();
     }
 
-    // Force the changelog-gap full-rebuild path so the notifier is
-    // `notify_changed` (the full-rebuild routine) rather than the incremental
-    // `notify_changed_delta` the sibling test exercises — covering the
-    // full-rebuild change-detection (content_version-rose + path-stable). The
-    // rebuild reuses the same inode for a path-stable track.
+    // Force the changelog-gap full-rebuild path, which finds what changed by
+    // comparing whole snapshots where the sibling test's refresh reads the log.
     {
         let writer = musefs_db::Db::open(&db_path).unwrap();
         let max_seq = writer.changelog_since(0).unwrap().max_seq;
         writer.delete_changelog_through_for_test(max_seq).unwrap();
     }
     let mut changed = Vec::new();
-    assert!(fs.poll_refresh_notify(|ino| changed.push(ino)).unwrap());
+    assert!(fs.poll_refresh_notify(|what| changed.push(what)).unwrap());
     assert_eq!(
         changed,
-        vec![alice_song],
+        vec![file(alice_song)],
         "full-rebuild path must invalidate exactly the changed track's stable inode"
     );
 }
 
 #[test]
-fn poll_refresh_notify_reports_old_inode_for_path_changing_retag() {
+fn poll_refresh_notify_reports_the_file_and_the_old_name_of_a_renaming_retag() {
     use musefs_db::Tag;
     let dir = tempfile::tempdir().unwrap();
     let bytes = make_flac(
@@ -911,23 +953,554 @@ fn poll_refresh_notify_reports_old_inode_for_path_changing_retag() {
         .unwrap();
     }
 
+    let changed = refresh_notified(&fs);
+    // The file keeps its inode, so its cache holds the old tags and has to go. The
+    // folder is still there, with a new time, and the new name is one no kernel has heard of.
+    assert_eq!(alice_inode(&fs, "Moved.flac"), old_inode);
+    assert_eq!(
+        changed,
+        vec![file(old_inode), name(alice, "Song.flac"), folder(alice)]
+    );
+}
+
+fn file(inode: u64) -> Invalidation {
+    Invalidation::File { inode }
+}
+
+fn name(parent: u64, name: &str) -> Invalidation {
+    let name = name.into();
+    Invalidation::Name { parent, name }
+}
+
+fn folder(inode: u64) -> Invalidation {
+    Invalidation::Folder { inode }
+}
+
+/// One FLAC per title under artist "Alice", scanned into an on-disk store, the
+/// titles assigned in ascending track-id order so a collision's ranking is
+/// known, and mounted. Returns the store's directory (keep it alive), the store
+/// path, the mount, and the ids in ascending order, one per title.
+fn collision_mount(titles: &[&str]) -> (tempfile::TempDir, std::path::PathBuf, Musefs, Vec<i64>) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..titles.len() {
+        let bytes = make_flac(
+            &[
+                (0, streaminfo_body()),
+                (4, vorbis_comment_body("v", &["ARTIST=Alice", "TITLE=Scan"])),
+            ],
+            &[0xAB; 64],
+        );
+        std::fs::write(dir.path().join(format!("{i}.flac")), &bytes).unwrap();
+    }
+    let db_path = dir.path().join("m.db");
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    scan_directory(&writer, dir.path()).unwrap();
+    let mut ids: Vec<i64> = writer.list_tracks().unwrap().iter().map(|t| t.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), titles.len());
+    for (id, title) in ids.iter().zip(titles) {
+        retitle_alice(&writer, *id, title);
+    }
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), config()).unwrap();
+    (dir, db_path, fs, ids)
+}
+
+/// Give track `id` artist "Alice" and `title`.
+fn retitle_alice(db: &musefs_db::Db, id: i64, title: &str) {
+    db.replace_tags(
+        id,
+        &[
+            musefs_db::Tag::new("artist", "Alice", 0),
+            musefs_db::Tag::new("title", title, 0),
+        ],
+    )
+    .unwrap();
+}
+
+/// The inode `name` resolves to in Alice's directory.
+fn alice_inode(fs: &Musefs, name: &str) -> u64 {
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    fs.lookup(alice, name)
+        .unwrap_or_else(|| panic!("{name} is not listed"))
+}
+
+/// Refresh, and return everything the refresh reported, sorted with any
+/// duplicates kept, so a test can assert the exact notifications.
+fn refresh_notified(fs: &Musefs) -> Vec<Invalidation> {
     let mut changed = Vec::new();
-    assert!(fs.poll_refresh_notify(|ino| changed.push(ino)).unwrap());
-    let alice_after = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
-    let new_inode = fs.lookup(alice_after, "Moved.flac").unwrap();
-    assert!(
-        changed.contains(&old_inode),
-        "old inode should be invalidated"
+    assert!(fs.poll_refresh_notify(|what| changed.push(what)).unwrap());
+    changed.sort();
+    changed
+}
+
+/// Route the next refresh down the changelog-gap full rebuild.
+fn force_full_rebuild_refresh(db_path: &std::path::Path) {
+    let writer = musefs_db::Db::open(db_path).unwrap();
+    let max_seq = writer.changelog_since(0).unwrap().max_seq;
+    writer.delete_changelog_through_for_test(max_seq).unwrap();
+}
+
+/// Two tracks, the lower id about to take "X" from the higher, by the refresh that
+/// `prepare` arranges. The names that changed hands are what the kernel must forget: a
+/// file keeps its inode, so `X.flac` would go on leading to the one it used to be
+/// (#778, #836). The displaced file's bytes are what they were, and its cache stays.
+fn a_name_taken_over(prepare: impl FnOnce(&Musefs, &std::path::Path)) {
+    let (_dir, db_path, fs, ids) = collision_mount(&["Other", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let low = alice_inode(&fs, "Other.flac");
+    let high = alice_inode(&fs, "X.flac");
+
+    retitle_alice(&musefs_db::Db::open(&db_path).unwrap(), ids[0], "X");
+    prepare(&fs, &db_path);
+    let changed = refresh_notified(&fs);
+
+    assert_eq!(alice_inode(&fs, "X.flac"), low);
+    assert_eq!(alice_inode(&fs, "X (2).flac"), high);
+    assert_eq!(
+        changed,
+        vec![
+            file(low),
+            name(alice, "Other.flac"),
+            name(alice, "X.flac"),
+            folder(alice)
+        ]
     );
-    // The track MOVED to a brand-new path (Moved.flac), which gets a freshly
-    // allocated inode (the persistent allocator never recycles retired inodes).
-    // The kernel has never cached it, so there is nothing stale to drop — only the
-    // OLD inode (whose cache may be live) must be invalidated. See SP2 notify_changed.
-    assert!(
-        !changed.contains(&new_inode),
-        "new (freshly allocated) inode has no cache and must not be reported"
+}
+
+#[test]
+fn a_name_that_passes_to_another_track_is_reported() {
+    a_name_taken_over(|_, _| {});
+}
+
+#[test]
+fn a_name_that_passes_to_another_track_is_reported_on_a_full_rebuild() {
+    a_name_taken_over(|_, db_path| force_full_rebuild_refresh(db_path));
+}
+
+/// When the incremental mutation fails, the refresh falls back to a full build inside
+/// the incremental path and has no list of the tracks that moved.
+#[test]
+fn a_name_that_passes_to_another_track_is_reported_when_the_mutation_falls_back() {
+    a_name_taken_over(|fs, _| fs.force_apply_failure_for_test(true));
+}
+
+/// #778: a re-rank cascades through a collision group, and every name that changes
+/// track is reported, including those of tracks the refresh did not otherwise touch.
+/// Three tracks hold `X.flac`, `X (2).flac` and `X (3).flac`; the first moves away, so
+/// the second takes `X.flac` and the third `X (2).flac`.
+#[test]
+fn a_rerank_cascade_reports_every_name_that_changes_track() {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X", "X", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let first = alice_inode(&fs, "X.flac");
+
+    retitle_alice(&musefs_db::Db::open(&db_path).unwrap(), ids[0], "Y");
+    let changed = refresh_notified(&fs);
+
+    assert_eq!(
+        changed,
+        vec![
+            file(first),
+            name(alice, "X (2).flac"),
+            name(alice, "X (3).flac"),
+            name(alice, "X.flac"),
+            folder(alice),
+        ]
     );
-    assert_ne!(old_inode, new_inode);
+}
+
+/// A folder that empties is gone along with the file that was in it. What changed is the one
+/// above it.
+#[test]
+fn a_folder_that_vanishes_is_reported() {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    writer.delete_track(ids[0]).unwrap();
+    let mut changed = refresh_notified(&fs);
+
+    let mut want = vec![
+        file(x),
+        name(alice, "X.flac"),
+        name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
+    ];
+    want.sort();
+    changed.sort();
+    assert_eq!(changed, want);
+}
+
+/// By the time anything is reported, an open handle serves the new layout: a page the
+/// kernel drops can be read again at once, and must not come back old (#838).
+fn a_handle_is_ahead_of_the_notifications(prepare: impl FnOnce(&Musefs, &std::path::Path)) {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    let x = alice_inode(&fs, "X.flac");
+    let fh = fs.open_handle(x).unwrap();
+    let size = fs.getattr(x).unwrap().size;
+    let old = fs.read(x, Some(fh), 0, size).unwrap();
+
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let mut tags = writer.get_tags(ids[0]).unwrap();
+    tags.push(musefs_db::Tag::new("album", "New", 0));
+    writer.replace_tags(ids[0], &tags).unwrap();
+    prepare(&fs, &db_path);
+
+    let mut seen = Vec::new();
+    let generation = fs.telemetry().refresh_generation;
+    fs.poll_refresh_notify(|_| {
+        seen.push(fs.read(x, Some(fh), 0, size + 100).unwrap());
+        assert_eq!(
+            fs.telemetry().refresh_generation,
+            generation,
+            "a refresh is not over while it is still notifying"
+        );
+    })
+    .unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_ne!(
+        seen[0], old,
+        "a read during the notification got the old layout"
+    );
+    assert_eq!(seen[0], fs.read(x, None, 0, size + 100).unwrap());
+    assert_eq!(fs.telemetry().refresh_generation, generation + 1);
+}
+
+#[test]
+fn a_handle_is_ahead_of_the_notifications_of_a_refresh() {
+    a_handle_is_ahead_of_the_notifications(|_, _| {});
+}
+
+#[test]
+fn a_handle_is_ahead_of_the_notifications_of_a_full_rebuild() {
+    a_handle_is_ahead_of_the_notifications(|_, db_path| force_full_rebuild_refresh(db_path));
+}
+
+/// The coherence harness waits for this before it looks at the mount.
+#[test]
+fn a_refresh_is_in_progress_until_its_last_notification() {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    assert!(!fs.refresh_in_progress_for_test());
+    retitle_alice(&musefs_db::Db::open(&db_path).unwrap(), ids[0], "Y");
+    let mut notified = 0;
+    fs.poll_refresh_notify(|_| {
+        notified += 1;
+        assert!(fs.refresh_in_progress_for_test());
+    })
+    .unwrap();
+    assert!(notified > 0);
+    assert!(!fs.refresh_in_progress_for_test());
+}
+
+/// A refresh that is cut short while it reports has changed the tree already, so the next
+/// one finds nothing new. It reports what the first one could not, also when it `fails`.
+fn a_report_that_is_cut_short_is_finished_by_the_next_refresh(
+    fails: bool,
+    prepare: impl Fn(&std::path::Path),
+) {
+    let (_dir, db_path, fs, ids) = collision_mount(&["X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let retagged = [
+        musefs_db::Tag::new("artist", "Bob", 0),
+        musefs_db::Tag::new("title", "Y", 0),
+    ];
+    writer.replace_tags(ids[0], &retagged).unwrap();
+    prepare(&db_path);
+    let mut due = vec![
+        file(x),
+        name(alice, "X.flac"),
+        name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
+    ];
+    due.sort();
+
+    // Each time one arrives, and the one after it does not.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let cut_short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut first = true;
+            fs.poll_refresh_notify(|what| {
+                assert!(std::mem::take(&mut first), "cut short");
+                seen.push(what);
+            })
+        }));
+        assert!(cut_short.is_err());
+    }
+    if fails {
+        fs.force_rebuild_errors_for_test(true);
+        assert!(fs.poll_refresh_notify(|what| seen.push(what)).is_err());
+        fs.force_rebuild_errors_for_test(false);
+        assert_eq!(refresh_notified(&fs), [], "there is nothing left to report");
+    } else {
+        seen.extend(refresh_notified(&fs));
+    }
+    seen.sort();
+    assert_eq!(seen, due, "each of them, and once");
+    writer.replace_tags(ids[0], &retagged).unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), [file(x)], "and they are not kept");
+}
+
+#[test]
+fn a_report_of_a_refresh_that_is_cut_short_is_finished() {
+    for fails in [false, true] {
+        a_report_that_is_cut_short_is_finished_by_the_next_refresh(fails, |_| {});
+    }
+}
+
+#[test]
+fn a_report_of_a_full_rebuild_that_is_cut_short_is_finished() {
+    for fails in [false, true] {
+        a_report_that_is_cut_short_is_finished_by_the_next_refresh(
+            fails,
+            force_full_rebuild_refresh,
+        );
+    }
+}
+
+/// The same for ids that no inode can be made from, which SQLite takes and never hands out.
+#[test]
+fn a_hidden_track_keeps_its_inode_whatever_its_id() {
+    for id in [-2, (1 << 62) + 5] {
+        for rebuild in [false, true] {
+            let (_dir, db_path, shown, _) = collision_mount(&["X"]);
+            drop(shown);
+            let writer = musefs_db::Db::open(&db_path).unwrap();
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF; BEGIN;
+                 CREATE TEMP TABLE t AS SELECT * FROM tracks;
+                 CREATE TEMP TABLE b AS SELECT * FROM structural_blocks;
+                 UPDATE t SET id = {id};
+                 UPDATE b SET track_id = {id};
+                 DELETE FROM structural_blocks;
+                 DELETE FROM tags;
+                 DELETE FROM tracks;
+                 INSERT INTO tracks SELECT * FROM t;
+                 INSERT INTO structural_blocks SELECT * FROM b;
+                 COMMIT;"
+            ))
+            .unwrap();
+            retitle_alice(&writer, id, "X");
+            let mut hiding = config();
+            hiding.skip_on_missing = true;
+            let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+            let x = alice_inode(&fs, "X.flac");
+            let shown = fs.getattr(x).unwrap().size;
+            let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+            let long = musefs_db::Tag::new("album", &"Later".repeat(2000), 0);
+            for (tags, hiding) in [
+                (vec![artist_only.clone()], true),
+                (vec![artist_only, long], false),
+            ] {
+                writer.replace_tags(id, &tags).unwrap();
+                if rebuild {
+                    force_full_rebuild_refresh(&db_path);
+                }
+                let told = refresh_notified(&fs);
+                assert!(told.contains(&file(x)), "{id}: {told:?}");
+                assert_eq!(told.len(), if hiding { 4 } else { 1 });
+            }
+            assert!(fs.getattr(x).unwrap().size > shown);
+            assert!(matches!(
+                fs.getattr(x + 2),
+                Err(musefs_core::CoreError::NoEntry(_) | musefs_core::CoreError::TrackNotFound(_))
+            ));
+        }
+    }
+}
+
+/// A track that a missing tag hides is out of the tree and still open wherever it was
+/// open, so what changes about it is reported while it is hidden.
+fn a_change_to_a_hidden_track_is_reported(prepare: impl Fn(&std::path::Path)) {
+    let (_dir, db_path, shown, ids) = collision_mount(&["X"]);
+    drop(shown);
+    let mut hiding = config();
+    hiding.skip_on_missing = true;
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+    let fh = fs.open_handle(x).unwrap();
+    // The size first, as the kernel does it.
+    let read = || {
+        let size = fs.getattr(x).unwrap().size;
+        let bytes = fs.read(x, Some(fh), 0, 1 << 20).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        bytes
+    };
+
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+    let album = musefs_db::Tag::new("album", "Later", 0);
+    writer
+        .replace_tags(ids[0], std::slice::from_ref(&artist_only))
+        .unwrap();
+    prepare(&db_path);
+    let mut gone = vec![
+        file(x),
+        name(alice, "X.flac"),
+        name(VirtualTree::ROOT, "Alice"),
+        folder(VirtualTree::ROOT),
+    ];
+    gone.sort();
+    assert_eq!(refresh_notified(&fs), gone);
+    let hidden = read();
+
+    writer
+        .replace_tags(ids[0], &[artist_only.clone(), album])
+        .unwrap();
+    prepare(&db_path);
+    assert_eq!(
+        refresh_notified(&fs),
+        [file(x)],
+        "still hidden, and changed"
+    );
+    assert_ne!(read(), hidden, "the open file has the new tag");
+
+    retitle_alice(&writer, ids[0], "X");
+    prepare(&db_path);
+    // `Alice` is new, so no kernel has it.
+    let back = [file(x), folder(VirtualTree::ROOT)];
+    assert_eq!(refresh_notified(&fs), back);
+    assert_eq!(alice_inode(&fs, "X.flac"), x, "back under the inode it had");
+
+    writer
+        .replace_tags(ids[0], std::slice::from_ref(&artist_only))
+        .unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), gone);
+    read();
+    writer.delete_track(ids[0]).unwrap();
+    prepare(&db_path);
+    assert_eq!(refresh_notified(&fs), [file(x)], "deleted while hidden");
+    assert!(fs.getattr(x).is_err());
+    assert!(fs.read(x, Some(fh), 0, 1 << 20).is_err());
+}
+
+/// A hidden track that nothing happened to is not reported again by every refresh, which
+/// on a mount that folds case is always a full rebuild.
+#[test]
+fn a_hidden_track_that_did_not_change_is_not_reported() {
+    let (_dir, db_path, shown, ids) = collision_mount(&["X", "Y"]);
+    drop(shown);
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+    writer.replace_tags(ids[0], &[artist_only]).unwrap();
+    for case_insensitive in [false, true] {
+        let mut hiding = config();
+        hiding.skip_on_missing = true;
+        hiding.case_insensitive = case_insensitive;
+        let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+        let y = alice_inode(&fs, "Y.flac");
+        retitle_alice(&writer, ids[1], "Y");
+        assert_eq!(refresh_notified(&fs), [file(y)]);
+        force_full_rebuild_refresh(&db_path);
+        assert_eq!(refresh_notified(&fs), []);
+    }
+}
+
+/// The same for a track that a refresh hid, when a full rebuild comes after it.
+#[test]
+fn a_full_rebuild_knows_what_a_refresh_hid() {
+    let (_dir, db_path, shown, ids) = collision_mount(&["X", "Y"]);
+    drop(shown);
+    let mut hiding = config();
+    hiding.skip_on_missing = true;
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), hiding).unwrap();
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    let x = alice_inode(&fs, "X.flac");
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    let artist_only = musefs_db::Tag::new("artist", "Alice", 0);
+    writer.replace_tags(ids[0], &[artist_only]).unwrap();
+    let mut gone = vec![file(x), name(alice, "X.flac"), folder(alice)];
+    gone.sort();
+    assert_eq!(refresh_notified(&fs), gone);
+    force_full_rebuild_refresh(&db_path);
+    assert_eq!(refresh_notified(&fs), []);
+}
+
+#[test]
+fn a_change_to_a_hidden_track_is_reported_by_a_refresh() {
+    a_change_to_a_hidden_track_is_reported(|_| {});
+}
+
+#[test]
+fn a_change_to_a_hidden_track_is_reported_by_a_full_rebuild() {
+    a_change_to_a_hidden_track_is_reported(force_full_rebuild_refresh);
+}
+
+/// On a mount that folds case any spelling finds a name, and only one is listed. That
+/// one alone may be cached, because it alone is reported when the name goes.
+#[test]
+fn a_lookup_says_whether_the_name_is_the_listed_one() {
+    let (_dir, db_path, exact, _ids) = collision_mount(&["X"]);
+    let mut folding = config();
+    folding.case_insensitive = true;
+    let folds = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), folding).unwrap();
+    for (fs, other) in [(&exact, false), (&folds, true)] {
+        let tree = fs.tree_snapshot();
+        let (alice, listed) = tree.lookup(VirtualTree::ROOT, "Alice").unwrap();
+        assert!(listed);
+        let (x, listed) = tree.lookup(alice, "X.flac").unwrap();
+        assert!(listed);
+        let shouted = tree.lookup(alice, "x.FLAC");
+        assert_eq!(shouted, other.then_some((x, false)));
+        assert!(tree.lists(alice, "X.flac", x));
+        assert!(!tree.lists(alice, "x.FLAC", x));
+        assert!(!tree.lists(alice, "X.flac", alice), "another inode");
+        assert!(
+            !tree.lists(VirtualTree::ROOT, "X.flac", x),
+            "another folder"
+        );
+    }
+}
+
+/// Add a track with the highest id rendering "X" to `db_path`'s store.
+fn add_highest_x(dir: &std::path::Path, db_path: &std::path::Path) {
+    let writer = musefs_db::Db::open(db_path).unwrap();
+    let id = writer
+        .upsert_track(&musefs_db::NewTrack {
+            backing_path: dir.join("added.flac"),
+            format: musefs_db::Format::Flac,
+            audio_offset: 0,
+            audio_length: 1,
+            backing_size: 1,
+            backing_mtime_ns: 0,
+            backing_ctime_ns: 0,
+            backing_ino: None,
+        })
+        .unwrap();
+    retitle_alice(&writer, id, "X");
+}
+
+/// #778's counterpart: a file that does not change keeps its cache, and a name that
+/// still leads to it is not reported. A track joining a collision group at its end
+/// rebuilds the group, re-inserting every member at the name it already had. Only the
+/// new file is reported, which costs nothing, since no kernel has it cached, and the folder
+/// that it is in.
+#[test]
+fn a_collision_rebuild_that_keeps_every_name_on_its_track_invalidates_nothing() {
+    let (dir, db_path, fs, _ids) = collision_mount(&["X", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    add_highest_x(dir.path(), &db_path);
+    let changed = refresh_notified(&fs);
+    let added = file(alice_inode(&fs, "X (3).flac"));
+    assert_eq!(changed, vec![added, folder(alice)]);
+}
+
+/// The same, through the full-rebuild notifier, which walks every track.
+#[test]
+fn a_full_rebuild_that_keeps_every_name_on_its_track_invalidates_nothing() {
+    let (dir, db_path, fs, _ids) = collision_mount(&["X", "X"]);
+    let alice = fs.lookup(VirtualTree::ROOT, "Alice").unwrap();
+    add_highest_x(dir.path(), &db_path);
+    force_full_rebuild_refresh(&db_path);
+    let changed = refresh_notified(&fs);
+    let added = file(alice_inode(&fs, "X (3).flac"));
+    assert_eq!(changed, vec![added, folder(alice)]);
 }
 
 #[test]
@@ -963,11 +1536,9 @@ fn poll_refresh_notify_invalidates_old_inode_for_removed_track() {
         db2.delete_track(track_id).unwrap();
     }
 
-    let mut changed = Vec::new();
-    assert!(fs.poll_refresh_notify(|ino| changed.push(ino)).unwrap());
     assert!(
-        changed.contains(&old_inode),
-        "old inode should be invalidated after track removal"
+        refresh_notified(&fs).contains(&file(old_inode)),
+        "a removed track's cache should be dropped"
     );
 }
 
@@ -985,7 +1556,7 @@ fn reads_m4b_alias() {
     let artist = fs.lookup(VirtualTree::ROOT, "Orig Artist").unwrap();
     let entries = fs.readdir(artist).unwrap();
     let (name, file_inode, _) = entries.into_iter().next().unwrap();
-    assert_eq!(name, "Orig M4A.m4a");
+    assert_eq!(name, "Orig M4A.m4b");
     let attr = fs.getattr(file_inode).unwrap();
     assert!(!attr.is_dir);
     assert!(attr.size > 0);
@@ -1087,13 +1658,14 @@ fn refresh_picks_up_externally_added_track() {
         let db = musefs_db::Db::open(&db_path).unwrap();
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: "/x/a.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/a.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -1108,13 +1680,14 @@ fn refresh_picks_up_externally_added_track() {
         let db2 = musefs_db::Db::open(&db_path).unwrap();
         let id = db2
             .upsert_track(&NewTrack {
-                backing_path: "/x/b.flac".into(),
+                backing_path: std::path::PathBuf::from("/x/b.flac"),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db2.replace_tags(
@@ -1306,13 +1879,14 @@ fn forced_refresh_and_poll_refresh_never_publish_stale_tree() {
     fn insert(db: &musefs_db::Db, n: usize) {
         let id = db
             .upsert_track(&NewTrack {
-                backing_path: format!("/x/track{n}.flac"),
+                backing_path: std::path::PathBuf::from(format!("/x/track{n}.flac")),
                 format: Format::Flac,
                 audio_offset: 0,
                 audio_length: 0,
                 backing_size: 0,
                 backing_mtime_ns: 0,
                 backing_ctime_ns: 0,
+                backing_ino: None,
             })
             .unwrap();
         db.replace_tags(
@@ -1450,6 +2024,36 @@ fn moved_backing_file_does_not_wedge_a_warm_mount() {
     fs.release_handle(fh);
 }
 
+/// A move leaves `content_version` alone, but it can change the extension, and with it the
+/// path in the mount (#929).
+#[test]
+fn an_m4b_that_is_renamed_to_m4a_is_served_as_m4a_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("store.db");
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    common::write_m4a(&lib.join("book.m4b"), &[0x11; 4096]);
+    let writer = musefs_db::Db::open(&db_path).unwrap();
+    scan_directory(&writer, &lib).unwrap();
+    let mut config = config();
+    config.template = "Book".to_string();
+    let fs = Musefs::open(musefs_db::Db::open(&db_path).unwrap(), config).unwrap();
+    let names = || -> Vec<String> {
+        let entries = fs.readdir(VirtualTree::ROOT).unwrap();
+        entries.iter().map(|(name, ..)| name.clone()).collect()
+    };
+    assert_eq!(names(), ["Book.m4b"]);
+    let id = writer.list_tracks().unwrap()[0].id;
+    for (from, to) in [("m4b", "m4a"), ("m4a", "m4b")] {
+        let book = |extension| lib.join("book").with_extension(extension);
+        std::fs::rename(book(from), book(to)).unwrap();
+        scan_directory(&writer, &lib).unwrap();
+        assert_eq!(writer.list_tracks().unwrap()[0].id, id, "the same track");
+        assert!(fs.poll_refresh().unwrap());
+        assert_eq!(names(), [format!("Book.{to}")]);
+    }
+}
+
 // The same move, with a handle opened *before* it: the held fd still points at
 // the (renamed) inode, so the reads must keep succeeding rather than failing
 // against the pre-move stamp the handle's resolved layout carries (#679).
@@ -1495,7 +2099,7 @@ fn restamped_backing_file_does_not_wedge_a_warm_mount() {
     // MP3: its synthesis carries no structural blocks, so a re-probe rewrites
     // the stamp without the structural-store triggers bumping content_version.
     let src = lib.join("a.mp3");
-    common::write_mp3(&src, &[0xFFu8; 4096]);
+    common::write_mp3(&src, &[&[0xFF, 0xFB, 0x90, 0][..], &[0xFF; 4092]].concat());
 
     let writer = musefs_db::Db::open(&db_path).unwrap();
     scan_directory(&writer, &lib).unwrap();

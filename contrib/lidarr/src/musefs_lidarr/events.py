@@ -27,6 +27,7 @@ class LidarrEvent:
     album_id: int | None = None
     album_mbid: str | None = None
     artist_mbid: str | None = None
+    deleted_files: bool = False
 
 
 def split_paths(value: str | None) -> list[str]:
@@ -49,6 +50,11 @@ def _text_or_none(value: str | None) -> str | None:
         return None
     value = value.strip()
     return value or None
+
+
+def _is_true(value: str | None) -> bool:
+    """Only what says so for certain."""
+    return (value or "").strip().lower() == "true"
 
 
 def parse_event(environ: dict[str, str] | None = None) -> LidarrEvent:
@@ -87,4 +93,6 @@ def parse_event(environ: dict[str, str] | None = None) -> LidarrEvent:
         album_id=_int_or_none(lidarr_get(env, "Lidarr_Album_Id")),
         album_mbid=_text_or_none(lidarr_get(env, "Lidarr_Album_MBId")),
         artist_mbid=_text_or_none(lidarr_get(env, "Lidarr_Artist_MBId")),
+        # Of an album too, whatever the name says.
+        deleted_files=_is_true(lidarr_get(env, "Lidarr_Artist_DeletedFiles")),
     )

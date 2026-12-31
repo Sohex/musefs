@@ -47,7 +47,10 @@ fn mount_one_track(
 
     let fs = Musefs::open(db, config_with_mode(mode)).unwrap();
     let mountpoint = tempfile::tempdir().unwrap();
-    let session = musefs_fuse::spawn(fs, mountpoint.path(), "musefs-passthrough-test").unwrap();
+    let mut fuse_config = musefs_fuse::FuseConfig::default();
+    fuse_config.expose_metrics = true;
+    let name = "musefs-passthrough-test";
+    let session = musefs_fuse::spawn_with(fs, mountpoint.path(), name, fuse_config).unwrap();
     let mnt = mountpoint.keep(); // keep mount alive for the test's duration
     let virt = mnt.join("Alpha").join("Track.flac");
     (flac, virt, session, backing, mnt)
@@ -66,15 +69,29 @@ fn have_cap_sys_admin() -> bool {
         .is_some_and(|mask| mask & (1 << 21) != 0)
 }
 
+/// Report why the passthrough test cannot run, and skip it — unless
+/// `MUSEFS_REQUIRE_PASSTHROUGH` is set, which turns the skip into a failure.
+/// CI's `e2e` job sets it when it runs this test as root: there the whole point
+/// is to reach kernel passthrough, and a skip would pass without testing it.
+fn skip_unless_required(reason: &str) {
+    assert!(
+        std::env::var_os("MUSEFS_REQUIRE_PASSTHROUGH").is_none(),
+        "MUSEFS_REQUIRE_PASSTHROUGH is set, but {reason}"
+    );
+    eprintln!("{reason}; skipping");
+}
+
 #[test]
 #[ignore = "real mount; needs /dev/fuse + kernel >= 6.9 + CAP_SYS_ADMIN — build as user, run test binary via sudo"]
 fn structure_only_reads_are_kernel_passthrough() {
     if !kernel_supports_passthrough() {
-        eprintln!("kernel < 6.9: no FUSE passthrough; skipping");
+        skip_unless_required("kernel < 6.9: no FUSE passthrough");
         return;
     }
     if !have_cap_sys_admin() {
-        eprintln!("no CAP_SYS_ADMIN: backing-open ioctl would EPERM; skipping (run via sudo)");
+        skip_unless_required(
+            "no CAP_SYS_ADMIN: backing-open ioctl would EPERM (run the test binary via sudo)",
+        );
         return;
     }
     let (backing_bytes, virt, session, _backing, _mnt) = mount_one_track(Mode::StructureOnly);
@@ -102,6 +119,40 @@ fn structure_only_reads_are_kernel_passthrough() {
     // map entry; session drop tears down the channel) — a regression there
     // manifests as a hang here.
     drop(f);
+    drop(session);
+}
+
+/// How many files the kernel reads by itself, by the metrics.
+fn passed_through(mnt: &std::path::Path) -> u64 {
+    let text = std::fs::read_to_string(mnt.join(".musefs-metrics/metrics")).unwrap();
+    let name = "musefs_passthrough_active ";
+    let value = text.lines().find_map(|line| line.strip_prefix(name));
+    value.unwrap().parse().unwrap()
+}
+
+/// What is registered with the kernel keeps the file open, so it goes with the handle.
+#[test]
+#[ignore = "real mount; needs /dev/fuse + kernel >= 6.9 + CAP_SYS_ADMIN — build as user, run test binary via sudo"]
+fn a_file_that_the_kernel_reads_is_let_go_when_it_is_closed() {
+    if !kernel_supports_passthrough() {
+        skip_unless_required("kernel < 6.9: no FUSE passthrough");
+        return;
+    }
+    if !have_cap_sys_admin() {
+        skip_unless_required("no CAP_SYS_ADMIN (run the test binary via sudo)");
+        return;
+    }
+    let (_bytes, virt, session, _backing, mnt) = mount_one_track(Mode::StructureOnly);
+    assert_eq!(passed_through(&mnt), 0);
+    let file = std::fs::File::open(&virt).unwrap();
+    assert_eq!(passed_through(&mnt), 1);
+    drop(file);
+    // The kernel tells of a close without waiting for it to be done.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while passed_through(&mnt) != 0 {
+        assert!(std::time::Instant::now() < end, "it is still registered");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     drop(session);
 }
 

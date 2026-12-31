@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,12 +11,14 @@ use crate::db_pool::DbPool;
 use crate::error::{CoreError, Result};
 use crate::freshness::BackingStamp;
 use crate::reader::{HeaderCache, ResolvedFile, read_at_into, read_at_with_file_into};
-use crate::refresh_diff::TrackRenderState;
 use crate::template::Template;
-use crate::tree::{InodeAllocator, NodeKind, VirtualTree};
+use crate::tree::{InodeAllocator, NodeKind, VirtualTree, track_of_inode};
+
+use folder_times::FolderTimes;
 
 /// How the mount serves file *contents*. The virtual tree is identical either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     /// Splice a freshly synthesized metadata region in front of the backing audio.
     Synthesis,
@@ -33,6 +35,7 @@ pub enum Mode {
 /// Per-mount configuration for rendering the virtual hierarchy.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // independent mount toggles, not a state machine
+#[non_exhaustive]
 pub struct MountConfig {
     pub template: String,
     pub fallbacks: BTreeMap<String, String>,
@@ -65,11 +68,90 @@ pub struct MountConfig {
     /// on every traversal after the first (#668).
     ///
     /// Scoped to `getattr` alone: `open` and the read paths validate
-    /// unconditionally, so a changed backing is still caught before any byte is
-    /// served and the `BackingChanged` guarantee is untouched. What the flag
+    /// unconditionally, so a changed backing is still caught before musefs
+    /// serves any byte of it and the `BackingChanged` guarantee is untouched.
+    /// Reads the kernel answers without musefs are outside that either way: a
+    /// `StructureOnly` passthrough handle is validated at `open` only, and pages
+    /// cached under `--keep-cache` never reach the read path.
+    /// What the flag
     /// trades away is the freshness of the size and mtime a `stat` reports
     /// between the change and the next `open`.
     pub trust_backing_mtime: bool,
+}
+
+/// What `musefs mount` does with no flags, so code outside this crate — which
+/// cannot build a `#[non_exhaustive]` struct with a literal — starts from the
+/// CLI's behaviour and assigns only what it changes. `musefs-cli` pins the two
+/// together in a test, so they cannot drift.
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            template: "$albumartist/$album/$title".to_string(),
+            fallbacks: BTreeMap::new(),
+            default_fallback: "Unknown".to_string(),
+            mode: Mode::Synthesis,
+            poll_interval: std::time::Duration::from_secs(1),
+            case_insensitive: cfg!(target_os = "macos"),
+            read_ahead_budget: 64 * 1024 * 1024,
+            read_ahead_prefetch: false,
+            skip_on_missing: false,
+            trust_backing_mtime: false,
+        }
+    }
+}
+
+/// The modification time of a node that has one, and everything needed to
+/// render it as an OS timestamp.
+///
+/// `secs` is the whole second the mount advertises: the later of the backing
+/// file's second and the row's `updated_at`, because a metadata edit changes
+/// the synthesized bytes without touching the backing file. It may be negative
+/// — a pre-epoch backing file is legitimate (an archival rip, a restored
+/// backup, anything whose mtime came from the original media), and the store
+/// stopped refusing one in v4 (#696).
+///
+/// `content_version` rides alongside because whole seconds are not enough
+/// (#725). Every trigger stamps `updated_at` with `strftime('%s','now')`, so
+/// two metadata edits inside one wall-clock second expose the same
+/// `(size, mtime)` whenever they happen to synthesize to the same length —
+/// which same-length tag rewrites routinely do. Worse, `max` means a backing
+/// mtime in the future masks *every* edit for as long as the skew lasts.
+/// musefs itself is unaffected: every internal cache keys on `content_version`.
+/// What breaks is the contract presented outward, to the size-plus-mtime change
+/// detectors — rsync without `--checksum`, Syncthing, media scanners.
+///
+/// The fix is not a second stored column. `content_version` is already the
+/// store's monotonic counter for exactly this question, so the mount derives
+/// the sub-second part from it rather than recording a nanosecond nobody wrote.
+/// Nothing in the store claims to hold nanoseconds; the precision appears only
+/// where a timestamp does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualMtime {
+    pub secs: i64,
+    pub content_version: i64,
+}
+
+impl VirtualMtime {
+    /// The nanoseconds this timestamp reports: `content_version`, folded into
+    /// the sub-second range.
+    ///
+    /// Not a duration, and not claiming to be one — it is a change counter in
+    /// the only field a `stat` has left to carry one. What it has to do is
+    /// *differ* whenever the synthesized bytes differ, which it does for every
+    /// bump; the value itself means nothing else.
+    ///
+    /// `rem_euclid` rather than `%` so the result is non-negative for any input
+    /// — the column's `CHECK` forbids a negative `content_version`, but a
+    /// reader that trusted that and was wrong would produce a `tv_nsec` the
+    /// kernel rejects rather than a wrong-but-valid one. Two versions one
+    /// billion apart collide; at that point the second has almost certainly
+    /// moved, and nothing is worse off than before this existed.
+    #[must_use]
+    pub fn nanos(&self) -> u32 {
+        const NANOS_PER_SEC: i64 = 1_000_000_000;
+        u32::try_from(self.content_version.rem_euclid(NANOS_PER_SEC))
+            .expect("rem_euclid by 1e9 is in 0..1e9, which fits a u32")
+    }
 }
 
 /// Attributes the FUSE layer maps onto `fuser::FileAttr`.
@@ -78,7 +160,14 @@ pub struct Attr {
     pub inode: u64,
     pub is_dir: bool,
     pub size: u64,
-    pub mtime_secs: i64,
+    /// `None` for a synthetic node — a virtual directory, which has no row. Its time
+    /// is [`Musefs::folder_time`].
+    ///
+    /// This used to be a bare `i64` where `0` meant both "synthetic" and "the
+    /// Unix epoch", and the FUSE layer substituted the mount time for anything
+    /// `<= 0` (#696). That made a legitimate epoch-zero file wrong, and made
+    /// every pre-epoch file wrong the moment the store stopped refusing one.
+    pub mtime: Option<VirtualMtime>,
 }
 
 /// One pinned generation of the virtual tree, handed out by
@@ -86,26 +175,86 @@ pub struct Attr {
 /// read taken through it describes the same tree even if a refresh publishes a
 /// newer one meanwhile.
 ///
-/// [`id`](TreeSnapshot::id) additionally makes the pinned generation a usable
-/// cache key: the FUSE layer keys shared `readdir` listings on it, so handles
+/// Its [`generation`](TreeSnapshot::generation) is a cache key that needs no snapshot to
+/// stay valid: the FUSE layer keys shared `readdir` listings on it, so handles
 /// opened on one directory at one generation collapse onto a single listing
 /// instead of one copy each (#675).
 #[derive(Clone)]
-pub struct TreeSnapshot(Arc<VirtualTree>);
+pub struct TreeSnapshot(Arc<PublishedTree>);
+
+/// A virtual tree as [`Musefs`] publishes it: the tree, where it falls in the order of
+/// publication, and when its folders last changed.
+///
+/// Those two sit beside the tree rather than in it because they are no part
+/// of what the tree *is*: two builds of the same store compare equal, and must.
+struct PublishedTree {
+    generation: u64,
+    tree: VirtualTree,
+    folder_times: FolderTimes,
+    _counted: Counted,
+}
+
+/// Adds one to a count for as long as it lives.
+struct Counted(Arc<AtomicU64>);
+
+impl Counted {
+    fn new(count: &Arc<AtomicU64>) -> Counted {
+        count.fetch_add(1, Ordering::Relaxed);
+        Counted(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for PublishedTree {
+    type Target = VirtualTree;
+
+    fn deref(&self) -> &VirtualTree {
+        &self.tree
+    }
+}
+
+/// Something a kernel may have cached that a refresh made untrue.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Invalidation {
+    /// What this file serves has changed, or it is gone: its pages and attributes.
+    File { inode: u64 },
+    /// This entry of the folder `parent` is gone, or is another file or folder now.
+    Name { parent: u64, name: Arc<str> },
+    /// The entries of this folder have changed, and with them its time: its attributes.
+    Folder { inode: u64 },
+}
 
 impl TreeSnapshot {
-    /// An identity for the pinned generation, unique among *live* snapshots:
-    /// it is the tree's heap address, so it is unique only for as long as this
-    /// snapshot (or a clone of it) is alive, and a later generation may well
-    /// reuse the address of one that has been dropped.
+    /// The child of `parent` that `name` finds, and whether that is the name it is
+    /// listed under. On a case-insensitive mount other spellings find it too, and a
+    /// refresh reports only the listed one when the name goes ([`Invalidation::Name`]),
+    /// so no other may be cached.
+    pub fn lookup(&self, parent: u64, name: &str) -> Option<(u64, bool)> {
+        let child = self.0.lookup(parent, name)?;
+        Some((child, self.0.lists(parent, name, child)))
+    }
+
+    /// Whether `parent` lists `child` as `name`.
+    pub fn lists(&self, parent: u64, name: &str, child: u64) -> bool {
+        self.0.lists(parent, name, child)
+    }
+
+    /// Where the pinned generation falls in the order of publication: every
+    /// tree a refresh publishes has a higher one than every tree before it, and
+    /// clones of one snapshot agree.
     ///
-    /// A cache keyed on this must therefore keep a clone of the snapshot
-    /// alongside every entry it would hand out, which is exactly what makes the
-    /// key sound: while an entry is reachable its generation is pinned, and no
-    /// other tree can hold that address; once nothing holds it the entry has to
-    /// be gone too.
-    pub fn id(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+    /// No number is used twice, so it says which tree something was made from without
+    /// keeping that tree (#864). And the FUSE layer needs the order: a worker that
+    /// loaded its snapshot just before a refresh must not be able to pass that
+    /// older generation off as the current one.
+    pub fn generation(&self) -> u64 {
+        self.0.generation
     }
 
     /// The parent inode of `inode` (root's parent is itself), from this
@@ -129,10 +278,27 @@ impl TreeSnapshot {
     }
 }
 
+/// What a handle reads by: the layout, the file it was made for, and the `layout_gen` it
+/// was resolved in, which is the value from *before* the resolve, so that a refresh in
+/// between leaves it behind and the next read resolves again. The three are one value
+/// because reads of a handle run at the same time. Kept apart, a slow one could put its
+/// old layout under the generation that a faster one had just recorded for the new, or
+/// read the old file by the new layout.
+struct HeldLayout {
+    generation: u64,
+    resolved: Arc<ResolvedFile>,
+    backing: Arc<HeldBacking>,
+}
+
 struct Handle {
     track_id: i64,
-    resolved: arc_swap::ArcSwap<ResolvedFile>,
-    generation: AtomicU64,
+    layout: arc_swap::ArcSwap<HeldLayout>,
+}
+
+/// A backing file that a handle has open, and everything that was read from it ahead of
+/// time. The windows are keyed by offset alone, so they stay with the file that they came
+/// from.
+struct HeldBacking {
     file: Arc<std::fs::File>,
     readahead: Arc<Mutex<crate::readahead::ReadAhead>>,
     registered: AtomicBool,
@@ -140,39 +306,129 @@ struct Handle {
     /// Absolute backing offset through which prefetch jobs were already
     /// dispatched, so a sequential stream does not re-request buffered windows.
     prefetched_upto: AtomicU64,
-    /// Shared so the read-ahead pool registration is cleaned up on the handle's
-    /// FINAL drop, not eagerly in `release_handle`. A read that races a release
-    /// holds an `Arc<Handle>` clone, so the buffer (and its budget charge) stays
-    /// alive until that read finishes; deregistering here, keyed by the buffer's
-    /// address, then frees exactly that stream's charge with no leak or reuse.
+    /// Shared so the read-ahead pool registration is cleaned up on the FINAL drop, not
+    /// eagerly in `release_handle`. A read that races a release holds this, so the buffer
+    /// (and its budget charge) stays alive until that read finishes; deregistering here,
+    /// keyed by the buffer's address, then frees exactly that stream's charge with no leak
+    /// or reuse.
     pool: Arc<crate::readahead::ReadAheadPool>,
 }
 
-impl Handle {
-    /// Stable pool key for this handle's read-ahead buffer: its heap address,
-    /// unique for the buffer's lifetime (the handle holds the `Arc`, so the
+impl HeldBacking {
+    /// Open the file that `resolved` describes, and see that it is the one.
+    fn open(
+        resolved: &ResolvedFile,
+        pool: &Arc<crate::readahead::ReadAheadPool>,
+    ) -> Result<Arc<HeldBacking>> {
+        crate::metrics::on_open();
+        // Opens the semi-trusted DB path verbatim — see the trust-boundary note
+        // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
+        let file = crate::freshness::open_backing(&resolved.backing_path)
+            .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
+        validate_opened_backing(&file, resolved)?;
+        Ok(Arc::new(HeldBacking {
+            file: Arc::new(file),
+            readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(
+                pool.per_stream_cap(),
+            ))),
+            registered: AtomicBool::new(false),
+            epoch: Arc::new(AtomicU64::new(0)),
+            prefetched_upto: AtomicU64::new(0),
+            pool: Arc::clone(pool),
+        }))
+    }
+
+    /// Stable pool key for this read-ahead buffer: its heap address,
+    /// unique for the buffer's lifetime (this holds the `Arc`, so the
     /// address can't be reused while still registered).
     fn pool_key(&self) -> usize {
         Arc::as_ptr(&self.readahead) as usize
     }
 }
 
-impl Drop for Handle {
+impl Handle {
+    /// Publish a freshly resolved layout for this handle's reads, resolved in
+    /// `generation`.
+    ///
+    /// The open file goes on being used as it is only if the row still says what it said of
+    /// it: the same path, stamp and checksums. A retag changes none of the three, and keeps
+    /// the file and what was read ahead of it. Otherwise the file at the path is opened and
+    /// checked, as for a new handle, and the two are compared:
+    ///
+    /// - If they are one file, it was rewritten in place, moved, or only looked at again.
+    ///   The handle goes on with it, and without the windows, which are old ([#837],
+    ///   [#830]).
+    /// - If another file has taken its place, the handle fails until it is closed. To go
+    ///   over to the new one would give a program that is copying the file the first half of
+    ///   one and the second half of the other. The stamp cannot always tell that this
+    ///   happened: where a filesystem keeps no inodes none is recorded, and two files can
+    ///   agree on everything else. Two files that are both open can always be told apart.
+    ///
+    /// `drifted` says that a read has just found the open file to be another than its
+    /// layout describes, so it is compared whatever the row says.
+    ///
+    /// `!=` rather than `matches_live`, since neither side is a live stat.
+    ///
+    /// [#830]: https://github.com/Sohex/musefs/issues/830
+    /// [#837]: https://github.com/Sohex/musefs/issues/837
+    fn publish(
+        &self,
+        generation: u64,
+        fresh: Arc<ResolvedFile>,
+        drifted: bool,
+    ) -> Result<Arc<HeldLayout>> {
+        let layout = self.layout.load();
+        let held = &layout.resolved;
+        let backing = if drifted
+            || held.stamp != fresh.stamp
+            || held.checksums != fresh.checksums
+            || held.backing_path != fresh.backing_path
+        {
+            let now = HeldBacking::open(&fresh, &layout.backing.pool)?;
+            let same = is_same_file(&layout.backing.file, &now.file)
+                .map_err(|e| CoreError::backing_io(&fresh.backing_path, e))?;
+            if !same {
+                return Err(CoreError::BackingChanged(fresh.backing_path.clone()));
+            }
+            now
+        } else {
+            Arc::clone(&layout.backing)
+        };
+        let fresh = Arc::new(HeldLayout {
+            generation,
+            resolved: fresh,
+            backing,
+        });
+        self.layout.store(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+}
+
+impl Drop for HeldBacking {
     fn drop(&mut self) {
-        // Runs when the last Arc<Handle> drops — after any in-flight read that
-        // re-registered the buffer post-release — so the budget never leaks.
+        // Runs with the last use of the file, which can be a read in flight that
+        // re-registered the buffer after a release, so the budget never leaks. A prefetch
+        // can still be under way, and what it brings must not be counted once the pool has
+        // forgotten the buffer (#867).
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.pool.deregister(self.pool_key());
     }
 }
 
+/// The backing file of a handle that [`Musefs::detach_handle`] took out of the table, to be
+/// dropped. Nothing else of the handle is in it, for it may have to wait: a header can take
+/// megabytes, and hundreds of files can be waiting to be closed.
+#[must_use = "dropping it here closes the file here"]
+pub struct DetachedHandle(#[expect(dead_code, reason = "held to be dropped")] Arc<std::fs::File>);
+
 /// An owned view of an open handle's backing fd, for FUSE passthrough
-/// registration. Holds its own `Arc<Handle>`, so the fd outlives a concurrent
+/// registration. Keeps the file open by itself, so the fd outlives a concurrent
 /// slab removal while the registration ioctl is in flight.
-pub struct PassthroughFd(Arc<Handle>);
+pub struct PassthroughFd(Arc<std::fs::File>);
 
 impl std::os::fd::AsFd for PassthroughFd {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.0.file.as_fd()
+        self.0.as_fd()
     }
 }
 
@@ -184,18 +440,57 @@ impl std::os::fd::AsFd for PassthroughFd {
 struct SizeEntry {
     content_version: i64,
     total_len: u64,
-    mtime_secs: i64,
+    /// The timestamp the cached attrs report — both halves, so a hit cannot
+    /// rebuild one from a stale copy of the other.
+    mtime: VirtualMtime,
+    /// The stamp to hold the file to, and the row's own; see [`ResolvedFile`].
     stamp: BackingStamp,
+    row_stamp: BackingStamp,
+}
+
+// Runs between a read acquiring its backing bytes and validating the backing
+// file, on both read paths (#682). Thread-local: a read under test runs on the
+// test's own thread.
+#[cfg(test)]
+thread_local! {
+    static AFTER_BACKING_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn fire_after_backing_read() {
+    AFTER_BACKING_READ.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+#[cfg(test)]
+pub(crate) fn set_after_backing_read_hook(f: impl FnMut() + 'static) {
+    AFTER_BACKING_READ.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+#[cfg(test)]
+pub(crate) fn clear_after_backing_read_hook() {
+    AFTER_BACKING_READ.with(|h| *h.borrow_mut() = None);
+}
+
+/// Whether two open files are one. While a file is open its inode is not given to another,
+/// also where inodes mean nothing after a remount. A filesystem that has no numbers at all
+/// reports 0, which is no answer, and counts as a no.
+fn is_same_file(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    Ok(a.ino() != 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 fn validate_opened_backing(file: &std::fs::File, resolved: &ResolvedFile) -> Result<()> {
     let meta = file
         .metadata()
         .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?;
-    if BackingStamp::from_metadata(&meta) != resolved.stamp {
-        return Err(CoreError::BackingChanged(
-            resolved.backing_path.to_string_lossy().into_owned(),
-        ));
+    if !resolved
+        .stamp
+        .matches_live(&BackingStamp::from_metadata(&meta))
+    {
+        return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
     }
     Ok(())
 }
@@ -210,13 +505,18 @@ pub struct Musefs {
     config: MountConfig,
     /// Compiled once from `config.template`; rendering never re-parses.
     template: Template,
-    tree: ArcSwap<VirtualTree>,
+    tree: ArcSwap<PublishedTree>,
+    /// How many trees are in memory: this one, and older ones that something still uses.
+    trees: Arc<AtomicU64>,
     cache: HeaderCache,
     last_data_version: AtomicI64,
-    /// Bumped on every non-empty refresh (see `poll_refresh_notify`). Open handles
-    /// stamp their `gen` with the current value at `open_handle` and re-resolve
-    /// when the global value moves ahead of theirs, so a held handle cannot serve
-    /// a layout that was invalidated by a refresh the kernel did not yet see.
+    /// Moved by every refresh that found a change, before it has the kernel drop
+    /// anything (see `retire_and_notify`). Open handles stamp their `generation` with
+    /// the current value at `open_handle` and re-resolve when this one moves ahead of
+    /// theirs, so a held handle cannot serve a layout the refresh has retired.
+    layout_gen: AtomicU64,
+    /// Moved by the same refresh once it is over, notifications and all. This is the
+    /// one that telemetry reports, so whoever waits for a refresh waits for all of it.
     refresh_gen: AtomicU64,
     handles: sharded_slab::Slab<Arc<Handle>>,
     readahead_pool: Arc<crate::readahead::ReadAheadPool>,
@@ -240,12 +540,14 @@ pub struct Musefs {
     /// Single-flight guard: only the thread that flips this `false → true`
     /// performs the rebuild; concurrent callers see it set and return immediately.
     refreshing: AtomicBool,
-    /// Persistent path→inode allocator: carries stable inodes across tree rebuilds
-    /// so open FUSE handles continue to resolve to the same node after a refresh.
+    /// Persistent inode allocator: carries stable inodes across tree rebuilds.
     inodes: Mutex<InodeAllocator>,
     /// Last-seen render state per track, snapshotted on each rebuild. Drives the
     /// incremental change diff and the `on_changed` cache-invalidation callbacks.
-    snapshot: Mutex<HashMap<i64, TrackRenderState>>,
+    snapshot: Mutex<refresh::Snapshot>,
+    /// What refreshes have changed and not yet reported. Empty but during a refresh, and
+    /// after one that a panic cut short.
+    undelivered: Mutex<std::collections::VecDeque<Invalidation>>,
     force_rebuild_error: AtomicBool,
     /// Forces the poll `data_version` read to fail, so a test can exercise the
     /// read-error backoff stamp without a really-broken poll connection (#369).
@@ -324,11 +626,19 @@ impl Musefs {
         let poll_interval = config.poll_interval;
         let read_ahead_budget = config.read_ahead_budget;
         let read_ahead_prefetch = config.read_ahead_prefetch;
+        let trees = Arc::default();
         Ok(Musefs {
             cache: HeaderCache::new(config.mode),
             last_data_version: AtomicI64::new(last_data_version),
+            layout_gen: AtomicU64::new(0),
             refresh_gen: AtomicU64::new(0),
-            tree: ArcSwap::from_pointee(tree),
+            tree: ArcSwap::from_pointee(PublishedTree {
+                generation: 0,
+                tree,
+                folder_times: FolderTimes::new(std::time::SystemTime::now()),
+                _counted: Counted::new(&trees),
+            }),
+            trees,
             pool: DbPool::new(db)?,
             config,
             template,
@@ -355,6 +665,7 @@ impl Musefs {
             refreshing: AtomicBool::new(false),
             inodes: Mutex::new(alloc),
             snapshot: Mutex::new(snapshot),
+            undelivered: Mutex::default(),
             force_rebuild_error: AtomicBool::new(false),
             force_poll_read_error: AtomicBool::new(false),
             force_apply_fail: AtomicBool::new(false),
@@ -371,6 +682,8 @@ impl Musefs {
     }
 
     /// The parent inode of `inode` (root's parent is itself). Forwards to the tree.
+    /// Test scaffolding (#710): the FUSE layer asks a pinned `TreeSnapshot`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parent(&self, inode: u64) -> Option<u64> {
         self.tree.load().parent(inode)
     }
@@ -383,25 +696,83 @@ impl Musefs {
         TreeSnapshot(self.tree.load_full())
     }
 
+    /// When this mount was opened.
+    pub fn mounted_at(&self) -> std::time::SystemTime {
+        self.tree.load().folder_times.mounted
+    }
+
+    /// When the entries of the folder `inode` last changed: when the mount was opened, if
+    /// they have not since.
+    pub fn folder_time(&self, inode: u64) -> std::time::SystemTime {
+        self.tree.load().folder_times.of(inode)
+    }
+
+    /// Publish `tree` as the next generation, in which the entries of `changed_folders` are
+    /// not those of the one before. Callers are serialized — every
+    /// publish runs inside a refresh, and refreshes never overlap — so reading
+    /// the current generation and storing its successor cannot interleave with
+    /// another publish, and generations strictly increase.
+    fn publish_tree(&self, tree: VirtualTree, changed_folders: &[u64]) {
+        let old = self.tree.load();
+        let now = std::time::SystemTime::now();
+        self.tree.store(Arc::new(PublishedTree {
+            generation: old.generation + 1,
+            folder_times: old.folder_times.after_change(changed_folders, &tree, now),
+            tree,
+            _counted: Counted::new(&self.trees),
+        }));
+    }
+
+    /// The layout of a track, from the header cache or for it.
+    fn resolve(&self, db: &Db<impl Sized>, track_id: i64) -> Result<Arc<ResolvedFile>> {
+        let resolved = self.cache.resolve(db, track_id)?;
+        self.uncache_if_gone(track_id);
+        Ok(resolved)
+    }
+
+    /// To be called after putting something of a track in a cache. A refresh takes what is
+    /// gone out of the caches, once, after it has published the tree. If the track was
+    /// deleted while this was being worked out, that has happened already, and nothing
+    /// would look for the entry again (#867).
+    fn uncache_if_gone(&self, track_id: i64) {
+        if self.tree.load().inode_of_track(track_id).is_none() {
+            self.cache.remove(track_id);
+            self.size_cache.remove(&track_id);
+        }
+    }
+
+    /// Does this mount fold case ([`MountConfig::case_insensitive`])?
+    pub fn folds_case(&self) -> bool {
+        self.config.case_insensitive
+    }
+
+    /// The attributes of a folder or a file. A file that `skip_on_missing` has hidden
+    /// still has some: one that is open is still read, and the kernel asks for its size
+    /// first, by inode alone.
     pub fn getattr(&self, inode: u64) -> Result<Attr> {
         let track_id = {
             let tree = self.tree.load();
             match tree.node(inode) {
-                None => return Err(CoreError::NoEntry(inode)),
+                None => self.hidden_track(inode).ok_or(CoreError::NoEntry(inode))?,
                 Some(node) => match &node.kind {
                     NodeKind::Dir => {
                         return Ok(Attr {
                             inode,
                             is_dir: true,
                             size: 0,
-                            mtime_secs: 0,
+                            // Synthetic: no row. See `folder_time`.
+                            mtime: None,
                         });
                     }
                     NodeKind::File { track_id } => *track_id,
                 },
             }
         };
-        let (size, mtime_secs) = self.pool.with(|db| {
+        // The whole timestamp travels with the size, because the mount reports
+        // its sub-second part from the store's change counter (#725) and the two
+        // halves are only meaningful together — `resolve` derives them side by
+        // side, per mount mode.
+        let (size, mtime) = self.pool.with(|db| {
             // Cheap, indexed: the row's identity columns drive lazy invalidation.
             // Only what the validation needs — no full-row materialization.
             let identity = db
@@ -422,15 +793,22 @@ impl Musefs {
                 // own: the re-stat below reads the live path, and an entry
                 // agreeing on both versions describes the same bytes wherever
                 // they now live.
-                && e.stamp == BackingStamp::from_identity(&identity)
+                // `==` and not `matches_live`: both sides are stored stamps read
+                // from this store, so an unrecorded inode on one is a real
+                // difference from a recorded one rather than a field with
+                // nothing to say. The sentinel rule is for stored-vs-live only.
+                && e.row_stamp == BackingStamp::from_identity(&identity)
             {
                 // Hit. `--trust-backing-mtime` takes the cached attrs as-is and
                 // skips the re-stat below, for backings where that stat is a
                 // network round trip rather than a microsecond (#668). The
                 // opt-out stops here: the miss path below still stats, and so do
-                // `open` and the read paths, so no stale byte is ever served.
+                // `open` and the read paths, so musefs serves no byte of a
+                // changed backing file. Reads the kernel answers itself never
+                // reach it: pages cached under `--keep-cache`, and a
+                // `StructureOnly` passthrough handle, validated at `open` only.
                 if self.config.trust_backing_mtime {
-                    return Ok((e.total_len, e.mtime_secs));
+                    return Ok((e.total_len, e.mtime));
                 }
                 // Re-stat the backing file (no synthesis) and compare to the
                 // stamp the cached attrs were built from. An on-disk change
@@ -440,33 +818,39 @@ impl Musefs {
                 crate::metrics::on_stat();
                 let meta = std::fs::metadata(&identity.backing_path)
                     .map_err(|err| CoreError::backing_io(&identity.backing_path, err))?;
-                if BackingStamp::from_metadata(&meta) != e.stamp {
-                    // Proved wrong: drop it rather than re-stat and re-reject it
-                    // on every later call. The next `getattr` takes the miss
-                    // path, which resolves against the live file.
-                    self.size_cache.remove(&track_id);
+                let live = BackingStamp::from_metadata(&meta);
+                if e.stamp.matches_live(&live) {
+                    return Ok((e.total_len, e.mtime));
+                }
+                // Proved wrong: drop it rather than re-stat and re-reject it on
+                // every later call. The next `getattr` takes the miss path, which
+                // resolves against the live file — and so does this one when only
+                // ctime moved, since the resolve may vouch for the bytes (#830).
+                self.size_cache.remove(&track_id);
+                if e.stamp.at_ctime_of(&live).is_none() {
                     return Err(CoreError::BackingChanged(identity.backing_path));
                 }
-                return Ok((e.total_len, e.mtime_secs));
             }
             // Miss: full resolve (validates via stat, builds + caches the layout).
-            let resolved = self.cache.resolve(db, track_id)?;
+            let resolved = self.resolve(db, track_id)?;
             self.size_cache.insert(
                 track_id,
                 SizeEntry {
                     content_version: identity.content_version,
                     total_len: resolved.total_len,
-                    mtime_secs: resolved.mtime_secs,
+                    mtime: resolved.mtime,
                     stamp: resolved.stamp,
+                    row_stamp: resolved.row_stamp,
                 },
             );
-            Ok((resolved.total_len, resolved.mtime_secs))
+            self.uncache_if_gone(track_id);
+            Ok((resolved.total_len, resolved.mtime))
         })?;
         Ok(Attr {
             inode,
             is_dir: false,
             size,
-            mtime_secs,
+            mtime: Some(mtime),
         })
     }
 
@@ -482,7 +866,9 @@ impl Musefs {
     /// prefetch is off). Serving never needs this — prefetch is speculative and
     /// fire-and-forget — but a caller that samples the prefetch counters, or
     /// that owns the backing filesystem itself and is about to tear it down,
-    /// does. See [`crate::readahead::PrefetchWorkers::drain`].
+    /// does. See `PrefetchWorkers::drain`. Test scaffolding,
+    /// behind `test-support` (#710).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn drain_prefetch(&self, timeout: std::time::Duration) -> bool {
         self.prefetch.as_ref().is_none_or(|pf| pf.drain(timeout))
     }
@@ -493,15 +879,15 @@ impl Musefs {
     /// (snapshotted) and plain read branches of `read_into`.
     fn serve_backing<M>(
         &self,
-        h: &Handle,
+        h: &HeldBacking,
         db: Option<&musefs_db::Db<M>>,
         r: &ResolvedFile,
         offset: u64,
         size: u64,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        // Keyed by the buffer address (not the slab key) so the handle's Drop can
-        // deregister it after a racing release; see Handle::pool_key / Drop.
+        // Keyed by the buffer address (not the slab key) so its Drop can
+        // deregister it after a racing release; see HeldBacking::pool_key / Drop.
         let key = h.pool_key();
         if !h.registered.swap(true, Ordering::AcqRel) {
             self.readahead_pool.register(key, Arc::clone(&h.readahead));
@@ -639,26 +1025,21 @@ impl Musefs {
                 // `BackingChanged` return below for what that surfaces.
                 for _attempt in 0..4 {
                     out.clear();
-                    let cur = self.refresh_gen.load(Ordering::Acquire);
-                    if h.generation.load(Ordering::Acquire) != cur {
+                    let cur = self.layout_gen.load(Ordering::Acquire);
+                    let mut layout = h.layout.load();
+                    if layout.generation != cur {
                         // A refresh changed something; re-resolve (cheap content_version
                         // cache hit when this track is unchanged) and re-stamp.
-                        let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
+                        let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
                         // If a refresh raced the resolve, `fresh` may already be stale;
                         // don't publish it under `cur` — retry against the newer gen.
-                        if self.refresh_gen.load(Ordering::Acquire) != cur {
+                        if self.layout_gen.load(Ordering::Acquire) != cur {
                             continue;
                         }
-                        h.resolved.store(fresh);
-                        h.generation.store(cur, Ordering::Release);
+                        layout = arc_swap::Guard::from_inner(h.publish(cur, fresh, false)?);
                     }
-                    let resolved = h.resolved.load();
-                    let r: &ResolvedFile = &resolved;
-                    // Re-stat the held fd every read: a pure in-place backing
-                    // rewrite (same inode) leaves both DB-side staleness signals
-                    // unchanged, so this is the only check that catches it. A
-                    // genuine drift is terminal — propagate, don't retry the loop.
-                    validate_opened_backing(&h.file, r)?;
+                    let r: &ResolvedFile = &layout.resolved;
+                    let backing = &*layout.backing;
                     let served = if r.streams_db_rowid {
                         // Snapshot-consistent: version check + DB-rowid reads
                         // (binary tags AND art) see one WAL snapshot, so a reused
@@ -672,7 +1053,7 @@ impl Musefs {
                                 #[cfg(test)]
                                 let forced = self
                                     .force_version_mismatch
-                                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                         n.checked_sub(1)
                                     })
                                     .is_ok();
@@ -683,37 +1064,61 @@ impl Musefs {
                                 {
                                     return Ok(None); // stale layout — retry after re-resolve
                                 }
-                                self.serve_backing(&h, Some(db), r, offset, size, out)?;
+                                self.serve_backing(backing, Some(db), r, offset, size, out)?;
                                 Ok(Some(()))
                             })();
                             let _ = db.end_read(); // always release the snapshot
                             res
-                        })?
+                        })
                     } else {
                         // No DB-backed segment (the steady state once the header is
                         // served, where the remainder is a single backing/Ogg-audio
                         // segment): the read is pure positioned backing I/O and never
                         // touches the connection, so skip the pool lookup+lock (#520).
-                        self.serve_backing::<musefs_db::ReadOnly>(&h, None, r, offset, size, out)?;
-                        Some(())
+                        self.serve_backing::<musefs_db::ReadOnly>(
+                            backing, None, r, offset, size, out,
+                        )
+                        .map(|()| Some(()))
                     };
-                    if served.is_some() {
+                    #[cfg(test)]
+                    fire_after_backing_read();
+                    // Re-stat the held fd on every read, after its bytes are
+                    // acquired rather than before (#682). A pure in-place backing
+                    // rewrite (same inode) leaves both DB-side staleness signals
+                    // unchanged, so this is the only check that catches it — and
+                    // checking first left the rewrite free to land between the
+                    // check and the pread, so that read spliced new-generation
+                    // bytes into the old layout and only the next one noticed. A
+                    // change that predated or overlapped the read is caught here;
+                    // one that begins after it cannot touch bytes already acquired.
+                    // Read-ahead bytes were acquired by an earlier read whose own
+                    // check covered them. A later change moves ctime, so every read
+                    // after it fails too — until the row is restamped to match, and
+                    // `Handle::publish` then drops what was read ahead. The drift
+                    // outranks whatever
+                    // the read reported, since a rewrite can surface as a short read
+                    // first. Resolving again then decides: it fails, and so does
+                    // this read, unless ctime is all that moved and it vouches for
+                    // the bytes, or the row has been restamped since (#830).
+                    if let Err(drift) = validate_opened_backing(&backing.file, r) {
+                        if !matches!(drift, CoreError::BackingChanged(_)) {
+                            return Err(drift);
+                        }
+                        let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
+                        h.publish(cur, fresh, true)?;
+                        continue;
+                    }
+                    if served?.is_some() {
                         return Ok(());
                     }
                     // Stale layout: force a re-resolve next iteration against the live version.
-                    let fresh = self.pool.with(|db| self.cache.resolve(db, h.track_id))?;
-                    h.resolved.store(fresh);
-                    h.generation
-                        .store(self.refresh_gen.load(Ordering::Acquire), Ordering::Release);
+                    let fresh = self.pool.with(|db| self.resolve(db, h.track_id))?;
+                    h.publish(cur, fresh, false)?;
                 }
                 // Pathological constant re-tagging raced every attempt; surface a
                 // retryable error rather than risk wrong bytes.
                 return Err(CoreError::BackingChanged(
-                    h.resolved
-                        .load()
-                        .backing_path
-                        .to_string_lossy()
-                        .into_owned(),
+                    h.layout.load().resolved.backing_path.clone(),
                 ));
             }
         }
@@ -735,23 +1140,23 @@ impl Musefs {
             #[cfg(test)]
             let forced = self
                 .force_version_mismatch
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_ok();
             #[cfg(not(test))]
             let forced = false;
             let r = self.pool.with(|db| -> Result<()> {
-                let resolved = self.cache.resolve(db, track_id)?;
+                let resolved = self.resolve(db, track_id)?;
                 if forced {
-                    return Err(CoreError::BackingChanged(
-                        resolved.backing_path.to_string_lossy().into_owned(),
-                    ));
+                    return Err(CoreError::BackingChanged(resolved.backing_path.clone()));
                 }
                 read_at_into(&resolved, db, offset, size, out)
             });
             match r {
                 Ok(()) => return Ok(()),
                 // Stale layout under the race — re-resolve next iteration.
-                Err(e @ CoreError::BackingChanged(_)) => last = Some(e),
+                Err(e @ (CoreError::BackingChanged(_) | CoreError::DerivedStateStale(_))) => {
+                    last = Some(e);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -760,11 +1165,21 @@ impl Musefs {
         Err(last.expect("the retry loop runs at least once"))
     }
 
-    /// Allocating form of `read_into`.
+    /// Allocating form of `read_into`. Test scaffolding, behind `test-support`
+    /// (#710): the FUSE layer reads into a reused buffer.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn read(&self, inode: u64, fh: Option<Fh>, offset: u64, size: u64) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.read_into(inode, fh, offset, size, &mut out)?;
         Ok(out)
+    }
+
+    /// The track that has `inode`, which is not in the tree.
+    fn hidden_track(&self, inode: u64) -> Option<i64> {
+        track_of_inode(inode).or_else(|| {
+            crate::lock::lock_or_flag(&self.inodes, &self.needs_rebuild, "inodes")
+                .stray_track(inode)
+        })
     }
 
     /// Resolve a file `inode` to its `track_id` for the read/open fast paths,
@@ -795,7 +1210,10 @@ impl Musefs {
     /// staleness that flag admits: it ends at the next open of the file, rather
     /// than running until the store is updated (#668).
     fn forget_attrs_on_drift(&self, track_id: i64, err: &CoreError) {
-        if matches!(err, CoreError::BackingChanged(_)) {
+        if matches!(
+            err,
+            CoreError::BackingChanged(_) | CoreError::DerivedStateStale(_)
+        ) {
             self.size_cache.remove(&track_id);
         }
     }
@@ -816,30 +1234,18 @@ impl Musefs {
         // Snapshot the generation BEFORE resolving: if a refresh lands during the
         // resolve, stamping the post-refresh gen onto this (pre-refresh) layout
         // would make the first read skip re-resolution and serve stale bytes. With
-        // the pre-resolve gen, a racing refresh leaves gen behind refresh_gen, so
+        // the pre-resolve gen, a racing refresh leaves gen behind layout_gen, so
         // the next read re-resolves.
-        let generation = self.refresh_gen.load(Ordering::Acquire);
-        let resolved = self.pool.with(|db| self.cache.resolve(db, track_id))?;
-        crate::metrics::on_open();
-        // Opens the semi-trusted DB path verbatim — see the trust-boundary note
-        // on `ResolvedFile::backing_path` in `HeaderCache::build` (#551).
-        let file = Arc::new(
-            std::fs::File::open(&resolved.backing_path)
-                .map_err(|e| CoreError::backing_io(&resolved.backing_path, e))?,
-        );
-        validate_opened_backing(&file, &resolved)?;
+        let generation = self.layout_gen.load(Ordering::Acquire);
+        let resolved = self.pool.with(|db| self.resolve(db, track_id))?;
+        let backing = HeldBacking::open(&resolved, &self.readahead_pool)?;
         let key = self.handles.insert(Arc::new(Handle {
             track_id,
-            resolved: arc_swap::ArcSwap::from(resolved),
-            generation: AtomicU64::new(generation),
-            file,
-            readahead: Arc::new(Mutex::new(crate::readahead::ReadAhead::new(
-                self.readahead_pool.per_stream_cap(),
-            ))),
-            registered: AtomicBool::new(false),
-            epoch: Arc::new(AtomicU64::new(0)),
-            prefetched_upto: AtomicU64::new(0),
-            pool: Arc::clone(&self.readahead_pool),
+            layout: arc_swap::ArcSwap::from_pointee(HeldLayout {
+                generation,
+                resolved,
+                backing,
+            }),
         }));
         if key.is_some() {
             self.handles_open.fetch_add(1, Ordering::Relaxed);
@@ -847,19 +1253,27 @@ impl Musefs {
         fh_from_key(key)
     }
 
-    /// Drop an open handle (closes its backing fd when the last reference goes).
+    /// Drop an open handle, and close its backing file with the last use of it.
     pub fn release_handle(&self, fh: Fh) {
+        drop(self.detach_handle(fh));
+    }
+
+    /// Take an open handle out of the table, and free what it held in memory. `fh` means
+    /// nothing after this. Dropping what this returns closes the backing file, unless a read
+    /// still has it, and on some filesystems that takes a while (#863).
+    pub fn detach_handle(&self, fh: Fh) -> Option<DetachedHandle> {
         let key = fh.slab_key();
-        if let Some(h) = self.handles.get(key) {
-            h.epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        // Pool deregistration is the handle's Drop responsibility, not done here:
-        // a read racing this release still holds an Arc<Handle>, so eagerly
+        let handle = Arc::clone(&*self.handles.get(key)?);
+        let backing = Arc::clone(&handle.layout.load().backing);
+        backing.epoch.fetch_add(1, Ordering::AcqRel);
+        // Pool deregistration is `HeldBacking`'s Drop responsibility, not done here:
+        // a read racing this release still holds one, so eagerly
         // deregistering would drop the entry before that read's charge lands,
         // leaking it. Drop runs once the last reference (the in-flight read) goes.
         if self.handles.remove(key) {
             self.handles_open.fetch_sub(1, Ordering::Relaxed);
         }
+        Some(DetachedHandle(Arc::clone(&backing.file)))
     }
 
     /// Test accessor: are the Phase-2 prefetch worker threads running?
@@ -883,7 +1297,8 @@ impl Musefs {
             return None;
         }
         let handle = self.handles.get(fh.slab_key())?;
-        Some(PassthroughFd(Arc::clone(&*handle)))
+        let layout = handle.layout.load();
+        Some(PassthroughFd(Arc::clone(&layout.backing.file)))
     }
 
     /// The mount's serving mode (how file contents are produced).
@@ -916,6 +1331,8 @@ impl Musefs {
             cache_size_entries: self.size_cache.len() as u64,
             readahead_budget_bytes: self.readahead_pool.budget(),
             readahead_charged_bytes: self.readahead_pool.charged(),
+            header_bytes_held: self.cache.held_bytes(),
+            trees: self.trees.load(Ordering::Relaxed),
             tree_nodes,
             inode_paths,
             refresh_generation: self.refresh_gen.load(Ordering::Acquire),
@@ -927,6 +1344,7 @@ impl Musefs {
     }
 }
 
+mod folder_times;
 mod refresh;
 
 #[cfg(test)]

@@ -69,6 +69,7 @@ def test_bump_rewrites_tree(tmp_path):
         "contrib/python-musefs/src/musefs_common/__init__.py": ('__version__ = "0.1.0"\n'),
         "contrib/lidarr/src/musefs_lidarr/__init__.py": ('__version__ = "0.1.0"\n'),
         "contrib/picard/musefs/__init__.py": ('PLUGIN_VERSION = "0.1.0"\n'),
+        "contrib/picard/musefs/MANIFEST.toml": ('uuid = "u"\nversion = "0.1.0"\n'),
         "contrib/lidarr/tests/test_smoke.py": ('assert __version__ == "0.1.0"\n'),
         "contrib/python-musefs/tests/test_public_api.py": (
             'assert musefs_common.__version__ == "0.1.0"\n'
@@ -89,8 +90,15 @@ def test_bump_rewrites_tree(tmp_path):
         assert "python-musefs>=0.2.0" in (tmp_path / rel).read_text()
     for rel in bp.PLUGIN_VERSION_FILES:
         assert 'PLUGIN_VERSION = "0.2.0"' in (tmp_path / rel).read_text()
+    for rel in bp.MANIFEST_FILES:
+        assert (tmp_path / rel).read_text() == 'uuid = "u"\nversion = "0.2.0"\n'
     for rel in bp.TEST_VERSION_FILES:
         assert '__version__ == "0.2.0"' in (tmp_path / rel).read_text()
+
+
+def test_a_manifest_without_a_version_is_an_error():
+    with pytest.raises(ValueError):
+        bp.set_manifest_version('api = ["3.0"]\n', "0.2.0")
 
 
 @pytest.mark.parametrize(

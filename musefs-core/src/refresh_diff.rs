@@ -1,23 +1,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use musefs_db::Format;
+use musefs_db::RenderKey;
 
 /// Per-track state persisted between refreshes so unchanged tracks need no
-/// re-render. `(content_version, format)` is the render key (the only track-level
+/// re-render. `(content_version, extension)` is the render key (the only track-level
 /// inputs to `Template::render`); `path` is the last rendered path, reused verbatim for
 /// unchanged tracks. See SP2 Component 1/2.
 ///
-/// `path` is refcounted rather than owned outright: the inode allocator keys its
-/// map on the same rendered path, and one snapshot entry plus one allocator entry
-/// per track used to mean two independent copies of a string that scales with
-/// tree depth. Both now share this allocation (#629). `Arc<str>` compares by
-/// value, so the equality this derives — and through it the incremental-vs-fresh
-/// equivalence oracle — is unaffected.
+/// `path` is refcounted because the entries a tree is built from hold it too, for as
+/// long as the build takes. `Arc<str>` compares by value, so the equality this derives,
+/// and through it the incremental-vs-fresh equivalence oracle, is unaffected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrackRenderState {
     pub content_version: i64,
-    pub format: Format,
+    pub extension: &'static str,
     pub path: Arc<str>,
 }
 
@@ -40,13 +37,14 @@ pub(crate) struct ChangeSet {
 pub(crate) fn partition_changelog(
     prev_states: &HashMap<i64, TrackRenderState>,
     changelog_ids: &[i64],
-    keys: &[(i64, i64, Format)],
+    keys: &[RenderKey],
 ) -> ChangeSet {
-    let live: HashMap<i64, (i64, Format)> = keys.iter().map(|&(id, cv, f)| (id, (cv, f))).collect();
+    let live: HashMap<i64, (i64, &str)> =
+        keys.iter().map(|&(id, cv, ext)| (id, (cv, ext))).collect();
     let mut cs = ChangeSet::default();
     for &id in changelog_ids {
         match (live.get(&id), prev_states.get(&id)) {
-            (Some(&(cv, fmt)), Some(s)) if s.content_version != cv || s.format != fmt => {
+            (Some(&(cv, ext)), Some(s)) if s.content_version != cv || s.extension != ext => {
                 cs.changed.push(id);
             }
             (Some(_), None) => cs.added.push(id),
@@ -63,10 +61,9 @@ mod tests {
 
     #[test]
     fn changelog_partition_classifies_changed_added_removed_and_churn() {
-        use musefs_db::Format;
         let state = |cv: i64| TrackRenderState {
             content_version: cv,
-            format: Format::Flac,
+            extension: "flac",
             path: "p".into(),
         };
         // prev knows 1 (cv 5), 2 (cv 1), 3 (cv 9).
@@ -75,11 +72,7 @@ mod tests {
         // Changelog mentioned 1,2,3,4,5. Live keys: 1 unchanged, 2 bumped, 4 new.
         // 3 is gone (removed); 5 was added+deleted between polls (pure churn).
         let changelog_ids = vec![1, 2, 3, 4, 5];
-        let keys = vec![
-            (1, 5, Format::Flac),
-            (2, 2, Format::Flac),
-            (4, 0, Format::Flac),
-        ];
+        let keys = vec![(1, 5, "flac"), (2, 2, "flac"), (4, 0, "flac")];
         let cs = partition_changelog(&prev_states, &changelog_ids, &keys);
         assert_eq!(cs.changed, vec![2]);
         assert_eq!(cs.added, vec![4]);

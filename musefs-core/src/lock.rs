@@ -10,8 +10,9 @@
 //! Audit (every serving-path `std::sync::Mutex`):
 //!   facade.rs `inodes`            -> cat 2 (flag): InodeAllocator, rebuilt by build_full from the DB.
 //!   facade.rs `snapshot`          -> cat 2 (flag): per-track render state, rebuilt by rebuild_full from the DB.
+//!   facade.rs `undelivered`       -> cat 3 (recover): queue of invalidations, one push or pop at a time.
 //!   facade.rs `last_poll`         -> cat 3 (recover): Instant, replace-only single write.
-//!   facade.rs `last_failed_refresh` -> cat 3 (recover): Option<Instant>, replace-only single write.
+//!   facade.rs `last_failed_refresh` -> cat 3 (recover): `Option<Instant>`, replace-only single write.
 //!   reader.rs HeaderCache         -> n/a since #136: backed by quick_cache's own
 //!                                    internal locking; no std::sync::Mutex to poison.
 //!   ResolvedFile::last_page (reader.rs:32, locked in ogg_index.rs as LastPageMemo)

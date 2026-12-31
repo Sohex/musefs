@@ -53,7 +53,7 @@ fn playback_cases() -> Vec<PlaybackCase> {
         },
         PlaybackCase {
             source_name: "vorbis.ogg",
-            served_ext: "vorbis",
+            served_ext: "ogg",
             title: "PCM Vorbis",
             artist: "PCM Artist",
             freq: 770,
@@ -61,7 +61,7 @@ fn playback_cases() -> Vec<PlaybackCase> {
         },
         PlaybackCase {
             source_name: "oggflac.oga",
-            served_ext: "oggflac",
+            served_ext: "oga",
             title: "PCM OggFLAC",
             artist: "PCM Artist",
             freq: 880,

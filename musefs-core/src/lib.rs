@@ -1,6 +1,12 @@
+//! The musefs integration layer: scanning a library into the store
+//! ([`scan_directory_with`]), the virtual tree of re-tagged paths ([`VirtualTree`]),
+//! and serving any byte range of a synthesized file ([`read_at`]), behind the
+//! [`Musefs`] facade the FUSE adapter drives.
+
 mod byte_budget;
 mod db_pool;
 mod error;
+mod exclude;
 mod facade;
 pub mod freshness;
 mod lock;
@@ -18,15 +24,21 @@ pub mod warn_limit;
 
 pub use db_pool::DbPool;
 pub use error::{CoreError, Result};
-pub use facade::{Attr, Fh, Mode, MountConfig, Musefs, PassthroughFd, TreeSnapshot};
+pub use exclude::Exclusions;
+pub use facade::{
+    Attr, DetachedHandle, Fh, Invalidation, Mode, MountConfig, Musefs, PassthroughFd, TreeSnapshot,
+    VirtualMtime,
+};
 pub use musefs_db::convert;
 pub use readahead::{BackingReader, ReadAhead, ReadAheadPool};
-pub use reader::{HeaderCache, ResolvedFile, read_at, read_at_with_file};
-pub use scan::scan_directory_full_oracle;
+pub use reader::{HeaderCache, HeldBytes, ResolvedFile, read_at, read_at_with_file};
 pub use scan::{
-    ChecksumTier, MatchStrictness, ProgressSink, RevalidateStats, ScanOptions, ScanProgress,
-    ScanStats, revalidate, revalidate_with, scan_directory, scan_directory_with,
+    ChecksumTier, MatchStrictness, Previewed, ProgressSink, PruneReason, PrunedTrack,
+    RevalidateStats, ScanOptions, ScanProgress, ScanStats, preview_prune, revalidate_with,
+    scan_directory_with,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use scan::{revalidate, scan_directory, scan_directory_full_oracle};
 pub use telemetry::{
     AllocatorStats, CoreTelemetry, FuseTelemetry, PassthroughTelemetry, ProcessStats,
     process_stats, render_prometheus,
@@ -45,6 +57,33 @@ mod cross_layer_caps {
             u64::try_from(musefs_db::limits::MAX_STRUCTURAL_BODY_LEN).unwrap(),
             musefs_format::flac::MAX_BLOCK_BODY,
             "db structural body cap must equal FLAC's 24-bit block limit",
+        );
+    }
+
+    /// `python-musefs` gets these from the store's crate, which cannot see the formats.
+    #[test]
+    fn whole_tag_caps_match_the_formats() {
+        assert_eq!(
+            u64::try_from(musefs_db::limits::MAX_FLAC_COMMENT_BYTES).unwrap(),
+            musefs_format::flac::MAX_BLOCK_BODY,
+        );
+        assert_eq!(
+            u64::try_from(musefs_db::limits::MAX_ID3_TAG_BYTES).unwrap(),
+            musefs_format::mp3::MAX_TAG_BODY,
+        );
+    }
+
+    /// The scanner fails a file whose art or binary tag is over these caps, so that
+    /// the store's `CHECK` never has to refuse the row. Each layer writes its own.
+    #[test]
+    fn scan_payload_caps_match_the_store() {
+        assert_eq!(
+            i64::try_from(crate::scan::MAX_ART_BYTES).unwrap(),
+            musefs_db::limits::MAX_ART_BYTES,
+        );
+        assert_eq!(
+            i64::try_from(crate::scan::MAX_BINARY_TAG_BYTES).unwrap(),
+            musefs_db::limits::MAX_BINARY_TAG_BYTES,
         );
     }
 

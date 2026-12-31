@@ -4,6 +4,13 @@ use crate::error::{FormatError, Result};
 
 pub const CAPTURE: &[u8; 4] = b"OggS";
 
+/// The largest an Ogg page can be: 27 fixed header bytes + a 255-entry segment
+/// table + 255 × 255 payload bytes. A window this wide is guaranteed to contain
+/// one whole page wherever it is anchored.
+pub const MAX_PAGE_BYTES: u64 = MAX_PAGE_LEN as u64;
+/// The same, as a length in memory.
+pub(crate) const MAX_PAGE_LEN: usize = 27 + 255 + 255 * 255;
+
 /// Header-type flag bits.
 pub const FLAG_CONTINUED: u8 = 0x01;
 pub const FLAG_BOS: u8 = 0x02;
@@ -13,6 +20,7 @@ pub const FLAG_EOS: u8 = 0x04;
 /// A parsed Ogg page header (the 27 fixed bytes + the segment table) plus the
 /// derived payload length. Multi-byte fields are little-endian on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PageHeader {
     pub header_type: u8,
     pub granule: u64,
@@ -79,6 +87,11 @@ pub(crate) fn lacing_values(payload_len: usize) -> Vec<u8> {
 /// Each page carries up to 255 lacing values (≤ 65 025 payload bytes). `bos` sets
 /// the BOS flag on the packet's first page; continuation pages get FLAG_CONTINUED.
 /// All pages use the given `granule`. Returns `(bytes, pages_used)`.
+///
+/// A fixture builder: synthesis patches pages in place and never lays out fresh
+/// ones, so this has no production caller and compiles only with the test
+/// surface.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn lace_packet(
     serial: u32,
     seq_start: u32,
@@ -131,7 +144,9 @@ pub fn lace_packet(
 
 /// Lace a sequence of header packets onto fresh pages starting at sequence 0, with
 /// BOS on the very first page and granule 0 throughout (header pages carry no
-/// audio). Each packet begins a new page. Returns `(bytes, page_count)`.
+/// audio). Each packet begins a new page. Returns `(bytes, page_count)`. A
+/// fixture builder, like [`lace_packet`].
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn build_header(serial: u32, packets: &[&[u8]]) -> (Vec<u8>, u32) {
     let mut out = Vec::new();
     let mut seq = 0u32;
@@ -150,18 +165,38 @@ pub struct ReadPacket {
     pub data: Vec<u8>,
     pub end_offset: usize,
     pub pages_through_end: u32,
+    /// Payload bytes behind the packet on the page it ends on: another packet's.
+    pub rest_of_page: usize,
 }
 
-/// Reassemble up to `want` packets from the pages starting at `data[0]`. Stops as
-/// soon as `want` packets have completed (audio for Opus/Vorbis/OggFLAC begins on
-/// a fresh page after the header packets). A packet ends at the first lacing value
-/// < 255.
-pub fn read_packets(data: &[u8], want: usize) -> Result<Vec<ReadPacket>> {
+/// Reassemble packets from the pages starting at `data[0]`, asking `more` after
+/// each completed packet whether to take another. A packet ends at the first
+/// lacing value < 255.
+///
+/// Stopping is what bounds the read: audio for Opus/Vorbis/OggFLAC begins on a
+/// fresh page after the header packets, so a caller that stops at the end of the
+/// header run never reads a byte of audio. A caller that asks for more than the
+/// data holds gets `Malformed` from the page parse, which the bounded probe reads
+/// as "widen the window".
+///
+/// `end_closes_run` is for data known to end exactly where a header region does
+/// — the stored `[0, audio_offset)` the serve path re-parses — rather than a
+/// window that may simply be short. There, running out of data between pages,
+/// with the last packet complete, returns the packets read so far instead of an
+/// error.
+pub fn read_packets_while(
+    data: &[u8],
+    end_closes_run: bool,
+    mut more: impl FnMut(&[ReadPacket]) -> Result<bool>,
+) -> Result<Vec<ReadPacket>> {
     let mut out: Vec<ReadPacket> = Vec::new();
     let mut pos = 0usize;
     let mut pages = 0u32;
     let mut cur: Vec<u8> = Vec::new();
-    while out.len() < want {
+    loop {
+        if end_closes_run && pos == data.len() && cur.is_empty() {
+            return Ok(out);
+        }
         let h = parse_page(data, pos)?;
         pages += 1;
         let table_start = pos + 27;
@@ -180,21 +215,34 @@ pub fn read_packets(data: &[u8], want: usize) -> Result<Vec<ReadPacket>> {
                     data: std::mem::take(&mut cur),
                     end_offset: pos + h.total_len(),
                     pages_through_end: pages,
+                    rest_of_page: h.total_len() - payload_pos,
                 });
-                if out.len() == want {
-                    break;
+                if !more(&out)? {
+                    return Ok(out);
                 }
             }
         }
         pos += h.total_len();
     }
-    Ok(out)
+}
+
+/// Reassemble up to `want` packets from the pages starting at `data[0]`. Stops as
+/// soon as `want` packets have completed.
+pub fn read_packets(data: &[u8], want: usize) -> Result<Vec<ReadPacket>> {
+    if want == 0 {
+        return Ok(Vec::new());
+    }
+    read_packets_while(data, false, |out| Ok(out.len() < want))
 }
 
 /// Given the full bytes of one page, return just its header bytes (length
 /// `header_len`) with the sequence number set to `new_seq` and the CRC recomputed
 /// over the patched page. The payload is read (to recompute the CRC) but not
 /// returned — callers splice it verbatim from the backing file.
+///
+/// The oracle the tests hold [`patch_page_header_algebraic`], which the serve
+/// path uses, to: test scaffolding, behind `fuzzing` (#710).
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn patch_page_header(page: &[u8], new_seq: u32) -> Result<Vec<u8>> {
     let h = parse_page(page, 0)?;
     if page.len() < h.total_len() {
@@ -297,11 +345,14 @@ impl PayloadChunk {
 /// Lace one packet (a chunk list) into pages from sequence `seq_start`, emitting
 /// layout segments: page headers + literal payload as `Inline` (CRCs baked in),
 /// art runs as `OggArtSlice` (no bytes stored). Art bytes are streamed from `src`
-/// only to compute page CRCs. Returns `(segments, pages_used)`.
+/// only to compute page CRCs. `unfinished` is the granule position of a page on which
+/// the packet does not end; one on which it does has 0, as header pages do. Returns
+/// `(segments, pages_used)`.
 pub(crate) fn lace_chunks_to_segments(
     serial: u32,
     seq_start: u32,
     bos: bool,
+    unfinished: u64,
     chunks: &[PayloadChunk],
     src: &dyn ArtSource,
 ) -> crate::error::Result<(Vec<Segment>, u32)> {
@@ -334,7 +385,9 @@ pub(crate) fn lace_chunks_to_segments(
         header.extend_from_slice(CAPTURE);
         header.push(0);
         header.push(header_type);
-        header.extend_from_slice(&0u64.to_le_bytes()); // granule 0 (header page)
+        let ends = lace_pos + seg_count == laces.len();
+        let granule = if ends { 0 } else { unfinished };
+        header.extend_from_slice(&granule.to_le_bytes());
         header.extend_from_slice(&serial.to_le_bytes());
         header.extend_from_slice(&seq.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
@@ -669,7 +722,7 @@ mod tests {
             PayloadChunk::Bytes(tail.clone()),
         ];
         let src = MapArtSource::new([(42i64, image.clone())]);
-        let (segments, pages) = lace_chunks_to_segments(0x1234, 0, true, &chunks, &src).unwrap();
+        let (segments, pages) = lace_chunks_to_segments(0x1234, 0, true, 7, &chunks, &src).unwrap();
         assert!(pages >= 2, "art run should span multiple pages");
 
         // Reassemble the packet payload and confirm it equals head ++ art_out ++ tail.
@@ -692,6 +745,9 @@ mod tests {
             }
             assert_eq!(h.seq, seq_expected);
             seq_expected += 1;
+            // 0 where the packet ends, and what the caller asked for elsewhere.
+            let ends = pos + h.total_len() == flat.len();
+            assert_eq!(h.granule, if ends { 0 } else { 7 });
             // CRC self-check.
             let mut z = flat[pos..pos + h.total_len()].to_vec();
             z[22..26].copy_from_slice(&0u32.to_le_bytes());
@@ -882,5 +938,20 @@ mod tests {
         let h = parse_page(&page, 0).unwrap();
         let truncated = &page[..h.total_len() - 10];
         assert!(verify_page_crc(truncated).is_err());
+    }
+
+    #[test]
+    fn max_page_bytes_is_the_rfc_maximum() {
+        // The largest page RFC 3533 can express, and the width of the tail window
+        // the chain check reads: a wrong value silently shrinks that window, so
+        // the constant is pinned rather than left to its own arithmetic.
+        assert_eq!(MAX_PAGE_BYTES, 65_307);
+        // Built from the real page it describes: a packet too large for one page
+        // fills the first page's segment table with 255 lacing values of 255,
+        // which is the maximum-size page.
+        let (pages, _) = lace_packet(1, 0, false, 0, &vec![0u8; 255 * 255 + 1]);
+        let first = parse_page(&pages, 0).unwrap();
+        assert_eq!(first.seg_count, 255);
+        assert_eq!(first.total_len() as u64, MAX_PAGE_BYTES);
     }
 }

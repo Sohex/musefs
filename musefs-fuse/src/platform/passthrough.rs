@@ -37,13 +37,13 @@ mod imp {
             }
         }
 
-        /// Drop the backing registration for `fh` (fires the backing-close ioctl
-        /// via `BackingId`'s Drop). A no-op for plain handles not in the map.
-        pub fn remove(&self, fh: u64) {
+        /// Take the backing registration for `fh` out, for the caller to drop: `BackingId`'s
+        /// Drop fires the backing-close ioctl. `None` for plain handles not in the map.
+        pub fn take(&self, fh: u64) -> Option<BackingId> {
             self.backing
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&fh);
+                .remove(&fh)
         }
 
         /// Telemetry: `(sticky-disabled, live backing registrations)`. The map
@@ -107,6 +107,26 @@ mod imp {
             .and_then(|s| crate::convert::cap_eff_has_sys_admin(&s))
             .is_some_and(|has| !has)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The kernel is asked, which shares no code with the text that musefs reads.
+        fn may_pass_through() -> bool {
+            rustix::thread::capabilities(None)
+                .unwrap()
+                .effective
+                .contains(rustix::thread::CapabilitySet::SYS_ADMIN)
+        }
+
+        #[test]
+        fn passthrough_is_off_from_the_start_only_where_it_cannot_be() {
+            let off = |structure_only| PassthroughState::new(structure_only).telemetry();
+            assert_eq!(off(false), Some((false, 0)));
+            assert_eq!(off(true), Some((!may_pass_through(), 0)));
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -128,9 +148,12 @@ mod imp {
             PassthroughState
         }
 
-        // Mirrors the Linux signature (which uses `self`); the stub doesn't.
+        // Mirrors the Linux signature (which uses `self`); the stub doesn't. There is never
+        // a registration to take.
         #[allow(clippy::unused_self)]
-        pub fn remove(&self, _fh: u64) {}
+        pub fn take(&self, _fh: u64) -> Option<std::convert::Infallible> {
+            None
+        }
 
         /// No passthrough off Linux; telemetry is absent.
         #[allow(clippy::unused_self)]

@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    AccessFlags, BackgroundSession, BsdFileFlags, Config, FileAttr, FileHandle, FileType,
-    FopenFlags, Generation, INodeNo, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    Session, TimeOrNow, WriteFlags,
+    AccessFlags, BackgroundSession, Config, FileAttr, FileHandle, FileType, FopenFlags, Generation,
+    INodeNo, Mode, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, Session, SetAttr, WriteFlags,
 };
 
 // latencyfs is 64-bit-only, like the rest of the workspace (musefs-db's
@@ -238,7 +238,7 @@ pub struct PassthroughFs {
     inodes: Mutex<Inodes>,
     handles: Mutex<HashMap<u64, File>>,
     next_fh: AtomicU64,
-    lat: Latency,
+    lat: Arc<Mutex<Latency>>,
     fsyncs: Arc<AtomicU64>,
     // Stored for future use (e.g. chown passthrough); attrs are read from disk
     // metadata via attr_from_meta, so these are not read by any current op.
@@ -249,7 +249,7 @@ pub struct PassthroughFs {
 }
 
 impl PassthroughFs {
-    fn new(root: PathBuf, lat: Latency, fsyncs: Arc<AtomicU64>) -> PassthroughFs {
+    fn new(root: PathBuf, lat: Arc<Mutex<Latency>>, fsyncs: Arc<AtomicU64>) -> PassthroughFs {
         PassthroughFs {
             inodes: Mutex::new(Inodes::new(root)),
             handles: Mutex::new(HashMap::new()),
@@ -260,6 +260,9 @@ impl PassthroughFs {
             gid: rustix::process::getgid().as_raw(),
         }
     }
+    fn lat(&self) -> Latency {
+        *self.lat.lock().unwrap()
+    }
     fn ipath(&self, ino: u64) -> Option<PathBuf> {
         self.inodes.lock().unwrap().path(ino)
     }
@@ -267,7 +270,7 @@ impl PassthroughFs {
 
 impl fuser::Filesystem for PassthroughFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEntry) {
-        nap(self.lat.stat);
+        nap(self.lat().stat);
         let Some(pp) = self.ipath(parent.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -282,7 +285,7 @@ impl fuser::Filesystem for PassthroughFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        nap(self.lat.stat);
+        nap(self.lat().stat);
         let Some(p) = self.ipath(ino.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -293,7 +296,7 @@ impl fuser::Filesystem for PassthroughFs {
     }
 
     fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        nap(self.lat.open);
+        nap(self.lat().open);
         reply.opened(FileHandle(0), FopenFlags::empty());
     }
 
@@ -305,7 +308,7 @@ impl fuser::Filesystem for PassthroughFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        nap(self.lat.stat);
+        nap(self.lat().stat);
         let Some(dir) = self.ipath(ino.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -357,8 +360,15 @@ impl fuser::Filesystem for PassthroughFs {
         reply.ok();
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        nap(self.lat.open);
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        nap(self.lat().open);
         let Some(p) = self.ipath(ino.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -388,7 +398,7 @@ impl fuser::Filesystem for PassthroughFs {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
-        nap(self.lat.read);
+        nap(self.lat().read);
         // The `handles` lock is held across `read_at` (and `write_at` in the
         // write ops). This is fine because the mount uses `Config::default()`,
         // i.e. single-threaded FUSE dispatch (see `PassthroughFs` invariant), so
@@ -415,7 +425,7 @@ impl fuser::Filesystem for PassthroughFs {
         _lock_owner: fuser::LockOwner,
         reply: ReplyEmpty,
     ) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         reply.ok();
     }
 
@@ -434,7 +444,7 @@ impl fuser::Filesystem for PassthroughFs {
     }
 
     fn statfs(&self, _req: &Request, ino: INodeNo, reply: ReplyStatfs) {
-        nap(self.lat.stat);
+        nap(self.lat().stat);
         // Pass through real statvfs of the inode's path; fall back to benign values.
         if let Some(p) = self.ipath(ino.0)
             && let Ok(s) = rustix::fs::statvfs(&p)
@@ -466,12 +476,15 @@ impl fuser::Filesystem for PassthroughFs {
         _req: &Request,
         parent: INodeNo,
         name: &std::ffi::OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        nap(self.lat.open);
+        nap(self.lat().open);
         let Some(pp) = self.ipath(parent.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -518,7 +531,7 @@ impl fuser::Filesystem for PassthroughFs {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyWrite,
     ) {
-        nap(self.lat.write);
+        nap(self.lat().write);
         // The `handles` lock is held across `write_at` — safe under single-threaded
         // dispatch (see `PassthroughFs` invariant and the `read` op comment above).
         let guard = self.handles.lock().unwrap();
@@ -541,7 +554,7 @@ impl fuser::Filesystem for PassthroughFs {
         datasync: bool,
         reply: ReplyEmpty,
     ) {
-        nap(self.lat.fsync);
+        nap(self.lat().fsync);
         self.fsyncs.fetch_add(1, Ordering::Relaxed);
         let guard = self.handles.lock().unwrap();
         let Some(file) = guard.get(&fh.0) else {
@@ -566,7 +579,7 @@ impl fuser::Filesystem for PassthroughFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        nap(self.lat.fsync);
+        nap(self.lat().fsync);
         self.fsyncs.fetch_add(1, Ordering::Relaxed);
         reply.ok();
     }
@@ -575,21 +588,12 @@ impl fuser::Filesystem for PassthroughFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         let Some(p) = self.ipath(ino.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -598,7 +602,7 @@ impl fuser::Filesystem for PassthroughFs {
         // intentionally ignored (see the crate doc). Propagate any size failure
         // rather than replying ok with the stale (un-truncated) size, which
         // would lie to the kernel and desync the WAL on disk.
-        if let Some(sz) = size
+        if let Some(sz) = changes.size
             && let Err(e) = OpenOptions::new()
                 .write(true)
                 .open(&p)
@@ -613,7 +617,7 @@ impl fuser::Filesystem for PassthroughFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         let Some(pp) = self.ipath(parent.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -635,9 +639,10 @@ impl fuser::Filesystem for PassthroughFs {
         newparent: INodeNo,
         newname: &std::ffi::OsStr,
         _flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         let (Some(pp), Some(np)) = (self.ipath(parent.0), self.ipath(newparent.0)) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -657,11 +662,13 @@ impl fuser::Filesystem for PassthroughFs {
         _req: &Request,
         parent: INodeNo,
         name: &std::ffi::OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
+        _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         let Some(pp) = self.ipath(parent.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -676,7 +683,7 @@ impl fuser::Filesystem for PassthroughFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &std::ffi::OsStr, reply: ReplyEmpty) {
-        nap(self.lat.other);
+        nap(self.lat().other);
         let Some(pp) = self.ipath(parent.0) else {
             return reply.error(fuser::Errno::ENOENT);
         };
@@ -704,6 +711,7 @@ static MOUNT_SETUP: Mutex<()> = Mutex::new(());
 /// A mounted passthrough FS. Unmounts on drop. The corpus + DB live under
 /// `path()`; point scans and `Db::open` there to measure under injected latency.
 pub struct LatencyMount {
+    lat: Arc<Mutex<Latency>>,
     fsyncs: Arc<AtomicU64>,
     // Drop order: the session (unmount) must drop before the mountpoint tempdir.
     _bg: BackgroundSession,
@@ -716,11 +724,8 @@ impl LatencyMount {
     pub fn new(backing: &Path, profile: &str) -> io::Result<LatencyMount> {
         let mountdir = tempfile::tempdir()?;
         let fsyncs = Arc::new(AtomicU64::new(0));
-        let fs = PassthroughFs::new(
-            backing.to_path_buf(),
-            Latency::profile(profile),
-            Arc::clone(&fsyncs),
-        );
+        let lat = Arc::new(Mutex::new(Latency::profile(profile)));
+        let fs = PassthroughFs::new(backing.to_path_buf(), Arc::clone(&lat), Arc::clone(&fsyncs));
         let mut cfg = Config::default();
         cfg.mount_options = vec![MountOption::FSName("musefs-latencyfs".to_string())];
         let session = {
@@ -733,10 +738,17 @@ impl LatencyMount {
         };
         let bg = session.spawn()?;
         Ok(LatencyMount {
+            lat,
             fsyncs,
             _bg: bg,
             mountdir,
         })
+    }
+
+    /// From now on, take as long as `lat` says. The kernel keeps attributes for up to
+    /// a second, so a `stat` may get by without this mount until then.
+    pub fn set(&self, lat: Latency) {
+        *self.lat.lock().unwrap() = lat;
     }
 
     /// The mountpoint. Use this as the corpus dir / DB parent.

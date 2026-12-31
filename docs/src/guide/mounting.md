@@ -1,106 +1,123 @@
-# Mounting & path templates
-
-## Mount
+# Mounting
 
 ```bash
-musefs mount /path/to/mountpoint --db library.db \
-    --template '$albumartist/$album/$title' \
-    --default-fallback Unknown \
-    --fallback albumartist='Unknown Artist' \
-    --mode synthesis        # or: structure-only
+musefs mount ~/mnt/music --db library.db
 ```
 
-`mount` blocks until the filesystem is unmounted (`fusermount3 -u`, or
-Ctrl-C).
+This shows the library in the store at `~/mnt/music`. The folder must exist. `mount` keeps running until
+you press Ctrl-C or unmount it with `fusermount3 -u ~/mnt/music` (`umount` on FreeBSD and macOS). To have it
+start at login, use the [systemd units](../integrations/systemd.md).
 
-> **`mount` never creates the store** — unlike `scan`, it requires a populated
-> DB to already exist and exits non-zero otherwise. Interactively this is
-> invisible (the `scan` → `mount` quick start always seeds it first), but it
-> bites automation: a `mount` started at boot before anything has scanned
-> hard-fails (and crash-loops under `Restart=`). Seed the store with an initial
-> `scan`, or order the mount after it — see
-> [`contrib/systemd`](../integrations/systemd.md).
+**Edits show up by themselves.** Scan again, sync from beets, Picard or Lidarr, or change the store with
+SQL, and the mount follows within about a second of being looked at.
 
-> **Mounting at an arbitrary path may be denied by AppArmor.** On distros that
-> ship an AppArmor profile for `fusermount3` (Ubuntu 24.04+ / libfuse ≥ 3.17),
-> unprivileged FUSE mounts are only allowed when the mountpoint is under a
-> whitelisted prefix — the shipped profile permits `$HOME/**`, `/mnt`, `/media`,
-> `/tmp`, `/cvmfs`, `$XDG_RUNTIME_DIR`, plus flatpak dirs. Mounting elsewhere
-> (e.g. a data volume at `/data/...`) fails with `fusermount3: mount failed:
-> Permission denied`, and the kernel audit log shows
-> `apparmor="DENIED" operation="mount" … profile="fusermount3"`. The mountpoint's
-> own ownership is irrelevant — AppArmor rejects the `mount()` syscall first. Fix
-> it by mounting under a permitted prefix, or by whitelisting your prefix in
-> `/etc/apparmor.d/local/fusermount3` (the shipped profile ends with
-> `include if exists <local/fusermount3>`).
+**The store has to exist.** `mount` never makes one, unlike `scan`, and fails without it. That matters when
+it starts at boot before anything was scanned: run a first `scan` by hand, or order the mount after it. A
+store from musefs 1.x is refused until you have [upgraded it](upgrading.md).
 
-Two modes:
+The flags most people want:
 
-- **`synthesis`** (default) — files carry metadata freshly generated from
-  the store, spliced ahead of the original audio bytes.
-- **`structure-only`** — files are served byte-for-byte as they are on disk;
-  only the directory tree is virtual.
+| Flag | What it does |
+| ---- | ------------ |
+| `--template` | [How folders and files are named](templates.md). `$albumartist/$album/$title` by default. |
+| `--dry-run` | Shows a sample of the paths, and does not mount. |
+| `--allow-other` | [Lets other users in](configuration.md#ownership-and-permissions), such as a media server. |
+| `--mode` | [What is served](#two-modes). |
+| `-v` | [Says what the mount does](troubleshooting.md#raising-log-detail): how many files it has, and how it serves them. |
 
-Edit tags or art in the database while mounted (another `scan`, a
-beets/Picard/Lidarr sync, raw SQL) and the view refreshes automatically.
+[Tuning](tuning.md) has the flags for speed and memory, and `musefs mount --help` lists them all.
 
-Run `musefs <command> --help` for the full flag list.
+## Two modes
 
-### Raising log detail
+- **`--mode synthesis`** (the default): files have the tags and art of the store, in front of the original
+  audio.
+- **`--mode structure-only`**: files are served byte for byte as they are on disk. Only the folders and
+  names are made by musefs. On Linux 6.9 and later the kernel can read them directly, if musefs has
+  `CAP_SYS_ADMIN`.
 
-A mount logs at `warn` by default, which means it says nothing while it is
-working normally. The lines that explain what it *did* — the post-mount summary
-naming the store, mountpoint, and file/directory counts, and whether reads are
-being served by the kernel or by the daemon — are `info`, so add `-v` (or set
-`RUST_LOG=info`) when a mount is not behaving as expected:
+## Path templates
+
+`--template` sets the folder and name of each song, from its tags:
 
 ```bash
-musefs mount /path/to/mountpoint --db library.db -v
+musefs mount ~/mnt/music --db library.db \
+    --template '${albumartist|artist}/[${date:year} - ]$album/${tracknumber:02} $title'
 ```
 
-See [Logging & troubleshooting](troubleshooting.md) for the full level model,
-the serve-path warn limiter, and reading the log under systemd or in a
-container.
+[Path templates](templates.md) has the syntax, examples, and what happens when a tag is missing.
 
-### Path templates
+## Upper and lower case
 
-Paths come from a beets-style template (matched case-insensitively;
-any tag key in the store works):
+`--case-insensitive <true|false>` says whether names that differ only in case count as the same. The default
+is `true` on macOS and `false` on Linux and FreeBSD.
 
-- `$field` / `${field}` — substitute a tag field (e.g. `$artist`, `$album`,
-  `$title`, `$tracknumber`, `$date`, `$genre`).
-- `${albumartist|artist}` — **fallback chain**: the first present field wins,
-  before the `--default-fallback` value (default `Unknown`) is used.
-- A missing field resolves in order: the field's value, then a **per-field
-  fallback** from `--fallback FIELD=VALUE` (repeatable, e.g. `--fallback
-  albumartist='Unknown Artist'`), then `--default-fallback`. Per-field
-  fallbacks let one field default differently from the rest.
-- `--skip-on-missing` — drop a track from the mount entirely when a **top-level**
-  template field stays unresolved, instead of substituting `--default-fallback`.
-  Per-field `--fallback` chains and `[ … ]` sections are unaffected (a field
-  resolved via its fallback counts as present, and section fields stay optional).
-  Handy when an external tool tags only some tracks, e.g.
-  `--template '$!{beets_path}' --skip-on-missing` hides tracks beets left without
-  a `beets_path` (such as deduplicated albums).
-- `[ … ]` — **conditional section**: the bracketed text is emitted only when at
-  least one field inside it is present. So `$album[ - CD $disc]` yields
-  `Album - CD 2`, or just `Album` on a single-disc release. Write `$[` / `$]`
-  for literal brackets.
-- `$!{field}` — **path field**: the value's `/` are kept as directory
-  separators (each segment sanitized; empty/`.`/`..` dropped). Lets an external
-  tool precompute a whole relative path into one tag and mount it as
-  `--template '$!{beets_path}'`.
+If it is on, folders that differ only in case are merged into one, under the spelling that was seen first,
+and files get a number, as in `Song (2)`. After an edit, such a mount builds its whole tree anew instead of
+only what changed.
 
-Anything else is literal. Name collisions get a deterministic `(2)`, `(3)`, …
-suffix. Every rendered component is capped at 255 bytes (NAME_MAX, truncated on
-a UTF-8 boundary, extension preserved), and a plain field whose value is
-exactly `.` or `..` is dropped rather than creating an unusable directory. The
-default template is `$albumartist/$album/$title`.
+## Where you can mount
 
-Brackets and braces must be balanced: an unclosed `[` section or an
-unterminated `${` / `$!{` field is rejected at mount time with an error naming
-the problem, rather than silently folding the rest of the template into the
-open construct. To check a template before committing to a mount, add
-`--dry-run`: it validates the template, prints a sample of the paths the mount
-would expose along with the total file and directory counts, then exits without
-mounting.
+**On Ubuntu 25.04 and later, AppArmor lets you mount only under certain folders**: `$HOME/**`, `/mnt`,
+`/media`, `/tmp`, `/cvmfs`, `$XDG_RUNTIME_DIR` and those of flatpak. The same goes for other distributions
+with an AppArmor profile for `fusermount3`. Elsewhere, such as at `/data/music`, you get:
+
+```text
+fusermount3: mount failed: Permission denied
+```
+
+The kernel's audit log then has `apparmor="DENIED" operation="mount" … profile="fusermount3"`. Who owns the
+folder makes no difference. Mount under one of those folders, or allow yours in
+`/etc/apparmor.d/local/fusermount3`, which the shipped profile includes if it exists.
+
+## Sharing the mount over the network
+
+NFS and Samba can share a mount that was made with `--allow-other`. Retags and new songs then reach
+the clients too, with these exceptions.
+
+### Over NFS
+
+Give the export an `fsid`, since NFS cannot tell a FUSE mount by itself:
+
+```text
+/mnt/music  192.168.1.0/24(ro,fsid=1,no_subtree_check)
+```
+
+A client goes by the time of a folder to tell whether the list it has is still good, and musefs
+moves that when something in the folder changes. In our tests, clients had the new names within
+seconds. One that keeps file attributes for longer can take as long as that, which is up to a minute with
+the usual mount options of Linux.
+
+**With NFS 3, a song that is open can fail with "Stale file handle".** That can happen if the server
+drops the file from its cache meanwhile, such as when it is short of memory. With NFS 4.2 it did not
+happen in our tests. You are affected if all of this is so:
+
+- A song stops, or does not go on after a pause, and the player or its log says `Stale file handle`
+  (`ESTALE`). Playing it again works at once.
+- The client uses NFS 3: `nfsstat -m` there shows `vers=3` for the share.
+- musefs is running, and its log says nothing about it. If every file fails until musefs runs again,
+  that is because it was stopped, which is something else.
+
+We have only seen this by making a server drop its caches. If you meet it in actual use, please
+[open an issue](https://github.com/Sohex/musefs/issues/new).
+
+### Over SMB
+
+**With Samba 4.22 or later, a client can go on showing the old names after a retag, and miss new
+songs.** Samba lets clients keep the list of a folder until it tells them of a change (a "directory
+lease"), and it does not learn of the changes that musefs makes. A client that leaves the folder alone
+for a while asks again. One that keeps looking at it may not.
+
+You can turn that off in the `[global]` section of `smb.conf`:
+
+```ini
+smb3 directory leases = no
+```
+
+- **Turn leases off** if clients stay connected, and should see retags and new songs soon. In our tests
+  they did the next time they listed the folder. We cannot promise that for every client, since each
+  has caches of its own.
+- **Leave them on** if your library seldom changes, or if browsing over a slow connection matters more.
+  With leases, clients answer from their cache. Without them they ask the server more often, which
+  shows most with large folders.
+
+**The setting is for the whole Samba server**, so every other share loses its leases as well.

@@ -24,6 +24,55 @@ audio bytes are never copied. Read
 [architecture/serving.md](docs/src/architecture/serving.md#the-segment-model) before touching
 read/synthesis paths.
 
+## What musefs promises
+
+[Guarantees](docs/src/contributing/guarantees.md) lists each promise with its limits and
+the tests that prove it. A review, of your own work too, begins with: which of these does
+the change touch, and how else could they break? Sweep for other ways to break the same
+promise, not only for the same code elsewhere. A new promise, in the docs or in a flag's
+help, gets an entry there and a test whose judge shares no code with what it checks. The
+[conventions for data](docs/src/contributing/conventions.md#conventions-for-data) are what
+broke most often.
+
+## Material Changes
+Material changes need the maintainer's explicit permission first. A change is material if it removes, loosens, adds, or tightens:
+- a promise, limit, threshold, default, or the meaning of a flag
+- an existing test's condition, or an exception to one
+- a check or what it skips
+- a recorded decision or its reason
+
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+
+## Mutation Exclusions
+Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
+
+## Scope Discipline
+Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
+
+## Records & Benchmarks
+Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
+
+## Data Safety
+Fail safe. Where an action could lose data in the store and the evidence is unclear (a drive that is offline, a folder that is missing or empty), keep the data, say so, and require a flag to go on. A warning in the docs is not a safeguard.
+
+## Finishing a Change
+- Docs ship with the change, in the same pull request: the guide, both changelogs, and the upgrade steps in the release notes. Never leave them for a follow-up.
+- Write every missing test that an audit or review finds. If some have to be left out, say which before leaving them out.
+- Commit with a plain `git commit` and let the hook run. Never use `--no-verify`. If `git config core.hooksPath` does not say `.githooks`, the hook is not installed: use `git -c core.hooksPath=.githooks commit`.
+- After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
+
+## Working With the Maintainer
+- Unless given explicit permission to the contrary, when an issue has multiple possible resolutions,
+  ALWAYS raise the options to the maintainer, and break down their relative advantages and
+  disadvantages, costs and benefits. Also note any material changes that each option would bring.
+  ALWAYS do this before any code is written. Being told to do an issue is not a choice between its
+  options.
+- Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
+- If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
+- Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
+- Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
+- Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
+
 ## Code style
 
 musefs is written in clean, performant, idiomatic Rust. The workspace is
@@ -37,7 +86,7 @@ the integration layer — cross-cutting logic belongs there, and `musefs-fuse`
 cargo build                              # build the workspace
 cargo test                               # all crates (excludes FUSE e2e)
 cargo test -p musefs-core read_at        # one crate / substring filter
-cargo test -p musefs-fuse -- --ignored   # FUSE e2e; needs /dev/fuse + libfuse
+cargo test -p musefs-fuse -- --ignored   # FUSE e2e; needs /dev/fuse + fusermount3
 cargo clippy --all-targets               # lint; benches/ and tests/ only compile here
 cargo fmt
 ```
@@ -50,7 +99,7 @@ cargo fmt
 | Dev workflow: full test tiers (fuzzing, interop, mutation gate), conventions (errors, integer casts), adding a format, contrib test suites | [Contributing](docs/src/contributing/setup.md) |
 | Per-format synthesis behavior and lossy edges | [Formats](docs/src/formats/overview.md) |
 | External-writer store contract | [architecture/store.md](docs/src/architecture/store.md#the-external-writer-contract) |
-| Usage / CLI flags | [README.md](README.md) |
+| Usage / CLI flags | [guide/configuration.md](docs/src/guide/configuration.md) |
 | Historical design specs / implementation plans | `docs/superpowers/specs/` / `docs/superpowers/plans/` |
 
 Consult these before exploring by hand; they are kept current.
@@ -61,7 +110,7 @@ Consult these before exploring by hand; they are kept current.
   test suite**, `shellcheck`/`yamllint` over tracked shell/YAML files, and ruff
   over the Python paths — a commit with red tests is always rejected, so TDD
   plans need each commit green. The cargo gate is skipped for docs-only commits
-  (every staged path under `docs/` or a `*.md` file); the shell/YAML legs skip
+  (every staged path under `docs/` or a `*.md` file), but for the test of the commands they show; the shell/YAML legs skip
   when their tool is absent.
 - The `fuzz/` crate is outside the workspace: format-layer API changes can
   break it silently — `cargo +nightly fuzz build` to check

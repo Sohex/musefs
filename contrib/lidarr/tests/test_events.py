@@ -1,3 +1,5 @@
+import pytest
+
 from musefs_lidarr.events import EventType, parse_event, split_paths
 
 
@@ -146,6 +148,7 @@ def test_parse_album_deleted_event():
 
     assert event.event_type == EventType.ALBUM_DELETED
     assert event.raw_type == "AlbumDeleted"
+    assert event.deleted_files is True
     assert event.album_mbid == "rg-mbid"
     assert event.artist_mbid == "artist-mbid"
 
@@ -162,8 +165,17 @@ def test_parse_artist_deleted_event():
 
     assert event.event_type == EventType.ARTIST_DELETED
     assert event.raw_type == "ArtistDeleted"
+    assert event.deleted_files is False
     assert event.artist_mbid == "artist-mbid"
     assert event.album_mbid is None
+
+
+@pytest.mark.parametrize("value", [None, "", "1", "yes", "False", "Tru"])
+def test_files_are_deleted_only_if_lidarr_says_so(value):
+    env = {"Lidarr_EventType": "AlbumDeleted"}
+    if value is not None:
+        env["Lidarr_Artist_DeletedFiles"] = value
+    assert parse_event(env).deleted_files is False
 
 
 def test_parse_delete_event_with_missing_mbid():

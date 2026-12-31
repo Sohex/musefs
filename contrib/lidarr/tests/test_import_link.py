@@ -125,3 +125,21 @@ def test_ensure_link_hardlink_is_idempotent(tmp_path):
     ensure_link(src, dst, LinkMode.HARDLINK)
 
     assert os.stat(src).st_ino == os.stat(dst).st_ino
+
+
+def test_hardlink_mode_refuses_a_symlink_to_the_source(tmp_path):
+    """It passed as one file, and broke when the download was deleted (#873)."""
+    src = tmp_path / "source.flac"
+    dst = tmp_path / "dest.flac"
+    src.write_bytes(b"audio")
+    dst.symlink_to(src)
+
+    with pytest.raises(ImportLinkError, match="is a symlink to the source"):
+        ensure_link(src, dst, LinkMode.HARDLINK)
+    assert dst.is_symlink()  # refused, not replaced
+
+    dst.unlink()
+    ensure_link(src, dst, LinkMode.HARDLINK)
+    ensure_link(src, dst, LinkMode.HARDLINK)  # again, and it is there
+    src.unlink()
+    assert dst.read_bytes() == b"audio"

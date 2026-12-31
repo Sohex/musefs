@@ -1,16 +1,16 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use musefs_db::{Db, Format};
+use musefs_db::Db;
 
 use crate::error::{CoreError, Result};
 use crate::mapping::tags_to_fields;
-use crate::refresh_diff::{ChangeSet, TrackRenderState, partition_changelog};
+use crate::refresh_diff::{TrackRenderState, partition_changelog};
 use crate::template::Template;
 use crate::tree::{InodeAllocator, VirtualTree};
 
-use super::{MountConfig, Musefs};
+use super::{Invalidation, MountConfig, Musefs};
 
 /// Resets a single-flight flag on drop, so a panic (or early return) during a
 /// rebuild can't leave `refreshing` stuck `true` and permanently disable refresh.
@@ -19,6 +19,36 @@ struct RefreshGuard<'a>(&'a AtomicBool);
 impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Raises the rebuild request again on drop, unless the rebuild it was taken for is done.
+struct RebuildRequest<'a> {
+    flag: &'a AtomicBool,
+    pending: bool,
+}
+
+impl Drop for RebuildRequest<'_> {
+    fn drop(&mut self) {
+        // Only one that was there: a concurrent one has raised the flag itself.
+        if self.pending {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// An invalidation that is being passed on. It goes back in the queue if that is cut
+/// short: at the end, so that one which cannot be passed on keeps back no other.
+struct Delivery<'a> {
+    queue: &'a Mutex<VecDeque<Invalidation>>,
+    what: Option<Invalidation>,
+}
+
+impl Drop for Delivery<'_> {
+    fn drop(&mut self) {
+        if let Some(what) = self.what.take() {
+            crate::lock::lock_recover(self.queue, "undelivered").push_back(what);
+        }
     }
 }
 
@@ -32,16 +62,42 @@ pub(crate) fn retry_backoff_for(poll_interval: std::time::Duration) -> std::time
     }
 }
 
+/// What a mount shows, as [`Musefs::render_entries`] reads it from the store.
+pub(crate) struct Rendered {
+    /// `(track id, path)` in the order the tree is built in.
+    pub entries: Vec<(i64, Arc<str>)>,
+    pub snapshot: Snapshot,
+}
+
+/// What the last refresh found in the store, for the next one to compare with.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// The tracks in the tree.
+    pub shown: HashMap<i64, TrackRenderState>,
+    /// The tracks left out for want of a tag the template asks for (`skip_on_missing`),
+    /// and their `content_version`. A file can be open from before its track was hidden,
+    /// so what happens to one is still reported.
+    pub hidden: HashMap<i64, i64>,
+}
+
+impl Snapshot {
+    /// The version of a track's bytes, or `None` for a track that is not in the store.
+    fn version(&self, id: i64) -> Option<i64> {
+        (self.shown.get(&id).map(|s| s.content_version)).or_else(|| self.hidden.get(&id).copied())
+    }
+
+    fn ids(&self) -> impl Iterator<Item = i64> {
+        self.shown.keys().chain(self.hidden.keys()).copied()
+    }
+}
+
 /// Outcome of a successful changelog-driven incremental refresh: everything
 /// `poll_refresh_notify` needs to notify and stamp without an O(N) pass.
 struct IncrementalOutcome {
-    change: ChangeSet,
-    /// Old states displaced by the in-place mutation (changed ∪ removed ids).
-    displaced: std::collections::HashMap<i64, TrackRenderState>,
-    /// Freshly rendered states (changed ∪ added ids).
-    new_states: std::collections::HashMap<i64, TrackRenderState>,
-    /// Did the changelog name any track at all? Strictly wider than
-    /// `!change.is_empty()`: a row rewritten in place without a render-key or
+    /// Tracks that nothing can look up any more: gone from the tree, or from the store.
+    removed: Vec<i64>,
+    /// Did the changelog name any track at all? Strictly wider than "something was
+    /// changed, added or removed": a row rewritten in place without a render-key or
     /// content change — a retarget onto a moved file — logs an id but produces
     /// no `ChangeSet` entry, and open handles still have to re-resolve (#679).
     any_logged: bool,
@@ -49,25 +105,25 @@ struct IncrementalOutcome {
 }
 
 impl Musefs {
-    /// Render a single track's path from its tags + format. The one place
+    /// Render a single track's path from its tags + extension. The one place
     /// `Template::render` is called, shared by full and incremental rebuilds.
     /// Returns `None` when `skip_on_missing` is set and a top-level template
     /// field is unresolved — the caller drops the track from the mount.
     fn render_one(
         template: &Template,
         config: &MountConfig,
-        format: musefs_db::Format,
+        extension: &str,
         tags: &[musefs_db::Tag],
     ) -> Option<String> {
         let fields = tags_to_fields(tags);
         if config.skip_on_missing {
-            template.render_checked(&fields, &config.fallbacks, format.as_str())
+            template.render_checked(&fields, &config.fallbacks, extension)
         } else {
             Some(template.render(
                 &fields,
                 &config.fallbacks,
                 &config.default_fallback,
-                format.as_str(),
+                extension,
             ))
         }
     }
@@ -84,13 +140,13 @@ impl Musefs {
     /// rule regardless of the source query's ordering.
     ///
     /// Tracks that `render_one` drops (`skip_on_missing` + an unresolved top-level
-    /// field) enter neither `entries` nor the snapshot, so they never materialize.
-    #[allow(clippy::type_complexity)]
+    /// field) are not in `entries`, so they never materialize, and are in the snapshot
+    /// as hidden.
     pub(crate) fn render_entries<M>(
         db: &Db<M>,
         template: &Template,
         config: &MountConfig,
-    ) -> Result<(Vec<(i64, Arc<str>)>, HashMap<i64, TrackRenderState>)> {
+    ) -> Result<Rendered> {
         // The projection this loop actually reads: a full `list_tracks` would
         // materialize every row's path and checksum strings unused (#621).
         let tracks = db.list_render_keys()?;
@@ -98,27 +154,33 @@ impl Musefs {
         let keys: Vec<&str> = field_names.iter().map(String::as_str).collect();
         let mut tags_by_track = db.tags_grouped_for_keys(&keys)?;
         let mut entries = Vec::with_capacity(tracks.len());
-        let mut snapshot = HashMap::with_capacity(tracks.len());
-        for &(id, content_version, format) in &tracks {
+        let mut snapshot = Snapshot {
+            shown: HashMap::with_capacity(tracks.len()),
+            hidden: HashMap::new(),
+        };
+        for &(id, content_version, extension) in &tracks {
             let tags = tags_by_track.remove(&id).unwrap_or_default();
-            let Some(path) = Self::render_one(template, config, format, &tags) else {
+            let Some(path) = Self::render_one(template, config, extension, &tags) else {
+                snapshot.hidden.insert(id, content_version);
                 continue;
             };
-            // One allocation per rendered path, shared by the snapshot entry, the
-            // build's entry list, and — when the materialized path matches — the
-            // inode allocator's key for it (#629).
+            // One allocation per rendered path, shared by the snapshot entry and the
+            // build's entry list.
             let path: Arc<str> = Arc::from(path);
-            snapshot.insert(
+            snapshot.shown.insert(
                 id,
                 TrackRenderState {
                     content_version,
-                    format,
+                    extension,
                     path: Arc::clone(&path),
                 },
             );
             entries.push((id, path));
         }
-        Ok((Self::order_entries(entries), snapshot))
+        Ok(Rendered {
+            entries: Self::order_entries(entries),
+            snapshot,
+        })
     }
 
     /// Establish the canonical full-rebuild order: ascending by track `id`. This
@@ -134,14 +196,14 @@ impl Musefs {
 
     /// Full rebuild: render every track and build the tree from scratch. Used by
     /// `open`, forced `refresh`, and the Stage B fallback. Returns the tree and the
-    /// fresh `track_id -> TrackRenderState` snapshot.
+    /// fresh snapshot.
     pub(crate) fn build_full<M>(
         db: &Db<M>,
         template: &Template,
         config: &MountConfig,
         alloc: &mut InodeAllocator,
-    ) -> Result<(VirtualTree, HashMap<i64, TrackRenderState>)> {
-        let (entries, snapshot) = Self::render_entries(db, template, config)?;
+    ) -> Result<(VirtualTree, Snapshot)> {
+        let Rendered { entries, snapshot } = Self::render_entries(db, template, config)?;
         Ok((
             VirtualTree::build_with_ci(&entries, alloc, config.case_insensitive),
             snapshot,
@@ -156,6 +218,7 @@ impl Musefs {
     /// publish a stale tree or race the `content_version` snapshot the change-diff
     /// relies on. Unlike `poll_refresh`, it blocks until it owns the gate rather than
     /// bailing out, so the forced rebuild always happens.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn refresh_for_test(&self) -> Result<()> {
         while self
             .refreshing
@@ -165,40 +228,96 @@ impl Musefs {
             std::hint::spin_loop();
         }
         let _guard = RefreshGuard(&self.refreshing);
-        let snapshot = self.rebuild_full()?;
-        *crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot") = snapshot;
-        Ok(())
+        self.rebuild_full(false)
     }
 
-    /// Rebuild + publish the tree via a full render; returns the fresh snapshot
-    /// (the caller decides whether/how to diff it). Mirrors `rebuild_incremental`'s
-    /// ordering: read + render under the pool connection, then lock `inodes` only
-    /// across the pure-CPU `build_with` (#90). That leaves the read→publish window
+    /// Rebuild and publish the tree via a full render, and queue what a kernel may have
+    /// cached of the one before that is no longer so. Mirrors `rebuild_incremental`'s
+    /// ordering: read + render under the pool connection, then lock `snapshot` and `inodes`
+    /// only across the pure-CPU part (#90). That leaves the read→publish window
     /// uncovered by any lock, so overlapping calls could publish a stale tree:
     /// callers must be serialized, which they are — the production path runs inside
-    /// `poll_refresh_notify`'s `refreshing` CAS, and `refresh` documents the same
-    /// no-concurrent-rebuild contract.
-    fn rebuild_full(&self) -> Result<HashMap<i64, TrackRenderState>> {
+    /// `poll_refresh_notify`'s `refreshing` CAS, and `refresh_for_test` in the same.
+    ///
+    /// With `healing`, a refresh was cut short, and may have entered changes in the
+    /// snapshot that it never queued, so every track counts as changed.
+    fn rebuild_full(&self, healing: bool) -> Result<()> {
         if self.force_rebuild_error.load(Ordering::Acquire) {
-            return Err(CoreError::BackingChanged(
+            return Err(CoreError::DerivedStateStale(
                 "forced refresh failure".to_string(),
             ));
         }
-        let (entries, snapshot) = self
+        let Rendered { entries, snapshot } = self
             .pool
             .with(|db| Self::render_entries(db, &self.template, &self.config))?;
+        let mut snap = crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot");
         let mut alloc = crate::lock::lock_or_flag(&self.inodes, &self.needs_rebuild, "inodes");
         let tree = VirtualTree::build_with_ci(&entries, &mut alloc, self.config.case_insensitive);
+        let old_tree = self.tree.load_full();
+        // The old tree has a say too: what a refresh that was cut short took out of the
+        // snapshot is still in there.
+        let mut shown = old_tree.track_ids();
+        let stale: Vec<i64> = (snap.ids().chain(snapshot.ids()))
+            .chain(shown.iter().copied())
+            .filter(|&id| healing || snap.version(id) != snapshot.version(id))
+            .collect();
+        shown.extend(tree.track_ids());
+        let shown: Vec<i64> = shown.into_iter().collect();
+        let changed_folders = self.queue_invalidations(&old_tree, &tree, &alloc, stale, &shown);
+        *snap = snapshot;
         alloc.prune_retired(&tree);
-        drop(alloc);
-        self.tree.store(Arc::new(tree));
-        Ok(snapshot)
+        self.publish_tree(tree, &changed_folders);
+        Ok(())
+    }
+
+    /// Put in the queue what a kernel may have cached that is not so once `new` is out: the
+    /// pages and attributes of the `stale` tracks, the names that led to a `moved` one
+    /// and no longer do, and the attributes of the folders that changed. Returns the folders whose entries are not the same in both trees.
+    ///
+    /// `moved` has to name every track that has another place in `new`, or none, and also
+    /// those that are only in `new`: a folder to which a song was added has lost no name.
+    ///
+    /// To be called before `new` is published, and under the locks that the snapshot is
+    /// changed under. Once either is done, comparing again finds nothing, so a refresh that
+    /// was cut short after that could never say what it had changed. The queue can.
+    fn queue_invalidations(
+        &self,
+        old: &VirtualTree,
+        new: &VirtualTree,
+        alloc: &InodeAllocator,
+        mut stale: Vec<i64>,
+        moved: &[i64],
+    ) -> Vec<u64> {
+        let gone = old.names_gone_from(new, moved.iter().copied());
+        let came = new.names_gone_from(old, moved.iter().copied());
+        let mut changed_folders: Vec<u64> = (gone.iter().chain(&came))
+            .map(|&(parent, _)| parent)
+            .collect();
+        changed_folders.sort_unstable();
+        changed_folders.dedup();
+        let names = (gone.into_iter()).map(|(parent, name)| Invalidation::Name { parent, name });
+        stale.sort_unstable();
+        stale.dedup();
+        // From the allocator, since a hidden track is in neither tree.
+        let files = (stale.into_iter())
+            .filter_map(|id| alloc.inode_of(id))
+            .map(|inode| Invalidation::File { inode });
+        // Not one that is new, or gone.
+        let folders = (changed_folders.iter())
+            .filter(|&&inode| old.is_dir(inode) && new.is_dir(inode))
+            .map(|&inode| Invalidation::Folder { inode });
+        crate::lock::lock_recover(&self.undelivered, "undelivered")
+            .extend(names.chain(files).chain(folders));
+        changed_folders
     }
 
     /// Full rebuild used to self-heal after a poisoned VFS-state lock: rebuild
     /// from the DB, publish the tree, diff for cache invalidation, and clear the
     /// flag. Bypasses the poll gates (the caller checks `needs_rebuild`).
-    pub(crate) fn force_full_rebuild(&self, on_changed: &mut impl FnMut(u64)) -> Result<bool> {
+    pub(crate) fn force_full_rebuild(
+        &self,
+        on_changed: &mut impl FnMut(Invalidation),
+    ) -> Result<bool> {
         // Read data_version before rebuilding so a successful self-heal also advances
         // the poll stamp: a write that commits mid-rebuild then leaves a newer version
         // for the next poll (one extra rebuild, never a skipped change), rather than
@@ -211,39 +330,27 @@ impl Musefs {
         // re-raises `needs_rebuild` while the rebuild below runs then survives for
         // the next poll instead of being clobbered by a trailing unconditional clear
         // (#369). On success we never clear again, so a concurrent re-raise persists.
-        let was_set = self.needs_rebuild.swap(false, Ordering::AcqRel);
-        let old_tree = self.tree.load_full();
-        let old_snapshot =
-            crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot").clone();
-        let new_snapshot = match self.rebuild_full() {
-            Ok(v) => v,
-            Err(err) => {
-                // Rebuild failed: re-arm the request we consumed so the next poll
-                // retries. Only restore when we were the one that cleared it — a
-                // concurrent re-raise has already set the flag and must not be undone.
-                if was_set {
-                    self.needs_rebuild.store(true, Ordering::Release);
-                }
-                return Err(err);
-            }
+        let mut request = RebuildRequest {
+            flag: &self.needs_rebuild,
+            pending: self.needs_rebuild.swap(false, Ordering::AcqRel),
         };
-        let new_tree = self.tree.load();
-        let live = new_tree.track_ids();
-        self.cache.retain(&live);
-        self.size_cache.retain(|k, _| live.contains(k));
-        Self::notify_changed(
-            &old_snapshot,
-            &new_snapshot,
-            &old_tree,
-            &new_tree,
-            on_changed,
-        );
-        *crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot") = new_snapshot;
+        self.rebuild_full(request.pending)?;
+        request.pending = false;
+        self.tell_of_full_rebuild(on_changed);
         self.last_seq.store(new_seq, Ordering::Release);
         self.last_data_version.store(version, Ordering::Release);
         self.refresh_gen.fetch_add(1, Ordering::AcqRel);
         self.stamp_successful_poll();
         Ok(true)
+    }
+
+    /// Drop the cached layouts of tracks that a full rebuild found gone, and pass on what it
+    /// changed.
+    fn tell_of_full_rebuild(&self, on_changed: &mut impl FnMut(Invalidation)) {
+        let live = self.tree.load().track_ids();
+        self.cache.retain(&live);
+        self.size_cache.retain(|k, _| live.contains(k));
+        self.retire_and_notify(on_changed);
     }
 
     /// Changelog-driven incremental rebuild (#69): read only the changelog rows past
@@ -253,7 +360,7 @@ impl Musefs {
     /// scan path. The tree is published here on success.
     fn rebuild_incremental(&self) -> Result<Option<IncrementalOutcome>> {
         if self.force_rebuild_error.load(Ordering::Acquire) {
-            return Err(CoreError::BackingChanged(
+            return Err(CoreError::DerivedStateStale(
                 "forced refresh failure".to_string(),
             ));
         }
@@ -265,15 +372,17 @@ impl Musefs {
             let keys = db.render_keys_for(&log.changed_ids)?;
             Ok::<_, CoreError>((log, keys))
         })?;
-        // Gap iff changes may have been pruned past the watermark: an emptied ring
-        // while we held a watermark (external truncation), or a retained window
-        // that no longer reaches back to it (min_seq > last_seq + 1; equality is
-        // an adjacent — contiguous — read, not a gap).
-        let gap = if log.max_seq == 0 {
-            last_seq > 0
-        } else {
-            log.min_seq > last_seq + 1
-        };
+        // Gap iff changes may have been pruned past the watermark: an empty ring,
+        // since something was committed and it does not say what, or a retained window
+        // that no longer reaches back to the watermark (min_seq > last_seq + 1; equality
+        // is an adjacent — contiguous — read, not a gap). musefs never empties a ring
+        // that has filled, so an empty one was emptied from outside, or belongs to a
+        // store that is new or just migrated, where a rebuild is cheap or due. It is a
+        // gap whatever the watermark says: the rebuild that follows one sets it to 0, and
+        // a ring emptied a second time was then taken for no change. A row naming no readable
+        // track is one too (#760): whatever it recorded is lost to this read, and
+        // the full rebuild is what recovers it without re-reading the row forever.
+        let gap = log.malformed || log.max_seq == 0 || log.min_seq > last_seq + 1;
         if gap {
             return Ok(None);
         }
@@ -284,7 +393,7 @@ impl Musefs {
             let snap = crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot");
             log.changed_ids
                 .iter()
-                .filter_map(|id| snap.get(id).map(|s| (*id, s.clone())))
+                .filter_map(|id| snap.shown.get(id).map(|s| (*id, s.clone())))
                 .collect()
         };
         let mut change = partition_changelog(&prev_states, &log.changed_ids, &keys);
@@ -292,8 +401,8 @@ impl Musefs {
         // Phase 3 (DB, no VFS locks): render changed ∪ added.
         let mut to_render: Vec<i64> = change.changed.clone();
         to_render.extend(change.added.iter().copied());
-        let key_of: std::collections::HashMap<i64, (i64, Format)> =
-            keys.iter().map(|&(id, cv, f)| (id, (cv, f))).collect();
+        let key_of: std::collections::HashMap<i64, (i64, &'static str)> =
+            keys.iter().map(|&(id, cv, ext)| (id, (cv, ext))).collect();
         let new_states: std::collections::HashMap<i64, TrackRenderState> = if to_render.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -301,14 +410,14 @@ impl Musefs {
             to_render
                 .iter()
                 .filter_map(|&id| {
-                    let (cv, fmt) = key_of[&id];
+                    let (cv, extension) = key_of[&id];
                     let tags = tags_by_track.remove(&id).unwrap_or_default();
-                    Self::render_one(&self.template, &self.config, fmt, &tags).map(|path| {
+                    Self::render_one(&self.template, &self.config, extension, &tags).map(|path| {
                         (
                             id,
                             TrackRenderState {
                                 content_version: cv,
-                                format: fmt,
+                                extension,
                                 path: Arc::from(path),
                             },
                         )
@@ -322,6 +431,10 @@ impl Musefs {
         // id was materialized before, so it becomes a removal; an added id never
         // was, so it just disappears from the change set. Keeps the change set and
         // `new_states` agreeing for `apply_changes` and the snapshot mutation below.
+        //
+        // An id that was not in the tree before is stale as well: it may be one that was
+        // hidden, and is still being read through a handle from before that.
+        let mut stale = change.added.clone();
         let mut vanished = Vec::new();
         change.changed.retain(|id| {
             if new_states.contains_key(id) {
@@ -336,38 +449,62 @@ impl Musefs {
 
         // Phase 4 (snapshot + inodes locks, pure CPU): mutate in place, apply delta.
         let mut snap = crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot");
-        let mut displaced = std::collections::HashMap::new();
-        for &id in &change.removed {
-            if let Some(old) = snap.remove(&id) {
-                displaced.insert(id, old);
-            }
+        for id in &change.removed {
+            snap.shown.remove(id);
         }
         for (&id, state) in &new_states {
-            if let Some(old) = snap.insert(id, state.clone()) {
-                displaced.insert(id, old);
+            let old = snap.shown.insert(id, state.clone());
+            if old.is_some_and(|old| old.content_version != state.content_version) {
+                stale.push(id);
+            }
+        }
+        stale.extend(&change.removed);
+        // A track that was hidden and is now deleted is in neither the tree nor the
+        // store, so the change set has nothing on it. So every deleted one is added here.
+        // One that the change set does have is then named twice, which does no harm.
+        let mut removed = change.removed.clone();
+        for id in &log.changed_ids {
+            snap.hidden.remove(id);
+            if !key_of.contains_key(id) {
+                stale.push(*id);
+                removed.push(*id);
+            }
+        }
+        for (&id, &(content_version, _)) in &key_of {
+            if !snap.shown.contains_key(&id) {
+                snap.hidden.insert(id, content_version);
             }
         }
 
         let mut alloc = crate::lock::lock_or_flag(&self.inodes, &self.needs_rebuild, "inodes");
-        let mut tree = (*self.tree.load_full()).clone(); // O(1) im clone
+        let old_tree = self.tree.load_full();
+        let mut tree = old_tree.tree.clone(); // O(1) im clone
+        let mut moved: Vec<i64> = change
+            .changed
+            .iter()
+            .chain(&change.removed)
+            .copied()
+            .collect();
         let applied = if self.force_apply_fail.swap(false, Ordering::AcqRel) {
             Err(crate::tree::RebuildError::TestInjected) // test injection
         } else {
-            tree.apply_changes(
-                &snap,
+            tree.apply_changes_reinserting(
+                &snap.shown,
                 &change.changed,
                 &change.added,
                 &change.removed,
                 &mut alloc,
+                &mut moved,
             )
         };
         #[allow(clippy::single_match_else)]
-        let tree = match applied {
+        let (tree, moved) = match applied {
             Ok(_) => {
                 #[cfg(debug_assertions)]
                 {
                     let mut ref_alloc = alloc.clone();
                     let mut entries: Vec<(i64, Arc<str>)> = snap
+                        .shown
                         .iter()
                         .map(|(&id, s)| (id, Arc::clone(&s.path)))
                         .collect();
@@ -382,28 +519,33 @@ impl Musefs {
                         "incremental tree diverged from build_with"
                     );
                 }
-                tree
+                (tree, moved)
             }
             Err(reason) => {
                 log::warn!(
                     "incremental tree mutation failed ({reason:?}); falling back to full rebuild"
                 );
                 let mut entries: Vec<(i64, Arc<str>)> = snap
+                    .shown
                     .iter()
                     .map(|(&id, s)| (id, Arc::clone(&s.path)))
                     .collect();
                 entries.sort_by_key(|(id, _)| *id);
-                VirtualTree::build_with_ci(&entries, &mut alloc, self.config.case_insensitive)
+                let tree =
+                    VirtualTree::build_with_ci(&entries, &mut alloc, self.config.case_insensitive);
+                // Every track has to be checked, not only those that were to move.
+                let mut shown = old_tree.track_ids();
+                shown.extend(tree.track_ids());
+                (tree, shown.into_iter().collect())
             }
         };
+        let changed_folders = self.queue_invalidations(&old_tree, &tree, &alloc, stale, &moved);
         alloc.prune_retired(&tree);
-        self.tree.store(Arc::new(tree));
+        self.publish_tree(tree, &changed_folders);
         drop(alloc);
         drop(snap);
         Ok(Some(IncrementalOutcome {
-            change,
-            displaced,
-            new_states,
+            removed,
             any_logged: !log.changed_ids.is_empty(),
             new_seq,
         }))
@@ -462,18 +604,18 @@ impl Musefs {
 
     /// See `poll_refresh_notify`; this is the no-callback form.
     pub fn poll_refresh(&self) -> Result<bool> {
-        self.poll_refresh_notify(|_| {})
+        self.poll_refresh_notify(|_: Invalidation| {})
     }
 
     /// Cheap check for external DB commits via `PRAGMA data_version`. On a change,
     /// rebuild the tree, prune cached resolutions to the live track set, invoke
-    /// `on_changed(inode)` for every inode whose track's `content_version` changed
-    /// (its served bytes changed but its path/inode is stable), then return `true`.
-    /// The version stamp is committed only after a successful rebuild.
+    /// `on_changed` for everything a kernel may have cached that is no longer so (see
+    /// [`Invalidation`]), then return `true`. The version stamp is committed only after
+    /// a successful rebuild.
     ///
     /// Single-flighted: if a rebuild is already in progress, concurrent callers
     /// return `Ok(false)` immediately.
-    pub fn poll_refresh_notify(&self, mut on_changed: impl FnMut(u64)) -> Result<bool> {
+    pub fn poll_refresh_notify(&self, mut on_changed: impl FnMut(Invalidation)) -> Result<bool> {
         // The debounce / backoff gate is shared with the cheap `poll_due`
         // pre-check the FUSE layer runs on the dispatch thread (#89).
         // A poisoned VFS-state lock scheduled a full rebuild: do it now,
@@ -488,6 +630,7 @@ impl Musefs {
                 return Ok(false);
             }
             let _guard = RefreshGuard(&self.refreshing);
+            self.finish_an_interrupted_refresh(&mut on_changed);
             return self.force_full_rebuild(&mut on_changed);
         }
 
@@ -499,7 +642,7 @@ impl Musefs {
         // connection re-dispatches a fast-failing poll on every metadata op, never
         // arming the backoff the rebuild-error paths below rely on (#369).
         let version_read = if self.force_poll_read_error.load(Ordering::Acquire) {
-            Err(CoreError::BackingChanged(
+            Err(CoreError::DerivedStateStale(
                 "forced poll-read failure".to_string(),
             ))
         } else {
@@ -529,6 +672,7 @@ impl Musefs {
         }
         // The guard clears `refreshing` on every exit path (incl. panic).
         let _guard = RefreshGuard(&self.refreshing);
+        self.finish_an_interrupted_refresh(&mut on_changed);
 
         // A folded tree can't use the incremental path (it navigates by exact
         // rendered name, which a merged/folded tree mismatches), so always
@@ -540,30 +684,24 @@ impl Musefs {
             return self.force_full_rebuild(&mut on_changed);
         }
 
-        let old_tree = self.tree.load_full();
         match self.rebuild_incremental() {
             Ok(Some(out)) => {
-                // O(changed) cache maintenance: drop exactly the removed tracks.
-                for &id in &out.change.removed {
+                // O(changed) cache maintenance: drop exactly the removed tracks. No other
+                // puts one back: see `uncache_if_gone`.
+                for &id in &out.removed {
                     self.cache.remove(id);
                     self.size_cache.remove(&id);
                 }
-                let tree = self.tree.load();
-                Self::notify_changed_delta(
-                    &out.change,
-                    &out.displaced,
-                    &out.new_states,
-                    &old_tree,
-                    &tree,
-                    &mut on_changed,
-                );
-                self.last_seq.store(out.new_seq, Ordering::Release);
-                self.last_data_version.store(version, Ordering::Release);
                 // Any logged id, not just a ChangeSet entry: an open handle
                 // caches its resolved layout — path and backing stamp included —
                 // until the generation moves, and a retarget rewrites exactly
                 // those while leaving the render key and content_version alone
                 // (#679). Re-resolving is a cheap cache hit when nothing moved.
+                if out.any_logged {
+                    self.retire_and_notify(&mut on_changed);
+                }
+                self.last_seq.store(out.new_seq, Ordering::Release);
+                self.last_data_version.store(version, Ordering::Release);
                 if out.any_logged {
                     self.refresh_gen.fetch_add(1, Ordering::AcqRel);
                 }
@@ -579,32 +717,12 @@ impl Musefs {
                 let new_seq = self
                     .pool
                     .with(|db| Ok(db.changelog_since(i64::MAX)?.max_seq))?;
-                let old_snapshot =
-                    crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot")
-                        .clone();
-                let new_snapshot = match self.rebuild_full() {
-                    Ok(v) => v,
-                    Err(err) => {
-                        *crate::lock::lock_recover(
-                            &self.last_failed_refresh,
-                            "last_failed_refresh",
-                        ) = Some(std::time::Instant::now());
-                        return Err(err);
-                    }
-                };
-                let tree = self.tree.load();
-                let live = tree.track_ids();
-                self.cache.retain(&live);
-                self.size_cache.retain(|k, _| live.contains(k));
-                Self::notify_changed(
-                    &old_snapshot,
-                    &new_snapshot,
-                    &old_tree,
-                    &tree,
-                    &mut on_changed,
-                );
-                *crate::lock::lock_or_flag(&self.snapshot, &self.needs_rebuild, "snapshot") =
-                    new_snapshot;
+                if let Err(err) = self.rebuild_full(false) {
+                    *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
+                        Some(std::time::Instant::now());
+                    return Err(err);
+                }
+                self.tell_of_full_rebuild(&mut on_changed);
                 self.last_seq.store(new_seq, Ordering::Release);
                 self.last_data_version.store(version, Ordering::Release);
                 self.refresh_gen.fetch_add(1, Ordering::AcqRel);
@@ -619,69 +737,39 @@ impl Musefs {
         }
     }
 
-    /// Fire `on_changed` for every inode that must drop kernel cache: a track whose
-    /// served bytes changed (content_version rose, path stable) and the OLD inode of
-    /// any track that was removed or whose path moved (incl. a format-only move that
-    /// did not bump content_version). Path-move detection is decoupled from
-    /// content_version. See SP2 Component 2.
-    fn notify_changed(
-        old: &HashMap<i64, TrackRenderState>,
-        new: &HashMap<i64, TrackRenderState>,
-        old_tree: &VirtualTree,
-        new_tree: &VirtualTree,
-        on_changed: &mut impl FnMut(u64),
-    ) {
-        for (tid, ns) in new {
-            if let Some(os) = old.get(tid)
-                && os.content_version != ns.content_version
-                && os.path == ns.path
-                && let Some(ino) = new_tree.inode_of_track(*tid)
-            {
-                on_changed(ino);
-            }
-        }
-        for (tid, os) in old {
-            let moved_or_gone = match new.get(tid) {
-                None => true,
-                Some(ns) => ns.path != os.path,
+    /// Make open handles take up the new layouts, then have the kernel drop what it
+    /// cached of the old: everything in the queue.
+    ///
+    /// The order is what keeps the old bytes from coming back (#838). A page that is
+    /// dropped can be read again at once, and until the generation moves an open handle
+    /// answers from its old layout; nothing would drop that page a second time. So the
+    /// generation goes first, and any read that reaches musefs from then on is served
+    /// the new layout. One that arrived before it is still waiting for its reply, with
+    /// its pages locked, and the kernel waits for those before it drops them.
+    ///
+    /// The new tree is out before either, so what replaces a dropped name is new too.
+    fn retire_and_notify(&self, on_changed: &mut impl FnMut(Invalidation)) {
+        self.layout_gen.fetch_add(1, Ordering::AcqRel);
+        // No lock is held while `on_changed` runs: it can wait for the kernel, and the
+        // kernel for a read.
+        let next = || crate::lock::lock_recover(&self.undelivered, "undelivered").pop_front();
+        while let Some(what) = next() {
+            let mut delivery = Delivery {
+                queue: &self.undelivered,
+                what: Some(what.clone()),
             };
-            if moved_or_gone && let Some(ino) = old_tree.inode_of_track(*tid) {
-                on_changed(ino);
-            }
+            on_changed(what);
+            delivery.what = None;
         }
     }
 
-    /// ChangeSet-driven counterpart of `notify_changed` (#69): same notification
-    /// rules, evaluated only over changed/removed ids. `displaced` holds the old
-    /// states the in-place mutation returned; `new_states` the fresh renders.
-    fn notify_changed_delta(
-        change: &ChangeSet,
-        displaced: &HashMap<i64, TrackRenderState>,
-        new_states: &HashMap<i64, TrackRenderState>,
-        old_tree: &VirtualTree,
-        new_tree: &VirtualTree,
-        on_changed: &mut impl FnMut(u64),
-    ) {
-        for &id in &change.changed {
-            let (Some(os), Some(ns)) = (displaced.get(&id), new_states.get(&id)) else {
-                continue;
-            };
-            if os.content_version != ns.content_version
-                && os.path == ns.path
-                && let Some(ino) = new_tree.inode_of_track(id)
-            {
-                on_changed(ino);
-            }
-            if ns.path != os.path
-                && let Some(ino) = old_tree.inode_of_track(id)
-            {
-                on_changed(ino);
-            }
-        }
-        for &id in &change.removed {
-            if let Some(ino) = displaced.get(&id).and_then(|_| old_tree.inode_of_track(id)) {
-                on_changed(ino);
-            }
+    /// Pass on what a refresh left in the queue because a panic cut it short. Neither the
+    /// snapshot nor the tree has it any more, so no refresh after it would find it. This
+    /// does not wait for the new refresh to work out: that can fail, again and again, and
+    /// the tree that the queue belongs to is being served already.
+    fn finish_an_interrupted_refresh(&self, on_changed: &mut impl FnMut(Invalidation)) {
+        if !crate::lock::lock_recover(&self.undelivered, "undelivered").is_empty() {
+            self.retire_and_notify(on_changed);
         }
     }
 
@@ -692,17 +780,17 @@ impl Musefs {
         *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") = None;
     }
 
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn force_rebuild_errors_for_test(&self, fail: bool) {
         self.force_rebuild_error.store(fail, Ordering::Release);
     }
 
-    #[doc(hidden)]
-    pub fn force_poll_read_errors_for_test(&self, fail: bool) {
+    #[cfg(test)]
+    pub(crate) fn force_poll_read_errors_for_test(&self, fail: bool) {
         self.force_poll_read_error.store(fail, Ordering::Release);
     }
 
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn force_apply_failure_for_test(&self, on: bool) {
         self.force_apply_fail.store(on, Ordering::Release);
     }
@@ -718,31 +806,39 @@ impl Musefs {
     /// How many polls took the changelog-gap full-rebuild path. Test-only
     /// observability: the gap and incremental paths produce identical trees, so
     /// only this counter distinguishes them.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn gap_fallbacks_for_test(&self) -> u64 {
         self.gap_fallbacks.load(Ordering::Acquire)
     }
 
-    #[doc(hidden)]
-    pub fn mark_needs_rebuild_for_test(&self) {
+    #[cfg(test)]
+    pub(crate) fn mark_needs_rebuild_for_test(&self) {
         self.needs_rebuild
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[doc(hidden)]
-    pub fn needs_rebuild_is_set_for_test(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn needs_rebuild_is_set_for_test(&self) -> bool {
         self.needs_rebuild
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[doc(hidden)]
+    /// Whether a refresh is under way. It is from before the new tree is published
+    /// until every notification has been sent, so a caller that sees its change in
+    /// the tree and then `false` here knows that the refresh is over.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refresh_in_progress_for_test(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn lookup_track_inode_for_test(&self, track_id: i64) -> Option<u64> {
         self.tree.load().inode_of_track(track_id)
     }
 
     /// Backdates `last_poll` so the next `poll_refresh` is past the debounce
     /// window, letting tests cross the window deterministically without sleeping.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn expire_poll_debounce_for_test(&self) {
         let past = std::time::Instant::now()
             .checked_sub(self.poll_interval)
@@ -752,16 +848,16 @@ impl Musefs {
 
     /// Stamps a failed-refresh time of "now" so the backoff gate is active, for
     /// tests exercising `poll_due`'s backoff branch without a real failure.
-    #[doc(hidden)]
-    pub fn fail_refresh_now_for_test(&self) {
+    #[cfg(test)]
+    pub(crate) fn fail_refresh_now_for_test(&self) {
         *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
             Some(std::time::Instant::now());
     }
 
     /// Backdates the failed-refresh stamp past the retry-backoff window so the
     /// backoff gate no longer blocks (companion to `expire_poll_debounce_for_test`).
-    #[doc(hidden)]
-    pub fn expire_refresh_backoff_for_test(&self) {
+    #[cfg(test)]
+    pub(crate) fn expire_refresh_backoff_for_test(&self) {
         let past = std::time::Instant::now()
             .checked_sub(self.refresh_retry_backoff)
             .expect("refresh_retry_backoff exceeds monotonic clock base");

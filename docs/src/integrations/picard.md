@@ -1,7 +1,7 @@
 # musefs-picard
 
 A [MusicBrainz Picard](https://picard.musicbrainz.org/) plugin that syncs your
-Picard metadata (tags + front cover) into a [musefs](../introduction.md) SQLite
+Picard metadata (tags + cover art) into a [musefs](../introduction.md) SQLite
 store, so a live musefs mount shows a re-tagged view of your library **without
 rewriting any audio**.
 
@@ -11,32 +11,47 @@ Picard has no way to redirect its Save to a database, so this plugin adds a
 **context-menu action** instead: match/edit as usual, then right-click your
 selection → **"Sync to musefs"** *instead of* pressing Save. The plugin:
 
-1. runs `musefs scan` on each selected file to create/refresh its track row and
-   structural columns (the offsets only musefs can compute), then
-2. writes Picard's tags and front cover into the store, keyed by the file's
+1. runs `musefs scan` on the selected files, to create the track rows they lack
+   with their structural columns (the offsets only musefs can compute), and
+   `musefs revalidate`, to re-probe any that changed on disk, then
+2. writes Picard's tags and cover art into the store, keyed by the file's
    canonical real path.
 
 musefs's auto-refresh surfaces the change at the mount with no remount. The
 audio file is never saved by Picard.
 
-## Install (local / development)
+## Which Picard
 
-Picard loads "folder plugins" from its plugins directory. Copy (or symlink) the
-`musefs/` folder there:
+| Picard | Status |
+| ------ | ------ |
+| 3.x | Supported. |
+| 2.x | Supported, but **deprecated**: a later musefs release will drop it. Its last release, 2.13.3, is from February 2025. |
 
-- Linux: `~/.config/MusicBrainz/Picard/plugins/`
-- macOS: `~/Library/Preferences/MusicBrainz/Picard/plugins/`
-- Windows: `%APPDATA%\MusicBrainz\Picard\plugins\`
+The same folder works in both, but each keeps its own settings, so set the options again
+after moving to Picard 3. Earlier releases of this plugin do not load in any
+Picard: if you installed one and never saw its menu entry, that is why. Replace the
+folder with this one.
+
+## Install
+
+Picard loads plugins from a folder in its own data directory. Picard 3 uses another
+one than Picard 2 did:
+
+| | Picard 3 | Picard 2 |
+| - | -------- | -------- |
+| Linux | `~/.local/share/MusicBrainz/Picard/plugins3/` | `~/.config/MusicBrainz/Picard/plugins/` |
+| macOS | `~/Library/Application Support/MusicBrainz/Picard/plugins3/` | `~/Library/Preferences/MusicBrainz/Picard/plugins/` |
+| Windows | `%APPDATA%\MusicBrainz\Picard\plugins3\` | `%LOCALAPPDATA%\MusicBrainz\Picard\plugins\` |
+
+Copy (or symlink) the `musefs/` folder there and restart Picard. For Picard 3 on Linux:
 
 ```bash
-cp -r contrib/picard/musefs ~/.config/MusicBrainz/Picard/plugins/
+mkdir -p ~/.local/share/MusicBrainz/Picard/plugins3
+cp -r contrib/picard/musefs ~/.local/share/MusicBrainz/Picard/plugins3/
 ```
 
-The `musefs/_common/` subfolder is the vendored `python-musefs` library, copied
-in so the plugin folder is self-contained (Picard does not install plugin
-dependencies). It is committed; you don't need to do anything to use it. If you
-change the shared library, re-run `python contrib/python-musefs/vendor_to_picard.py`
-and commit the refreshed copy — CI's drift guard enforces it.
+Picard 3 can also install a plugin from a git URL. That does not work with the musefs
+repository, because Picard looks for the plugin at the top of it.
 
 Then enable **musefs sync** in Options → Plugins, and configure it in
 Options → musefs sync:
@@ -44,8 +59,9 @@ Options → musefs sync:
 - **musefs DB path** — path to the musefs SQLite store (required).
 - **musefs binary** — the `musefs` executable (PATH name or full path), used to
   auto-create rows. Default `musefs`.
-- **Run `musefs scan` before syncing** — autoscan toggle (default on). With it
-  off, run `musefs scan` yourself first or the sync errors on a missing DB.
+- **Run `musefs scan` and `musefs revalidate` before syncing** — autoscan toggle
+  (default on). With it off, run `musefs scan` yourself first or the sync errors
+  on a missing DB, and `musefs revalidate` after a file changes on disk.
 - **Extra field map** — optional `key=value` list mapping additional or custom
   Picard tag names to musefs store keys (applied verbatim, last-wins, on top of
   the automatic full-tag-set sync), e.g. `mymood=mood`.
@@ -58,25 +74,36 @@ settings (handy for testing).
 1. `musefs mount ~/mnt --db ~/musefs.db --template '$albumartist/$album/$tracknumber - $title'`
 2. In Picard, match/cluster an album as usual.
 3. Right-click the album/files → **Sync to musefs**.
-4. Browse `~/mnt` — the files show Picard's tags and cover, audio byte-identical.
+4. The plugin reports the result, or why it failed, in Picard's log (in the Help
+   menu), not on screen.
+5. Browse `~/mnt` — the files show Picard's tags and cover, audio byte-identical.
 
 ## Notes
 
-- **Front cover only:** the first front-cover image Picard holds is synced.
-  Picard art wins when present; otherwise any art `musefs scan` ingested from
-  the file's embedded picture is preserved. Re-syncing a file with no Picard
-  art lets the embedded picture re-seed when autoscan is on (musefs scan
-  re-reads the file); with autoscan off, existing art is left untouched.
-- **Tags are fully replaced** with Picard's view on every sync.
-- **Field coverage:** every populated Picard tag is synced under its canonical
-  musefs (on-disk) key — all MusicBrainz IDs, sort and performer/credit fields,
-  movement, totals, and any custom field; multi-values expand and per-role
-  performers fold to `Name (Role)`. Picard's hidden `~` internals (length,
-  rating, …) are never written.
-- **Orphaned art:** replacing art can orphan old blobs; `musefs revalidate --prune`
-  garbage-collects them.
-- **Schema version:** the plugin refuses to run if the DB's `user_version`
-  differs from the version it targets — rebuild the store after upgrading musefs.
+- **Tags are replaced as a whole.** After a sync, the track has the tags that Picard shows. All of them are synced:
+  MusicBrainz ids, sort names, credits, movements, totals and custom tags, with each value of a tag that has several.
+  Performers are written as `Name (Role)`. Picard's hidden ones, which begin with `~`, are not written.
+- **Credits in an MP3 or a WAV** replace the old ones, unless those are
+  [stored whole](../formats/mp3.md#credits), as in a store from before 2.0.0.
+- **Cover art:** every picture that Picard would save is synced, in its order, with its type (front, back, booklet or
+  medium, and otherwise Other) and its comment. One that is too large for the store is left out. **If Picard has none,
+  those in the store stay.** To go back to the picture in the file, remove the pictures of the song in
+  Picard, run `musefs scan --force` on the file, and sync again. With a picture still in Picard, the sync would put that
+  one back.
+- **If you save a file in Picard after all**, it has changed on disk, and the mount refuses it. Sync it again, or run
+  `musefs revalidate` over it.
+- **Art that nothing uses any more** goes with a `musefs revalidate --prune` over the library. Given single files, only
+  if that deletes a track.
+- **If the plugin says that the version does not fit**, the message says which side is behind: upgrade the plugin, or run
+  [`musefs migrate`](../guide/upgrading.md).
+
+## Working on the plugin
+
+The `musefs/_common/` subfolder is the vendored `python-musefs` library, copied
+in so the plugin folder is self-contained (Picard does not install plugin
+dependencies). It is committed; you don't need to do anything to use it. If you
+change the shared library, re-run `python contrib/python-musefs/vendor_to_picard.py`
+and commit the refreshed copy — CI's drift guard enforces it.
 
 ## Tests
 
@@ -85,37 +112,53 @@ cd contrib/picard
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-python -m pytest                 # unit + integration (no Picard, no Rust binary)
-python -m pytest -m musefs_bin   # path-matching gate vs the real `musefs` binary
+python -m pytest                 # unit + integration + the binary gate (no Picard)
+python -m pytest -m musefs_bin   # just the gate vs the real `musefs` binary
 ```
 
 The `musefs_bin` gate shells out to the real `musefs` binary, so build it first
-from the repo root (`cargo build`). It is deselected from the default run and
-skips cleanly if the binary is absent.
+from the repo root (`cargo build`) — it warns if the binary is older than the
+Rust sources. It **runs by default**: it is the only tier that sees the real
+schema rather than a fixture's, so a store-shape change breaks it and nothing
+else. Where the binary is absent it skips cleanly, so a Rust toolchain is not
+required to work on the plugin.
 
-### Real-Picard (pytest-qt) tests
+### Tests against a real Picard
 
-The adapter (`musefs/__init__.py`) is exercised against a real Picard + PyQt5
-install, headless. Picard isn't a clean pip wheel, so use the distro package and
-bind a uv venv to the system Python it targets:
+The adapter (`musefs/__init__.py`) is tested against a real Picard, headless. CI runs
+all of it on Picard 2 and on Picard 3 for every pull request that changes code, and
+again before a release. There are two tiers:
+
+- **Unit tests**, which import the plugin from the path. Without Picard they skip.
+- **`e2e`**, which runs the plugin the way you do. It copies the folder where this
+  page says, starts the Picard application, enables the plugin, sets its options, edits
+  a file, picks **Sync to musefs** from the context menu, and reads the tags, the cover
+  and the audio from a real mount. It also needs the `musefs` binary, `ffmpeg` and
+  `/dev/fuse`.
+
+Run both from the root of the repository, in an environment whose Python can import
+Picard:
 
 ```bash
-sudo apt-get install -y picard                              # Picard at /usr/lib/picard + system PyQt5
-uv venv --system-site-packages --python "$(which python3)"  # match apt Picard's C-ext interpreter
-uv pip install -e 'contrib/picard[test]'                    # test extra includes pytest-qt
-PYTHONPATH=/usr/lib/picard QT_QPA_PLATFORM=offscreen \
-  .venv/bin/python -m pytest contrib/picard/tests -v
+pip install -r contrib/picard/requirements-picard3.txt -r contrib/picard/requirements.txt
+cargo build
+QT_QPA_PLATFORM=offscreen python -m pytest contrib/picard/tests
+QT_QPA_PLATFORM=offscreen python -m pytest contrib/picard/tests -m e2e
 ```
 
-These tests `importorskip("picard")`, so on a machine without Picard they skip
-cleanly and only the Qt-free `_core` tests run.
+On Linux that builds Picard from source, which needs a C compiler and gettext. Your
+distribution's Picard works as well, from a virtual environment made with
+`--system-site-packages`; Debian and Ubuntu also need `PYTHONPATH=/usr/lib/picard`.
+
+A test that cannot find Picard skips. `MUSEFS_REQUIRE_PICARD=3` (or `2`) makes a
+missing or different Picard an error, which is how CI makes sure they ran.
 
 ### Manual smoke test (full GUI round-trip)
 
 1. `cargo build` and create a store: `musefs scan /path/to/album --db /tmp/m.db`.
 2. Copy the plugin into Picard's plugins dir; enable it; set DB path `/tmp/m.db`.
 3. Load the album in Picard, change a tag (e.g. title), add a front cover.
-4. Right-click → **Sync to musefs**; confirm the status bar / log reports
+4. Right-click → **Sync to musefs**; confirm Picard's log reports
    `synced=N`.
 5. `musefs mount /tmp/mnt --db /tmp/m.db` and verify the mounted file carries the
    new tag and cover, with byte-identical audio.

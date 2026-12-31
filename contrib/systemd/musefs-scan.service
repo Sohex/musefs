@@ -6,8 +6,27 @@ Documentation=https://github.com/Sohex/musefs
 Type=oneshot
 EnvironmentFile=-%h/.config/musefs/musefs.conf
 Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin
-# Scan target(s) are not env-configurable; set your library path here.
-ExecStart=musefs revalidate %h/Music --prune
+
+# Copy the database first. Needs sqlite3, installed and on the PATH that this unit runs with.
+#ExecStartPre=sqlite3 -readonly %h/.local/share/musefs/library.db ".backup '%h/.local/share/musefs/library.db.bak'"
+
+# Set your library path at the end of the line; it can be several. So can a folder to leave
+# out, such as one this user may not read, which makes the unit fail: --exclude lost+found
+#
+# `scan` adds new files, and finds those that were moved. It makes the store if there is none.
+# `revalidate` then refreshes what changed on disk. It runs even if the scan had failures, and
+# the unit fails if either did. Neither deletes a track.
+ExecStart=/bin/sh -c 'musefs scan "$$@"; scan=$$?; musefs revalidate "$$@" && exit $$scan' sh %h/Music
+
+# To also delete the tracks of files that are gone, use this line in place of the one above.
+#  - You want it if you delete music now and then: the mount goes on listing a file that is
+#    gone, and it cannot be played.
+#  - You do not want it if you edit tags in musefs and part of the library can be away, or if
+#    you tag and rename files yourself: a deleted track takes its edited tags with it, and
+#    nobody is there to look at what goes. By hand, `--prune --dry-run` shows that first.
+# It prunes only after a scan without failures. Name a drive that is mounted inside the library as
+# a target too (`sh %h/Music %h/Music/usb`), so that its tracks are kept while it is away.
+#ExecStart=/bin/sh -c 'musefs scan "$$@" && musefs revalidate --prune "$$@"' sh %h/Music
 
 # --- Sandbox -------------------------------------------------------------
 # The scanner creates no FUSE mount, so it can take a strong systemd sandbox

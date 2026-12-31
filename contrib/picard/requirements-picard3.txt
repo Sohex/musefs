@@ -1,0 +1,3 @@
+# The Picard 3 the plugin is tested against (scripts/test-picard.sh). Dependabot
+# keeps it current; the plugin itself does not install Picard.
+picard==3.0.6

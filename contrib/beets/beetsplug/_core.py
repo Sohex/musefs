@@ -5,24 +5,82 @@ The shared store/scan/sync contract lives in the ``musefs_common`` package
 album cover art into ``Record``s. ``musefs.py`` holds the BeetsPlugin adapter.
 """
 
+import json
 import os
 
 from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_mime
 
-MANAGED_FLEXATTR = "musefs_managed"
+MANAGED_FLEXATTR = "musefs_managed_keys"
+# Where the releases before 2.0.0 kept theirs, in a form that does not tell from this one.
+OLD_MANAGED_FLEXATTR = "musefs_managed"
 
 
-def read_managed(item):
-    """Parse the per-item ``musefs_managed`` flexattr into a list of keys."""
-    raw = getattr(item, MANAGED_FLEXATTR, None)
+def _fold(key):
+    """``key`` as the store compares it: without regard to the case of ASCII letters."""
+    return key.encode("utf-8", "surrogateescape").lower()
+
+
+def read_managed(item, extra_fields=None):
+    """The keys that the plugin has written for ``item``, and whether that is all of them.
+
+    A sync deletes by these. It is not all if there is a list from before 2.0.0 that can be
+    read in two ways, or in none: its keys were joined by commas, which a key can have in it,
+    and part of one can be the name of a tag that something else wrote (#848)."""
+    try:
+        keys = json.loads(getattr(item, MANAGED_FLEXATTR, None) or "[]")
+    except ValueError:
+        keys = None
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        return [], False  # someone else changed it
+    raw = getattr(item, OLD_MANAGED_FLEXATTR, None)
     if not raw:
-        return []
-    return [k for k in str(raw).split(",") if k]
+        return keys, True
+    old = _split_old_list(str(raw), _old_keys(item), set((extra_fields or {}).values()))
+    return sorted({*keys, *(old or ())}), old is not None
+
+
+def _split_old_list(raw, own, mapped):
+    """The keys that joined by commas are ``raw``, or None unless there is one answer. Each is
+    in ``own`` or in ``mapped``, and they were sorted, without any twice."""
+    names = raw.split(",")
+    lengths = {1} | {key.count(",") + 1 for key in mapped}
+    # For each place in the list, the keys that can end there: in how many ways, of which more
+    # than two are two, and with which key before.
+    ends = [{} for _ in range(len(names) + 1)]
+    ends[0][""] = 1, None
+    for start, before in enumerate(ends):
+        for end in (start + n for n in lengths if before and start + n <= len(names)):
+            key = ",".join(names[start:end])
+            fits = [last for last in before if start == 0 or last < key]
+            if fits and (key in own or key in mapped):
+                ends[end][key] = min(2, sum(before[last][0] for last in fits)), fits[0]
+    if sum(ways for ways, _ in ends[-1].values()) != 1:
+        return None
+    keys, end = [], len(names)
+    (key,) = ends[-1]
+    while end:
+        keys.append(key)
+        end, key = end - key.count(",") - 1, ends[end][key][1]
+    return keys[::-1]
+
+
+def _old_keys(item):
+    """Every key that a release before 2.0.0 wrote for a beets field, and no other. By the
+    tables of that time: what they say must not change with those of today."""
+    fields = set(getattr(item, "_media_tag_fields", ())) | set(FALLBACK_TAG_FIELDS)
+    # Beets of that time had some that it now has only as a list, or not at all.
+    fields |= set(_OLD_TWINS.values()) | set(_OLD_RENAME)
+    fields -= {"year", "month", "day"}
+    # A list went under the name of its singular, but for these three.
+    fields -= set(_OLD_TWINS)
+    keys = {_OLD_RENAME.get(field, field.lower()) for field in fields - {"albumtype"}}
+    # 1.0.0 did not rename the first three. `albumtype` got its name with 2.0.0.
+    return keys | {"artist_sort", "albumartist_sort", "comp", "albumtype", "date", "beets_path"}
 
 
 def format_managed(keys):
-    """Serialize a managed key set: sorted, de-duplicated, comma-joined."""
-    return ",".join(sorted(set(keys)))
+    """Serialize a managed key set: JSON, sorted, without duplicates."""
+    return json.dumps(sorted(set(keys)), ensure_ascii=False)
 
 
 def persist_managed(writes):
@@ -31,6 +89,8 @@ def persist_managed(writes):
     fires ``after_write``, which would re-enter the plugin's reconcile loop."""
     for item, keys in writes:
         item[MANAGED_FLEXATTR] = format_managed(keys)
+        if getattr(item, OLD_MANAGED_FLEXATTR, None):
+            item[OLD_MANAGED_FLEXATTR] = ""
         item.store()
 
 
@@ -53,12 +113,64 @@ RENAME = {
     "artist_sort": "artistsort",
     "albumartist_sort": "albumartistsort",
     "comp": "compilation",
+    "albumtype": "releasetype",
+    "albumstatus": "releasestatus",
+    "catalognum": "catalognumber",
+    "composer_sort": "composersort",
+    "country": "releasecountry",
+    "disctitle": "discsubtitle",
+    "encoder": "encodedby",
+    "initial_key": "initialkey",
 }
 
-# plural beets list field -> the singular beets field it collapses onto. The
-# plural wins when present; both resolve to one output key (via RENAME below) and
+# plural beets list field -> the singular beets field it shares a tag with. The
+# plural wins when present; both resolve to one output key (via RENAME above) and
 # are emitted once so a value is never written twice.
 TWINS = {
+    "genres": "genre",
+    "composers": "composer",
+    "lyricists": "lyricist",
+    "arrangers": "arranger",
+    "remixers": "remixer",
+    "mb_artistids": "mb_artistid",
+    "mb_albumartistids": "mb_albumartistid",
+    "albumtypes": "albumtype",
+}
+
+# Lists with a tag of their own. The singular is another tag, with all of them in one text:
+# "A feat. B".
+OWN_LISTS = {
+    "artists",
+    "albumartists",
+    "artists_sort",
+    "albumartists_sort",
+    "artists_credit",
+    "albumartists_credit",
+}
+
+# RENAME and TWINS as the releases before 2.0.0 had them, to read the lists of keys that they
+# left. These are a record, and do not change.
+_OLD_RENAME = {
+    "track": "tracknumber",
+    "disc": "discnumber",
+    "comments": "comment",
+    "rg_track_gain": "replaygain_track_gain",
+    "rg_album_gain": "replaygain_album_gain",
+    "rg_track_peak": "replaygain_track_peak",
+    "rg_album_peak": "replaygain_album_peak",
+    "mb_trackid": "musicbrainz_trackid",
+    "mb_albumid": "musicbrainz_albumid",
+    "mb_artistid": "musicbrainz_artistid",
+    "mb_albumartistid": "musicbrainz_albumartistid",
+    "mb_releasegroupid": "musicbrainz_releasegroupid",
+    "mb_releasetrackid": "musicbrainz_releasetrackid",
+    "mb_workid": "musicbrainz_workid",
+    "artist_sort": "artistsort",
+    "albumartist_sort": "albumartistsort",
+    "comp": "compilation",
+    "albumtype": "releasetype",
+}
+_OLD_TWINS = {
     "artists": "artist",
     "albumartists": "albumartist",
     "genres": "genre",
@@ -72,8 +184,8 @@ TWINS = {
     "albumartists_credit": "albumartist_credit",
 }
 
-# Assembled into `date`; never emitted under their own names.
-_DATE_PARTS = ("year", "month", "day")
+# Assembled into `date` and `originaldate`; emitted under their own names only by `fields:`.
+_DATE_PARTS = ("year", "month", "day", "original_year", "original_month", "original_day")
 
 # Output keys dropped when their numeric value is zero, because beets uses 0 as
 # the "unset" sentinel for these integer fields, so a stored 0 is noise rather
@@ -87,9 +199,6 @@ _DROP_IF_ZERO = {
     "disctotal",
     "compilation",
     "bpm",
-    "original_year",
-    "original_month",
-    "original_day",
 }
 
 # Used when an item has no _media_tag_fields (older beets / non-beets test stubs).
@@ -120,12 +229,19 @@ def _fmt_peak(value):
     return f"{float(value):.6f}"
 
 
+def _fmt_r128(value):
+    # As beets writes it: in 256ths of a decibel.
+    return str(round(float(value) * 256))
+
+
 # Per-output-key value formatters: the explicit exceptions to default stringify.
 FORMATTERS = {
     "replaygain_track_gain": _fmt_db,
     "replaygain_album_gain": _fmt_db,
     "replaygain_track_peak": _fmt_peak,
     "replaygain_album_peak": _fmt_peak,
+    "r128_track_gain": _fmt_r128,
+    "r128_album_gain": _fmt_r128,
 }
 
 
@@ -174,22 +290,29 @@ def _to_int(value):
         return 0
 
 
-def _format_date(item):
-    year = _to_int(getattr(item, "year", 0))
+def _format_date(item, prefix=""):
+    """The date in ``year``, ``month`` and ``day``, as far as it is known."""
+    year, month, day = (
+        _to_int(getattr(item, prefix + part, 0)) for part in ("year", "month", "day")
+    )
     if not year:
         return None
-    month = _to_int(getattr(item, "month", 0))
-    day = _to_int(getattr(item, "day", 0))
-    if month and day:
-        return f"{year:04d}-{month:02d}-{day:02d}"
-    return f"{year:04d}"
+    if not month:
+        return f"{year:04d}"
+    return f"{year:04d}-{month:02d}" + (f"-{day:02d}" if day else "")
+
+
+def _is_mp4(item):
+    path = os.fsdecode(getattr(item, "path", None) or "")
+    return path.lower().endswith((".m4a", ".m4b", ".mp4"))
 
 
 def map_fields(item, extra_fields=None):
     """Map a beets item to a list of (musefs_key, value) pairs covering every tag
     beets writes to a file (``item._media_tag_fields``), renamed to canonical
     keys, multi-values expanded, file facts excluded automatically. ``extra_fields``
-    (the ``fields:`` config) is a final ``beets_field -> store_key`` override layer."""
+    (the ``fields:`` config) is a final ``beets_field -> store_key`` override layer. It
+    wins over a key that differs only in letter case, since a file would have both."""
     field_names = list(getattr(item, "_media_tag_fields", FALLBACK_TAG_FIELDS))
     # Process plural twins before singulars so the plural list wins its key.
     ordered = sorted(field_names, key=lambda f: (f not in TWINS, f))
@@ -218,9 +341,14 @@ def map_fields(item, extra_fields=None):
         if values:
             emitted[key] = values
 
-    date = _format_date(item)
-    if date:
-        emitted.setdefault("date", [date])
+    for key, prefix in (("date", ""), ("originaldate", "original_")):
+        date = _format_date(item, prefix)
+        if date:
+            emitted.setdefault(key, [date])
+
+    # The one tag for which beets has another name in an M4A than elsewhere.
+    if "remixer" in emitted and _is_mp4(item):
+        emitted["REMIXERS"] = emitted.pop("remixer")
 
     if extra_fields:
         for beets_field, store_key in extra_fields.items():
@@ -228,8 +356,12 @@ def map_fields(item, extra_fields=None):
             for raw in _iter_values(getattr(item, beets_field, None)):
                 if raw is None or (isinstance(raw, str) and not raw.strip()):
                     continue
+                if beets_field in _DATE_PARTS and not _to_int(raw):
+                    continue  # not known
                 values.append(_stringify(raw, store_key))
             if values:
+                for key in [k for k in emitted if _fold(k) == _fold(store_key)]:
+                    del emitted[key]
                 emitted[store_key] = values  # override (last wins)
 
     return [(key, value) for key, values in emitted.items() for value in values]
@@ -260,11 +392,11 @@ def _read_album_art(item, cache, stats):
     key = realpath_key(artpath)
     if key in cache:
         return cache[key]
-    # Use the raw realpath, not realpath_key's lossy U+FFFD form: the file is
-    # only opened and extension-sniffed, not matched against the DB.
-    real = os.path.realpath(artpath)
+    # `key` is the canonical path itself now, not a lossy rendering of it
+    # (#680), so it opens the file directly — there is no second realpath to
+    # keep in step with it.
     try:
-        with open(real, "rb") as fh:
+        with open(key, "rb") as fh:
             data = fh.read()
     except OSError:
         stats.skipped_art += 1
@@ -274,7 +406,7 @@ def _read_album_art(item, cache, stats):
         stats.skipped_art += 1
         cache[key] = None
         return None
-    art = (data, sniff_mime(data, os.fsdecode(real)))
+    art = (data, sniff_mime(data, key))
     cache[key] = art
     return art
 
@@ -283,9 +415,11 @@ def _computed_path(item):
     """Beets' library-relative path for ``item``, decoded to a SQLite-safe str
     with the file extension removed (musefs re-appends it at render time).
 
-    Mirrors ``realpath_key``'s lossy normalization (U+FFFD for undecodable
-    bytes) so the value is always valid UTF-8, but without realpath's on-disk
-    resolution. Returns "" when beets yields no usable path.
+    This one *stays* lossy, and deliberately: it is a template value written to
+    a ``TEXT`` tag column, not a path used to find a file. It names no row and
+    opens nothing, so `U+FFFD` for an undecodable byte is the right answer —
+    unlike `realpath_key`, which had to stop doing that once the store began
+    holding real path bytes (#680). Returns "" when beets yields no usable path.
     """
     raw = item.destination(relative_to_libdir=True)
     decoded = os.fsdecode(raw)
@@ -307,20 +441,21 @@ def _computed_path_or_skip(item, log):
         return ""
 
 
-def build_records(items, *, fields=None, stats, write_path=True, restore_backing=False, log=None):
+def build_records(items, *, fields=None, stats, write_path=True, restored=(), log=None):
     """Build ``Record``s for beets items and the parallel managed-key writes.
 
     Returns ``(records, managed_writes)`` where ``managed_writes`` is a list of
     ``(item, managed_keys)`` the caller persists *after a successful commit* via
-    ``persist_managed``.
+    ``persist_managed``, leaving out any whose record was not written.
 
-    ``musefs_managed`` is an *accumulating* set (keys ever managed): each record's
+    ``musefs_managed_keys`` is an *accumulating* set (keys ever managed): each record's
     ``delete_keys`` is ``prev - keys(M)`` and the persisted set is the union
     ``prev | keys(M)``, so a key dropped from M stays a tombstone and keeps getting
-    re-deleted on every sync until it re-enters M or ``restore_backing`` clears it.
-    Under ``restore_backing`` no keys are deleted and the set is reset to ``keys(M)``
-    (tombstones forgotten), so restored backing values stay visible."""
+    re-deleted on every sync until it re-enters M. For an item whose path is in
+    ``restored``, whose own tags are back in the store, no keys are deleted and the set is
+    reset to ``keys(M)`` (tombstones forgotten), so that they stay visible."""
     records = []
+    unclear = 0
     managed_writes = []
     art_cache = {}
     for item in items:
@@ -328,15 +463,19 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
         pairs = map_fields(item, fields)
         if write_path:
             path = _computed_path_or_skip(item, log)
-            if path:
+            # A field mapped to this key wins, as over any other.
+            if path and all(_fold(key) != _fold("beets_path") for key, _ in pairs):
                 pairs.append(("beets_path", path))
         keys_now = {key for key, _ in pairs}
-        prev = set(read_managed(item))
-        if restore_backing:
+        prev, clear = read_managed(item, fields)
+        prev = set(prev)
+        unclear += not clear
+        if os.fsdecode(item.path) in restored:
             delete_keys = []
             managed = sorted(keys_now)
         else:
-            delete_keys = sorted(prev - keys_now)
+            written = {_fold(key) for key in keys_now}
+            delete_keys = sorted(key for key in prev if _fold(key) not in written)
             managed = sorted(prev | keys_now)
         records.append(
             Record(
@@ -347,4 +486,10 @@ def build_records(items, *, fields=None, stats, write_path=True, restore_backing
             )
         )
         managed_writes.append((item, managed))
+    if unclear and log is not None:
+        log.warning(
+            "musefs: the list of the tags that the plugin wrote is not clear for {} track(s), "
+            "mostly one from before 2.0.0, so nothing is deleted by it",
+            unclear,
+        )
     return records, managed_writes

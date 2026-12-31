@@ -9,12 +9,16 @@ from musefs_common import (
     SyncStats,
     connect,
     merge_tags,
+    path_param,
+    prune_missing,
     replace_tags,
     replace_track_art,
     sync_files,
     sync_one,
     upsert_art,
 )
+from musefs_common import store as store_module
+from musefs_common import sync as sync_module
 
 
 class _FailInsert(sqlite3.Connection):
@@ -106,16 +110,16 @@ def test_replace_track_art_atomic_on_fk_violation(db_path):
     conn = _autocommit(db_path)  # FK on, autocommit; no failure injection needed
     try:
         tid = insert_track(conn, "/m/a.flac")
-        art_id = upsert_art(conn, JPEG, "image/jpeg")
-        replace_track_art(conn, tid, [(art_id, 3, "")])
+        art_id = upsert_art(conn, JPEG)
+        replace_track_art(conn, tid, [(art_id, 3, "", "image/png")])
         before_cv = conn.execute(
             "SELECT content_version FROM tracks WHERE id = ?", (tid,)
         ).fetchone()[0]
         # 999999 has no row in `art`: the INSERT (after the DELETE) trips the FK.
         with pytest.raises(sqlite3.IntegrityError):
-            replace_track_art(conn, tid, [(999999, 3, "")])
+            replace_track_art(conn, tid, [(999999, 3, "", "image/png")])
         rows = conn.execute(
-            "SELECT art_id, picture_type, ordinal FROM track_art WHERE track_id = ?", (tid,)
+            "SELECT art_id, picture_type, mime, ordinal FROM track_art WHERE track_id = ?", (tid,)
         ).fetchall()
         after_cv = conn.execute(
             "SELECT content_version FROM tracks WHERE id = ?", (tid,)
@@ -123,7 +127,7 @@ def test_replace_track_art_atomic_on_fk_violation(db_path):
     finally:
         conn.close()
     # The DELETE + the content_version trigger bump both rolled back with the FK failure.
-    assert rows == [(art_id, 3, 0)]
+    assert rows == [(art_id, 3, "image/png", 0)]
     assert after_cv == before_cv
 
 
@@ -174,7 +178,7 @@ def test_sync_files_deferred_batch_commits_atomically(db_path):
             path: check.execute(
                 "SELECT value FROM tags t JOIN tracks tr ON tr.id = t.track_id "
                 "WHERE tr.backing_path = ? AND t.key = 'title'",
-                (path,),
+                (path_param(path),),
             ).fetchone()[0]
             for path in ("/m/a.flac", "/m/b.flac")
         }
@@ -206,3 +210,97 @@ def test_sync_files_deferred_batch_rolls_back_as_unit(db_path):
         assert check.execute("SELECT COUNT(*) FROM tags").fetchone()[0] == 0
     finally:
         check.close()
+
+
+def _other_program_can_write(db_path):
+    other = connect(db_path)
+    other.execute("PRAGMA busy_timeout = 0")
+    try:
+        other.execute("UPDATE tracks SET updated_at = updated_at + 1")
+        other.commit()
+    except sqlite3.OperationalError as err:
+        assert "locked" in str(err)
+        return False
+    finally:
+        other.close()
+    return True
+
+
+def test_sync_one_looks_the_track_up_with_the_write_lock_held(db_path, monkeypatch):
+    """A scan that points the row at a moved file cannot come between the lookup and the
+    tags, and the sync is not refused its write for having read first (musefs #855)."""
+    conn = connect(db_path)
+    try:
+        insert_track(conn, "/m/a.flac")
+        conn.commit()
+        lookup, wrote = sync_module.track_id_for_path, []
+
+        def looked_up(conn, key):
+            track_id = lookup(conn, key)
+            wrote.append(_other_program_can_write(db_path))
+            return track_id
+
+        monkeypatch.setattr(sync_module, "track_id_for_path", looked_up)
+        stats = SyncStats()
+        sync_one(conn, Record(key="/m/a.flac", pairs=[("title", "T")]), stats)
+        conn.commit()
+        assert wrote == [False]
+        assert stats.synced == 1
+        # An unmatched path lets the lock go again.
+        sync_one(conn, Record(key="/m/none.flac", pairs=[]), stats)
+        conn.commit()
+        assert stats.skipped == 1
+        assert _other_program_can_write(db_path)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("mode", ["begin", "pep249", "own"])
+@pytest.mark.parametrize("some", [True, False])
+def test_prune_missing_is_not_refused_its_write_for_having_read(
+    db_path, tmp_path, monkeypatch, mode, some
+):
+    """In a transaction of the caller's, the first read settles what the rest may write."""
+    if mode == "pep249" and not hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"):
+        pytest.skip("needs Python 3.12")
+    conn = connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        (tmp_path / "here.flac").touch()
+        gone = insert_track(conn, str(tmp_path / "gone.flac"))
+        insert_track(conn, str(tmp_path / "here.flac"))
+        conn.commit()
+        if mode == "begin":
+            conn.execute("BEGIN")
+        elif mode == "pep249":
+            conn.autocommit = False
+        is_gone = store_module._backing_is_gone
+
+        def looked(*args):
+            _other_program_can_write(db_path)
+            return is_gone(*args)
+
+        monkeypatch.setattr(store_module, "_backing_is_gone", looked)
+        assert prune_missing(conn, [gone] if some else None) == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_prune_missing_looks_again_with_the_write_lock_held(db_path, tmp_path, monkeypatch):
+    conn = connect(db_path)
+    try:
+        track_id = insert_track(conn, str(tmp_path / "gone.flac"))
+        conn.commit()
+        is_gone, wrote = store_module._backing_is_gone, []
+
+        def looked(*args):
+            wrote.append(_other_program_can_write(db_path))
+            return is_gone(*args)
+
+        monkeypatch.setattr(store_module, "_backing_is_gone", looked)
+        # What the other program writes in the first look is not what the prune compares.
+        assert prune_missing(conn, [track_id]) == 1
+        assert wrote == [True, False]
+    finally:
+        conn.close()

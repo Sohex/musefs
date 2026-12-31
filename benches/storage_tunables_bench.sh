@@ -49,6 +49,10 @@ NFSMNT=/tmp/sp-nfsmnt
 MMNT=/tmp/sp-musefs-mnt
 DB=/tmp/sp-tunables.db
 MP=""; NETEM=0; NFS_EXP=""
+# The server and what systemd starts along with it, which does not stop with it:
+# rpcbind would go on listening on every interface. The sockets come before their services.
+NFS_UNITS=(nfs-server.service nfsdcld.service rpc-statd.service rpcbind.socket rpcbind.service gssproxy.service)
+NFS_STARTED=() # those of them that were not running before
 # Linux 6.12+ negotiates NFS LOCALIO: when client and server are the same host
 # the client bypasses the RPC transport and does local I/O, so `tc netem` on `lo`
 # never touches the data path and every "NFS" row silently measures local disk.
@@ -67,6 +71,7 @@ cleanup() {
   if [ -n "$NFS_EXP" ]; then
     mountpoint -q "$NFSMNT" && umount -l "$NFSMNT" 2>/dev/null || true
     exportfs -u localhost:"$NFS_EXP" 2>/dev/null || true
+    [ "${#NFS_STARTED[@]}" -eq 0 ] || systemctl stop "${NFS_STARTED[@]}" 2>/dev/null || true
   fi
   if [ -n "$LOCALIO_SAVED" ]; then echo "$LOCALIO_SAVED" > "$LOCALIO" 2>/dev/null || true; fi
   # window-cap patches WINDOW_ABS_CAP in-place to build each variant; always
@@ -139,12 +144,16 @@ case "$MODE" in
     NFS_EXP="${2:?need export dir}"; NETEM_MS="${3:?need netem ms/way}"; SIZE="${4:-96}"; STREAMS="${5:-16}"
     gen_corpus "$NFS_EXP/backing" "$SIZE" "$STREAMS"
     mkdir -p "$NFSMNT"
-    systemctl start nfs-server 2>/dev/null || true
-    # Must happen BEFORE the mount: LOCALIO is negotiated at mount time.
+    for u in "${NFS_UNITS[@]}"; do systemctl is-active --quiet "$u" || NFS_STARTED+=("$u"); done
+    systemctl start nfs-server
+    # Must happen BEFORE the mount: LOCALIO is negotiated at mount time. The switch
+    # is there only once the module is loaded, which the first mount would do.
+    modprobe nfs 2>/dev/null || true
     if [ -w "$LOCALIO" ] && [ "$(cat "$LOCALIO")" != N ]; then
       LOCALIO_SAVED="$(cat "$LOCALIO")"; echo N > "$LOCALIO"
     fi
-    exportfs -o rw,sync,no_subtree_check,insecure,no_root_squash localhost:"$NFS_EXP"
+    # tmpfs has no id of its own to export under, so it is given one.
+    exportfs -o rw,sync,no_subtree_check,insecure,no_root_squash,fsid=957 localhost:"$NFS_EXP"
     mount -t nfs -o vers=4.2 localhost:"$NFS_EXP" "$NFSMNT"
     SCANDIR="$NFSMNT/backing"
     echo "$MODE export=$NFS_EXP ($(stat -f -c %T "$NFS_EXP"))  netem=${NETEM_MS}ms/way  size=${SIZE}MiB  streams=$STREAMS  localio=$(cat "$LOCALIO" 2>/dev/null || echo n/a)" ;;
@@ -181,6 +190,8 @@ build_cap() { local c="$1" out="/tmp/sp-musefs-cap${1}mib"
   ( cd "$ROOT" && cargo build --release -p musefs -q )
   git -C "$ROOT" checkout -- "$RA"
   cp "$BIN" "$out"; echo "$out"; }
+# The read-ahead the kernel really uses for the mount, in KiB.
+kernel_ra() { cat "/sys/class/bdi/$(mountpoint -d "$MMNT")/read_ahead_kb"; }
 biggest() { find "$MMNT" -type f -printf '%s\t%p\n'|sort -rn|head -1|cut -f2-; }
 secs() { dd if="$1" of=/dev/null bs=1M 2>&1|tail -1|awk '{for(i=1;i<=NF;i++) if($i=="copied,") print $(i+1)}'; }
 cold_mbps() { local v; v="$(biggest)"; local o
@@ -203,13 +214,20 @@ printf '%-24s %10s\n' "synthesis ra=64 +prefetch" "$(cold_mbps)"; umount_m
 # privileged, serving the backing fd directly (no daemon, no daemon read-ahead).
 mount_mode structure-only; printf '%-24s %10s\n' "passthrough (kernel)" "$(cold_mbps)"; umount_m
 
+# The kernel caps what a mount may ask for, at 256 KiB where this was last measured
+# (Linux 7.4), so a column says what it uses. 4096 is the control: it has to match 512.
+# Without the daemon's own read-ahead as well, which would hide what the kernel's does.
 echo "## max_readahead-kib (cold single-stream MB/s)"
-printf '%-16s %10s\n' readahead MBps
-for ra in 512 2048 4096; do mount_m --max-readahead-kib "$ra"; printf '%-16s %10s\n' "$ra" "$(cold_mbps)"; umount_m; done
+printf '%-16s %10s %10s %10s\n' readahead kernel_kib ra=64MiB ra=0
+for ra in 16 128 512 4096; do
+  mount_m --max-readahead-kib "$ra"; k="$(kernel_ra)"; on="$(cold_mbps)"; umount_m
+  mount_m --max-readahead-kib "$ra" --read-ahead-budget-mib 0; off="$(cold_mbps)"; umount_m
+  printf '%-16s %10s %10s %10s\n' "$ra" "$k" "$on" "$off"
+done
 
 echo "## max_background ($STREAMS concurrent cold streams, wall s)"
 printf '%-16s %10s\n' max_background wall_s
-for mb in 64 128; do
+for mb in 16 64 128; do
   mount_m --max-background "$mb"
   mapfile -t files < <(find "$MMNT" -type f ! -path "$(biggest)")
   drop; t0=$(date +%s.%N); pids=()

@@ -1,11 +1,15 @@
 # Architecture overview
 
-This is the technical reference for musefs internals: how a virtual file is
-assembled, how the workspace is layered, what the SQLite store guarantees, and
-how external edits become visible without a remount. For usage, see the
-[User Guide](../guide/quick-start.md); for the development workflow, see
-[Contributing](../contributing/setup.md); for per-format behavior, see the
-[format docs](../formats/overview.md).
+How musefs works inside. To use it, see the [User Guide](../guide/quick-start.md).
+
+| To find out | Read |
+| ----------- | ---- |
+| How a file is put together from the store and the original | [The serving model](serving.md) |
+| What is in the store, and what other tools may write | [The SQLite store](store.md) |
+| How changes are noticed, how the tree is built, how a scan works | [Freshness, tree & scanning](tree-scanning.md) |
+| What each format keeps and loses | [Formats](../formats/overview.md) |
+| What musefs promises, and which tests show it | [Guarantees](../contributing/guarantees.md) |
+| How to build, test and send a change | [Contributing](../contributing/setup.md) |
 
 ## Design overview
 
@@ -30,8 +34,11 @@ musefs-core ← (db, format)     orchestration: virtual tree, resolution, scanni
 musefs-fuse ← (core)           thin FUSE adapter (fuser)
         ↑
 musefs-cli  ← (core, fuse, db) clap commands library (scan/mount logic)
-musefs      ← (cli)            thin binary entrypoint; published as `musefs`
+musefs      ← (cli, fuse)      thin binary entrypoint; published as `musefs`
 ```
+
+The binary's `musefs-fuse` edge is optional: it comes with the default
+`jemalloc` feature, so the binary can install the allocator-stats probe.
 
 `musefs-core` is the integration layer — cross-cutting logic belongs there.
 `musefs-fuse`, `musefs-cli`, and the `musefs` binary crate are deliberately

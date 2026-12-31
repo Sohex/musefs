@@ -1,5 +1,6 @@
 use imbl::{HashMap as ImHashMap, OrdMap};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Case-fold a name for case-insensitive comparison. Unicode-aware lowercasing;
@@ -13,7 +14,7 @@ fn fold(name: &str) -> String {
 /// folding leaves it unchanged (an all-lowercase value), a fresh one otherwise —
 /// so a folded mount pays for a second copy only where it must. Serves both the
 /// folded-children index (keyed on a node `Name`) and the inode allocator (keyed
-/// on a whole `RenderedPath`); the two aliases are the same type.
+/// on a folder's whole path).
 fn fold_key(name: &Name) -> Name {
     let folded = fold(name);
     if folded == **name {
@@ -68,39 +69,51 @@ pub enum RebuildError {
     TestInjected,
 }
 
-/// Assigns stable inodes keyed by rendered path, persisted across tree rebuilds:
-/// an unchanged path keeps its inode, a new path gets a fresh one, and a retired
-/// inode is never recycled (a stale FUSE handle can't alias a different node).
-/// Retired paths are dropped by `prune_retired` once they outnumber live ones,
-/// bounding the map at 2x the live tree between prunes; a path that returns
-/// after a prune gets a fresh inode rather than its old one.
-/// In case-insensitive mounts the key is case-folded, so a track keeps its
-/// inode when an unrelated deletion flips a merged directory's display casing
-/// (#305).
+/// Assigns the tree's inodes, and is kept across rebuilds so that they hold still.
+///
+/// A file's inode belongs to its *track*, for as long as the store has the track. The
+/// kernel keeps one page cache per inode, and an open handle goes on reading the track
+/// it was opened on, so an inode that passed from one track to another put two songs
+/// in one cache (#836). Tied to the track, it also follows the file through a rename:
+/// a handle that is held open keeps its attributes, and a later change reaches it.
+///
+/// A folder's inode belongs to its path, since nothing else identifies it: an unchanged
+/// path keeps its inode and a new one gets a fresh one. Retired paths are dropped by
+/// `prune_retired` once they outnumber live ones, bounding the map at 2x the live
+/// folders between prunes; a path that returns after a prune gets a fresh inode rather
+/// than its old one. In case-insensitive mounts the key is case-folded, so a folder
+/// keeps its inode when an unrelated deletion flips a merged directory's display
+/// casing (#305).
+///
+/// No inode is ever used for a second thing: files have the odd numbers above the
+/// root's, straight from the track id, which the store never hands out twice (#678),
+/// and folders the even ones, counted up.
 #[derive(Debug, Clone)]
 pub struct InodeAllocator {
-    paths: ImHashMap<RenderedPath, u64>,
+    paths: ImHashMap<Name, u64>,
     next: u64,
     fold_keys: bool,
+    /// Inodes of tracks whose id is out of [`track_inode`]'s range.
+    strays: ImHashMap<i64, u64>,
 }
 
 impl InodeAllocator {
     pub fn new(case_insensitive: bool) -> InodeAllocator {
         let mut paths = ImHashMap::new();
-        paths.insert(RenderedPath::from(""), VirtualTree::ROOT); // root path "" -> inode 1
+        paths.insert(Name::from(""), VirtualTree::ROOT); // root path "" -> inode 1
         InodeAllocator {
             paths,
             next: 2,
             fold_keys: case_insensitive,
+            strays: ImHashMap::new(),
         }
     }
 
-    /// Transform a path into its map key: case-folded when the mount is
+    /// Transform a folder's path into its map key: case-folded when the mount is
     /// case-insensitive (so a survivor keeps its inode when an unrelated deletion
     /// flips a merged directory's display casing, #305), identity otherwise.
-    /// Folding reuses `path`'s own allocation when it leaves the bytes unchanged
-    /// (`fold_key`), so a folded mount pays for a second copy only where it must.
-    fn key(&self, path: &RenderedPath) -> RenderedPath {
+    /// Folding reuses `path`'s own allocation when it leaves the bytes unchanged.
+    fn key(&self, path: &Name) -> Name {
         if self.fold_keys {
             fold_key(path)
         } else {
@@ -108,49 +121,86 @@ impl InodeAllocator {
         }
     }
 
-    /// The inode for `path` (the disambiguated path from root), reused if seen
-    /// before, else freshly allocated. Takes a shared handle rather than a `&str`
-    /// so a first-time insert stores the caller's allocation instead of copying
-    /// the same bytes a second time (#629); `Arc<str>` hashes and compares by
-    /// value, so the lookup goes through `Borrow<str>` unchanged.
-    fn intern(&mut self, path: &RenderedPath) -> u64 {
+    /// The inode for the folder at `path` (the disambiguated path from root), reused if
+    /// seen before, else freshly allocated.
+    fn folder(&mut self, path: &Name) -> u64 {
         let key = self.key(path);
         if let Some(&ino) = self.paths.get(&*key) {
             return ino;
         }
-        let ino = self.next;
-        self.next += 1;
+        let ino = self.count_up();
         self.paths.insert(key, ino);
         ino
     }
 
-    /// Drop retired entries once they outnumber live ones (map > 2x live nodes),
+    /// The inode for the file that serves `track_id`.
+    fn file(&mut self, track_id: i64) -> u64 {
+        if let Some(ino) = self.inode_of(track_id) {
+            return ino;
+        }
+        let ino = self.count_up();
+        self.strays.insert(track_id, ino);
+        ino
+    }
+
+    /// The inode that `track_id` has, or had when it was last in the tree.
+    pub(crate) fn inode_of(&self, track_id: i64) -> Option<u64> {
+        track_inode(track_id).or_else(|| self.strays.get(&track_id).copied())
+    }
+
+    /// The track with an id out of [`track_inode`]'s range that `inode` was given to.
+    pub(crate) fn stray_track(&self, inode: u64) -> Option<i64> {
+        (self.strays.iter()).find_map(|(&id, &given)| (given == inode).then_some(id))
+    }
+
+    fn count_up(&mut self) -> u64 {
+        let ino = self.next;
+        self.next += 2;
+        ino
+    }
+
+    /// Drop retired folders once they outnumber live ones (map > 2x live folders),
     /// keeping each live path's existing inode. `next` is untouched, so a retired
     /// inode is never reissued. A retired path that reappears after a prune gets a
-    /// fresh inode: a kernel dentry cached for its old inode resolves ENOENT for
-    /// at most one entry TTL, the same degradation as any vanished path.
+    /// fresh inode, and the kernel has dropped the old one's name since the refresh that
+    /// retired it.
     ///
     /// An entry is live exactly when its inode is still in the tree, so retaining
     /// on that predicate keeps the same set as rebuilding the map from
-    /// `path_of`: `intern` allocates a fresh inode on every key miss, so key ->
+    /// `path_of`: `folder` allocates a fresh inode on every key miss, so key ->
     /// inode is injective, and a node can only hold the inode its own current
-    /// path interned to. Retaining also leaves each survivor's key allocation in
-    /// place — the one the refresh snapshot shares — where a rebuild would hand
-    /// every live path a fresh copy and undo the sharing (#629).
+    /// path interned to.
     pub(crate) fn prune_retired(&mut self, tree: &VirtualTree) {
-        if self.paths.len() <= 2 * tree.nodes.len() {
+        if self.paths.len() <= 2 * tree.children.len() {
             return;
         }
         self.paths.retain(|_, ino| tree.nodes.contains_key(ino));
     }
 
-    /// Number of interned paths (telemetry: inode-allocator footprint, #394).
+    /// Number of interned folder paths (telemetry: inode-allocator footprint, #394).
     pub fn interned_path_count(&self) -> usize {
         self.paths.len()
     }
 }
 
+/// The inode of the file that serves `track_id`, or `None` for an id no store hands
+/// out: SQLite counts up from 1, so only a store written by other means has one below
+/// that, or past the 2^62 that leave the number in range.
+pub(crate) fn track_inode(track_id: i64) -> Option<u64> {
+    u64::try_from(track_id)
+        .ok()
+        .filter(|id| (1..1 << 62).contains(id))
+        .map(|id| 2 * id + 1)
+}
+
+/// The track whose file has `inode`: [`track_inode`] the other way.
+pub(crate) fn track_of_inode(inode: u64) -> Option<i64> {
+    let id = i64::try_from(inode / 2).ok()?;
+    (track_inode(id) == Some(inode)).then_some(id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NodeKind {
     Dir,
     File { track_id: i64 },
@@ -163,17 +213,14 @@ pub enum NodeKind {
 /// so sharing is invisible to lookups and to the equivalence oracle.
 type Name = Arc<str>;
 
-/// A rendered path as the mount stores it: one refcounted allocation shared by
-/// the refresh snapshot's `TrackRenderState` and by the inode allocator's key for
-/// the same path. Unlike a leaf name a full path scales with tree depth and the
-/// `--template` shape, so the second copy the two used to keep independently was
-/// the leading per-track term left after #617. Sharing needs the two to agree
-/// byte for byte, which they do unless truncation, disambiguation, or an
-/// empty/`.`/`..` component made the materialized path differ from the rendered
-/// one; `insert_file` falls back to its own allocation there.
+/// A rendered path as the mount stores it: one refcounted allocation shared by the
+/// refresh snapshot's `TrackRenderState` and the entries a tree is built from. Unlike a
+/// leaf name a full path scales with tree depth and the `--template` shape, so a copy
+/// of one per track shows.
 type RenderedPath = Arc<str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Node {
     pub parent: u64,
     pub name: Name,          // disambiguated name
@@ -182,7 +229,7 @@ pub struct Node {
 }
 
 /// An in-memory virtual filesystem tree: directories derived from path components
-/// and files mapped to track ids. Inodes are stable for the lifetime of the tree.
+/// and files mapped to track ids. See [`InodeAllocator`] for what an inode stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualTree {
     nodes: ImHashMap<u64, Node>,
@@ -197,6 +244,13 @@ pub struct VirtualTree {
     /// so fresh and re-rendered folded trees compare equal.
     folded_children: ImHashMap<u64, ImHashMap<Name, u64>>,
     track_to_inode: ImHashMap<i64, u64>,
+    /// `folder -> name that is tried first -> rank`: every rank below is known to be taken,
+    /// so that thousands of tracks which want the same names do not each probe them from the
+    /// start. The key is the first name tried with a rank of as many digits, so names that
+    /// differ only in case, or behind what is cut off, share it: see `disambiguate`.
+    /// Adding a name frees none, and removing one from a folder forgets the folder. Empty
+    /// but while tracks are put in.
+    ranks_taken: HashMap<u64, HashMap<Name, u32>>,
     /// When true, names are compared case-insensitively (dirs merge, files
     /// disambiguate). Defaults to false (exact matching, identical to Linux).
     case_insensitive: bool,
@@ -210,8 +264,8 @@ impl VirtualTree {
     }
 
     /// Case-sensitive build (the default everywhere except a folded mount).
-    /// Inodes are assigned via `alloc` (keyed by rendered path), stable across
-    /// rebuilds that reuse the same allocator.
+    /// Inodes are assigned via `alloc`, stable across rebuilds that reuse the same
+    /// allocator.
     pub fn build_with(entries: &[(i64, RenderedPath)], alloc: &mut InodeAllocator) -> VirtualTree {
         VirtualTree::build_with_ci(entries, alloc, false)
     }
@@ -229,6 +283,7 @@ impl VirtualTree {
             rendered_children: ImHashMap::new(),
             folded_children: ImHashMap::new(),
             track_to_inode: ImHashMap::new(),
+            ranks_taken: HashMap::new(),
             case_insensitive,
         };
         tree.nodes.insert(
@@ -245,6 +300,7 @@ impl VirtualTree {
         for (track_id, path) in entries {
             tree.insert_file(*track_id, path, alloc);
         }
+        tree.ranks_taken = HashMap::new();
         tree
     }
 
@@ -295,6 +351,42 @@ impl VirtualTree {
         }
     }
 
+    /// Whether `parent` lists `child` as `name`, spelled just so. On a folding mount
+    /// [`lookup`](VirtualTree::lookup) finds a child under other spellings too.
+    pub fn lists(&self, parent: u64, name: &str, child: u64) -> bool {
+        self.children
+            .get(&parent)
+            .is_some_and(|kids| kids.get(name) == Some(&child))
+    }
+
+    /// The names by which `track_ids` and the folders above them could be found in this
+    /// tree and cannot in `new`: `(parent, name)`, each once. A name that now means
+    /// another file or folder is one, and so is one whose spelling changed.
+    pub(crate) fn names_gone_from(
+        &self,
+        new: &VirtualTree,
+        track_ids: impl IntoIterator<Item = i64>,
+    ) -> Vec<(u64, Arc<str>)> {
+        let mut gone = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in track_ids {
+            let mut at = self.inode_of_track(id);
+            while let Some(ino) = at
+                && ino != Self::ROOT
+                && seen.insert(ino)
+            {
+                let Some(node) = self.nodes.get(&ino) else {
+                    break;
+                };
+                if !new.lists(node.parent, &node.name, ino) {
+                    gone.push((node.parent, Arc::clone(&node.name)));
+                }
+                at = Some(node.parent);
+            }
+        }
+        gone
+    }
+
     pub fn is_dir(&self, inode: u64) -> bool {
         matches!(self.nodes.get(&inode).map(|n| &n.kind), Some(NodeKind::Dir))
     }
@@ -312,6 +404,9 @@ impl VirtualTree {
         (files, dir_nodes.saturating_sub(1))
     }
 
+    /// The track a file inode serves. Test scaffolding, behind `test-support`
+    /// (#710).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn track_id(&self, inode: u64) -> Option<i64> {
         match self.nodes.get(&inode).map(|n| &n.kind) {
             Some(NodeKind::File { track_id }) => Some(*track_id),
@@ -324,6 +419,8 @@ impl VirtualTree {
         self.track_to_inode.get(&track_id).copied()
     }
 
+    /// Put a track in the tree, unless an inode on its path is taken ([`Self::is_free`]).
+    /// Then it is left out, and so are the folders made for it.
     fn insert_file(&mut self, track_id: i64, path: &RenderedPath, alloc: &mut InodeAllocator) {
         let comps: Vec<&str> = path_components(path).collect();
         if comps.is_empty() {
@@ -332,26 +429,22 @@ impl VirtualTree {
         let mut dir = Self::ROOT;
         let mut dir_path = String::new();
         for comp in &comps[..comps.len() - 1] {
-            let (child, child_path) = self.ensure_dir(dir, &dir_path, comp, alloc);
+            let Some((child, child_path)) = self.ensure_dir(dir, &dir_path, comp, alloc) else {
+                self.leave_out(track_id, dir);
+                return;
+            };
             dir = child;
             dir_path = child_path;
+        }
+        let inode = alloc.file(track_id);
+        if !self.is_free(inode) {
+            self.leave_out(track_id, dir);
+            return;
         }
         let raw_name = comps[comps.len() - 1];
         let truncated = truncate_component(raw_name, true);
         let raw_name = truncated.as_ref();
         let (name, rendered) = self.intern_names(dir, raw_name);
-        let full = join_path(&dir_path, &name);
-        // Hand the allocator the caller's allocation whenever the materialized
-        // path is the rendered one byte for byte — the common case, since only
-        // truncation, disambiguation, or a dropped empty/`.`/`..` component can
-        // make them differ. The allocator's key is then the same `Arc` the
-        // refresh snapshot holds rather than a second copy of the path (#629).
-        let full = if full == **path {
-            Arc::clone(path)
-        } else {
-            RenderedPath::from(full)
-        };
-        let inode = alloc.intern(&full);
         self.track_to_inode.insert(track_id, inode);
         self.nodes.insert(
             inode,
@@ -370,22 +463,48 @@ impl VirtualTree {
         self.insert_folded_child(dir, &name, inode);
     }
 
+    /// May a new node have `inode`? One that is in use must not be given again: the new
+    /// node would take the place of the old one, and a folder that ends up below itself
+    /// that way makes every walk up to the root go on for ever.
+    ///
+    /// The allocator gives each track and each folder a number of its own, so this holds
+    /// already, as long as the store names a track once. It is checked here because the
+    /// walks depend on it, whatever the allocator or the store does.
+    fn is_free(&self, inode: u64) -> bool {
+        !self.nodes.contains_key(&inode)
+    }
+
+    /// Say that `track_id` is not in the tree, and drop the folders that were made for it,
+    /// of which `dir` is the last.
+    fn leave_out(&mut self, track_id: i64, dir: u64) {
+        log::error!(
+            "track {track_id} is not shown: an inode it needs is in use already. This is a \
+             bug in musefs, or the store is damaged"
+        );
+        self.prune_empty_dirs_upward(dir);
+    }
+
+    /// The folder `name` in `parent` and its path, made if it is not there yet. `None` if
+    /// its inode is taken.
     fn ensure_dir(
         &mut self,
         parent: u64,
         parent_path: &str,
         name: &str,
         alloc: &mut InodeAllocator,
-    ) -> (u64, String) {
+    ) -> Option<(u64, String)> {
         let truncated = truncate_component(name, false);
         let name = truncated.as_ref();
         if let Some(existing) = self.dir_child_named(parent, name) {
             let stored = &self.node(existing).expect("dir_child_named node").name;
-            return (existing, join_path(parent_path, stored));
+            return Some((existing, join_path(parent_path, stored)));
         }
         let (unique, rendered) = self.intern_names(parent, name);
         let full = join_path(parent_path, &unique);
-        let inode = alloc.intern(&RenderedPath::from(full.as_str()));
+        let inode = alloc.folder(&Name::from(full.as_str()));
+        if !self.is_free(inode) {
+            return None;
+        }
         self.nodes.insert(
             inode,
             Node {
@@ -403,7 +522,7 @@ impl VirtualTree {
             .insert(Arc::clone(&unique), inode);
         self.insert_rendered_child(parent, &rendered, &unique, inode);
         self.insert_folded_child(parent, &unique, inode);
-        (inode, full)
+        Some((inode, full))
     }
 
     /// The `(disambiguated, rendered)` name pair for a new child of `dir`, as
@@ -411,7 +530,7 @@ impl VirtualTree {
     /// without collisions — both halves are the SAME allocation, and each map
     /// keyed on either name stores a clone of one of these two handles rather
     /// than its own copy of the bytes (#617).
-    fn intern_names(&self, dir: u64, rendered: &str) -> (Name, Name) {
+    fn intern_names(&mut self, dir: u64, rendered: &str) -> (Name, Name) {
         let unique = self.disambiguate(dir, rendered);
         if unique == rendered {
             let shared = Name::from(unique);
@@ -423,17 +542,27 @@ impl VirtualTree {
 
     /// Return `name` if free in `dir`, else append ` (k)` before the extension.
     /// Freeness is case-folded when the tree is case-insensitive.
-    fn disambiguate(&self, dir: u64, name: &str) -> String {
+    fn disambiguate(&mut self, dir: u64, name: &str) -> String {
         if !self.taken(dir, name) {
             return name.to_string();
         }
-        for k in 2u32.. {
-            let candidate = suffix_candidate(name, k);
-            if !self.taken(dir, &candidate) {
-                return candidate;
+        // Two names that lead to the same candidate for one rank do so for every rank of as
+        // many digits, since that is what decides how much of a long name is cut off.
+        for (first, end) in (0..9).map(|digits| (10u32.pow(digits).max(2), 10u32.pow(digits + 1))) {
+            let family = Name::from(self.rendered_key(&suffix_candidate(name, first)));
+            let known = self.ranks_taken.get(&dir).and_then(|f| f.get(&family));
+            for k in known.copied().unwrap_or(first)..end {
+                let candidate = suffix_candidate(name, k);
+                if !self.taken(dir, &candidate) {
+                    let families = self.ranks_taken.entry(dir).or_default();
+                    families.insert(family, k);
+                    return candidate;
+                }
             }
+            let families = self.ranks_taken.entry(dir).or_default();
+            families.insert(family, end);
         }
-        unreachable!("an unoccupied candidate rank always exists")
+        unreachable!("no folder holds a billion names")
     }
 
     /// Mirror a child insertion into the folded index (no-op unless folding).
@@ -530,38 +659,22 @@ impl VirtualTree {
     /// Cheap rename-relevance gate for the child of `dir` whose current key is
     /// `name` and pre-disambiguation name is `rendered`: true if perturbing that
     /// child (removal, or a dir's introducing-id change) could rename any sibling
-    /// in a fresh build. O(log)-probe based on the fresh-build invariant: a
-    /// non-empty collision group always occupies its base key, with no free
-    /// candidate rank below an occupied member. False positives only cost a
-    /// redundant subtree rebuild; false negatives would break equivalence.
+    /// in a fresh build. Based on the fresh-build invariant: a non-empty collision
+    /// group always occupies its base key. False positives only cost a redundant
+    /// subtree rebuild; false negatives would break equivalence.
     fn collision_gate(&self, dir: u64, name: &str, rendered: &str) -> bool {
         // A suffixed member, or a literal name shaped like one (it may be the key
         // a pushed group member reclaims), is always rename-relevant.
         if name != rendered || is_suffix_shaped(name) {
             return true;
         }
-        let Some(kids) = self.children.get(&dir) else {
-            return false;
-        };
         // `name == rendered`: this child owns its base key. Rename-relevant iff
-        // some other child (file or dir) shares the rendered name — probe the
-        // generated candidate keys until the first free rank.
-        for k in 2u32.. {
-            let candidate = suffix_candidate(rendered, k);
-            match kids.get(candidate.as_str()) {
-                None => return false,
-                Some(c) => {
-                    if self
-                        .nodes
-                        .get(c)
-                        .is_some_and(|n| &*n.rendered_name == rendered)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        unreachable!("probe terminates at the first free candidate rank")
+        // some other child (file or dir) shares the rendered name. The first or
+        // the second of the group is another one, however many there are.
+        self.rendered_children
+            .get(&dir)
+            .and_then(|groups| groups.get(self.rendered_key(rendered).as_ref()))
+            .is_some_and(|group| group.keys().any(|other| **other != *name))
     }
 
     /// All track ids referenced by file nodes (used to prune stale cache entries).
@@ -581,6 +694,7 @@ impl VirtualTree {
     }
 
     /// Inodes of `dir`'s direct children whose pre-disambiguation name is `rendered`.
+    #[cfg(test)]
     fn children_by_rendered_with_examined(&self, dir: u64, rendered: &str) -> (Vec<u64>, usize) {
         match self
             .rendered_children
@@ -597,7 +711,8 @@ impl VirtualTree {
     }
 
     /// Inodes of `dir`'s direct children whose pre-disambiguation name is `rendered`.
-    pub fn children_by_rendered(&self, dir: u64, rendered: &str) -> Vec<u64> {
+    #[cfg(test)]
+    pub(crate) fn children_by_rendered(&self, dir: u64, rendered: &str) -> Vec<u64> {
         self.children_by_rendered_with_examined(dir, rendered).0
     }
 
@@ -621,6 +736,7 @@ impl VirtualTree {
     }
 
     fn remove_rendered_child(&mut self, parent: u64, rendered: &str, name: &str) {
+        self.ranks_taken.remove(&parent);
         let rendered = self.rendered_key(rendered).into_owned();
         let rendered = rendered.as_str();
         let Some(by_rendered) = self.rendered_children.get_mut(&parent) else {
@@ -717,20 +833,7 @@ impl VirtualTree {
         new_paths: &std::collections::HashMap<i64, crate::refresh_diff::TrackRenderState>,
         alloc: &mut InodeAllocator,
     ) -> std::result::Result<(), RebuildError> {
-        let mut ids = Vec::new();
-        let mut stack = vec![dir];
-        while let Some(n) = stack.pop() {
-            match self.nodes.get(&n).map(|x| x.kind.clone()) {
-                Some(NodeKind::File { track_id }) => ids.push(track_id),
-                _ => {
-                    if let Some(kids) = self.children.get(&n) {
-                        for &c in kids.values() {
-                            stack.push(c);
-                        }
-                    }
-                }
-            }
-        }
+        let mut ids = self.subtree_track_ids(dir);
         for id in &ids {
             self.remove_track(*id, alloc);
         }
@@ -742,7 +845,25 @@ impl VirtualTree {
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
             self.insert_file(id, path, alloc);
         }
+        self.ranks_taken = HashMap::new();
         Ok(())
+    }
+
+    /// Every track under `dir`, in no particular order.
+    fn subtree_track_ids(&self, dir: u64) -> Vec<i64> {
+        let mut ids = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(n) = stack.pop() {
+            match self.nodes.get(&n).map(|x| &x.kind) {
+                Some(NodeKind::File { track_id }) => ids.push(*track_id),
+                _ => {
+                    if let Some(kids) = self.children.get(&n) {
+                        stack.extend(kids.values().copied());
+                    }
+                }
+            }
+        }
+        ids
     }
 
     /// Apply an incremental change set in place, producing a tree byte-identical to a
@@ -754,11 +875,15 @@ impl VirtualTree {
     /// its own track id; the O(subtree) walk runs only at gated dir levels). A
     /// gated level where the min did NOT change ends the walk: `id` can't be
     /// the min of any ancestor either.
+    ///
+    /// `mins` has the folders' introducing ids that were worked out for this change set,
+    /// so that each is worked out once, not once for each track in the folder.
     fn dirty_removed_ancestors(
         &self,
         leaf: u64,
         id: i64,
         dirty: &mut std::collections::HashSet<u64>,
+        mins: &mut HashMap<u64, i64>,
     ) {
         let mut child = leaf;
         while child != Self::ROOT {
@@ -769,7 +894,10 @@ impl VirtualTree {
                 break;
             };
             if self.collision_gate(parent, &name, &rendered) {
-                if self.introducing_id(child) == id {
+                let min = *mins
+                    .entry(child)
+                    .or_insert_with(|| self.introducing_id(child));
+                if min == id {
                     dirty.insert(parent);
                 } else {
                     break;
@@ -787,6 +915,7 @@ impl VirtualTree {
         d: u64,
         id: i64,
         dirty: &mut std::collections::HashSet<u64>,
+        mins: &mut HashMap<u64, i64>,
     ) {
         let mut child = d;
         while child != Self::ROOT {
@@ -797,7 +926,10 @@ impl VirtualTree {
                 break;
             };
             if self.collision_gate(parent, &name, &rendered) {
-                if id < self.introducing_id(child) {
+                let min = *mins
+                    .entry(child)
+                    .or_insert_with(|| self.introducing_id(child));
+                if id < min {
                     dirty.insert(parent);
                 } else {
                     break;
@@ -810,22 +942,29 @@ impl VirtualTree {
     /// track id to its rendered path. Returns `Err(RebuildError)` on any inconsistency
     /// (caller falls back to full build). See SP2 Component 3.
     ///
+    /// `reinserted` receives every track the mutation inserted: the added and moved
+    /// ones, and every track under a subtree it rebuilt. No other track can have a new
+    /// name, so a refresh checks these, not the whole tree, for names that are gone or
+    /// lead somewhere else (#778).
+    ///
     /// Cost is O(changed) when no rendered names collide (#69): a parent dir is
     /// dirtied — and its subtree rebuilt — only when `collision_gate` says the
     /// change can actually rename a sibling, and the O(subtree) `introducing_id`
     /// walks run only at gated levels. Returns the number of `rebuild_subtree`
     /// calls performed — the tests' observability for the O(changed) contract
     /// (a needless rebuild produces the same tree, so only the count can pin it).
-    pub(crate) fn apply_changes(
+    pub(crate) fn apply_changes_reinserting(
         &mut self,
         new_paths: &std::collections::HashMap<i64, crate::refresh_diff::TrackRenderState>,
         changed: &[i64],
         added: &[i64],
         removed: &[i64],
         alloc: &mut InodeAllocator,
+        reinserted: &mut Vec<i64>,
     ) -> std::result::Result<usize, RebuildError> {
         use std::collections::HashSet;
         let mut dirty: HashSet<u64> = HashSet::new();
+        let mut mins = HashMap::new();
 
         // Partition `changed` into path-moved vs unchanged-path (using current tree).
         let mut moved_out: Vec<i64> = Vec::new(); // remove old position
@@ -836,7 +975,7 @@ impl VirtualTree {
                 .map(|s| &*s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
             match self.inode_of_track(id) {
-                Some(ino) if self.path_of(ino) == new_path => { /* path stable: nothing */ }
+                Some(leaf) if self.renders_to(leaf, new_path) => { /* path stable: nothing */ }
                 Some(_) => {
                     moved_out.push(id);
                     moved_in.push(id);
@@ -855,7 +994,7 @@ impl VirtualTree {
             let Some(leaf) = self.inode_of_track(id) else {
                 continue;
             };
-            self.dirty_removed_ancestors(leaf, id, &mut dirty);
+            self.dirty_removed_ancestors(leaf, id, &mut dirty, &mut mins);
         }
         for &id in added.iter().chain(moved_in.iter()) {
             let rendered = new_paths
@@ -882,7 +1021,7 @@ impl VirtualTree {
             }) {
                 dirty.insert(d);
             }
-            self.dirty_min_flip_ancestors(d, id, &mut dirty);
+            self.dirty_min_flip_ancestors(d, id, &mut dirty, &mut mins);
         }
 
         // (2) Structural mutation. A pruned dir chain is rename-relevant for the
@@ -899,13 +1038,23 @@ impl VirtualTree {
         // exactly like a fresh build, not by added-before-moved processing order.
         let mut to_insert: Vec<i64> = added.iter().chain(moved_in.iter()).copied().collect();
         to_insert.sort_unstable();
+        reinserted.extend_from_slice(&to_insert);
         for id in to_insert {
             let rendered = new_paths
                 .get(&id)
                 .map(|s| &s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
+            let (d, _) = self.deepest_existing_ancestor(rendered);
             self.insert_file(id, rendered, alloc);
+            // The name was free in the old tree, so step 1 let it be, and another track of
+            // this change took it first. The rank that this one got for that can be what a
+            // track with a higher id is called, which has to make way for it.
+            if self.is_ranked_in(d, id) {
+                dirty.insert(d);
+            }
         }
+
+        self.ranks_taken = HashMap::new();
 
         // (3) Keep only dirty dirs that still exist; (4) reduce to top-most and rebuild.
         let mut live_dirty: Vec<u64> = dirty
@@ -927,10 +1076,60 @@ impl VirtualTree {
                 continue;
             }
             self.rebuild_subtree(d, new_paths, alloc)?;
+            reinserted.extend(self.subtree_track_ids(d));
             rebuilds += 1;
             done.insert(d);
         }
         Ok(rebuilds)
+    }
+
+    /// [`VirtualTree::apply_changes_reinserting`] without the report, for the tests
+    /// that pin the mutation itself.
+    #[cfg(test)]
+    pub(crate) fn apply_changes(
+        &mut self,
+        new_paths: &std::collections::HashMap<i64, crate::refresh_diff::TrackRenderState>,
+        changed: &[i64],
+        added: &[i64],
+        removed: &[i64],
+        alloc: &mut InodeAllocator,
+    ) -> std::result::Result<usize, RebuildError> {
+        self.apply_changes_reinserting(new_paths, changed, added, removed, alloc, &mut Vec::new())
+    }
+
+    /// Whether the child of `dir` that `track_id` is, or is in, has a rank.
+    fn is_ranked_in(&self, dir: u64, track_id: i64) -> bool {
+        let mut at = self.inode_of_track(track_id);
+        while let Some(ino) = at
+            && ino != Self::ROOT
+            && let Some(node) = self.nodes.get(&ino)
+        {
+            if node.parent == dir {
+                return node.name != node.rendered_name;
+            }
+            at = Some(node.parent);
+        }
+        false
+    }
+
+    /// Whether the file `leaf` was put in the tree for the rendered `path`.
+    ///
+    /// The names it is listed under do not tell. One can have got a rank for a collision, and
+    /// a track that is retagged to be called just that has moved: its name is one that others
+    /// may collide with now.
+    fn renders_to(&self, leaf: u64, path: &str) -> bool {
+        let comps: Vec<&str> = path_components(path).collect();
+        let mut at = leaf;
+        for (depth, comp) in comps.iter().enumerate().rev() {
+            let Some(node) = self.nodes.get(&at) else {
+                return false;
+            };
+            if *node.rendered_name != *truncate_component(comp, depth + 1 == comps.len()) {
+                return false;
+            }
+            at = node.parent;
+        }
+        at == Self::ROOT
     }
 
     /// The deepest directory that exists in the current tree along the RENDERED path
@@ -1033,14 +1232,7 @@ const NAME_MAX: usize = 255;
 
 /// Largest char-boundary prefix of `s` that is at most `max` bytes.
 fn truncate_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// Truncate a rendered component to NAME_MAX bytes. For a leaf (`preserve_ext`),
@@ -1063,7 +1255,7 @@ fn truncate_component(name: &str, preserve_ext: bool) -> Cow<'_, str> {
 
 /// The rank-`k` disambiguated candidate for `name` (k >= 2): ` (k)` appended to
 /// the stem, before any extension. Single source of the suffix format —
-/// `disambiguate` generates with it and `collision_gate` probes with it.
+/// `disambiguate` generates with it.
 fn suffix_candidate(name: &str, k: u32) -> String {
     let (stem, ext) = split_suffix_parts(name);
     let suffix = format!(" ({k})");
@@ -1094,12 +1286,11 @@ fn is_suffix_shaped(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::refresh_diff::TrackRenderState;
-    use musefs_db::Format;
 
     fn trs(path: &str) -> TrackRenderState {
         TrackRenderState {
             content_version: 0,
-            format: Format::Flac,
+            extension: "flac",
             path: path.into(),
         }
     }
@@ -1134,8 +1325,8 @@ mod tests {
         );
         // root + Alice + Alice/Song.flac + Bob + Bob/Tune.flac
         assert_eq!(tree.node_count(), 5);
-        // interned: "" (root) + the four component paths above
-        assert_eq!(alloc.interned_path_count(), 5);
+        // interned: "" (root) + the two folders; a file needs no path
+        assert_eq!(alloc.interned_path_count(), 3);
     }
 
     /// Every stored handle for the child `name` of `dir`: the `children` key,
@@ -1213,41 +1404,303 @@ mod tests {
         assert!(Arc::ptr_eq(handles[2], &node.name), "rendered inner key");
     }
 
+    /// Names that many tracks render to, among tracks whose own name looks like a rank.
+    /// Each gets the first rank that is free, also after one was taken out. What they are to
+    /// get is written out, so that it owes nothing to how the tree works it out.
+    /// The more digits a rank has, the more is cut off a long name. So two of them can want
+    /// the same names from the first rank, from 10 or from 100 on, or never.
     #[test]
-    fn rendered_path_is_shared_with_the_inode_allocator_key() {
-        // The whole point of #629: the caller's rendered path and the allocator's
-        // key for it are ONE allocation, not two. Only the file leaf can share —
-        // a directory's path is a prefix the caller never materialized.
-        let path = RenderedPath::from("Alice/Song.flac");
-        let mut alloc = InodeAllocator::new(false);
-        VirtualTree::build_with(&[(10, Arc::clone(&path))], &mut alloc);
-        let (key, _) = alloc
-            .paths
-            .get_key_value("Alice/Song.flac")
-            .expect("leaf path interned");
-        assert!(
-            Arc::ptr_eq(key, &path),
-            "the allocator must key on the caller's allocation, not a copy"
-        );
+    fn long_names_get_the_first_free_rank() {
+        for fold in [false, true] {
+            let mut alloc = InodeAllocator::new(fold);
+            let mut tree = VirtualTree::build_with_ci(&[], &mut alloc, fold);
+            let mut taken = std::collections::HashSet::new();
+            let tails = [
+                "a",
+                "ba",
+                "aaaa",
+                "baaa",
+                "aaaaa",
+                "baaaa",
+                "caaaa",
+                "aaaaaa",
+                "baaaaa",
+                "aaaaaaaaa",
+                "baaaaaaaa",
+                "AAAA",
+            ];
+            for id in 0..900 {
+                let tail = tails[id % tails.len()];
+                let stem = format!("{}{tail}", "x".repeat(250 - tail.len()));
+                let ranked = (2..).map(|rank| {
+                    let rank = format!(" ({rank}).flac");
+                    format!("{}{rank}", &stem[..255 - rank.len()])
+                });
+                let first = format!("{stem}.flac");
+                let mut wanted = std::iter::once(first.clone()).chain(ranked);
+                let as_compared = |name: &str| {
+                    if fold {
+                        name.to_lowercase()
+                    } else {
+                        name.into()
+                    }
+                };
+                let wanted = wanted.find(|name| taken.insert(as_compared(name))).unwrap();
+                let id = i64::try_from(id).unwrap();
+                tree.insert_file(id, &format!("D/{first}").into(), &mut alloc);
+                let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
+                assert_eq!(*node.name, *wanted, "track {id}, fold: {fold}");
+            }
+        }
+    }
+
+    /// Names that clash with many others, though none is the same as another, or few are.
+    #[test]
+    fn a_change_among_names_that_clash_matches_a_new_tree() {
+        let case = |i: i64| {
+            let letter = |(bit, c): (usize, char)| {
+                if i >> bit & 1 == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            };
+            "abc".chars().enumerate().map(letter).collect::<String>()
+        };
+        let long = |i: i64| format!("{}{}", "x".repeat(247), 100 + i / 2);
+        let names: [&dyn Fn(i64) -> String; 2] = [&case, &long];
+        for (name, fold) in names.into_iter().zip([true, false]) {
+            let path = |i: i64| format!("D/{}.flac", name(i)).into();
+            let all: Vec<(i64, RenderedPath)> = (0..8).map(|i| (i, path(i))).collect();
+            for gone in 0..8 {
+                let mut alloc = InodeAllocator::new(fold);
+                let mut tree = VirtualTree::build_with_ci(&all, &mut alloc, fold);
+                let mut left = all.clone();
+                left.remove(usize::try_from(gone).unwrap());
+                let states: std::collections::HashMap<i64, TrackRenderState> =
+                    left.iter().map(|(id, path)| (*id, trs(path))).collect();
+                tree.apply_changes(&states, &[], &[], &[gone], &mut alloc)
+                    .unwrap();
+                let wanted = VirtualTree::build_with_ci(&left, &mut alloc.clone(), fold);
+                assert_eq!(paths_of(&tree), paths_of(&wanted), "without {gone}");
+            }
+        }
     }
 
     #[test]
-    fn colliding_leaf_interns_under_its_disambiguated_path() {
-        // Sharing is only sound while the materialized path IS the rendered one.
-        // A disambiguated leaf keyed on what it rendered from would collect the
-        // inode already issued to the sibling that kept the bare name, collapsing
-        // two live nodes onto one.
+    fn a_name_gets_the_first_free_rank() {
+        // (the name, what it gets, what it gets where case is folded). The Greek ones are one
+        // name in two cases, whose last letter has a third form at the end of a word.
+        let table = [
+            ("a (3).flac", "a (3).flac", "a (3).flac"),
+            ("a.flac", "a.flac", "a.flac"),
+            ("A.flac", "A.flac", "A (2).flac"),
+            ("a.flac", "a (2).flac", "a (4).flac"),
+            ("a (5).flac", "a (5).flac", "a (5).flac"),
+            ("a.flac", "a (4).flac", "a (6).flac"),
+            ("A.flac", "A (2).flac", "A (7).flac"),
+            ("a (3).flac", "a (3) (2).flac", "a (3) (2).flac"),
+            ("a.flac", "a (6).flac", "a (8).flac"),
+            (
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3}.flac",
+            ),
+            (
+                "\u{3b1}\u{3c3}.flac",
+                "\u{3b1}\u{3c3}.flac",
+                "\u{3b1}\u{3c3} (2).flac",
+            ),
+            (
+                "\u{391}\u{3a3}.flac",
+                "\u{391}\u{3a3} (2).flac",
+                "\u{391}\u{3a3} (2).flac",
+            ),
+        ];
+        for fold in [false, true] {
+            let mut alloc = InodeAllocator::new(fold);
+            let mut tree = VirtualTree::build_with_ci(&[], &mut alloc, fold);
+            let mut put = |tree: &mut VirtualTree, id: i64, name: &str| {
+                tree.insert_file(id, &format!("D/{name}").into(), &mut alloc);
+                let node = tree.node(tree.inode_of_track(id).unwrap()).unwrap();
+                node.name.to_string()
+            };
+            for (id, (name, exact, folded)) in (1..).zip(table) {
+                let wanted = if fold { folded } else { exact };
+                assert_eq!(put(&mut tree, id, name), wanted, "track {id}, fold: {fold}");
+            }
+            for rank in 9..200 {
+                let rank = if fold { rank } else { rank - 2 };
+                assert_eq!(
+                    put(&mut tree, 100 + rank, "a.flac"),
+                    format!("a ({rank}).flac")
+                );
+            }
+            // The fourth has a rank in the middle, which is free after it.
+            let freed = if fold { "a (4).flac" } else { "a (2).flac" };
+            tree.remove_track(4, &mut InodeAllocator::new(fold));
+            assert_eq!(put(&mut tree, 1000, "a.flac"), freed);
+        }
+    }
+
+    /// #836: an open handle and the kernel's pages both go by the inode, so it has to
+    /// stay with the track whatever the track is called, and never pass to another.
+    #[test]
+    fn a_file_inode_stays_with_its_track() {
         let mut alloc = InodeAllocator::new(false);
-        let t = VirtualTree::build_with(
-            &[(10, "D/song.flac".into()), (20, "D/song.flac".into())],
+        let before = VirtualTree::build_with(
+            &[(10, "D/X.flac".into()), (20, "D/Y.flac".into())],
             &mut alloc,
         );
-        let bare = t.inode_of_track(10).expect("track 10 inode");
-        let bumped = t.inode_of_track(20).expect("track 20 inode");
-        assert_ne!(bare, bumped, "disambiguated siblings need distinct inodes");
-        // root + D + both leaves, each interned under its own path.
-        assert_eq!(t.node_count(), 4);
-        assert_eq!(alloc.interned_path_count(), 4);
+        let (ten, twenty) = (before.inode_of_track(10), before.inode_of_track(20));
+        assert!(ten.is_some() && twenty.is_some() && ten != twenty);
+        let after = VirtualTree::build_with(
+            &[(10, "D/Y.flac".into()), (20, "E/X.flac".into())],
+            &mut alloc,
+        );
+        let d = after.lookup(VirtualTree::ROOT, "D").unwrap();
+        assert_eq!(after.lookup(d, "Y.flac"), ten);
+        assert_eq!(after.inode_of_track(20), twenty);
+        // Both render the one name, and are still two files.
+        let same = VirtualTree::build_with(
+            &[(10, "D/X.flac".into()), (20, "D/X.flac".into())],
+            &mut alloc,
+        );
+        assert_eq!(same.inode_of_track(10), ten);
+        assert_eq!(same.inode_of_track(20), twenty);
+        assert_eq!(same.node_count(), 4);
+    }
+
+    /// Files have odd inodes above the root's and folders even ones, so neither can
+    /// ever be the other, whatever ids a store holds.
+    #[test]
+    fn files_and_folders_never_share_an_inode() {
+        assert_eq!(track_inode(1), Some(3));
+        assert_eq!(track_inode((1 << 62) - 1), Some((1 << 63) - 1));
+        for id in [i64::MIN, -1, 0, 1 << 62, i64::MAX] {
+            assert_eq!(track_inode(id), None);
+        }
+        for id in [1, 2, (1 << 62) - 1] {
+            assert_eq!(track_of_inode(track_inode(id).unwrap()), Some(id));
+        }
+        // The root, a folder, and the numbers past the last file's.
+        for inode in [0, 1, 2, 4, (1 << 63) + 1, u64::MAX - 2, u64::MAX] {
+            assert_eq!(track_of_inode(inode), None, "{inode}");
+        }
+        let mut alloc = InodeAllocator::new(false);
+        let odd_ids = [(-1, "A/a.flac".into()), (0, "B/b.flac".into())];
+        let entries = [&odd_ids[..], &[(1, "C/c.flac".into())]].concat();
+        let tree = VirtualTree::build_with(&entries, &mut alloc);
+        assert_eq!(tree.node_count(), 7, "root, three folders and three files");
+        assert_eq!(tree.inode_of_track(1), Some(3));
+        let again = VirtualTree::build_with(&entries, &mut alloc);
+        assert!(tree.equiv(&again), "an id out of range keeps its inode too");
+    }
+
+    /// An inode that is in use is not given to a second node, be it a file's or a
+    /// folder's. The track that needed it is left out, with the folders made for it, and
+    /// the rest of the tree is as if it had never been there.
+    #[test]
+    fn a_track_whose_inode_is_taken_is_left_out() {
+        type Tamper = fn(&mut InodeAllocator);
+        let rest: [(i64, RenderedPath); 2] = [(1, "A/x.flac".into()), (2, "A/y.flac".into())];
+        let cases: [(&str, i64, &str, Tamper); 6] = [
+            ("a track that is there already", 1, "B/C/z.flac", |_| {}),
+            ("a file on the root", -1, "B/C/z.flac", |a| {
+                a.strays.insert(-1, VirtualTree::ROOT);
+            }),
+            ("a file on its own folder", -1, "B/z.flac", |a| {
+                a.paths.insert("B".into(), 40);
+                a.strays.insert(-1, 40);
+            }),
+            ("a folder on the root", 3, "B/C/z.flac", |a| {
+                a.paths.insert("B/C".into(), VirtualTree::ROOT);
+            }),
+            ("a folder on the one it is in", 3, "B/C/z.flac", |a| {
+                a.paths.insert("B".into(), 40);
+                a.paths.insert("B/C".into(), 40);
+            }),
+            ("a folder on a file", 3, "A/C/z.flac", |a| {
+                a.paths.insert("A/C".into(), track_inode(1).unwrap());
+            }),
+        ];
+        for (what, id, path, tamper) in cases {
+            for ci in [false, true] {
+                let alloc = || {
+                    let mut alloc = InodeAllocator::new(false);
+                    tamper(&mut alloc);
+                    alloc
+                };
+                let without = VirtualTree::build_with_ci(&rest, &mut alloc(), ci);
+                let mut entries = rest.to_vec();
+                entries.push((id, path.into()));
+                let with = VirtualTree::build_with_ci(&entries, &mut alloc(), ci);
+                assert!(with.equiv(&without), "{what}");
+                assert_eq!(with.nodes.len(), without.nodes.len(), "{what}");
+                assert_eq!(with.path_of(track_inode(2).unwrap()), "A/y.flac", "{what}");
+            }
+        }
+    }
+
+    /// Every name that no longer leads where it did, once, folders included.
+    #[test]
+    fn names_gone_are_those_that_vanished_or_mean_something_else() {
+        let mut alloc = InodeAllocator::new(false);
+        let old = VirtualTree::build_with(
+            &[
+                (1, "A/X.flac".into()),
+                (2, "A/Y.flac".into()),
+                (3, "Gone/In/Z.flac".into()),
+                (4, "A/Stays.flac".into()),
+            ],
+            &mut alloc,
+        );
+        let new = VirtualTree::build_with(
+            &[
+                (1, "A/Y.flac".into()),
+                (2, "A/Other.flac".into()),
+                (4, "A/Stays.flac".into()),
+            ],
+            &mut alloc,
+        );
+        let at = |path: &str| {
+            path.split('/').fold(VirtualTree::ROOT, |dir, name| {
+                old.lookup(dir, name).unwrap()
+            })
+        };
+        let mut gone = old.names_gone_from(&new, [1, 2, 3, 4]);
+        gone.sort();
+        let mut want: Vec<(u64, Arc<str>)> = vec![
+            (at("A"), "X.flac".into()),
+            (at("A"), "Y.flac".into()),
+            (at("Gone/In"), "Z.flac".into()),
+            (at("Gone"), "In".into()),
+            (VirtualTree::ROOT, "Gone".into()),
+        ];
+        want.sort();
+        assert_eq!(gone, want);
+        assert!(old.names_gone_from(&old, [1, 2, 3, 4]).is_empty());
+    }
+
+    /// On a folding mount a merged folder can change its spelling and keep its inode.
+    /// The old spelling still finds it, but a kernel that cached it would go on doing
+    /// so once the folder is gone, when only the new spelling is known.
+    #[test]
+    fn a_name_that_changed_its_spelling_is_gone() {
+        let mut alloc = InodeAllocator::new(true);
+        let old = VirtualTree::build_with_ci(
+            &[(1, "abba/a.flac".into()), (2, "ABBA/b.flac".into())],
+            &mut alloc,
+            true,
+        );
+        let new = VirtualTree::build_with_ci(&[(2, "ABBA/b.flac".into())], &mut alloc, true);
+        let abba = old.lookup(VirtualTree::ROOT, "abba").unwrap();
+        assert_eq!(new.lookup(VirtualTree::ROOT, "abba"), Some(abba));
+        assert!(!new.lists(VirtualTree::ROOT, "abba", abba));
+        assert_eq!(
+            old.names_gone_from(&new, [2]),
+            vec![(VirtualTree::ROOT, "abba".into())]
+        );
     }
 
     #[test]
@@ -1314,10 +1767,10 @@ mod tests {
             let tree = VirtualTree::build_with(&entries, &mut alloc);
             alloc.prune_retired(&tree);
             assert!(
-                alloc.paths.len() <= 2 * tree.nodes.len(),
+                alloc.paths.len() <= 2 * tree.children.len(),
                 "gen {generation}: map {} exceeds 2x live {}",
                 alloc.paths.len(),
-                tree.nodes.len()
+                tree.children.len()
             );
         }
     }
@@ -1347,7 +1800,6 @@ mod tests {
         let mut alloc = InodeAllocator::new(false);
         let t1 = VirtualTree::build_with(&[(1, "Gone/x.flac".into())], &mut alloc);
         let gone_dir = t1.lookup(VirtualTree::ROOT, "Gone").unwrap();
-        let gone_file = t1.lookup(gone_dir, "x.flac").unwrap();
         // Churn well past the threshold so a prune drops the retired entries.
         for generation in 0..10 {
             let t = VirtualTree::build_with(
@@ -1363,41 +1815,43 @@ mod tests {
         // Rebirth: same rendered path, strictly fresh inodes (next is monotone).
         let t2 = VirtualTree::build_with(&[(1, "Gone/x.flac".into())], &mut alloc);
         let d2 = t2.lookup(VirtualTree::ROOT, "Gone").unwrap();
-        let f2 = t2.lookup(d2, "x.flac").unwrap();
-        assert!(
-            d2 > gone_file && f2 > gone_file,
-            "fresh inodes, never recycled"
-        );
-        assert_ne!(d2, gone_dir);
-        assert_ne!(f2, gone_file);
+        assert!(d2 > gone_dir, "a fresh inode, never a recycled one");
     }
 
     #[test]
     fn prune_retired_waits_for_threshold() {
-        // Drives the map to exactly 2x live nodes: prune must NOT fire at
-        // equality (pins the `<=` boundary for the mutation gate).
+        // Drives the map to exactly 2x live folders: prune must NOT fire at
+        // equality (pins the `<=` boundary for the mutation gate). Three live folders,
+        // the root among them, since at two "twice" and "two more" are the same.
         let mut alloc = InodeAllocator::new(false);
-        let t1 = VirtualTree::build_with(&[(1, "A/x.flac".into())], &mut alloc);
+        let build = |alloc: &mut InodeAllocator, a: &str, b: &str| {
+            let tree = VirtualTree::build_with(
+                &[
+                    (1, format!("{a}/x.flac").into()),
+                    (2, format!("{b}/y.flac").into()),
+                ],
+                alloc,
+            );
+            alloc.prune_retired(&tree);
+            tree
+        };
+        let t1 = build(&mut alloc, "A", "B"); // paths: "", A, B = 3
         let a_dir = t1.lookup(VirtualTree::ROOT, "A").unwrap();
-        // paths: "", A, A/x.flac = 3
-        let t2 = VirtualTree::build_with(&[(1, "B/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t2); // paths 5, live 3 -> 5 <= 6, no prune
-        let t3 = VirtualTree::build_with(&[(1, "B/y.flac".into())], &mut alloc);
-        alloc.prune_retired(&t3); // paths 6, live 3 -> 6 <= 6, still no prune
+        build(&mut alloc, "C", "D"); // paths 5, live 3 -> 5 <= 6, no prune
+        build(&mut alloc, "D", "E"); // paths 6, live 3 -> 6 <= 6, still no prune
         assert_eq!(
             alloc.paths.get("A"),
             Some(&a_dir),
             "at exactly 2x live the retired entries must survive"
         );
-        let t4 = VirtualTree::build_with(&[(1, "C/x.flac".into())], &mut alloc);
-        alloc.prune_retired(&t4); // paths 8 > 6: prune fires
+        let t4 = build(&mut alloc, "E", "F"); // paths 7 > 6: prune fires
         assert!(
             !alloc.paths.contains_key("A"),
             "past 2x live the prune must fire"
         );
         assert_eq!(
             alloc.paths.len(),
-            t4.nodes.len(),
+            t4.children.len(),
             "pruned map is exactly the live set"
         );
     }
@@ -2217,6 +2671,17 @@ mod tests {
         assert_apply_matches_build(&before, &after, &[], &[2], &[], 1);
     }
 
+    /// A name that is the new one without its extension, as a folder would be shortened, is
+    /// not in the way of it, and nothing is rebuilt.
+    #[test]
+    fn an_over_long_file_is_looked_for_by_the_name_that_it_gets() {
+        let entries: Vec<(i64, RenderedPath)> = vec![
+            (1, "x".repeat(255).into()),
+            (2, format!("{}.flac", "x".repeat(300)).into()),
+        ];
+        assert_apply_matches_build(&entries[..1], &entries, &[], &[2], &[], 0);
+    }
+
     #[test]
     fn apply_changes_dir_reclaims_base_name_when_colliding_file_removed() {
         // File id 1 rendered "X" owns the base; the dir for id 2's "X/a.flac" was
@@ -2255,16 +2720,28 @@ mod tests {
     #[test]
     fn apply_changes_moved_and_added_ids_colliding_on_fresh_key_rank_by_id() {
         // id 3 (moved) and id 7 (added) both land on the brand-new key "B/t.flac".
-        // Neither collides with an EXISTING child, so no rebuild is triggered; the
-        // insertions themselves must still rank by id (3 -> base, 7 -> " (2)"),
-        // not by added-before-moved processing order.
+        // The insertions must rank by id (3 -> base, 7 -> " (2)"), not by
+        // added-before-moved processing order. The rank may be a name that another
+        // track has, so the folder is rebuilt.
         let before = vec![(3, "A/old.flac".into()), (5, "A/keep.flac".into())];
         let after = vec![
             (3, "B/t.flac".into()),
             (5, "A/keep.flac".into()),
             (7, "B/t.flac".into()),
         ];
-        assert_apply_matches_build(&before, &after, &[3], &[7], &[], 0);
+        assert_apply_matches_build(&before, &after, &[3], &[7], &[], 1);
+    }
+
+    /// The rank that a new collision gives to track 3 is what track 9 is called, which makes
+    /// way for it in a new tree.
+    #[test]
+    fn a_rank_given_on_insertion_can_take_the_name_of_a_later_track() {
+        let before = vec![(9, "X (2)".into())];
+        let after = vec![(1, "X".into()), (3, "X".into()), (9, "X (2)".into())];
+        assert_apply_matches_build(&before, &after, &[], &[1, 3], &[], 1);
+        // Without a clash nothing is rebuilt, whatever the names look like.
+        let after = vec![(1, "X".into()), (3, "Y".into()), (9, "X (2)".into())];
+        assert_apply_matches_build(&before, &after, &[], &[1, 3], &[], 0);
     }
 
     #[test]
@@ -2299,6 +2776,147 @@ mod tests {
             (5, "D/x.flac".into()),
         ];
         assert_apply_matches_build(&before, &after, &[], &[1], &[], 1);
+    }
+
+    /// Track 2 is listed under a name that only a collision gave it, and is then retagged to
+    /// be called that. It has the same name, and a track that comes after it does not.
+    #[test]
+    fn a_track_retagged_to_its_ranked_name_has_moved() {
+        let folders = |second: &str| {
+            vec![
+                (1, "X".into()),
+                (2, format!("{second}/Y.flac").into()),
+                (3, "X (2)/Z.flac".into()),
+            ]
+        };
+        assert_apply_matches_build(&folders("X"), &folders("X (2)"), &[2], &[], &[], 1);
+        let files = |second: &str| vec![(1, "a.flac".into()), (2, second.into())];
+        assert_apply_matches_build(&files("a.flac"), &files("a (2).flac"), &[2], &[], &[], 1);
+    }
+
+    /// Random edits among names that are each other's ranks, for files and for folders.
+    #[test]
+    fn edits_among_names_that_look_like_ranks_match_a_new_tree() {
+        const PATHS: [&str; 12] = [
+            "X",
+            "X (2)",
+            "X (3)",
+            "X (2) (2)",
+            "X/Y",
+            "X (2)/Y",
+            "X (2)/Y (2)",
+            "X/Y/Z",
+            "X/Y (2)/Z",
+            "X (2)/Y/Z",
+            "X/Y/Z (2)",
+            "X/Y (2)",
+        ];
+        assert_edits_match_a_new_tree(&PATHS);
+    }
+
+    /// The same with names over 255 bytes. A file keeps its extension when its name is
+    /// shortened, and a folder does not, so what is one name for files is two for folders.
+    #[test]
+    fn edits_among_over_long_names_match_a_new_tree() {
+        let (l, d) = ("l".repeat(300), "d".repeat(250));
+        let paths = [
+            format!("{l}.flac"),
+            format!("{l}l.flac"),
+            format!("{}.flac", &l[..250]),
+            format!("{} (2).flac", &l[..246]),
+            l[..255].to_string(),
+            l.clone(),
+            format!("{l}/Y"),
+            format!("{l}.flac/Y"),
+            format!("{} (2)", &l[..251]),
+            format!("{} (2)/Y", &l[..251]),
+            format!("{d}.verylong"),
+            format!("{d}.verylong/Y"),
+            format!("{d}.very/Y"),
+            format!("X/{l}.flac"),
+            format!("X/{l}l.flac"),
+            format!("X/{l}.flac/Z"),
+        ];
+        assert_edits_match_a_new_tree(&paths.each_ref().map(String::as_str));
+    }
+
+    fn assert_edits_match_a_new_tree(names: &[&str]) {
+        let mut seed = 1u64;
+        let mut below = |n: u64| {
+            // An LCG: its high bits are the random ones.
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut alloc = InodeAllocator::new(false);
+        let mut tree = VirtualTree::build_with(&[], &mut alloc);
+        let mut paths = std::collections::BTreeMap::<i64, RenderedPath>::new();
+        for step in 0..4000 {
+            let (mut changed, mut added, mut removed) = (vec![], vec![], vec![]);
+            for id in 1..=6 {
+                if below(3) > 0 {
+                    continue;
+                }
+                let path = names[usize::try_from(below(names.len() as u64)).unwrap()];
+                if below(5) == 0 {
+                    if paths.remove(&id).is_some() {
+                        removed.push(id);
+                    }
+                } else if paths.insert(id, path.into()).is_some() {
+                    changed.push(id);
+                } else {
+                    added.push(id);
+                }
+            }
+            let states = paths.iter().map(|(&id, path)| (id, trs(path))).collect();
+            let mut told = [changed.clone(), removed.clone()].concat();
+            let before = tree.clone();
+            tree.apply_changes_reinserting(
+                &states, &changed, &added, &removed, &mut alloc, &mut told,
+            )
+            .unwrap();
+            let all: Vec<_> = paths.iter().map(|(&id, path)| (id, path.clone())).collect();
+            let wanted = VirtualTree::build_with(&all, &mut alloc.clone());
+            assert_eq!(paths_of(&tree), paths_of(&wanted), "step {step}: {paths:?}");
+            assert!(tree.equiv(&wanted), "step {step}");
+            // And no name that is gone goes unreported.
+            let sorted = |mut names: Vec<_>| {
+                names.sort();
+                names
+            };
+            assert_eq!(
+                sorted(before.names_gone_from(&tree, told)),
+                sorted(before.names_gone_from(&tree, before.track_ids())),
+                "step {step}"
+            );
+            alloc.prune_retired(&tree);
+        }
+    }
+
+    #[test]
+    fn a_track_that_renders_to_the_same_path_stays() {
+        let long = "l".repeat(300);
+        let paths = [
+            "A/x.flac".to_string(),
+            "A/x.flac".to_string(),
+            "./B//y.flac".to_string(),
+            format!("{long}/{long}.flac"),
+        ];
+        let all: Vec<(i64, RenderedPath)> =
+            (1..).zip(paths.iter().map(|p| p.as_str().into())).collect();
+        let tree = VirtualTree::build(&all);
+        for (id, path) in &all {
+            let leaf = tree.inode_of_track(*id).unwrap();
+            assert!(tree.renders_to(leaf, path), "{path}");
+            for other in [
+                "x.flac",
+                "C/A/x.flac",
+                "A/x (2).flac",
+                "C/x.flac",
+                "A/z.flac",
+            ] {
+                assert!(!tree.renders_to(leaf, other), "{path} and {other}");
+            }
+        }
     }
 
     #[test]

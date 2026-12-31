@@ -10,6 +10,7 @@ use std::fmt::Write;
 /// virtual-tree footprint, refresh health, and the shared serve-path warn
 /// limiter's suppressed count. Produced by `Musefs::telemetry`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CoreTelemetry {
     pub handles_open: u64,
     pub cache_header_entries: u64,
@@ -20,6 +21,10 @@ pub struct CoreTelemetry {
     pub cache_size_entries: u64,
     pub readahead_budget_bytes: u64,
     pub readahead_charged_bytes: u64,
+    /// Inline bytes of all layouts in memory, in the header cache or not.
+    pub header_bytes_held: u64,
+    /// Virtual trees in memory: the current one, and older ones still in use.
+    pub trees: u64,
     pub tree_nodes: u64,
     pub inode_paths: u64,
     pub refresh_generation: u64,
@@ -56,6 +61,9 @@ pub struct FuseTelemetry {
     pub pool_workers: u64,
     pub pool_active: u64,
     pub pool_queued: u64,
+    /// Metadata jobs that found the pool queue at its cap, and ran on the
+    /// submitting thread or, for `readdirplus` attrs, were left unresolved (#694).
+    pub pool_over_cap: u64,
     pub passthrough: Option<PassthroughTelemetry>,
 }
 
@@ -77,6 +85,7 @@ pub struct AllocatorStats {
 /// [`AllocatorStats`], which under-reports the process by whatever SQLite
 /// holds (#631).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProcessStats {
     /// Whole-process resident set size in bytes, from the OS. `None` where no
     /// cheap source exists (`/proc/self/status` is the only one wired up, so
@@ -227,6 +236,12 @@ pub fn render_prometheus(
         "Jobs waiting in the worker-pool queue.",
         fuse.pool_queued,
     );
+    counter(
+        &mut out,
+        "musefs_pool_over_cap_total",
+        "Metadata jobs that found the worker-pool queue full: run on the submitting thread, or, for readdirplus attrs, dropped unrun.",
+        fuse.pool_over_cap,
+    );
 
     gauge(
         &mut out,
@@ -280,6 +295,18 @@ pub fn render_prometheus(
 
     gauge(
         &mut out,
+        "musefs_header_bytes_held",
+        "Inline bytes of all headers in memory; those above musefs_cache_header_bytes are held by open files alone.",
+        core.header_bytes_held,
+    );
+    gauge(
+        &mut out,
+        "musefs_trees",
+        "Virtual trees in memory: the current one, and older ones still in use.",
+        core.trees,
+    );
+    gauge(
+        &mut out,
         "musefs_tree_nodes",
         "Live virtual-tree inodes.",
         core.tree_nodes,
@@ -287,7 +314,7 @@ pub fn render_prometheus(
     gauge(
         &mut out,
         "musefs_inode_paths",
-        "Interned paths in the inode allocator.",
+        "Directory paths kept for their inodes.",
         core.inode_paths,
     );
 
@@ -476,6 +503,8 @@ mod tests {
             cache_size_entries: 9,
             readahead_budget_bytes: 67_108_864,
             readahead_charged_bytes: 8192,
+            header_bytes_held: 5000,
+            trees: 1,
             tree_nodes: 42,
             inode_paths: 50,
             refresh_generation: 2,
@@ -500,6 +529,7 @@ mod tests {
             pool_workers: 8,
             pool_active: 1,
             pool_queued: 0,
+            pool_over_cap: 19,
             passthrough: Some(PassthroughTelemetry {
                 disabled: false,
                 active: 4,
@@ -576,9 +606,14 @@ mod tests {
             "# TYPE musefs_serve_warns_suppressed_total counter\nmusefs_serve_warns_suppressed_total 13\n"
         ));
         assert!(out.contains("musefs_pool_queued 0\n"));
+        assert!(out.contains(
+            "# TYPE musefs_pool_over_cap_total counter\nmusefs_pool_over_cap_total 19\n"
+        ));
         assert!(out.contains("musefs_readahead_budget_bytes 67108864\n"));
         assert!(out.contains("musefs_readahead_charged_bytes 8192\n"));
         assert!(out.contains("musefs_tree_nodes 42\n"));
+        assert!(out.contains("musefs_trees 1\n"));
+        assert!(out.contains("musefs_header_bytes_held 5000\n"));
         // counter type for hit/miss
         assert!(out.contains(
             "# TYPE musefs_cache_header_hits_total counter\nmusefs_cache_header_hits_total 100\n"
