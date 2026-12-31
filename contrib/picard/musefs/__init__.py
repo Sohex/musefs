@@ -148,8 +148,8 @@ if _PICARD:
             # alone, so one Picard has saved since would fail to open in the
             # mount; `revalidate` re-probes those.
             for revalidate in (False, True):
-                # Of a folder, musefs takes all that is in it. Looked at before each run, since
-                # one can come in the place of a file meanwhile.
+                # Of a folder, musefs takes all that is in it. Looked at before the scan
+                # and before the revalidate, since one can take the place of a file meanwhile.
                 targets = []
                 for f in files.values():
                     if os.path.isdir(f.filename):

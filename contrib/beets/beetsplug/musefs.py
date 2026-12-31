@@ -313,9 +313,10 @@ class MusefsPlugin(BeetsPlugin):
 
     @staticmethod
     def _still_files(files):
-        """Those of ``files`` that no folder has taken the place of since `_files`. The runs
+        """Those of ``files`` that no folder has taken the place of since `_files`. The steps
         before can take long, and of a folder musefs takes all that is in it. One that turns
-        into a folder after this, while musefs runs, is not noticed."""
+        into a folder after this is not noticed, also if `run_scan` splits the files over
+        several runs of musefs and has not come to it yet."""
         return [path for path in files if os.path.isfile(path)]
 
     def _run_scan(
