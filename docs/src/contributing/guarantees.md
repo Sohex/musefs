@@ -503,6 +503,7 @@ all others, whatever is set in the environment.
   beets writes both.
 - beets art replaces a track's pictures, when the album has any. An M4A or M4B keeps its pictures if the album's
   cover is neither JPEG nor PNG.
+- If a file is replaced by a folder with the same name while `--restore-backing` is running, the songs in that folder can be restored too.
 
 **Tests**
 
@@ -526,6 +527,7 @@ all others, whatever is set in the environment.
 **Limits**
 
 - A file that beets does not know and that is in the store already stays there.
+- If a file is replaced by a folder with the same name during a sync, the songs in that folder can be added too.
 - With `autoscan: no`, what is in the store is up to whoever runs `musefs scan`.
 
 **Tests**

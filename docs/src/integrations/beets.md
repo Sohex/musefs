@@ -193,6 +193,7 @@ the tags it manages for each track, in the beets database only (`musefs_managed_
 runs `musefs scan --force` over the files being synced, and no others. **That replaces every tag and picture that the
 store has for them**, those of other tools too. A file that is missing, or that cannot be read, is synced as without
 the option. With `autoscan: no` it does so only together with `--revalidate`; otherwise run that scan yourself first.
+If a file is replaced by a folder with the same name while `--restore-backing` is running, the songs in that folder can be restored too.
 
 *Coming from a plugin before 2.0.0:* its list, `musefs_managed`, could not show where one name ended and the next
 began. If it can be read in two ways, or has a name in it that is not the plugin's, such as that of a mapping you have
