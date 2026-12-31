@@ -93,7 +93,8 @@ settings (handy for testing).
 - **Credits in an MP3 or a WAV** replace the old ones, unless those are
   [stored whole](../formats/mp3.md#credits), as in a store from before 2.0.0.
 - **Cover art:** every picture that Picard would save is synced, in its order, with its type (front, back, booklet or
-  medium, and otherwise Other) and its comment. One that is too large for the store is left out. **If Picard has none,
+  medium, and otherwise Other) and its comment. One that is too large for the store, which is over
+  15.9 MiB, is left out, and Picard's log names a file that has it. **If Picard has none,
   those in the store stay.** To go back to the picture in the file, remove the pictures of the song in
   Picard, run `musefs scan --force` on the file, and sync again. With a picture still in Picard, the sync would put that
   one back.

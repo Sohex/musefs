@@ -326,7 +326,8 @@ off the real files, while Lidarr's symlink tree is just its own tracking view.
   [external-writer contract](../architecture/store.md#the-external-writer-contract).
 - **Cover art:** each album's Lidarr cover is fetched and written as the front
   cover, replacing the art of each track whose tags the sync writes (an over-cap or
-  unreachable cover is skipped, leaving any scanner-ingested art in place).
+  unreachable cover is skipped, leaving any scanner-ingested art in place, and the sync
+  names the album and the reason).
 - **Schema version:** the sync refuses to run if the DB's `user_version`
   differs from the version it targets. The message says which side is behind:
   upgrade the plugin for a store newer than it, or run [`musefs migrate`](../guide/upgrading.md) for an

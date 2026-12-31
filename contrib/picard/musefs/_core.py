@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from ._common.constants import MAX_ART_BYTES
 from ._common.sync import ArtImage
 
 # Picard internal tag name -> canonical musefs store key, for the few names whose
@@ -154,6 +155,27 @@ def images(metadata):
             )
         )
     return out
+
+
+def oversized(records):
+    """A message for each distinct picture in ``records`` that is too large for the store,
+    naming the first file that has it. The size is rounded up and the limit down, so that
+    they never look the same."""
+    keys = {}
+    for record in records:
+        for data in {img.data for img in record.art or [] if len(img.data) > MAX_ART_BYTES}:
+            keys.setdefault(data, []).append(record.key)
+    mib = 1024 * 1024
+    limit = MAX_ART_BYTES * 10 // mib / 10
+    messages = []
+    for data, (first, *rest) in keys.items():
+        more = f" and {len(rest)} more" if rest else ""
+        size = -(-len(data) * 10 // mib) / 10
+        messages.append(
+            f"a picture of {first}{more} is too large ({size} MiB, the limit is {limit} MiB) "
+            "and was left out"
+        )
+    return messages
 
 
 @dataclass

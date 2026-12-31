@@ -49,6 +49,28 @@ def test_do_sync_writes_tags_and_art(db_path, make_track, fake_file, fake_metada
         conn.close()
 
 
+def test_do_sync_warns_of_a_picture_that_is_too_large(
+    monkeypatch, db_path, make_track, fake_file, fake_metadata, fake_image
+):
+    import musefs
+
+    warned = []
+    monkeypatch.setattr(musefs.log, "warning", lambda fmt, *a: warned.append(fmt % a))
+    files = {}
+    for path in ("/music/a.flac", "/music/b.flac"):
+        make_track(path)
+        big = fake_image(bytes(30_000_000), "image/png", front=False, maintype="back")
+        files[path] = fake_file(path, fake_metadata(images=[fake_image(JPEG, "image/jpeg"), big]))
+
+    stats = musefs._do_sync(Opts(db=db_path, bin="musefs", autoscan=False, fields={}), files)
+
+    assert warned == [
+        "musefs: a picture of /music/a.flac and 1 more is too large "
+        "(28.7 MiB, the limit is 15.9 MiB) and was left out"
+    ]
+    assert (stats.synced, stats.art_linked, stats.skipped_art) == (2, 2, 2)
+
+
 def test_do_sync_no_db_raises():
     import musefs
     from musefs._core import MusefsError

@@ -380,12 +380,22 @@ def _album_art_path(item):
     return artpath or None
 
 
-def _read_album_art(item, cache, stats):
+def _too_large(size):
+    """What to say of a cover of ``size`` bytes. The size is rounded up and the limit down,
+    so that they never look the same."""
+    mib = 1024 * 1024
+    size, limit = -(-size * 10 // mib) / 10, MAX_ART_BYTES * 10 // mib / 10
+    return (
+        f"is too large ({size} MiB, the limit is {limit} MiB) and was left out. `maxwidth` "
+        f"under `fetchart` has beets make covers it fetches smaller"
+    )
+
+
+def _read_album_art(item, cache, skipped):
     """Return ``(path, data, mime)`` for the item's album cover, the path being the
     canonical one that was read, or None. Reads each distinct cover once (cached by
-    realpath). An unreadable or over-cap cover is counted into
-    ``stats.skipped_art`` once and cached as None (matches the legacy ``_prepare_art``
-    counting before the python-musefs split).
+    realpath). An unreadable or over-cap cover is cached as None, and ``skipped`` gets
+    its path with the reason.
 
     Also size-capped here (not only in sync_one) so a shared over-cap cover is
     counted once per distinct file — the double enforcement is intentional, not
@@ -402,12 +412,12 @@ def _read_album_art(item, cache, stats):
     try:
         with open(key, "rb") as fh:
             data = fh.read()
-    except OSError:
-        stats.skipped_art += 1
+    except OSError as exc:
+        skipped[key] = f"can't be read ({exc.strerror or exc}) and was left out"
         cache[key] = None
         return None
     if len(data) > MAX_ART_BYTES:
-        stats.skipped_art += 1
+        skipped[key] = _too_large(len(data))
         cache[key] = None
         return None
     art = (key, data, sniff_mime(data, key))
@@ -466,15 +476,16 @@ def build_records(
     ``restored``, whose own tags are back in the store, no keys are deleted and the set is
     reset to ``keys(M)`` (tombstones forgotten), so that they stay visible.
 
-    A cover that an M4A cannot hold is left out of its record. The path of each such cover is
-    added to ``skipped_covers``, and it counts once in ``stats.skipped_art``."""
+    A cover that is too large or cannot be read is left out, and so is one that an M4A cannot
+    hold, of that record. The dict ``skipped_covers`` gets the path of each such cover with the
+    reason, to be read after the path, and it counts once in ``stats.skipped_art``."""
     records = []
     unclear = 0
     managed_writes = []
     art_cache = {}
-    skipped = set()
+    skipped = {}
     for item in items:
-        cover = _read_album_art(item, art_cache, stats)
+        cover = _read_album_art(item, art_cache, skipped)
         pairs = map_fields(item, fields)
         if write_path:
             path = _computed_path_or_skip(item, log)
@@ -500,7 +511,10 @@ def build_records(
                 art = [ArtImage(data, mime)]
             else:
                 # No art in the record leaves the pictures that the store has.
-                skipped.add(cover_path)
+                skipped[cover_path] = (
+                    "is neither JPEG nor PNG, so M4A tracks keep the pictures they had. "
+                    "`cover_format: JPEG` under `fetchart` has beets convert the covers it fetches"
+                )
         records.append(
             Record(
                 key=key,

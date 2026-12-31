@@ -232,7 +232,8 @@ def _collect_album_art(client, albums_by_id, *, warning_printer=print) -> dict[i
             data = client.media_cover(url)
         except LidarrApiError as exc:
             warning_printer(
-                f"musefs-lidarr-sync: art fetch failed for album {album_id}: {exc}",
+                f"musefs-lidarr-sync: art fetch failed for album {album_id} "
+                f"({album.get('title')}): {exc}",
                 file=sys.stderr,
             )
             continue

@@ -34,6 +34,15 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **`~` works in `MUSEFS_DB` and `MUSEFS_BIN` for `lidarr-musefs`**
   (musefs [#992](https://github.com/Sohex/musefs/issues/992)), also where no shell expands it, as in a systemd unit.
 
+- **The beets plugin names each cover that it leaves out because it is too large or can't be read**, with the reason
+  (musefs [#991](https://github.com/Sohex/musefs/issues/991)). It only counted them, in `skipped_art`.
+
+- **The Picard plugin logs a warning for each picture that is too large for the store**, with its size and a file that has
+  it (musefs [#991](https://github.com/Sohex/musefs/issues/991)). It only counted them.
+
+- **`musefs-lidarr-sync` gives the album's title when it can't fetch a cover**
+  (musefs [#991](https://github.com/Sohex/musefs/issues/991)), not only Lidarr's number for it.
+
 ### Documentation
 
 - **The beets guide says how to have `smartplaylist` name the files in a mount**, and which tracks that leaves out

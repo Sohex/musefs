@@ -63,6 +63,52 @@ def test_build_records_counts_oversized_art_once(fake_item, fake_album, tmp_path
     assert stats.skipped_art == 1
 
 
+def _skipped(fake_item, fake_album, cover):
+    """What is said of ``cover``, the cover of a FLAC and an M4A."""
+    album = fake_album(artpath=os.fsencode(cover))
+    items = [fake_item(b"/m/a.flac", album=album), fake_item(b"/m/b.m4a", album=album)]
+    stats, skipped = SyncStats(), {}
+    records, _ = _core.build_records(items, fields=None, stats=stats, skipped_covers=skipped)
+    assert all(r.art is None for r in records)
+    assert stats.skipped_art == 1
+    ((path, reason),) = skipped.items()
+    assert path == os.path.realpath(cover)
+    return reason
+
+
+@pytest.mark.parametrize(
+    ("size", "shown"),
+    [(16_711_681, "16.0"), (16 * 1024 * 1024, "16.0"), (30_000_000, "28.7")],
+)
+def test_build_records_says_how_large_a_cover_is(fake_item, fake_album, tmp_path, size, shown):
+    cover = tmp_path / "big.webp"
+    with open(cover, "wb") as fh:
+        fh.truncate(size)
+    reason = _skipped(fake_item, fake_album, cover)
+    assert reason.startswith(f"is too large ({shown} MiB, the limit is 15.9 MiB) and was left out.")
+    assert "`maxwidth`" in reason
+
+
+def test_build_records_takes_a_cover_at_the_limit(fake_item, fake_album, tmp_path):
+    cover = tmp_path / "big.jpg"
+    cover.write_bytes(b"\xff\xd8\xff".ljust(16_711_680, b"\0"))
+    album = fake_album(artpath=os.fsencode(cover))
+    stats, skipped = SyncStats(), {}
+    records, _ = _core.build_records(
+        [fake_item(b"/m/a.flac", album=album)], fields=None, stats=stats, skipped_covers=skipped
+    )
+    assert records[0].art
+    assert skipped == {}
+    assert stats.skipped_art == 0
+
+
+def test_build_records_says_why_a_cover_cannot_be_read(fake_item, fake_album, tmp_path):
+    reason = _skipped(fake_item, fake_album, tmp_path / "gone.jpg")
+    assert reason == "can't be read (No such file or directory) and was left out"
+    reason = _skipped(fake_item, fake_album, tmp_path)
+    assert reason == "can't be read (Is a directory) and was left out"
+
+
 @pytest.mark.parametrize("ext", ["m4a", "m4b", "M4A"])
 @pytest.mark.parametrize(
     ("data", "taken"),
@@ -81,7 +127,7 @@ def test_build_records_gives_an_m4a_only_a_jpeg_or_png(
     cover.write_bytes(data)
     album = fake_album(artpath=str(cover).encode())
     m4as = [fake_item(f"/m/{n}.{ext}".encode(), album=album, title="T") for n in range(2)]
-    stats, skipped = SyncStats(), set()
+    stats, skipped = SyncStats(), {}
     records, _ = _core.build_records(
         [*m4as, fake_item(b"/m/a.flac", album=album)],
         fields=None,
@@ -90,7 +136,7 @@ def test_build_records_gives_an_m4a_only_a_jpeg_or_png(
     )
     assert [bool(r.art) for r in records] == [taken, taken, True]
     assert ("title", "T") in records[0].pairs
-    assert skipped == (set() if taken else {os.path.realpath(cover)})
+    assert set(skipped) == (set() if taken else {os.path.realpath(cover)})
     assert stats.skipped_art == (0 if taken else 1)  # once, not for each track
 
 
