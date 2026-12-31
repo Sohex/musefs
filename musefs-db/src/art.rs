@@ -967,7 +967,7 @@ mod guard_tests {
         // 4097 track_art rows sharing one art_id -> TooManyArtRows. Raw INSERT
         // (not set_track_art) keeps the fixture to a single planted blob; the
         // PRIMARY KEY (track_id, ordinal) is satisfied by the distinct ordinals.
-        let tx = db.conn.unchecked_transaction().unwrap();
+        let tx = db.write_tx().unwrap();
         let mut stmt = tx
             .prepare(
                 "INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \
@@ -986,7 +986,7 @@ mod guard_tests {
     #[test]
     fn get_track_art_accepts_rows_at_cap() {
         let (db, track, art) = db_track_art();
-        let tx = db.conn.unchecked_transaction().unwrap();
+        let tx = db.write_tx().unwrap();
         let mut stmt = tx
             .prepare(
                 "INSERT INTO track_art (track_id, art_id, picture_type, description, ordinal) \

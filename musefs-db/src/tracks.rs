@@ -2,7 +2,7 @@ use crate::error::check_field_bytes;
 use crate::limits::MAX_BACKING_PATH_BYTES;
 use crate::models::{ChecksumWrite, Format, NewTrack, Track, TrackBounds};
 use crate::{Db, DbError, ReadWrite, Result};
-use rusqlite::{Row, params};
+use rusqlite::{Row, Transaction, TransactionBehavior, params};
 
 /// The two `backing_path` columns every reader of the path projects (#758).
 ///
@@ -469,7 +469,7 @@ impl<M> Db<M> {
         // queries: under separate implicit snapshots a concurrent write burst
         // (with track_changes_prune trimming the old end) could pair fresh ids
         // with stale bounds — masking a prune gap while advancing the watermark.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         let (min_seq, max_seq): (i64, i64) = tx.query_row(
             "SELECT COALESCE(MIN(seq),0), COALESCE(MAX(seq),0) FROM track_changes",
             [],

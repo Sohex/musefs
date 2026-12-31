@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{Mounted, make_flac, musefs, walk};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 const TIMES: u32 = 8;
 /// How many times as long as in proportion a command may take on the larger library.
@@ -57,7 +57,9 @@ fn library(dir: &Path, n: usize) -> PathBuf {
 fn old_store(path: &Path, files: &[PathBuf]) {
     musefs_db::seed_store_at_version(path, musefs_db::LATEST_VERSION - 1).unwrap();
     let mut conn = Connection::open(path).unwrap();
-    let tx = conn.transaction().unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
     for (id, file) in (1..).zip(files) {
         tx.execute(
             "INSERT INTO tracks (id, backing_path, format, audio_offset, audio_length, \
@@ -91,7 +93,9 @@ fn clashing_name(kind: &str, i: usize) -> String {
 }
 
 fn clash(conn: &mut Connection, kind: &str, shift: usize) {
-    let tx = conn.transaction().unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
     let ids: Vec<i64> = tx
         .prepare("SELECT id FROM tracks ORDER BY id")
         .unwrap()

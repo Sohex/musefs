@@ -1,0 +1,6 @@
+# Whoever starts a transaction says which kind it is (#922). The lint does not see one
+# started as SQL text.
+disallowed-methods = [
+  { path = "rusqlite::Connection::transaction", reason = "it starts without the write lock (#855): to write, use `Db::write_tx`, or `Immediate` where there is no `Db`; only to read, say `Deferred`" },
+  { path = "rusqlite::Connection::unchecked_transaction", reason = "it starts without the write lock (#855): to write, use `Db::write_tx`, or `Immediate` where there is no `Db`; only to read, say `Deferred`" },
+]

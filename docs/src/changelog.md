@@ -12,6 +12,13 @@ see the [Release notes](release-notes.md).
 
 ## [Unreleased]
 
+### Internal
+
+- **A lint refuses a transaction that does not say which kind it is**
+  ([#922](https://github.com/Sohex/musefs/issues/922)). rusqlite's `transaction()` and
+  `unchecked_transaction()` start without the write lock, which was the bug of
+  [#855](https://github.com/Sohex/musefs/issues/855). The error says what to use instead.
+
 ## [2.0.0] - 2026-12-30
 
 ### Added
