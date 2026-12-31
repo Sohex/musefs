@@ -850,7 +850,7 @@ alternatives = """
 - Set `last_failed_refresh` on the two paths that #996 names: the smallest change, but a panic still starts no pause, and the next path that is added can forget it again.
 - Nothing: the store has to be failing already, and the warnings are limited since #990. The rebuilds go on using the CPU and reading the store.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [change.found_during_work]
 discovered = """
@@ -887,4 +887,4 @@ alternatives = """
 - Have the check name `found_during_work` when it fails for the order: it cannot be missed, but it comes after the signature, and could invite a note that is not true.
 - Nothing: what is there can be read that way already, and the check finds it before a merge.
 """
-signed_off = ""
+signed_off = "Conor Futro"
