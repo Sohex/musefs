@@ -2287,4 +2287,4 @@ alternatives = """
 - A script of its own: a failure in one does not hide the other, but Lidarr has to be started twice, and the set-up shared.
 - Nothing: the overlaps and the failing scan stay tested with a simulated Lidarr only, and the switch of link mode not at all.
 """
-signed_off = ""
+signed_off = "Conor Futro"
