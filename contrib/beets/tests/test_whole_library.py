@@ -7,19 +7,18 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
-
-pytest.importorskip("beets")
-
+import test_path_gate
 from beets.library import Item, Library
 from beets.ui import UserError
 from musefs_common import connect, merge_tags, path_value, realpath_key, run_scan
-from test_path_gate import MUSEFS_BIN, require_binary  # noqa: F401 (used by itself)
+from test_path_gate import MUSEFS_BIN
 from test_plugin import FakeConfigView
 
 from beetsplug import _core
 from beetsplug.musefs import MusefsPlugin
 
 pytestmark = pytest.mark.musefs_bin
+require_binary = test_path_gate.require_binary
 
 SIZE = 400
 
