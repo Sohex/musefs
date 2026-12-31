@@ -94,6 +94,12 @@ A few plugins ignore that gate or are redundant in this mode:
   tool.
 - **Cover art** is the album's `artpath`, the picture file that beets keeps. If the album has none, the pictures in the
   store stay as they are.
+- **An M4A or M4B only takes a cover that is a JPEG or a PNG**, since it has no way to say that a picture is a WebP. With
+  any other cover it keeps the pictures that the store has for it, and `beet musefs` names the cover. FLACs, MP3s and the
+  rest do get a WebP. To have beets convert the covers it fetches, set `cover_format: JPEG` under `fetchart`, which takes
+  ImageMagick or Pillow. An album that has a WebP already keeps it until you run `beet fetchart -f` for it, which only
+  looks online. Or put a `cover.jpg` in the album's folder in place of the WebP, and run `beet fetchart`. Then run
+  `beet musefs`.
 - **Artists** are as beets has them: `artist` is one text, "A feat. B", and `artists` has "A" and "B".
 - **An arranger** replaces the old one in an MP3 or a WAV, unless its credits are
   [stored whole](../formats/mp3.md#credits), as they are in a store from before 2.0.0.

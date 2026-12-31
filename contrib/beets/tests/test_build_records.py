@@ -1,5 +1,6 @@
 import os
 
+import pytest
 from musefs_common import SyncStats
 from musefs_common.contract import normalize_rows
 
@@ -60,6 +61,37 @@ def test_build_records_counts_oversized_art_once(fake_item, fake_album, tmp_path
     records, _ = _core.build_records(items, fields=None, stats=stats)
     assert all(r.art is None for r in records)
     assert stats.skipped_art == 1
+
+
+@pytest.mark.parametrize("ext", ["m4a", "m4b", "M4A"])
+@pytest.mark.parametrize(
+    ("data", "taken"),
+    [
+        (b"\xff\xd8\xff" + bytes(16), True),
+        (b"\x89PNG\r\n\x1a\n" + bytes(16), True),
+        (b"RIFF\0\0\0\0WEBP" + bytes(16), False),
+        (b"unknown", False),
+    ],
+    ids=["jpeg", "png", "webp", "unknown"],
+)
+def test_build_records_gives_an_m4a_only_a_jpeg_or_png(
+    fake_item, fake_album, tmp_path, ext, data, taken
+):
+    cover = tmp_path / "cover"
+    cover.write_bytes(data)
+    album = fake_album(artpath=str(cover).encode())
+    m4as = [fake_item(f"/m/{n}.{ext}".encode(), album=album, title="T") for n in range(2)]
+    stats, skipped = SyncStats(), set()
+    records, _ = _core.build_records(
+        [*m4as, fake_item(b"/m/a.flac", album=album)],
+        fields=None,
+        stats=stats,
+        skipped_covers=skipped,
+    )
+    assert [bool(r.art) for r in records] == [taken, taken, True]
+    assert ("title", "T") in records[0].pairs
+    assert skipped == (set() if taken else {os.path.realpath(cover)})
+    assert stats.skipped_art == (0 if taken else 1)  # once, not for each track
 
 
 class _RecordingLog:

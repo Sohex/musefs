@@ -27,6 +27,10 @@ see the [Release notes](release-notes.md).
   ([#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but its field had only one line. Mappings
   that were saved on one line with commas between them [have to be split by hand](release-notes.md#upgrading-from-v200).
 
+- **The beets plugin no longer gives an M4A or M4B a WebP cover**, or any other that is neither JPEG nor PNG. It was
+  served as a JPEG, which players could not show. The track keeps the pictures it had, and the sync names the cover. M4As
+  that have such a cover already [need one more step](release-notes.md#upgrading-from-v200).
+
 ### Documentation
 
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are

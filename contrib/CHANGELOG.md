@@ -19,6 +19,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   commas between them, they still count as one, so
   [put each on its own line](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200).
 
+- **The beets plugin no longer gives an M4A or M4B a WebP cover**, or any other that is neither JPEG nor PNG. It was
+  served as a JPEG, which players could not show, and took the place of a cover that worked. The track now keeps the
+  pictures that the store has for it, and the sync names the cover and counts it in `skipped_art`. Other formats still
+  get it. M4As that have such a cover already
+  [need one more step](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200).
+
 ## [2.0.0] - 2026-12-30
 
 ### Added

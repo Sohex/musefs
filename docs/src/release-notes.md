@@ -15,6 +15,12 @@ commas between them, such as `comment=comment, mymood=mood`, they were read as o
 `comment, mymood=mood`. Put each on its own line, then sync the files again. The plugin does not change this for you,
 since a comma can be part of the value ([#973](https://github.com/Sohex/musefs/issues/973)).
 
+**beets.** An M4A or M4B whose album has a WebP cover was served with one that players cannot show. The new plugin does not
+sync such a cover to them, but leaves the one that is in the store. `beet musefs` names each cover that this is about. Give
+the album a JPEG or PNG cover ([how](integrations/beets.md#what-is-synced)) and sync again. To have the picture that is
+embedded in the files instead, run `beet musefs --restore-backing` for the album. That also puts back the files' own tags
+in place of those that other tools wrote to the store.
+
 ## v2.0.0
 
 The first major release. Your songs are served with more of their tags, a mount shows nothing old after an edit, and
