@@ -35,7 +35,7 @@ see the [Release notes](release-notes.md).
   ([#935](https://github.com/Sohex/musefs/issues/935)). After a rename over another song, the file could be unreadable
   for one run, which updated or pruned the track that it had. The next run then accepted it for the other track, whose
   title played the wrong song. Now that track stays as it is if the file has its size, and its modification time or
-  inode. An update that is held back counts as failed under `possibly-moved`
+  inode, unless it also has the size and time of the song that it replaced. An update that is held back counts as failed under `possibly-moved`
   ([more](guide/moving-files.md#if-one-of-them-cannot-be-read)).
 
 - **`revalidate --prune` keeps the track of a missing file if a file without a track may be it**

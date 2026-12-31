@@ -151,13 +151,15 @@ file at a time. A `revalidate` of the folder with both in it then updates them.
 
 `revalidate` cannot tell which song is in a file that it cannot read. It goes by the size, and the modification time or
 inode: if they are those of another track's file, it leaves that other track as it is
-([#935](https://github.com/Sohex/musefs/issues/935)).
+([#935](https://github.com/Sohex/musefs/issues/935)). It cannot tell if the file that was there before had the same size
+and modification time.
 
 ```text
 skipping /path/to/music/01.flac: what its track had may be /path/to/music/02.flac now, which cannot be read; it goes by the size and times, so this is not certain
 ```
 
-Make the file readable, and run `revalidate` again. It then knows whether that is so.
+Make the file readable, and run `revalidate` again. The fingerprints then tell whether that is so. If the other track
+has none, as after `--checksum=none`, they cannot, and the file is accepted as a new version of the one that was there.
 
 ## How a moved file is recognised
 

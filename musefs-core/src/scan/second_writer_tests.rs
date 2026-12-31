@@ -331,6 +331,44 @@ fn nothing_is_pruned_if_a_file_changed_since_it_was_decided_on() {
     }
 }
 
+/// A file that is refused is not read again, but what is renamed over it meanwhile may be a
+/// missing file all the same.
+#[test]
+fn nothing_is_pruned_if_a_refused_file_changed_since_it_was_decided_on() {
+    for (refused, unread) in [
+        (SkipReason::Distrusted, false),
+        (SkipReason::PossiblyMoved, true),
+    ] {
+        let lib = Library::with(&["a", "b", "c"]);
+        let (a, b, c) = (lib.path("a"), lib.path("b"), lib.path("c"));
+        // They can have been written within one tick of the clock.
+        for (n, path) in (1..).zip([&a, &b, &c]) {
+            let file = std::fs::File::options().append(true).open(path).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(n);
+            file.set_modified(time).unwrap();
+        }
+        assert_eq!(revalidate(&lib.db, &lib.root).unwrap().updated, 3);
+        std::fs::rename(&a, &b).unwrap();
+        lib.write("a", 7);
+        set_checksum_fault(&b, unread);
+        let over = a.clone();
+        set_hook(&AFTER_DISTRUST_HOOK, move || {
+            std::fs::rename(&c, &over).unwrap();
+        });
+        let before = lib.db.list_tracks().unwrap();
+        let opts = ScanOptions {
+            prune: true,
+            ..ScanOptions::default()
+        };
+        let stats = revalidate_with(&lib.db, &lib.root, &opts).unwrap();
+        clear_hook(&AFTER_DISTRUST_HOOK);
+        set_checksum_fault(&b, false);
+        let did = (stats.updated, stats.failed, stats.missing, stats.pruned);
+        assert_eq!(did, (0, 2, 1, 0), "{refused:?}");
+        assert_eq!(lib.db.list_tracks().unwrap(), before);
+    }
+}
+
 /// One that is replaced by a file that musefs does not serve has changed as well. A prune
 /// does not go by that before the next run has looked at it.
 #[test]

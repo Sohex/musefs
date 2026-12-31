@@ -22,7 +22,9 @@ embedded in the files instead, run `beet musefs --restore-backing` for the album
 in place of those that other tools wrote to the store.
 
 **Pruning.** There is nothing to do. If you prune without a scan after moving files, more tracks may stay than before: those
-whose file seems to be there under a new name. Run `musefs scan`, and the tracks go along with their files
+whose file seems to be there under a new name. Run `musefs scan`, and
+[see that each track moved along](guide/moving-files.md#if-a-track-was-left-behind) before you prune again. A scan does
+not recognise every file, and once one has a new track, the next prune deletes the old one with the tags you edited
 ([#987](https://github.com/Sohex/musefs/issues/987)).
 
 ## v2.0.0

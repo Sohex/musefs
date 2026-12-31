@@ -4650,10 +4650,12 @@ fn revalidate_pass<M>(
         distrust(db, &changed, opts, inodes, &known, &looked)?
     };
     let mut queue = Vec::with_capacity(changed.len());
+    let mut left_out = Vec::new();
     for Changed { path, live, .. } in changed {
         if let Some((reason, line)) = distrusted.refused.get(&path) {
             failures.record(*reason, format_args!("{line}"));
             skip_failed += 1;
+            left_out.push((path, live));
         } else {
             queue.push(Queued {
                 unchecked: distrusted.unchecked.contains(&path),
@@ -4821,8 +4823,12 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        // What is at the path of such a file now may be what another track had.
-        let unknown = failures.count(SkipReason::Unchecked) + failures.count(SkipReason::Raced);
+        // What is at the path of such a file now may be what another track had. The pipeline
+        // has not looked at those that were refused.
+        let changed_since = (left_out.iter()).filter(|(path, live)| !still_as_probed(path, *live));
+        let unknown = failures.count(SkipReason::Unchecked)
+            + failures.count(SkipReason::Raced)
+            + changed_since.count() as u64;
         let mut unscanned = 0u64;
         // `still` is why the track goes. It is asked again once nothing else can write.
         let mut prune = |track: musefs_db::Track,

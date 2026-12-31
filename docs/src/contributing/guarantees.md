@@ -407,6 +407,7 @@ never gives one a file.
 - `musefs-core/tests/another_tracks_file.rs::identical_files_are_refused_only_once_one_is_another`
 - `musefs-core/src/scan/second_writer_tests.rs::a_file_replaced_since_it_was_decided_on_is_not_stored`
 - `musefs-core/src/scan/second_writer_tests.rs::nothing_is_pruned_if_a_file_changed_since_it_was_decided_on`
+- `musefs-core/src/scan/second_writer_tests.rs::nothing_is_pruned_if_a_refused_file_changed_since_it_was_decided_on`
 - `musefs-core/src/scan/second_writer_tests.rs::a_file_that_could_not_be_checked_is_not_stored_and_nothing_is_pruned`
 - `musefs-core/tests/another_tracks_file.rs::a_file_that_cannot_be_read_keeps_the_track_it_had`
 - `musefs-core/tests/another_tracks_file.rs::a_chmod_holds_nothing_back`

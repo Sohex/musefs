@@ -141,8 +141,8 @@ dry run of /path/to/music: 3 would be updated, 940 unchanged, 0 missing, 2 would
 
 - Give it the same `--recursive` and `--confirm` as the prune: it lists what they add.
 - It reads the files that the prune would, so it takes about as long.
-- It is refused where the prune would be, and exits with `2` where the prune would. A refused file or a kept
-  track is enough for that.
+- It is refused where the prune would be, and exits with `2` where the prune would. A refused file is
+  enough for that, and so is a track that is kept for want of a flag.
 - `missing` counts those whose file is gone too, and that the prune would keep.
 - `--quiet` leaves out only the summary.
 
