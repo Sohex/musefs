@@ -1269,14 +1269,6 @@ mod tests {
     use super::*;
     use crate::refresh_diff::TrackRenderState;
 
-    /// What the guide says of `--case-insensitive` (guide/mounting.md).
-    #[test]
-    fn names_are_compared_in_lowercase_and_not_folded_or_normalized() {
-        assert_eq!(fold("BJÖRK"), fold("Björk"));
-        assert_ne!(fold("Straße"), fold("STRASSE"));
-        assert_ne!(fold("Beyonc\u{e9}"), fold("Beyonce\u{301}"));
-    }
-
     fn trs(path: &str) -> TrackRenderState {
         TrackRenderState {
             content_version: 0,
@@ -2085,6 +2077,35 @@ mod tests {
         assert!(tree.lookup(foo, "A").is_some());
         assert!(tree.lookup(foo, "B").is_some());
         assert_eq!(tree.children(foo).unwrap().len(), 2);
+    }
+
+    /// What the guide says of `--case-insensitive` (guide/mounting.md).
+    #[test]
+    fn case_insensitive_compares_names_in_lowercase_and_does_not_fold_or_normalize() {
+        let table = [
+            ("Björk", "BJÖRK", true),
+            ("Straße", "STRASSE", false),
+            ("Beyonc\u{e9}", "Beyonce\u{301}", false),
+        ];
+        for (first, second, same) in table {
+            let build = |names: &[&str]| {
+                let entries: Vec<(i64, RenderedPath)> = (1..)
+                    .zip(names)
+                    .map(|(id, name)| (id, format!("{name}/{id}.flac").into()))
+                    .collect();
+                VirtualTree::build_with_ci(&entries, &mut InodeAllocator::new(true), true)
+            };
+
+            let one = build(&[first]);
+            let found = one.lookup(VirtualTree::ROOT, second);
+            assert_eq!(found.is_some(), same, "looking {second} up as {first}");
+
+            let both = build(&[first, second]);
+            let folders = [first, second].map(|name| both.lookup(VirtualTree::ROOT, name).unwrap());
+            assert_eq!(folders[0] == folders[1], same, "{first} and {second}");
+            let listed = both.children(VirtualTree::ROOT).unwrap().len();
+            assert_eq!(listed, if same { 1 } else { 2 }, "{first} and {second}");
+        }
     }
 
     #[test]
