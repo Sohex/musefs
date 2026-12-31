@@ -95,4 +95,4 @@ and vendored as that test's fixture — thank you for releasing music freely.
 
 ## AI Disclaimer
 
-This project was developed using AI, primarily Claude Opus and MiMo v2.5.
+This project was developed using AI, primarily Claude Opus.
