@@ -11,12 +11,12 @@ import pytest
 
 pytest.importorskip("beets")
 
-from beets.library import Item  # noqa: E402
-from mediafile import MediaFile  # noqa: E402
-from musefs_common import SyncStats, connect, run_scan, sync_one  # noqa: E402
-from test_e2e import MUSEFS, _ffmpeg_gen, _mounted, _require_tools  # noqa: E402, F401
+from beets.library import Item
+from mediafile import MediaFile
+from musefs_common import SyncStats, connect, run_scan, sync_one
+from test_e2e import MUSEFS, _ffmpeg_gen, _mounted, _require_tools  # noqa: F401
 
-from beetsplug import _core  # noqa: E402
+from beetsplug import _core
 
 pytestmark = pytest.mark.e2e
 

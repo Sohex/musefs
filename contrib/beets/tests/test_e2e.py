@@ -18,10 +18,10 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("beets")
-import mutagen  # noqa: E402
-from mutagen.flac import FLAC, Picture  # noqa: E402
-from mutagen.id3 import APIC, ID3, ID3NoHeaderError  # noqa: E402
-from mutagen.mp4 import MP4, MP4Cover  # noqa: E402
+import mutagen
+from mutagen.flac import FLAC, Picture
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError
+from mutagen.mp4 import MP4, MP4Cover
 
 pytestmark = pytest.mark.e2e
 

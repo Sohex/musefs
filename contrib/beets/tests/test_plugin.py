@@ -5,9 +5,9 @@ import pytest
 
 pytest.importorskip("beets")
 
-from beets.library import Item  # noqa: E402
-from conftest import FakeItem, insert_track  # noqa: E402
-from musefs_common import (  # noqa: E402
+from beets.library import Item
+from conftest import FakeItem, insert_track
+from musefs_common import (
     MAX_TAG_VALUE_LEN,
     ScanResult,
     connect,
@@ -15,9 +15,9 @@ from musefs_common import (  # noqa: E402
     path_value,
 )
 
-from beetsplug import _core  # noqa: E402
-from beetsplug._core import map_fields  # noqa: E402
-from beetsplug.musefs import MusefsPlugin  # noqa: E402
+from beetsplug import _core
+from beetsplug._core import map_fields
+from beetsplug.musefs import MusefsPlugin
 
 
 def test_map_fields_handles_real_beets_multivalue():

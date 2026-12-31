@@ -80,10 +80,10 @@ def make_handler(cfg):
                 # createCategory/setCategory/add/delete/setShareLimits/topPrio/...
                 self._text("Ok.")
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             self._route()
 
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             # drain body so the client isn't left hanging
             length = int(self.headers.get("Content-Length", 0) or 0)
             if length:

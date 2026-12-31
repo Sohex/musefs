@@ -131,3 +131,19 @@ decided by the maintainer before work on it begins. `CLAUDE.md` says what counts
 says how to propose one. In CI, `scripts/check_sign_offs.py` fails a pull request that
 changes one of the files it watches without a signed entry. If it fails for yours, say in
 the pull request what you want to change and why.
+
+If such a change only comes up during the work, stop work on it and propose it then. Its entry
+says in `found_during_work` what was discovered, why it was not apparent before, and which
+commit was the last one at that time. The check lists what was changed up to that commit, and
+fails for changes between it and the signature.
+
+The check also fails for a test that is skipped and was not before, and for a lint that is
+newly allowed. It only lists a skipped test that is certainly new: its name was nowhere
+before, and the pull request removes no other test in that language, which it could be under a
+new name. It also only lists a new reason in an `#[ignore = "..."]`.
+
+Old entries are kept in `docs/sign-offs/`. When there are more than 50 in
+`docs/sign-offs.toml`, `archive-sign-offs.yml` opens a pull request that moves all but the
+newest 10 there, unchanged. That needs no sign-off, since the check compares every entry with
+what was signed, in both places. GitHub starts the CI runs of that pull request only once
+someone with write access approves them on its page. To find an entry, search for its id in both.

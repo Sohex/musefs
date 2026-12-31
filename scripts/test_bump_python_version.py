@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import bump_python_version as bp  # noqa: E402
+import bump_python_version as bp
 
 
 def test_set_project_version_replaces_first_only():

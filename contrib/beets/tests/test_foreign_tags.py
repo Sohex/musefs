@@ -13,13 +13,13 @@ import pytest
 
 pytest.importorskip("beets")
 
-from beets.library import Item, Library  # noqa: E402
-from musefs_common import connect, merge_tags, path_param, tags_for_track  # noqa: E402
-from mutagen.flac import FLAC  # noqa: E402
-from test_path_gate import MUSEFS_BIN, require_binary  # noqa: E402, F401 (used by itself)
-from test_plugin import FakeConfigView  # noqa: E402
+from beets.library import Item, Library
+from musefs_common import connect, merge_tags, path_param, tags_for_track
+from mutagen.flac import FLAC
+from test_path_gate import MUSEFS_BIN, require_binary  # noqa: F401 (used by itself)
+from test_plugin import FakeConfigView
 
-from beetsplug.musefs import MusefsPlugin  # noqa: E402
+from beetsplug.musefs import MusefsPlugin
 
 pytestmark = pytest.mark.musefs_bin
 

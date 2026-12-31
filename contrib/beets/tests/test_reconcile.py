@@ -5,12 +5,12 @@ import pytest
 
 pytest.importorskip("beets")
 
-from conftest import insert_track  # noqa: E402,F401
-from musefs_common import ScanResult  # noqa: E402
-from musefs_common import connect as musefs_connect  # noqa: E402
+from conftest import insert_track
+from musefs_common import ScanResult
+from musefs_common import connect as musefs_connect
 
-from beetsplug import musefs as musefs_mod  # noqa: E402
-from beetsplug.musefs import MusefsPlugin  # noqa: E402
+from beetsplug import musefs as musefs_mod
+from beetsplug.musefs import MusefsPlugin
 
 
 class FakeLog:

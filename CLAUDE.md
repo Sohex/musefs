@@ -41,7 +41,7 @@ Material changes need the maintainer's explicit permission first. A change is ma
 - a check or what it skips
 - a recorded decision or its reason
 
-Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. If it only comes up during the work, stop work on it at once and propose it with `found_during_work`: what was discovered, why it was not apparent before, and at which commit. Go on with it only once it is signed off. Never add or sign an entry to make a check pass.
 
 ## Mutation Exclusions
 Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
