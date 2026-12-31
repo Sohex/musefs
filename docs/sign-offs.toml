@@ -568,4 +568,4 @@ alternatives = """
 - Only a note in one agent's memory: no new rule, but no other agent sees it, nor the same one on another machine.
 - Nothing: the scope rule can be misread the same way again.
 """
-signed_off = ""
+signed_off = "Conor Futro"
