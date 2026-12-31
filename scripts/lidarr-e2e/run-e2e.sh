@@ -430,10 +430,17 @@ wait_waiting(){
   done
   fail "the second sync does not wait for the first"
 }
-# The syncs after the first $1 were these, in this order, and all succeeded.
-syncs_were(){
-  local got want; got="$(tail -n "+$(($1 + 1))" "$W/store/events.log")"; shift
-  want="$(printf '%s 0\n' "$@")"
+# The second sync does nothing while the first is held: none is done, a while after.
+none_done(){
+  sleep 3
+  [ "$(events)" = "$1" ] || fail "a sync went ahead of the one that is held: $(tail -n "+$(($1 + 1))" "$W/store/events.log")"
+}
+# The syncs after the first $1 are these, in whatever order they say so, and all succeed.
+wait_syncs(){
+  local seen="$1" got want; shift
+  want="$(printf '%s 0\n' "$@" | sort)"
+  for _ in $(seq 1 60); do [ "$(events)" -ge $((seen + $#)) ] && break; sleep 0.5; done
+  got="$(tail -n "+$((seen + 1))" "$W/store/events.log" | sort)"
   [ "$got" = "$want" ] || fail "expected the syncs '$want', got '$got'"
 }
 delete_album(){ api -X DELETE "$B/album/$ALBID?deleteFiles=true&addImportListExclusion=false" >/dev/null; }
@@ -452,11 +459,11 @@ SEEN=$(events); LOGGED=$(sync_log); touch "$W/bin/hold"
 "$DOCKER" exec "$CID" /musefs/bin/sync_wrapper.sh --all & FIRST=$!
 wait_held
 ( manual_import "$(dirname "$NEW")" ) & SECOND=$!
-wait_waiting "$LOGGED"
+wait_waiting "$LOGGED"; none_done "$SEEN"
 rm "$W/bin/held"
 wait "$FIRST" || fail "--all failed"
 wait "$SECOND" || fail "the import failed"
-wait_sync AlbumDownload "$SEEN"; syncs_were "$SEEN" All AlbumDownload
+wait_syncs "$SEEN" All AlbumDownload
 only_serves "$(library_file)" "$NEW"; downloads_untouched
 echo "  [ok] the mount serves the import, and only it"
 
@@ -467,11 +474,11 @@ SEEN=$(events); LOGGED=$(sync_log); touch "$W/bin/hold"
 wait_held
 NOW="$(library_file)"; [ "$NOW" -ef "$NEW" ] || fail "Lidarr did not import $NEW"
 delete_album & SECOND=$!
-wait_waiting "$LOGGED"
+wait_waiting "$LOGGED"; none_done "$SEEN"
 rm "$W/bin/held"
 wait "$FIRST" || fail "the import failed"
 wait "$SECOND" || fail "the album was not deleted"
-wait_sync AlbumDeleted "$SEEN"; syncs_were "$SEEN" AlbumDownload AlbumDeleted
+wait_syncs "$SEEN" AlbumDownload AlbumDeleted
 wait_deleted "$NOW"
 serves_nothing; downloads_untouched
 echo "  [ok] its track is gone, and the downloads are not"
