@@ -92,7 +92,12 @@ class MusefsPlugin(BeetsPlugin):
         db_path = opts.db or self._db_path()
         if not db_path:
             raise ui.UserError("musefs: set `musefs.db` in config or pass --db")
+        try:
+            self._sync_command(lib, opts, args, db_path)
+        except sqlite3.Error as exc:  # not a store, damaged, locked, or not to be written
+            raise ui.UserError(f"musefs: cannot use the store {db_path}: {exc}")
 
+    def _sync_command(self, lib, opts, args, db_path):
         query = self._query_from_args(args)
         items = list(lib.items(query))
         revalidate = bool(opts.revalidate)

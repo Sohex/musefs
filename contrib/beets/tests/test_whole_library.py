@@ -331,6 +331,25 @@ def test_a_store_of_another_version_is_left_alone(world):
     assert world.runs == []
 
 
+@pytest.mark.parametrize("what", ["no-database", "foreign-journal"])
+@pytest.mark.parametrize("how", ["library", "query", "dry-run", "no-autoscan"])
+def test_a_store_that_cannot_be_used_is_an_error_message(world, what, how):
+    world.item(world.file("music/a.flac"), "A")
+    if what == "no-database":
+        world.db.write_bytes(b"something else" * 100)
+        message = "not a database"
+    else:
+        world.sync()
+        (world.root / "musefs.db-journal").write_text("something else")
+        message = "would destroy"
+    before = world.db.read_bytes()
+    world.plugin.config._data["autoscan"] = how != "no-autoscan"
+    # With a query, `musefs` comes first, and the message is its own.
+    with pytest.raises(UserError, match=None if how == "query" else message):
+        world.sync(*(["title:A"] if how == "query" else []), dry_run=how == "dry-run")
+    assert world.db.read_bytes() == before
+
+
 def test_revalidate_gets_the_folder_and_nothing_else(world):
     world.item(world.file("music/a.flac"), "A")
     outside = world.file("elsewhere/b.flac", mark=2)

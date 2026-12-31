@@ -23,6 +23,9 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, and so does `beet musefs` with
+  `autoscan: no`.
+
 - **Closing a file after a crash inside a read of it can no longer end the mount.** musefs catches such a crash, and only
   that read fails. But closing the file then crashed again, where nothing caught it. No bug that would set this off is
   known.

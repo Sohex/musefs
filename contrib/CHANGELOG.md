@@ -28,6 +28,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   (musefs [#989](https://github.com/Sohex/musefs/issues/989)), as `import: link: yes` makes them. Without a query, it left
   out those that were not in the store yet, and did not take in how the others had changed.
 
+- **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, as when it is another file or is
+  damaged. So does `beet musefs` with `autoscan: no`.
+
 - **The Picard plugin's "Extra field map" takes several mappings**
   (musefs [#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but
   its field had only one line, so Enter could not start another. It is now a box of four
