@@ -1014,9 +1014,9 @@ impl VirtualTree {
                 dirty.insert(surv);
             }
         }
-        // Insert in ascending id order: two pending ids landing on the same fresh
-        // key (no existing collision, so no rebuild repairs it) must rank by id
-        // exactly like a fresh build, not by added-before-moved processing order.
+        // Insert in ascending id order, as a fresh build does, not added before moved.
+        // Of two pending ids that land on the same fresh key, the later one gets a
+        // rank, and `is_ranked_in` below has the folder rebuilt for it.
         let mut to_insert: Vec<i64> = added.iter().chain(moved_in.iter()).copied().collect();
         to_insert.sort_unstable();
         reinserted.extend_from_slice(&to_insert);
