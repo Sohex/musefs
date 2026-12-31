@@ -12,7 +12,21 @@ see the [Release notes](release-notes.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Closing a file after a crash inside a read of it can no longer end the mount.** musefs catches such a crash, and only
+  that read fails. But closing the file then crashed again, where nothing caught it. No bug that would set this off is
+  known.
+
+### Documentation
+
+- **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
+  stored in different ways ([more](guide/mounting.md#upper-and-lower-case)).
+
 ### Internal
+
+- **The list of locks and how each recovers from a crash is complete.** It left out some of `musefs-core`, and all of
+  `musefs-fuse`.
 
 - **A lint refuses a transaction that does not say which kind it is**
   ([#922](https://github.com/Sohex/musefs/issues/922)). rusqlite's `transaction()` and

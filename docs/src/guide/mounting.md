@@ -55,6 +55,16 @@ If it is on, folders that differ only in case are merged into one, under the spe
 and files get a number, as in `Song (2)`. After an edit, such a mount builds its whole tree anew instead of
 only what changed.
 
+Names are compared in lowercase, in any alphabet: `BJÖRK` and `Björk` are the same. These stay different, though a
+Mac's own disk usually takes them for the same:
+
+- `Straße` and `STRASSE`: `ß` is not compared as `ss`.
+- Two names that look alike, where one has `é` as a single character and the other as an `e` with a separate accent.
+
+So you can get two folders where you expect one. Giving both the same spelling in your tags merges them. We know of
+nobody who has met this. If it is a problem for you, please [open an issue](https://github.com/Sohex/musefs/issues/new),
+and this will be looked at again.
+
 ## Where you can mount
 
 **On Ubuntu 25.04 and later, AppArmor lets you mount only under certain folders**: `$HOME/**`, `/mnt`,

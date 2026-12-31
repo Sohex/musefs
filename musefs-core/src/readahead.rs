@@ -61,10 +61,11 @@ impl ReadAheadPool {
     /// Lazily register a handle's buffer once sequential access is detected.
     pub fn register(&self, key: usize, buf: Arc<Mutex<ReadAhead>>) {
         let last_served = self.clock.fetch_add(1, O::Relaxed);
-        self.streams
-            .lock()
-            .unwrap()
-            .insert(key, StreamEntry { buf, last_served });
+        self.streams().insert(key, StreamEntry { buf, last_served });
+    }
+
+    fn streams(&self) -> MutexGuard<'_, HashMap<usize, StreamEntry>> {
+        crate::lock::lock_recover(&self.streams, "read-ahead streams")
     }
 
     /// Deregister on release; uncharges the buffer's bytes. Drops the `streams`
@@ -74,14 +75,14 @@ impl ReadAheadPool {
     /// deadlock. Keeping `streams` a leaf (released before any buffer mutex)
     /// preserves the pool's deadlock-free invariant.
     pub fn deregister(&self, key: usize) {
-        let entry = self.streams.lock().unwrap().remove(&key);
+        let entry = self.streams().remove(&key);
         // Clear under the buffer lock rather than merely reading `len`: clearing is
         // what makes the buffer length the authoritative "already uncharged"
         // signal, so a racing eviction holding a stale `Arc` to this buffer reads
         // `len 0` and uncharges nothing — neither side double-counts nor leaks
         // (#536).
         let freed = match entry {
-            Some(e) => e.buf.lock().unwrap().clear(),
+            Some(e) => lock_buf_or_clear(&e.buf, self).clear(),
             None => 0,
         };
         if freed > 0 {
@@ -173,7 +174,7 @@ impl ReadAheadPool {
         // *after* releasing it — the ordering work no longer blocks registration
         // or deregistration of other streams.
         let mut candidates: Vec<(usize, u64, Arc<Mutex<ReadAhead>>)> = {
-            let g = self.streams.lock().unwrap();
+            let g = self.streams();
             g.iter()
                 .filter(|(k, _)| **k != except)
                 .map(|(k, e)| (*k, e.last_served, Arc::clone(&e.buf)))
@@ -1054,6 +1055,29 @@ mod pool_budget_tests {
         assert_eq!(pool.charged(), 0, "cleared bytes uncharged from the budget");
     }
 
+    /// A file is closed on the thread that takes the kernel's requests, so a panic there
+    /// would end the mount.
+    #[test]
+    fn releasing_a_poisoned_buffer_uncharges_it() {
+        let pool = ReadAheadPool::new(WINDOW_ABS_CAP);
+        let buf = Arc::new(Mutex::new(ReadAhead::new(pool.per_stream_cap())));
+        pool.register(1, Arc::clone(&buf));
+        let (old, new) = buf.lock().unwrap().store_window(0, vec![0u8; 4096]);
+        pool.reconcile(old, new);
+
+        let b2 = Arc::clone(&buf);
+        let _ = std::thread::spawn(move || {
+            let _g = b2.lock().unwrap();
+            panic!("poison the read-ahead buffer");
+        })
+        .join();
+        assert!(buf.is_poisoned());
+
+        pool.deregister(1);
+        assert_eq!(pool.charged(), 0, "uncharged once, and only once");
+        assert!(pool.streams.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn permitted_window_grants_up_to_budget_then_clamps() {
         let pool = ReadAheadPool::new(4 * 1024 * 1024);
@@ -1095,6 +1119,35 @@ mod eviction_tests {
         pool.register(key, Arc::clone(&arc));
         pool.reconcile(old, new);
         arc
+    }
+
+    #[test]
+    fn poisoned_registry_keeps_its_streams_and_goes_on() {
+        let pool = Arc::new(ReadAheadPool::new(1024 * 1024));
+        let poison = || {
+            let p2 = Arc::clone(&pool);
+            let _ = std::thread::spawn(move || {
+                let _g = p2.streams.lock().unwrap();
+                panic!("poison the stream registry");
+            })
+            .join();
+            assert!(pool.streams.is_poisoned());
+        };
+        let cold = register_filled(&pool, 1, 4096);
+
+        poison();
+        let warm = register_filled(&pool, 2, 4096);
+        assert!(!pool.streams.is_poisoned(), "poison cleared after recovery");
+
+        poison();
+        let held = cold.lock().unwrap().len();
+        assert_eq!(pool.evict_one_coldest(2), Some(held));
+        assert_eq!(cold.lock().unwrap().len(), 0, "the first stream was kept");
+
+        poison();
+        pool.deregister(2);
+        assert_eq!(warm.lock().unwrap().len(), 0);
+        assert_eq!(pool.charged(), 0);
     }
 
     #[test]

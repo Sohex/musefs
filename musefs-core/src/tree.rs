@@ -3,9 +3,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Case-fold a name for case-insensitive comparison. Unicode-aware lowercasing;
-/// ASCII is the floor. Applied identically to every comparison (collision,
-/// disambiguation, lookup) - never compare a folded value against an unfolded one.
+/// The form in which names are compared where case does not count: Unicode lowercase.
+/// That is not Unicode case folding, and nothing is normalized: `ß` and `ss` stay two
+/// names, and so do an `é` of one character and one of two. APFS takes each pair for one
+/// name. The guide says so (guide/mounting.md), and asks to hear of it if it matters.
+/// Applied identically to every comparison (collision, disambiguation, lookup) - never
+/// compare a folded value against an unfolded one.
 fn fold(name: &str) -> String {
     name.to_lowercase()
 }
@@ -2074,6 +2077,35 @@ mod tests {
         assert!(tree.lookup(foo, "A").is_some());
         assert!(tree.lookup(foo, "B").is_some());
         assert_eq!(tree.children(foo).unwrap().len(), 2);
+    }
+
+    /// What the guide says of `--case-insensitive` (guide/mounting.md).
+    #[test]
+    fn case_insensitive_compares_names_in_lowercase_and_does_not_fold_or_normalize() {
+        let table = [
+            ("Björk", "BJÖRK", true),
+            ("Straße", "STRASSE", false),
+            ("Beyonc\u{e9}", "Beyonce\u{301}", false),
+        ];
+        for (first, second, same) in table {
+            let build = |names: &[&str]| {
+                let entries: Vec<(i64, RenderedPath)> = (1..)
+                    .zip(names)
+                    .map(|(id, name)| (id, format!("{name}/{id}.flac").into()))
+                    .collect();
+                VirtualTree::build_with_ci(&entries, &mut InodeAllocator::new(true), true)
+            };
+
+            let one = build(&[first]);
+            let found = one.lookup(VirtualTree::ROOT, second);
+            assert_eq!(found.is_some(), same, "looking {second} up as {first}");
+
+            let both = build(&[first, second]);
+            let folders = [first, second].map(|name| both.lookup(VirtualTree::ROOT, name).unwrap());
+            assert_eq!(folders[0] == folders[1], same, "{first} and {second}");
+            let listed = both.children(VirtualTree::ROOT).unwrap().len();
+            assert_eq!(listed, if same { 1 } else { 2 }, "{first} and {second}");
+        }
     }
 
     #[test]

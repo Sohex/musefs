@@ -12,6 +12,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Closing a file after a crash inside a read of it can no longer end the mount.** No bug that
+  would set this off is known.
+
+### Documentation
+
+- **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
+  stored in different ways ([more](https://sohex.github.io/musefs/guide/mounting.html#upper-and-lower-case)).
+
 ## [2.0.0] - 2026-12-30
 
 ### Added
