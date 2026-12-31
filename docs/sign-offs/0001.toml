@@ -1,0 +1,2294 @@
+# Old sign-offs, moved here unchanged from docs/sign-offs.toml, which says what they are.
+# Nothing is added to this file or changed in it.
+
+[[change]]
+id = "sign-off-check"
+proposed = 2026-12-28
+change = """
+A script, run by CI on each pull request, that fails if
+  1. an entry in this file lacks a field, has an unknown one, or is not signed off;
+  2. a signature did not come in a commit of its own, that changes only this file and has no
+     `Co-Authored-By: Claude` line;
+  3. one of these files changed and no entry that is new in the pull request names it in
+     `where`: `CLAUDE.md`, the guarantees page, the CI workflows and the commit hook, or the
+     flags of the command line (`musefs-cli/src/lib.rs`, only their names, defaults and help);
+  4. a test was newly ignored, or a lint newly allowed, without such an entry;
+  5. a commit of the pull request that changes a file in the `where` of one of its new entries
+     does not come after the commit that signed that entry;
+  6. an entry is not word for word what it was in the commit that signed it, or is gone.
+For 5 and 6 it finds the signature in the history: the first commit in which `signed_off` of that
+entry is not empty. Nobody has to write down a commit.
+It also lists each assertion that was changed or removed in an existing test, and does not
+fail for those.
+"""
+direction = "adds"
+where = ["scripts/check_sign_offs.py", ".github/workflows/ci.yml"]
+reason = """
+A limit was removed from the docs (a54837c), and an exception added to a test (46a5c0f), without
+the maintainer being asked. The rule alone depends on being remembered.
+"""
+cost = """
+A change of wording in one of those files needs an entry too, since a script cannot tell it from
+a change of meaning. The check cannot prove who signed: it stops oversights, not intent. Changed
+assertions are only listed, so someone has to read the list.
+It needs pull requests to be merged with a merge commit, as they are now: squashed, the signature
+and the work would be one commit. It goes by file, so a commit that changes the same file for
+another reason has to come after the signature too, or go into another pull request.
+"""
+alternatives = """
+- Nothing: the rule in CLAUDE.md alone.
+- Less: points 1 and 2 only, so a proposal cannot be merged unsigned, but a change that nobody
+  proposed is not noticed.
+- Without points 5 and 6: a change could be made first and signed afterwards, or its entry
+  rewritten once it is signed.
+- More: fail for changed assertions as well. Most of those come with ordinary fixes, so there
+  would be many entries that say little.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "sign-off-check-start"
+proposed = 2026-12-28
+change = """
+The check `sign-off-check` passes, and says why, if the branch that the pull request goes to has
+no `docs/sign-offs.toml` yet.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Two pull requests cannot pass otherwise. #925 brings the rules in CLAUDE.md, which came before the
+first signature. #754 brings all of 2.0.0 to `main`: the check finds 122 problems there, nearly
+all from before the rule.
+"""
+cost = """
+Neither of the two is checked. What is on `v2.0.0` from before the rule has to be gone through by
+hand, which #912 asks for already. Until #754 is merged, pull requests to `main` are not checked
+either. After that it has no effect: a pull request that removes the file still fails.
+"""
+alternatives = """
+- Nothing: both stay red, and are merged in spite of it.
+- An entry for each of the 122, which would be signed without a real decision.
+- A commit written in the script, from which on it counts. That checks the part of #754 that is
+  newer, but each of those changes was checked in its own pull request.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "sign-off-check-versions"
+proposed = 2026-12-28
+change = """
+The check `sign-off-check` needs no entry for a workflow or the commit hook if only versions in it
+changed: of an action, a tool, a language, a runner or a download. A version is
+  - a number with a dot in it, such as `0.19`, `v1.14.3` or `24.04`;
+  - `v` and a number, such as `v4`;
+  - the id of a commit (40 hex digits) or a SHA-256 (64).
+The glibc of a build target, such as `gnu.2.17`, does not count as one: it is the oldest that a
+release runs on. If anything else in the file changed too, it needs an entry as before.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py"]
+reason = """
+Versions are raised all the time, and Dependabot looks for new ones of actions each week. It cannot
+write an entry, so the maintainer would have to add and sign one, each time.
+"""
+cost = """
+A new version of an action or a tool can change what a job checks, and an older one can be put
+back, and this check would not say so. The pull request still shows it. A limit written with a dot,
+such as `0.15`, looks like a version: there is none in those files now.
+It does not cover the guarantees, CLAUDE.md or the flags: a version there, such as the oldest kernel
+that something works on, is a limit of a promise.
+"""
+alternatives = """
+- Nothing: an entry and a signature for each of those pull requests.
+- Less: only the versions of actions, which is what Dependabot changes there.
+- More: versions in the guarantees, CLAUDE.md and the flags too.
+- Not to check pull requests by Dependabot at all. Simpler, but it also lets through anything else
+  that is pushed to one of its branches.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "v2-before-the-rule"
+proposed = 2026-12-28
+change = """
+Every material change that is on `v2.0.0` and not on `main`, up to and including commit
+d04bdadd6d6b63e880982fd76cbf81e751f7c589: 446 commits, taken as a whole. It covers nothing after that commit.
+"""
+direction = "adds"
+where = ["*"]
+reason = """
+They were made, reviewed and merged before the rule. To go through them again one by one would
+decide little.
+"""
+cost = """
+It holds all four directions, whatever `direction` says. It also accepts changes that were never
+raised with the maintainer. One is known: the 15% limit for the cost of the fingerprint was taken
+out of the docs (a54837c; #909 is still to settle that). Nobody has looked for others, so there may
+be some.
+"""
+alternatives = """
+- A list of all of them, each with its own decision.
+- A list of only those that were never raised.
+- Nothing: they are merged to `main` with no record of a decision.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "material-change-rules"
+proposed = 2026-12-28
+change = """
+The maintainer's own rules go into `CLAUDE.md`, word for word, with the path of this file filled in:
+
+## Material Changes
+Material changes need the maintainer's explicit permission first. A change is material if it removes, loosens, adds, or tightens:
+- a promise, limit, threshold, default, or the meaning of a flag
+- an existing test's condition, or an exception to one
+- a check or what it skips
+- a recorded decision or its reason
+
+Raise each material change by itself—never inside a list of small fixes—stating what it costs and the alternatives. Record the change in `docs/sign-offs.toml`. Never begin work on it until the maintainer has signed off and committed their signoff. Never add or sign an entry to make a check pass.
+
+## Mutation Exclusions
+Mutation exclusions need no sign-off if the comment shows the mutant is equivalent or impossible to hit in practice, and the code cannot be simply rewritten to eliminate it. Never exclude a mutant to save work.
+
+## Scope Discipline
+Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
+
+## Records & Benchmarks
+Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+Material changes were made without asking the maintainer, and fixes outgrew their problems. No rule
+in the repository said not to.
+"""
+cost = """
+Work on a material change waits for a signature. The text was put into `CLAUDE.md` (e32e74a) before
+this entry was there to sign, since the maintainer had already approved it.
+"""
+alternatives = """
+- Nothing: the rules are not written down in the repository.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "working-rules"
+proposed = 2026-12-28
+change = """
+This text goes into `CLAUDE.md`, after "Records & Benchmarks":
+
+## Data Safety
+Fail safe. Where an action could lose data in the store and the evidence is unclear (a drive that is offline, a folder that is missing or empty), keep the data, say so, and require a flag to go on. A warning in the docs is not a safeguard.
+
+## Finishing a Change
+- Docs ship with the change, in the same pull request: the guide, both changelogs, and the upgrade steps in the release notes. Never leave them for a follow-up.
+- Write every missing test that an audit or review finds. If some have to be left out, say which before leaving them out.
+- Commit with a plain `git commit` and let the hook run. Never use `--no-verify`. If `git config core.hooksPath` does not say `.githooks`, the hook is not installed: use `git -c core.hooksPath=.githooks commit`.
+- After a change to the store's schema, run `cargo build`, then `MUSEFS_REQUIRE_BIN=1 pytest -m musefs_bin` in each package under `contrib/`. Without that variable these tests skip silently if the binary is missing.
+
+## Working With the Maintainer
+- Put a decision in prose: the problem, the options, and the pros and cons of each. Do not use a question dialog.
+- If the right way needs permission, ask for it. Never quietly take a worse way to avoid asking.
+- Pushing to a feature branch, and opening or updating its pull request, needs no permission. Merging, force-pushing, deleting remote branches, tagging and releasing do.
+- Several issues in one session go into one pull request. If one is open, add to it, and do not stack another on it. If that is too large to review, make batches of about four branches.
+- Do not post comments that trigger a CodeRabbit review. Replies in its threads are fine.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+The maintainer gave these rules over time, and they were only in an assistant's own notes. Nobody
+else sees those, and nothing checks them.
+"""
+cost = """
+CLAUDE.md gets about 20 lines longer, and all of it is read in each session. The rules bind every
+assistant that works here, and a change to one needs a sign-off.
+"""
+alternatives = """
+- Nothing: they stay in the notes.
+- Less: strike what should not be a rule, or edit the text above, before signing.
+- The contributor docs in place of CLAUDE.md. People see them there, but an assistant reads them
+  only when it looks.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-limit-history"
+proposed = 2026-12-28
+change = """
+The benchmarks page says again that the fingerprint had a limit, and what came of it. It is told as
+history: no limit is in force. After the "Interpretation" of "Scan fingerprint overhead (#464)":
+
+**The limit of 15% (June 2026).** When this was measured, the fingerprint was meant to add at most
+15% to a scan, or SHA-256 would be looked at again. This run, at 129%, is over that. SHA-256 was
+kept all the same, since most of the cost is the database write and not the hash, and since
+303 µs per file is little next to reading from a disk. The run with the latency of an SSD, below,
+came to 8.6%, which is within it. Where the 15% came from is not known: the plan for #464 only says
+"negligible". It is not a limit that later changes are held to.
+"""
+direction = "adds"
+where = ["docs/src/benchmarks.md"]
+reason = """
+a54837c took the limit and the decision out of the page and left the numbers, without asking. A
+reader cannot see that 129% was over a limit, or why SHA-256 stayed. Nobody who runs musefs is
+affected. It is for whoever changes the fingerprint next.
+"""
+cost = """
+Seven lines. The last sentence settles that 15% is not a limit from now on, which no one has decided
+until now. Both numbers are from before #691, which made the fingerprint read more, so nobody knows
+if the SSD run would still be within 15%.
+"""
+alternatives = """
+- Nothing: the numbers stay with no limit and no decision.
+- The old sentences back, word for word. They point to "plan Task E2 step 3" and to a "controller",
+  which mean nothing to a reader.
+- More: keep 15% as a limit for the SSD run. Then it has to be measured again now, and by someone
+  after each change to the fingerprint.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "exclude-links-limit"
+proposed = 2026-12-28
+change = """
+The guide names a case that `--exclude` does not cover. The code stays as it is. At the end of
+"Leaving folders out":
+
+With `--follow-symlinks`, a link can lead to another link that is in a folder you left out. What
+that second link leads to, if it is outside the folder, is scanned as if the folder were not
+there. With `--force` too, that replaces the tags you edited. Files that are in the folder itself
+are left alone. To leave out such a song as well, name the first link, or the place where the
+song is.
+"""
+direction = "adds"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+The help of the flag says that a folder left out is not read. Here a link in it is. Nobody has
+reported it: it takes a link to a link in the excluded folder, `--follow-symlinks`, and for edited
+tags to be lost, `--force`.
+"""
+cost = """
+A known way to lose edited tags stays, with only a line in the guide against it, and "Data Safety" in
+CLAUDE.md says that a warning is not a safeguard. The tags go only with `--force`, which asks for that
+of every other song in the library. The guide gets a paragraph that hardly anyone needs.
+"""
+alternatives = """
+- Nothing: it stays unsaid.
+- A fix: leave out a link by each path on the way to where it leads, not only by its own name and
+  its end. The code does that already for the paths given to `--exclude`. It would cost a look at
+  each step of every link that a scan follows, and tests, for a case that nobody has reported.
+- More: say it on the guarantees page as well, as a limit of "Curated tags and tracks go only when
+  someone asked for that".
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-keeps-unknown-tags"
+proposed = 2026-12-29
+change = """
+A new promise, in the guarantees and on the M4A page: a tag in an M4A or M4B that musefs has no name
+for is served as it was in the original, until someone edits it. Until now the scan dropped it.
+Text is stored under the name it has in the file (`mp4:©nrt` for the narrator) and can be edited.
+Anything else is a binary tag.
+
+The limits, in both places:
+  1. The names to sort by (`soal`, `soar`, `soaa`, `sonm`, `soco`) are still dropped (#886).
+  2. A plugin that writes the same thing under another name leaves the old tag beside it: Picard's
+     name of the movement does not replace `mp4:©mvn`.
+  3. A custom tag (`----`) whose name is `mp4:` and that of such an atom is served as the atom.
+     An MP3 does the same with a `TXXX` named `id3:COMM:eng:note`.
+  4. A file that is in the store already needs a `scan --force`.
+  5. UTF-16 text is served as UTF-8, as for every other tag in an M4A.
+
+The test has mutagen compare the tags of the original with those of the served file.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+  "musefs-format/src/mp4/synth.rs",
+]
+reason = """
+Audiobooks lose their narrator, publisher, descriptions and series in the mount, and the scan does
+not say so (#932). MP3 keeps such tags already.
+"""
+cost = """
+A promise to keep, with a test. The keys have the names of the atoms, which mean little to a reader,
+and take one more colon in a path template (`${mp4:©nrt:}`). Once 2.0.0 is out they are in people's
+stores, so giving one a better name later (#886) means reading the old one as well.
+"""
+alternatives = """
+- Nothing: the tags are dropped, as the M4A page says.
+- Less: names for the audiobook tags only. The next one that is missing is dropped again.
+- Less: keep the tags, but promise nothing in the guarantees.
+- More: names for the tags to sort by as well. That is #886, for all formats.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-unknown-tags-oversize"
+proposed = 2026-12-29
+change = """
+The limits on the tags of a file count the tags of an M4A that musefs has no name for as well. A scan
+refuses the file, as `oversize`, if one of them is over the limit (16,777,215 bytes of text, or
+16,711,680 of anything else), or if they bring the file to more than 4,096 text tags or 4,096 binary
+ones. Until now such a tag was dropped, and the file served without it.
+"""
+direction = "tightens"
+where = [
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+It comes with keeping these tags: the store and the mount have those limits for every tag, and a file
+with any other tag over them is refused already. Nobody is known to have such a file.
+"""
+cost = """
+A file that has one, and that 1.3.0 served, is not in the mount after a scan of it. The scan names the
+file and the reason.
+"""
+alternatives = """
+- Leave out the tag that is too large, and log it. The file stays in the mount without it, as now. It
+  takes code of its own, and differs from how other tags that are too large are treated.
+- Nothing: only possible if the tags are dropped, as now.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "options-before-code"
+proposed = 2026-12-29
+change = """
+A new first point in CLAUDE.md, under "Working With the Maintainer":
+
+- Unless given explicit permission to the contrary, when an issue has multiple possible resolutions,
+  ALWAYS raise the options to the maintainer, and break down their relative advantages and
+  disadvantages, costs and benefits. Also note any material changes that each option would bring.
+  ALWAYS do this before any code is written. Being told to do an issue is not a choice between its
+  options.
+"""
+direction = "adds"
+where = ["CLAUDE.md"]
+reason = """
+#932 listed three options. Told to do the issue, Claude chose one without asking, and wrote and
+committed the code before saying which. The choice came with a new promise and a new reason to refuse
+a file, and neither was raised.
+"""
+cost = """
+One more exchange before the work on such an issue starts. Most issues can be resolved in more than
+one way, so it will come up often. It depends on being followed: no check can see it.
+"""
+alternatives = """
+- Nothing: "Material Changes" covers this case already, but was not followed.
+- Less: only for options that differ in what musefs does, promises or refuses. That means fewer
+  questions, but leaves it to Claude to judge which ones count, and that judgment is what failed.
+- Less: without the last sentence, which names the mistake that was made.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-language-codes-binary"
+proposed = 2026-12-29
+change = """
+An exception to `m4a-keeps-unknown-tags`, which says that text can be edited. If any value of such a tag
+has a language code (a locale other than 0), the whole tag is kept as a binary tag. It is served as it
+was, with its codes, but cannot be edited as text or used in a path template.
+
+The guarantees list it as a limit. The M4A page says it too, and adds:
+
+If you want to use such a tag in a path template, open an issue, and this will be looked at again.
+
+The M4A page also gets a sentence, under "Lossy edges", on what has always been so for the tags that
+musefs does have a name for:
+
+The title, the artist and the other tags that musefs has a name for keep their text, and can be edited
+and used in path templates, but lose the code that says which language the text is in.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+]
+reason = """
+The store has no place for the language of a text tag, so all of them are served with the code 0. A
+description in English and in French comes out as two texts that do not say which is which, and the
+promise is that such a tag is served as it was. A review found it, and a mount showed it. Nobody is
+known to have such a file.
+"""
+cost = """
+Who has one cannot edit that tag as text. If a program puts a code on every tag it writes, that goes for
+all of the tags in its files that musefs has no name for, the narrator included.
+"""
+alternatives = """
+- Less: name the loss as a limit of the promise. All text can be edited, and the codes are lost.
+- More: put the language in the key, as for the comments of an MP3. Nothing is lost and all of it can
+  be edited, but it is a new kind of key to support for good.
+- Nothing: the promise is not true for such a file.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "revalidate-distrusts-another-tracks-file"
+proposed = 2026-12-29
+change = """
+A new promise: when musefs has evidence that a file is not the song of its track, it does not accept
+the file for that track.
+
+The evidence is the fingerprints in the store. If a track's file no longer has its stored fingerprint,
+`revalidate` does not update the track
+- if the file now has the stored fingerprint of another track, or
+- if another track has the stored fingerprint of this one, or its file turns out to have it now.
+It logs both files, counts the track as failed (exit `2`, as for any failed file) and goes on.
+The track keeps its old freshness stamp, so the mount's existing freshness checks continue to apply.
+musefs does not try to find out what happened.
+
+- All of this is decided before the first write, so one update cannot remove the evidence for another.
+- The decision holds only for the file as it was then. If its stamp is another one when it is read for
+  the update, it is not updated, and counts as a file that changed during the probe (exit `2`, as now).
+- `--prune` keeps the track of a missing file while another track is refused because it has that file.
+- `scan` does not change. To settle it, put the files back, or run `scan --force`, which takes the tags
+  from the files and replaces the edited ones.
+
+Limits, to be named in the guarantees:
+- With no such evidence, a changed file is a new version of the same song, as now. That goes for a file
+  that was renamed and retagged, and for a song replaced by one that musefs has never seen.
+- A track without a fingerprint gives no evidence: one scanned with `--checksum=none`, or from 1.3.0
+  until the first `revalidate`.
+- Only the store and the files that this pass over this target updates are asked. A file that has no
+  track yet is not, so `scan` comes first, as the docs say and the timer does. Nothing is worked out
+  across targets, across runs, or with other programs that write meanwhile.
+- If the fingerprint is the same and only the full hash differs, as `--checksum=full` can find, this
+  does not apply, and the track is updated as now.
+- If two tracks have identical files and one no longer has that fingerprint, that one is refused too. Until
+  then both are served and updated as now, each with its own tags, also after a `chmod` or a move to
+  another drive.
+"""
+direction = "adds"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/maintenance.md",
+  "musefs-core/src/scan.rs",
+]
+reason = """
+Who plays a song should get that song. Today, after two files swap names, or an album is renumbered,
+`revalidate` accepts each file under the title of another and reports success (#890). Few will meet it,
+since musefs is there so that the originals need not be renamed. But what comes of it is the wrong song,
+and nothing says so.
+"""
+cost = """
+Such a track is as a rule not playable, since its file is stale to the mount, and each `revalidate` exits `2`, the daily one of the timer included,
+until someone settles it. `scan --force` settles it at the cost of the edited tags.
+Before it writes, `revalidate` probes some changed files once more: only those that a match in size, or in
+the stored fingerprint, makes suspect. It is the probe that a scan does at the default tier, so it reads the
+tags and pictures and up to 24 KiB of audio, never the whole file. At worst, as when a library with two
+copies of each file is moved to another drive, each file is probed twice. Of each probe only the path,
+the stamp and the fingerprint are kept, about 200 bytes and the path.
+"""
+alternatives = """
+- Nothing: keep it as a documented limit, as in 1.3.0.
+- Less: look only at each file as it is written. It finds a swap, but can miss a renumbered album, where
+  the update of one track removes the evidence for the next.
+- More: refuse every file whose content changed. That needs no evidence, but a file that Picard saved, or
+  that was encoded again, would then be refused as well.
+- More: find out where each track went and move it there. That was #902.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "in-diff-at-least-five-shards"
+proposed = 2026-12-29
+change = """
+The mutation tests of a pull request run on at least five runners if there are more than 5 mutants.
+Now it is one runner for each 50, so up to 50 mutants run one after the other.
+
+- Up to 5 mutants: one runner, as now.
+- 6 to 250: five.
+- More than 250: one for each 50, as now.
+
+The same mutants are tested, and one that no test catches still fails the check. The scheduled run over
+all of the code does not change.
+"""
+direction = "loosens"
+where = [".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The 38 mutants of #934 took 35 minutes on one runner, about 55 seconds each, and each push starts them
+again. By those numbers five runners would take about 12 minutes.
+"""
+cost = """
+Each runner first installs cargo-mutants, and builds and tests the code without a mutant: about 4 minutes
+for #934. So four more runners take about 16 minutes more of runner time in all. They also take five
+places in the queue, where other jobs may wait for them.
+"""
+alternatives = """
+- Nothing: up to 50 mutants, and about 45 minutes, on one runner.
+- Less: one runner for each 15 mutants. That is three for #934, and about 16 minutes.
+- Make each mutant cheaper, by how the test builds are optimised. That is #903, and needs measuring.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "scan-skips-appledouble"
+proposed = 2026-12-29
+change = """
+`scan` counts a file as `skipped`, no longer as `failed`, if both are so:
+
+- its name begins with `._`, and
+- its first eight bytes are `00 05 16 07 00 02 00 00`: the number of AppleDouble, and its version 2.
+
+So it does not make the exit code 2. The breakdown of the skipped files names them `appledouble`, not by
+their extension. This holds too for such a file that is given to `scan` by name. One that cannot be read
+still fails, and so does any other file that does not parse, whatever its name. `revalidate` does not change.
+
+This is an exception for one kind of file, and no precedent. It is made because all of this is true of it:
+
+1. The system writes it, not the user, and beside each song. There is nothing wrong that the user could fix,
+   and one that is deleted can come back.
+2. The system gives it the extension of music, since it takes the whole name of the song: `._01.flac` for
+   `01.flac`. That is the only reason why `scan` takes it for a song at all. Other files that are no music,
+   such as covers and `.cue` sheets, have extensions of their own, and are `skipped` by the usual rule.
+3. It is known for what it is by a fixed signature, not guessed to be no music because it did not parse.
+4. No song is lost by it: a file with that name and those bytes is not one in any format that musefs serves.
+
+That a file is common, a nuisance or probably junk is not enough. `scan` gets no list of junk to ignore, a
+name alone never makes a file `skipped`, and the contents still do not choose the parser: that goes by the
+extension. Another exception needs an entry of its own here, and meeting these four points does not grant it.
+The reason and this limit are also written where the exception is: in the code, the guarantee and the guide.
+"""
+direction = "loosens"
+where = [
+  "docs/src/architecture/tree-scanning.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/scanning.md",
+  "musefs-core/src/scan.rs",
+]
+reason = """
+On drives and shares that have no room for its extra file data (exFAT, FAT, many SMB shares), macOS keeps
+that in `._01.flac` beside `01.flac`. None of these parses, so each `scan` of such a library fails for every
+one of them and exits with 2, and `musefs scan … && musefs mount …` never gets to the mount (#892). Real
+failures are hidden among them. A NAS that a Mac has written to is enough.
+"""
+cost = """
+An exception to a simple rule: that a file with the extension of a song is one, or a failure. It has to be
+explained, and others may be asked for because of it.
+Each `scan` opens every such file and reads its first bytes. That is less than now, when it is probed.
+The number alone would not do, which is why the version is asked for as well: an M4A whose first box is
+333,319 bytes long begins with those four bytes, and plays. With the version, that box would have to have
+the name `00 02 00 00`, which no real one has. A file can be constructed that way, and would be skipped if
+its name begins with `._` too.
+"""
+alternatives = """
+- Nothing in the code: point to `--exclude '._*'` in the guide. The first scan still fails, the option has
+  to be given each time, and it leaves out a real song with such a name.
+- By the name alone: nothing to read, but a real song with such a name is left out, and nothing fails.
+- By the content alone: it would also pass over a `01.flac` that such a file has overwritten. That song is
+  lost, and has to stay a failure.
+- More: a general list of files to ignore. That is the precedent that this is not to set.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "exclude-path-case-limit"
+proposed = 2026-12-29
+change = """
+The guide names a case that `--exclude` with a path does not cover. The code stays as it is. In
+"Leaving folders out", at the end of what it says of a path:
+
+Type it in the same upper and lower case as on the disk, also on a filesystem that ignores case, as that
+of macOS does by default. If the folder is gone by now, or a link has taken its place, nothing else tells
+musefs how its name was written, and tracks that are stored from it are not left out under another spelling.
+"""
+direction = "adds"
+where = ["docs/src/guide/scanning.md"]
+reason = """
+`--exclude` promises that tracks stored from a folder that a link has replaced are left alone. With the
+name typed in another case they are not (#888). It takes a filesystem that ignores case, a folder that is
+gone or replaced by a link, and a name in another case. Nobody has reported it: it was found by reading.
+"""
+cost = """
+A known way to lose edited tags stays, with only a line in the guide against it, and "Data Safety" in
+CLAUDE.md says that a warning is not a safeguard. But there is a safeguard by now, which the issue does
+not know of: `revalidate --prune` keeps such tracks, says so and exits with 2. They go only with
+`--confirm`, for a folder that is a link, or with `--recursive`, for one that is gone. `--exclude` also
+warns that there is nothing at the path if the folder is gone.
+This was tried on Linux, with a name in another case that is not there. It was not tried on macOS, where
+the name in another case does lead to the link, so that `--exclude` has nothing to warn of.
+"""
+alternatives = """
+- Nothing: it stays unsaid, and #888 is closed for what the prune keeps.
+- A fix for the link alone: take its name from the folder that it is in, by device and inode. It is small,
+  but does not cover what comes after the link (`usb/PRIVATE`), nor a folder that is gone. The test needs a
+  filesystem that ignores case, so it would run in the macOS job only.
+- More: compare without regard to case, by the rules of the filesystem that each path is on. That covers all
+  of it, and is a good deal of work. For a drive that is not there, nobody can tell what its rules are.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "beets-fields-read-back"
+proposed = 2026-12-29
+change = """
+The guarantee "A player reads what beets would have written" covers nearly all fields. Its limit "Not yet
+for the fields in `UNREAD` in the test" goes, and one takes its place:
+
+- An arranger in an MP3 or a WAV is in a custom tag, where beets does not look (#937).
+
+In `test_read_back.py` the lists of fields that are not read shrink to that one, `arrangers` in MP3 and WAV.
+The test also gets an artist whose text is not the first of the list, and a date with a month and no day,
+which the plugin cuts to the year today.
+"""
+direction = "tightens"
+where = ["docs/src/contributing/guarantees.md", "contrib/beets/tests/test_read_back.py"]
+reason = """
+Some 20 to 40 fields that beets writes, by format, are served under names that players do not look for
+(#886). Whoever uses beets meets it: sort names, label, country, original date and most MusicBrainz ids.
+"""
+cost = """
+About 25 more names to keep right in every format. A folder named by `$date` moves at the next sync if
+beets knows the month and not the day: `1999` becomes `1999-04`, as beets writes it.
+"""
+alternatives = """
+- Nothing: the limit stays as it is.
+- Less: only the fields that players commonly show, and the others stay in the list.
+- More: the arranger too. It is in a frame with other credits, which is an issue of its own (#937).
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "m4a-keeps-sort-names"
+proposed = 2026-12-29
+change = """
+An M4A keeps its names to sort by (`soar`, `soaa`, `soal`, `sonm`, `soco`). They are stored as `artistsort`,
+`albumartistsort`, `albumsort`, `titlesort` and `composersort`, and served as the same atoms, also after an
+edit. The limit that they are dropped goes from the guarantees and the M4A page. This replaces limit 1 of
+`m4a-keeps-unknown-tags`.
+"""
+direction = "removes"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/formats/m4a.md",
+  "musefs-format/src/mp4.rs",
+  "musefs-format/src/tagmap.rs",
+]
+reason = """
+They were dropped only because an edit went to a custom tag, and the atom would have kept the old name. With
+a key for each, the edit goes to the atom. Players sort "The Beatles" under B by these.
+"""
+cost = """
+A file that is in the store already needs a `scan --force`, which replaces edited tags, or a sync that
+writes these fields.
+"""
+alternatives = """
+- Nothing: they stay dropped, and an edited one stays in a custom tag that players do not read.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "standard-tag-keys"
+proposed = 2026-12-29
+change = """
+Tags are stored under the names that Picard uses, where musefs had none or beets has its own.
+
+  1. A scan of an MP3, a WAV or an M4A stores about 25 more fields by such a name and not by that in the
+     file: `label` and not `TPUB`, `musicbrainz_releasegroupid` and not `MusicBrainz Release Group Id`. What
+     is in a store under the old name is still served in the right place, and a sync replaces it.
+  2. The beets plugin writes `catalognumber` for `catalognum`, `releasecountry` for `country`,
+     `releasestatus` for `albumstatus`, `discsubtitle` for `disctitle`, and `originaldate` for
+     `original_year`, `original_month` and `original_day`. `original_year` is written as well, since a path
+     template cannot take the year from a date.
+  3. Where beets and Picard have two names, each plugin's files get its own: the key in FLAC and Ogg
+     (`INITIALKEY` or `KEY`), and the remixer in an M4A (`REMIXERS` or `REMIXER`).
+
+The release notes have a table of the old and the new names.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/tagmap.rs",
+  "contrib/beets/beetsplug/_core.py",
+  "contrib/python-musefs/src/musefs_common/store.py",
+]
+reason = """
+A field needs one name in the store to get to the right place in each format (#886). 2.0.0 is the release in
+which names can change.
+"""
+cost = """
+A path template with an old name finds nothing, and its folders become `Unknown`: with the plugin's names at
+the next sync, and with those of a file once it is scanned anew. Nothing but the release notes says so. For
+the plugin, `fields: {country: country}` in the beets config brings an old name back.
+`original_year` is one more custom tag in the served file.
+"""
+alternatives = """
+- Nothing: the fields stay where players do not look.
+- Less: without `original_year`. Folders by the original year then need that line in the config.
+- More: all old names beside the new. No template breaks, but each file has the fields twice.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "join-totals-when-served"
+proposed = 2026-12-29
+change = """
+In an MP3, a WAV or an M4A, `tracktotal` and `disctotal` are served with the number they belong to: `3/9` in
+`TRCK`, and both numbers in `trkn`. The store keeps them apart. If the number has a total of its own, that
+one stays. A total without a number, or one that does not fit, is served as a custom tag, as now.
+FLAC and Ogg have a field for the total, and stay as they are.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/mp3.rs",
+  "musefs-format/src/mp4/synth.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/formats/m4a.md",
+  "docs/src/formats/wav.md",
+]
+reason = """
+Players expect "3 of 9" there. beets and Picard read no total from the custom tag that it is in today, so a
+file that had `3/9` loses its total for them once a plugin has synced it.
+"""
+cost = """
+A served file that is scanned again has `3/9` in `tracknumber` and no `tracktotal`.
+"""
+alternatives = """
+- Nothing: the totals stay in custom tags.
+- In the plugins: they would write `3/9` as the number, and it would be `3_9` in the names of files.
+- More: split `3/9` in the scan as well. `$tracknumber` would be `3` for every file, but the names of files
+  in mounts of today would change.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "beets-artist-lists"
+proposed = 2026-12-29
+change = """
+The beets plugin writes `artist` and `artists` as beets does: "A feat. B" in the one, and "A" and "B" in the
+other. The same goes for `albumartist`, and for the names to sort by and the credited names of both. Until
+now it wrote the list under `artist`, and no `artists`. This changes the decision in the design of
+2026-06-10 (section 2, the twins), and the tests that check it in `test_map_fields.py`.
+Genres, composers and the like have one field in a file, and stay lists.
+"""
+direction = "removes"
+where = ["contrib/beets/beetsplug/_core.py", "contrib/beets/tests/test_map_fields.py"]
+reason = """
+Who uses beets wants what beets writes. The Picard plugin does it this way already.
+"""
+cost = """
+`$artist` and `$albumartist` change for songs by several artists, from "A" to "A feat. B", so their folders
+move at the next sync, with the default template too. A player that takes several artists only from `ARTIST`,
+and does not read `ARTISTS`, shows them as one.
+"""
+alternatives = """
+- Nothing: `artist` has the list, and beets finds no `artists`.
+- Less: add `artists` and leave `artist` as it is. No folder moves, but `artist` is not what beets writes.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "original-year-not-stored"
+proposed = 2026-12-29
+change = """
+The beets plugin writes the original date as `originaldate` only, and not `original_year` beside it. This
+replaces that part of point 2 of `standard-tag-keys`; the rest of it stays. `original_year` goes into the
+table of old and new names in the release notes. Whoever wants the year alone adds
+`original_year: original_year` to `fields:` in the beets config. For a song without one, that line then
+writes nothing, where it writes `0` today.
+"""
+direction = "removes"
+where = ["contrib/beets/beetsplug/_core.py", "docs/src/release-notes.md", "docs/src/integrations/beets.md"]
+reason = """
+Two tags for one date can disagree: a tool that sets `originaldate` in the store leaves the old
+`original_year`, until beets syncs again. The store should not make up for what a template cannot do.
+"""
+cost = """
+A template with `$original_year` gives `Unknown` from the next sync on, until it is changed or the line is
+added to the config. Only the release notes and the beets page say so.
+"""
+alternatives = """
+- Nothing: both are stored, as signed in `standard-tag-keys`.
+- More: a template that can take the year out of a date. That is #938, and can follow.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "names-of-one-field"
+proposed = 2026-12-29
+change = """
+A rule for two names of the same thing, such as `initialkey` from beets and `key` from Picard: they are one
+field if the file has one place for them, and else two. So a sync of beets
+  - replaces and removes the other name where both go to the same place: the key in an MP3, a WAV or an
+    M4A, or `TPUB` for the `label` of an MP3;
+  - leaves it where the file has a place for each: `KEY` beside `INITIALKEY` in FLAC and Ogg, and
+    `REMIXER` beside `REMIXERS` in an M4A.
+The one exception: with the original date of an M4A it also replaces `ORIGINAL YEAR`, a second place that
+beets itself writes the date to, and reads first.
+
+In the guarantee "The beets plugin changes only the tags that it wrote", the limit "A tag of the same name as
+a field that beets manages is the plugin's, whoever wrote it" also covers another name for the same place
+in the file, and that exception. The rule goes into the page on `python-musefs`.
+Tests: beets and Picard write the same track, in either order, in each kind of file.
+"""
+direction = "loosens"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/integrations/python-musefs.md",
+  "contrib/python-musefs/src/musefs_common/store.py",
+]
+reason = """
+With both names in the store, a file with one place for them would have the old value beside the new one.
+Where there are two places, beets leaves the other alone in a real file too, and musefs does not guess which
+of them somebody wants.
+"""
+cost = """
+If the key is cleared in beets, a `key` that Picard wrote for that MP3 goes with it. And a player that reads
+only `REMIXER` in an M4A shows what Picard wrote, also after an edit in beets.
+"""
+alternatives = """
+- One field everywhere: nothing old is left, but beets would remove tags that Picard wrote, and that have
+  their own place in the file.
+- Picard's names only: beets then does not find its key in FLAC and Ogg, or its remixers in an M4A.
+- Nothing: the code does this, and the guarantee does not say so.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "container-validators"
+proposed = 2026-12-29
+change = """
+A new test (#920) has validators look at files from real encoders, and at what musefs serves for them, with
+edited tags and with a cover. It fails if one complains of the served file and not of the source.
+  - Ogg: `ogginfo`, and `opusinfo` for Opus;
+  - MP3: `mp3val`;
+  - M4A: MediaInfo and ExifTool;
+  - WAV: ExifTool.
+FLAC gets none, since the decoder test already runs `flac` on it.
+A second part damages served files, and fails if the tools do not notice. A missing tool fails the test.
+The test is ignored by default, as the decoder test is, since it needs those programs. The `interop` job of
+each pull request installs them and runs it. Two things are left out, since the tools are wrong there:
+  - `mp3val` is not used on an MP3 in free format. It does not know the source for an MP3, and complains as soon
+    as any ID3 tag is in front of it;
+  - ExifTool's `[minor] Missing ID3 terminating frame` is ignored. A tag need not have padding.
+No existing test changes what it checks, and the guarantees get no new
+promise.
+"""
+direction = "adds"
+where = [
+  ".github/workflows/ci.yml",
+  "musefs-core/tests/validators.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+Players forgive a lot, so a wrong size or checksum in a served file can go unnoticed until somebody has a
+player or a tagger that is strict. A trial on 18 files found no fault in musefs: this is to catch later ones.
+"""
+cost = """
+Four more packages in the `interop` job (`vorbis-tools`, `mp3val`, `mediainfo`, `libimage-exiftool-perl`), and a
+new version of one can word its complaints differently, and fail the job.
+What it does not see:
+  - neither tool for M4A is a strict validator. Of 15 kinds of damage they missed two: a chunk offset far past
+    the end, which ffmpeg notices in the decoder test, and a damaged `hdlr` of the tags;
+  - ExifTool does not read big-endian WAV (RIFX), so that is not checked.
+"""
+alternatives = """
+- The tools that the issue names. gpac (`MP4Box`) is not in Ubuntu 26.04, so it needs a job on 24.04, and its
+  `gpac inspect` crashes on a cover. It also missed two of the 15, or four with a cover. JHOVE needs Java,
+  crashes on 24-bit WAV, and caught 13 of 16 damaged WAVs, where ExifTool caught 15. AtomicParsley fails on
+  nothing.
+- gpac built from source: any runner will do, but we keep the build and its version.
+- Less: Ogg and MP3 only. M4A, which musefs rewrites the most, stays unchecked.
+- Nothing: mutagen, TagLib and the decoders go on reading the files, and they are not strict.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "library-filesystems"
+proposed = 2026-12-29
+change = """
+A new test (#921) runs musefs on libraries on FAT32, exFAT, NFS (versions 4 and 3) and SMB (with `serverino`
+and `noserverino`), each mounted by the kernel. On each it scans, edits tags, mounts, plays, remounts the
+library, changes files (another size, the same size, in place, another name), remounts, and runs `scan` and
+`revalidate`. It fails if
+  - a file that nobody touched does not play after a remount;
+  - a changed file is served with its old layout: it is refused until `revalidate`, and then plays;
+  - an edited tag is gone, or a track is there twice.
+It runs on each pull request, in the `e2e` job, which installs Samba, the NFS server and the tools for exFAT.
+Something missing fails the test.
+It needs `sudo` to mount, so `cargo test -p musefs -- --ignored` does not run it: it has to be named. It starts
+a Samba of its own on a spare port, and takes back its mounts and its NFS export when it is done.
+On FAT it waits out the two seconds that a time there is coarse by. That gap is documented, and stays.
+No existing test changes what it checks, and the guarantees get no new promise.
+"""
+direction = "adds"
+where = [
+  ".github/workflows/ci.yml",
+  "musefs/Cargo.toml",
+  "musefs/tests/library_filesystems.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+Many libraries are on a NAS or on a drive that is plugged in. There, inode numbers can change with a remount,
+and once that would have made every file fail (#757). The tests only ever ran on the disk of the CI machine.
+A trial by hand, in a VM with the kernel of the runners, found that all of the above holds today.
+"""
+cost = """
+Two servers to install on each pull request, and about a minute or two. If a runner's kernel comes without one
+of the modules, the job fails and blocks merging until that is dealt with. It has not been tried on a runner.
+The servers are Samba and Linux on the same machine. What a NAS of another make does is not covered, nor are
+the clients of macOS and FreeBSD.
+"""
+alternatives = """
+- Weekly, in `harnesses.yml`: never blocks a pull request, but a break is found up to a week late.
+- FAT and exFAT only: no servers to install, but it leaves out the NAS, probably the more common case.
+- Nothing: only the unit tests of the list of filesystems, which no real mount has confirmed.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fat-time-zone"
+proposed = 2026-12-29
+change = """
+The installation guide says one more limit of FAT, found in the trial for #921: it keeps local time, so all its
+file times shift when the kernel's time zone does, and musefs then refuses every file on the drive until
+`musefs revalidate`. It names what sets that off, and that mounting the drive with `tz=UTC` avoids it.
+The code stays as it is.
+"""
+direction = "adds"
+where = ["docs/src/guide/installation.md"]
+reason = """
+Whoever has a library on a FAT drive finds all of it refused, with nothing to say why. Seen in a VM: on the
+first boot after the time zone was changed, and between a boot in winter and one in summer if the hardware
+clock keeps local time, as is common beside Windows. With `tz=UTC` it played each time.
+"""
+cost = """
+People have to find it in the guide. A drive that the desktop mounts by itself needs the option set there.
+"""
+alternatives = """
+- Accept a shift by whole hours on FAT: nobody has to do anything, but it loosens the check where it is
+  weakest already, and is a special case to keep.
+- Nothing: the library fails, and the docs do not say why.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "allow-other"
+proposed = 2026-12-29
+change = """
+`--allow-other`, and so `--owner` and `--group`, does what its help says: accounts other than the one that
+mounted can use the mount, as far as the owner and mode bits let them. Today nobody else can. musefs asks the
+kernel for `allow_other`, but leaves fuser, its FUSE library, on its default, which turns away everyone but the
+account that mounted. The fix tells fuser to let everyone in, and leaves the bits to the kernel, which already
+enforces them (`default_permissions`). Without these flags nothing changes.
+  - Root gets in too. The guide says that it does not (#382), and why. That part goes.
+  - The unit test `allow_other_adds_allow_other_and_default_permissions` looks for `allow_other` among the
+    options that musefs passes. fuser adds it now, so the test looks at what fuser is told instead.
+  - A new test, `musefs/tests/shared_mount.rs`, mounts as an ordinary account and reads as root and as
+    `nobody`: with `--allow-other` both can, with `--file-mode 440 --dir-mode 550` `nobody` cannot, and
+    without the flag neither can. It needs `sudo`, so it has to be named, like `library_filesystems`, and
+    runs in the same step of the `e2e` job. It leaves `/etc/fuse.conf` alone.
+  - The guarantees get this promise, with that test.
+"""
+direction = "adds"
+where = [
+  "musefs-fuse/src/lib.rs",
+  "musefs-fuse/src/platform/mount.rs",
+  "musefs/tests/shared_mount.rs",
+  "musefs/Cargo.toml",
+  ".github/workflows/ci.yml",
+  "docs/src/guide/configuration.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever runs musefs as one account and the media server as another gets "Permission denied", with the flag that
+is there for it. Neither NFS nor Samba can share the mount either. Found in the trial for #921, on Linux, with
+this branch and with 1.3.0. With the fix in a trial build, NFS and Samba could share it.
+"""
+cost = """
+A mount made with these flags opens up on upgrade: with the default modes (444 and 555) every account on the
+machine can read the music, and the metrics file if `--expose-metrics` is on. That is what the guide says
+already, but it was not so. The release notes will say it. Root reads whatever the modes are.
+macOS and FreeBSD get the same fix, but the new test runs only on Linux.
+"""
+alternatives = """
+- Let everyone in but root, as the guide has it: fuser has no such setting, so musefs would have to check each
+  request itself, and root could become the other account anyway.
+- Let in only root and the owner: fuser can do that, but the media server stays out.
+- Only correct the docs: then the flag has no use.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "folder-times"
+proposed = 2026-12-29
+change = """
+A folder of the mount gets a new modification time when its entries change: when a refresh adds, removes or
+renames something in it, or puts another file or folder under one of its names. Today every folder reports the
+time of the mount for as long as the mount lasts. A folder in which nothing has changed since the mount still
+does, and a remount still resets them all.
+  - A retag that changes no name leaves the folder's time alone. What it does to the file's time stays as it is:
+    in synthesis mode that moves, in structure-only mode it does not.
+  - Each change gives a later time than the one before, and than the time of the mount, also if the clock of the
+    system returns the same value twice or is set back: the new time is the clock's, or one nanosecond after the
+    last one given, whichever is later. A test hands it a clock that stands still and one that goes back.
+  - musefs finds the folders with the function that already finds the names that are gone
+    (`names_gone_from`): run from the old tree to the new one and back, it gives the names that went and those
+    that came, and the folders that these are in are the ones that changed. Their times are kept beside the
+    tree, and published with it.
+  - The way back has to start from the tracks of the new tree. An ordinary refresh passes the ones it added
+    along with those it moved. A full rebuild passes every track of the new tree, and so does an ordinary
+    refresh that falls back to one. Passing only the old tree's tracks, as the code does today for the names
+    that are gone, would miss a song that was added and nothing else. Each of the three ways has a test in
+    which a song is added and nothing else changes.
+  - The guarantees get this promise, with its limits. One test compares the times with a full comparison of
+    the listings after random edits. Another shares a mount over NFS 4.2 and 3 and looks at what a client that
+    had listed the folder sees after a retag and after a new song. It needs `sudo` and an NFS server, so it has
+    to be named, like `shared_mount`, and runs in the same step of the `e2e` job.
+"""
+direction = "adds"
+where = [
+  "musefs-core/src/tree.rs",
+  "musefs-core/src/facade.rs",
+  "musefs-core/src/facade/refresh.rs",
+  "musefs-core/src/facade/tests.rs",
+  "musefs-fuse/src/convert.rs",
+  "musefs-fuse/src/lib.rs",
+  "musefs/tests/network_share.rs",
+  "musefs/Cargo.toml",
+  ".github/workflows/ci.yml",
+  "docs/src/architecture/serving.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever shares the mount over NFS: a client goes by a folder's times to tell whether the list it has is still
+good, so it kept the old names after a retag, and did not see new songs, until it mounted again (#944). In a
+trial on Linux 7.4, with NFS 4.2 and 3, the old names were still there after 64 seconds. With a time that moves
+the new ones were there after one second.
+The way to find the folders was compared with a comparison of every folder, in the tests of the core and FUSE
+crates and in the random edits on a real mount: it agreed in all 1441 refreshes that changed a folder.
+"""
+cost = """
+A program that goes by folder times looks again at the folders that changed, which is the point of it. After a
+remount it looks at all of them, as today. musefs keeps one time for each folder that has changed since the
+mount and is still there. If the clock is set back, the times of folders that change run ahead of it until it
+has caught up. A program that keeps times less exactly than to the nanosecond can take two changes in quick
+succession for one.
+The way back takes time at each refresh. Measured once each, in a release build on a busy machine:
+  - An ordinary refresh pays only for the tracks it touches: about 3 microseconds for one song, and 0.2 to 4
+    milliseconds for 1000, in a library of 200,000.
+  - A full rebuild walks every track of the new tree. With 20,000 tracks that adds 23 to 30 milliseconds to
+    about 0.27 seconds. With 200,000 it adds 0.25 to 0.7 seconds to 1.9 to 3.8 seconds, so 13 to 18 percent.
+    One happens when the change log no longer reaches back to the last refresh, as after a retag of the whole
+    library, or when a refresh was cut short. The mount serves the old tree until it is done.
+It does not help over SMB: see `samba-directory-leases`.
+"""
+alternatives = """
+- Give all folders the time of the last change to the tree: less code, but one retag makes each client list the
+  whole library again, and Navidrome takes every folder for changed.
+- Keep the times in the store, so that they outlast a remount: a new schema, for one listing saved.
+- Only document it: then an NFS client has to mount again after each retag.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "samba-directory-leases"
+proposed = 2026-12-29
+change = """
+The guide says what to expect when the mount is shared over SMB with Samba, and when to set
+`smb3 directory leases = no`. With leases, a client may keep a folder's list until Samba tells it of a change,
+and Samba does not learn of those that musefs makes. So a client that keeps looking at a folder goes on seeing
+the old names. The guide gives both sides:
+  - Turn leases off if clients stay connected and should see retags and new songs soon. In the trial they did
+    the next time they listed the folder. The guide does not promise that for every client: each has caches of
+    its own.
+  - Leave them on if the library seldom changes, or if browsing over a slow connection matters more. Leases let
+    clients answer from their cache. Without them, clients ask the server more often.
+  - The setting is for the whole Samba server: it takes the leases from every share, not only from musefs's.
+The network test also covers SMB with the setting off, so that what the guide says stays true.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/mounting.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+  "musefs/tests/network_share.rs",
+]
+reason = """
+Whoever shares the mount with Samba (#944). In a trial with Samba 4.23.6 and Linux 7.4, a client that listed a
+folder every second still had the old names after 50 and 64 seconds, whether the folder's time moved or not. One
+that left the folder alone for 35 seconds had the new names. With leases off, a client had them the first time
+that it listed the folder after the retag.
+"""
+cost = """
+Whoever follows the advice pays for it on the whole server: clients can no longer keep the folder lists of any
+share under a lease, so browsing sends more requests, which shows most with big folders and slow connections.
+How much was not measured. Whoever does not read it can go on seeing old names.
+"""
+alternatives = """
+- Tell Samba of each change: musefs would need a way to do that for changes of its own, which FUSE does not
+  offer it.
+- Leave it out: then the old names look like a fault of musefs.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "nfs3-stale-handles"
+proposed = 2026-12-29
+change = """
+The guide names a problem with NFS 3, which stays: if the server drops a file of the mount from its cache while
+a client has it open, the client's next read can fail with "Stale file handle". Opening the file again helps.
+With NFS 4.2 it did not happen in the test. The guide says how to tell:
+  - A song stops, or does not go on after a pause, and the player or its log says "Stale file handle" (`ESTALE`).
+    Playing it again from the start works at once.
+  - The client uses NFS 3: `nfsstat -m` there shows `vers=3` for the share.
+  - musefs is running, and its log says nothing about it, since the server's kernel answers without asking
+    musefs. If every file fails until musefs runs again, it is because musefs was stopped, and not this.
+It also says that whoever meets this in actual use is welcome to open an issue.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/mounting.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Found in the trial for #944, by making the server drop its caches. Nobody has reported it. The kernel can find
+such a file again only if a filesystem asks for `FUSE_EXPORT_SUPPORT`, which musefs does not.
+"""
+cost = """
+A song that is paused over NFS 3 can fail to play on, if the server is short of memory.
+"""
+alternatives = """
+- Ask for `FUSE_EXPORT_SUPPORT` and answer the lookups that come with it. In a trial that fixed it. It is a new
+  promise with a test of its own, for something that has not been seen in use.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "nfs42-delegated-times"
+proposed = 2026-12-29
+change = """
+The guide names a limit for libraries on a NAS over NFS 4.2: songs that were copied in through the mount and
+scanned through it can be refused later, because the NFS server of Linux replaces their modification time after
+the scan. The guide says:
+  - The order that leads to it, step by step: a computer mounts the share, copies songs onto the share through
+    that mount, and then scans them on the share, through the same mount, while it still holds them. So it is
+    a scan from the NFS share that is affected. Songs that were on the share before are not, nor is a scan of
+    songs on a local disk.
+  - How to avoid it: scan with a musefs on the NAS itself, or unmount the share after copying, mount it again,
+    and scan then.
+  - When it happens: the scan comes before the client has handed the file back to the server (returned its
+    delegation). It is then that the server replaces the time. A scan after that sees the time that stays.
+  - Which versions: servers with Linux 6.18 or later and delegated timestamps on are known to be affected. 6.14
+    to 6.17 work differently and were not examined, and the guide does not call any earlier version safe.
+  - The remedy: `musefs revalidate`, once the server has settled on the final time. A revalidate before that
+    records a time that is replaced again, and has to be repeated. A client has handed its files back once the
+    share is unmounted.
+Nothing in musefs changes.
+"""
+direction = "adds"
+where = [
+  "docs/src/guide/installation.md",
+  "docs/src/contributing/testing.md",
+  "docs/src/changelog.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Whoever copies songs to a NAS with `cp -p` or `rsync -a` and scans them from the same computer (#945). The cause
+is in the kernel, and was still in its source on 2026-12-29. Whether to report it there is
+#946, for after 2.0.0, and not part of this change. It was seen with Linux
+7.0, client and server on one machine. That it starts with 6.18 is from reading the source.
+"""
+cost = """
+A limit that stays until the kernel is fixed, written down. The files are refused until someone revalidates.
+"""
+alternatives = """
+- Accept a file whose modification time changed if its fingerprint is the same. Nobody would notice the problem
+  then, but the fingerprint only samples the audio, so the check for changed files gets weaker on every
+  filesystem.
+- Recommend an older version of NFS: that avoids it, but gives up the rest of 4.2.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "folder-times-cached"
+proposed = 2026-12-30
+change = """
+After a refresh, musefs has the kernel drop the attributes that it keeps of each folder whose entries changed
+and that was there before. So the new time of the folder can be seen as soon as the refresh is done, and not
+only once `--attr-ttl-ms` has passed. This belongs to `folder-times`, which promised the time without a word
+about the kernel's cache.
+  - A refresh reports these folders as it reports files and names, with a new kind of `Invalidation`.
+  - Tests in `musefs-core/tests/facade.rs` compare everything that a refresh reports with an exact list. Where a
+    folder changes, that list gets the folder as well. Nothing is taken off a list, and they stay exact.
+  - A new test mounts with an attribute lifetime of a minute, looks at a folder, adds a song, and wants the
+    folder's new time once the song is listed. It needs `/dev/fuse`, like the others beside it.
+The code and the docs that change along with it are in files that `folder-times` names. They are left out of
+`where` here, because they changed in this pull request before this entry was signed, for that one.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/tests/facade.rs",
+  "musefs-fuse/tests/folder_times.rs",
+]
+reason = """
+Whoever raises `--attr-ttl-ms`, which the guide suggests for library scanners on slow storage, and shares the
+mount over NFS: a song that is added takes no name away, so nothing told the kernel to ask for the folder's time
+again. Found in the review of #947. On a real mount, with a lifetime of a minute, the new song was listed after
+0.05 seconds, and the folder's time was still the old one after 4 seconds, when the trial ended. With the default
+of a second it took 0.94 seconds. After a retag the time was right at once, since dropping the old name drops the
+folder's attributes too.
+"""
+cost = """
+One more message to the kernel for each folder that changed. A refresh that changes every folder sends as many as
+there are folders, beside those that it sends for files and names today.
+`Invalidation` gets another variant, which programs that use `musefs-core` can ignore: it is `non_exhaustive`.
+"""
+alternatives = """
+- Only document that the time can be late by `--attr-ttl-ms`: no code, but new songs come late over NFS for those
+  who raised it, and the promise gets weaker.
+- Report such a folder as a file: no new variant, but the tests change all the same, and the name would be wrong.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "credits-read-back"
+proposed = 2026-12-29
+change = """
+The guarantee "A player reads what beets would have written" covers the arranger in an MP3 and a WAV. Its limit
+"An arranger in an MP3 or a WAV is in a custom tag, where beets does not look" goes, and one takes its place:
+
+- In an MP3 or a WAV whose credits are stored whole (`credits-kept-whole`, `credits-before-a-rescan`), an
+  edited one is in a custom tag, where beets does not look.
+
+In `test_read_back.py`, `UNREAD` is empty, so no field may be unread any more. That test starts from a file
+without tags, so new ones start from an MP3 and a WAV that have credits in `TIPL` and `TMCL`, sync from beets and
+from Picard, and read the served file with mutagen, which musefs shares no code with:
+  - an edited credit replaces the old one, in the frame, and the old name is nowhere in the file;
+  - a credit that is removed is gone. For beets that means one that an earlier sync wrote, since it removes no
+    others;
+  - the credits that beets does not manage stay, with their roles;
+  - with credits that are stored whole, the frame is served as it was, and the edit is in a `TXXX`.
+"""
+direction = "tightens"
+where = [
+  "docs/src/contributing/guarantees.md",
+  "docs/src/integrations/beets.md",
+  "contrib/beets/tests/test_read_back.py",
+]
+reason = """
+Whoever corrects an arranger in beets, or any credit in Picard, and plays an MP3 or a WAV: the old name stays
+where players look, or there is none (#937).
+"""
+cost = """
+A promise to keep for one more field, with a limit that takes some explaining.
+"""
+alternatives = """
+- Nothing: the limit stays as it is.
+- Fix it, and leave the limit in the guarantees: nothing then says that it has to stay fixed.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "credits-as-text"
+proposed = 2026-12-29
+change = """
+A scan of an MP3 or a WAV stores the credits in `TIPL` (v2.3's `IPLS`) and `TMCL` as text tags, and the frames
+are built from those when the file is served. This replaces what #817 settled, that both are kept whole.
+  1. Five roles of `TIPL`, in upper or lower case, get the keys that Picard has for them: `arranger`,
+     `producer`, `engineer`, `mixer` (`mix`) and `djmixer` (`DJ-mix`). They are served in `TIPL`.
+  2. Every other credit is a `performer`, as `Name (Role)`, or as the name alone if it has no role. It is served
+     in `TMCL`. The Picard plugin writes performers so already, and Picard reads a role that it does not know in
+     `TIPL` as one.
+  3. These six keys go to the frames whoever wrote them, if they are spelled just so, in lower case.
+  4. A `TXXX` with one of these names in another spelling, as the `PRODUCER` that ffmpeg writes, is a custom tag of
+     its own and goes back to a `TXXX`, as `MUSICBRAINZ_TRACKID` does. So `TIPL` with the producer Alice and
+     `TXXX:PRODUCER` with Bob are served as they were, and `TIPL` does not get two producers.
+     `TXXX:ARRANGER` is no exception. Since #939 it is read as `arranger`, in any case. A scan now stores it as
+     `ARRANGER`, and it goes back to a `TXXX`.
+  5. If a file has `TIPL` or `TMCL` and also a `TXXX` spelled just as one of the keys, the store cannot tell the
+     two apart. Its frames are then kept whole (`credits-kept-whole`), and all is served as it was.
+  6. What is in a store already goes by its key alone, without a rescan. An `arranger` in lower case goes to `TIPL`
+     from the upgrade on, if the track has no whole frame (`credits-before-a-rescan`), also if a scan since #939
+     made it of a `TXXX:ARRANGER`. An `ARRANGER`, as releases before 2.0.0 stored that, stays a `TXXX`.
+A test has a store with an `arranger` from a `TXXX:ARRANGER`, with and without a whole frame, and one with
+`ARRANGER`.
+M4A, FLAC and Ogg stay as they are. The credits in an ID3 tag in front of a FLAC are passed over, as now.
+The arranger in an M4A keeps the spelling `Arranger`, which beets needs.
+In `mp3.rs`, the test `a_people_list_is_kept_whole_and_served_as_v2_4_names_it` will want the pairs, not the frame.
+No other test changes what it expects.
+"""
+direction = "loosens"
+where = [
+  "musefs-format/src/mp3.rs",
+  "musefs-format/src/mp3/merge.rs",
+  "musefs-format/src/tagmap.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/integrations/picard.md",
+]
+reason = """
+A sync writes text tags and leaves binary ones alone, so an edited credit cannot replace one in a frame that is
+kept whole (#937). As text it can be edited and removed, and used in a path template.
+"""
+cost = """
+- The order of the credits is kept within a role, and not between roles.
+- A role that is not one of the five moves from `TIPL` to `TMCL`. A player that shows only `TIPL` loses it.
+- The five roles are written as Picard spells them: `Producer` comes back as `producer`.
+- A plugin can write a performer without a role whose name ends in brackets, as `Foo (UK)`. It is served with the
+  role `UK`. Picard reads its own FLAC files that way too.
+- A file without the frames, but with a `TXXX` spelled just as one of the keys, gets it in the frame and not in the
+  `TXXX`. musefs itself served credits in such a `TXXX` until now, so files copied out of a mount have them.
+- The upgrade alone changes where such a credit is served, as 6 says. For one that a plugin wrote that is the fix.
+  For one from a `TXXX:ARRANGER` it is not where the file has it, until a `scan --force`. Only stores scanned with
+  the `v2.0.0` branch have those.
+- With Alice and Bob as in 4, a path template with `$producer` sees both, since it takes a name in any case. A sync
+  that writes `producer` replaces both, since the store compares keys so. Both are so for any tag today.
+- A path template that uses one of these keys finds it in more files, and those move to other folders.
+"""
+alternatives = """
+- Nothing: the old names stay where players look.
+- Less: keep the frames, and replace the edited roles when the file is served. Needs no new scan, but a credit
+  that was removed comes back, and path templates do not see the credits.
+- Less: have a sync delete `TIPL`. Its other credits are lost, and beets still finds no arranger.
+- A key of its own for each other role, as `id3:TIPL:<role>`. It stays in `TIPL`, but no other tool knows the
+  key, so an edit in Picard does not replace it.
+- For a `TXXX` beside the frame: join it to the frame, so that all is in one place. An unedited file then gets a
+  credit in `TIPL` that was not there. Or let the frame win, and lose what is in the `TXXX`.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "credits-kept-whole"
+proposed = 2026-12-29
+change = """
+A scan keeps `TIPL` and `TMCL` whole, as now, if
+  1. they would not come back from text with the same roles and names. The order, the case of the five roles, and
+     which of the two frames a credit is in do not count. This concerns a credit with an empty name, a performer
+     without a role whose name ends in brackets, a frame that is not made of pairs, and a file that also has a
+     `TXXX` as in 5 of `credits-as-text`; or
+  2. the credits as text would put the file over a limit of the store that it keeps with the frames whole, such as
+     the 4,096 text tags of a track. So no file that can be scanned today is refused for its credits.
+It goes for both frames of the file together, since a credit can move from one to the other. It is decided once
+all ID3 tags of the file are merged, and they are merged frame by frame, as now. In a WAV, the `TIPL` of the `id3 `
+chunk replaces that of an ID3 tag in front of the file, and is not mixed with it, and the same for `TMCL`. If one of
+the two tags has the `TIPL` and the other the `TMCL`, and either does not fit as text, both stay whole. A test has
+that WAV, both ways round, and one where the frame that does not fit is replaced and so does not count.
+The MP3 and WAV pages say so.
+The test in `mp3/merge.rs` with an `IPLS` that is not made of pairs (`old people`, `new people`) stays as it is: it
+is a case of 1.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/mp3.rs",
+  "musefs-core/src/scan.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/formats/wav.md",
+]
+reason = """
+#817 promised that the pairs survive, those with an empty name included. This keeps that for a file that nobody
+edits. No such file has been reported: it is there so that a scan loses nothing silently.
+"""
+cost = """
+In such a file an edited credit still does not take effect, and its credits are not in path templates. Nothing
+but the docs says so. It is a second way to store credits, which the code needs for older stores anyway.
+"""
+alternatives = """
+- Drop what does not fit: simpler, and edits work in every file. But an empty name is lost, and `Foo (UK)` gets
+  the role `UK`, without a word.
+- Keep only the credits that do not fit in a frame, and the rest as text: edits work for the rest, but the frame
+  has to be put together from both.
+- Without 2: a file with thousands of credits is refused, and the scan says so.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "credits-before-a-rescan"
+proposed = 2026-12-29
+change = """
+If the store has a whole credits frame for a track, neither `TIPL` nor `TMCL` is built from text for it. A whole
+frame is a row with the key `TIPL`, `IPLS` or `TMCL`, binary or text: older stores have both kinds. Such a track is
+served as it is today:
+  - a binary `IPLS` as `TIPL`, unless there is a `TIPL`;
+  - of a frame that is there as text and as binary, the text;
+  - the six keys of `credits-as-text` as `TXXX`.
+So a file never gets two of one frame. It is so until a `scan --force` of the file, and for good if it falls under
+`credits-kept-whole`. A sync from Picard removes the rows that are text, as it does today, but not the binary ones.
+
+The release notes say when a rescan is needed, and it is not for every library:
+  - for edits of credits to take effect, or credits to be in path templates, in a file that has a whole frame in
+    the store. They give a query that lists those files;
+  - to get back credits that a release before 2.0.0 dropped. The store does not know which files had them. New
+    edits take effect in those without a rescan.
+They give the steps in this order, with the first as a step and not as a remark:
+  1. Copy the store, as the guide describes under "Copying the store first".
+  2. List the files.
+  3. Run `scan --force` on those files, and not on the library. It replaces their tags and art in the store.
+  4. Sync them from beets or Picard. Tags that were edited in any other way have to be edited again, or the copy put
+     back.
+"""
+direction = "adds"
+where = [
+  "musefs-format/src/mp3.rs",
+  "docs/src/formats/mp3.md",
+  "docs/src/release-notes.md",
+  "docs/src/changelog.md",
+]
+reason = """
+A file may have only one of each frame, so either the stored one or the one built from text is served. The
+stored one can have credits that are nowhere else in the store.
+"""
+cost = """
+After the upgrade nothing changes for such a file until it is scanned again. `scan --force` replaces the tags and
+the art that were edited in the store. A sync brings back only what beets or Picard has. Whoever skips the copy
+loses the rest: `scan --force` does not ask, here as elsewhere.
+"""
+alternatives = """
+- Let the text win: an edit takes effect at once, but the other credits in the stored frame are gone from the
+  served file until a rescan.
+- Split the stored frames in a migration of the store: no rescan of these files, and other edited tags are not
+  touched. But where the store has a credit in the frame and an edited one as text, as after every sync since, the
+  migration has to choose: with the text, a credit that was only in the frame can be lost, and with both, the old
+  name is back. It is more work, and a step of the upgrade that changes tags. Credits that a release before 2.0.0
+  dropped need the rescan all the same.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-of-file-bytes"
+proposed = 2026-12-29
+change = """
+A track's fingerprint is a hash of bytes of the file, and no longer of the tags and pictures that musefs reads from
+them. It covers:
+  - the format, and where the audio starts and how long it is, as now;
+  - the samples of the audio, as now;
+  - the bytes outside the audio that a scan reads as it is:
+      FLAC, Ogg: all that comes before the audio;
+      MP3:       all that comes before the audio, and the ID3v2 tags after it;
+      WAV:       all that comes before the audio, and these chunks after it: `id3 `, `ID3 `, `CSET`, and `LIST` of the
+                 type `INFO`. Each with its header, and without the byte that pads one of an odd length;
+      M4A:       `ftyp` and `moov`.
+So a later version can read tags in another way, and a file that nobody touched keeps its fingerprint. The function
+that computes it is not given the tags any more.
+
+This takes back a decision in the design for #464 (2026-06-15): that a change in how files are read changes the
+fingerprints was "accepted up front". The design stays as it is, with a dated note that points here.
+
+Limits, to be named in the docs:
+- A file that was moved, and before the next scan also rewritten with the same tags in other bytes, is not recognised.
+  It gets a new track without the edited tags, and `--prune` deletes the old one. For an Ogg, an M4A and what comes
+  before the audio of a WAV it is so today, and for any file in which the audio starts elsewhere afterwards. New is
+  it for a FLAC, an MP3 and the tags after the audio of a WAV, where the audio stays in its place.
+- The guarantee "A track is not given the file of another" goes by the fingerprints too. If two files swapped names, and
+  both were then rewritten with the same tags in other bytes, nothing shows the swap, and `revalidate` accepts each for
+  the track of the other. With one of them as it was, both are still refused if one pass checks both. As targets of their
+  own, which is how the plugins name files, the rewritten one is accepted if it comes first, and then the other one too.
+  It is new for the same files as above. The guarantee has this limit already for a file that was renamed and
+  given other tags, and now names this case as well.
+- A later version that finds the start or the end of the audio elsewhere still changes the fingerprints of the files
+  concerned.
+- What musefs makes nothing of is not covered, as now: an `ID3v1` tag that it takes off the end, a `free` box of an M4A,
+  or a `bext` chunk after a WAV's audio.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/scan.rs",
+  "musefs-format/src/wav.rs",
+  "docs/src/architecture/store.md",
+  "docs/src/guide/scanning.md",
+  "docs/src/contributing/guarantees.md",
+  "docs/superpowers/specs/2026-06/2026-06-15-backing-file-checksums-design.md",
+]
+reason = """
+Whoever upgrades to a later version that reads some tag otherwise, and has files with that tag (#949). #939 changed
+the keys of about 25 fields, so it can be much of a library. Such a file, if it was moved since its last scan, loses
+the tags that were edited. If only its ctime changed, the mount refuses it until a `revalidate`.
+It does not pass by itself: `revalidate` does not read an unchanged file again that has a fingerprint, so the old one
+stays until the file changes, and a move years later still fails.
+
+The design chose the parsed tags over the raw read buffer because that buffer varies with `ScanOptions::window`, so
+one file could have had two fingerprints. The bytes named above do not vary with it. It also held that new fingerprints are cheap to
+compute, but nothing has them computed. And since then the mount (#830) and `revalidate` (#890) go by them too.
+"""
+cost = """
+The first two limits above: edited tags can be lost from view after a move, and a title can play another song after a swap.
+Both take a program that writes the same tags in other bytes and leaves the audio in its place, and files that change
+their names, all before the next scan. No more is read of a file than now.
+For those who upgrade from 1.3.0 nothing: that clears the fingerprints as it is. After 2.0.0 the same change would take a
+migration that clears them again.
+Stores made from the `v2.0.0` branch keep fingerprints of the old kind, which match nothing. No code is added for them:
+set `fingerprint` to `NULL` in `tracks`, in a copy of the store, and run `revalidate`, or make the store again.
+"""
+alternatives = """
+- Nothing: it is left to reviews to notice. In #948 one did, and no test.
+- Only the test of `fingerprint-written-down`: nothing is lost now, but each later change to how tags are read then
+  takes a migration that clears the fingerprints, and moves are not recognised until a `revalidate` after it.
+- Keep the old kind of fingerprint beside the new one, to still recognise such files: another column in the store, two
+  values to compare wherever there is one, and the old one changes with how tags are read, which is what this is about.
+- Cover the `ID3v1` tag too: an edit of only that tag, which musefs neither reads nor serves, would then make a moved
+  file a new one, also for an Ogg, where it does not today.
+- Leave where the audio is out of the hash as well: the samples depend on it all the same, so it would gain nothing.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-tests-on-files"
+proposed = 2026-12-29
+change = """
+Three tests give the fingerprint function what was read from a file, which it does not take any more after
+`fingerprint-of-file-bytes`.
+
+`fingerprint_is_deterministic_and_sensitive_to_content` still calls the function by itself, so that one input at a time
+differs, with bytes in place of the tags:
+  - the same input has the same fingerprint, and another length of the audio, other bytes from outside the audio, or other
+    samples each have another one, with all the rest the same;
+  - it wants another fingerprint for a file with a header than for one without. There is no "without" any more, so that
+    becomes no bytes against some. New is that the same bytes, divided otherwise among the parts, have another one.
+Its condition on a changed title moves to a new test, which scans files: of each format, two with titles of one length.
+The test first checks that the audio starts at the same place, is as long and has the same bytes, so that only the title
+can make the difference.
+
+`fingerprint_changes_with_picture_description` scans files as well, of each format that has descriptions (not M4A), with
+two of one length and the same check.
+
+`the_fingerprint_of_a_file_is_not_changed_by_what_is_made_of_its_credits` still wants the stored fingerprint to be that
+of the file, but works it out from the bytes. It can hardly fail then, since the function does not see the credits.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/scan/scan_unit_tests.rs",
+  "musefs-core/src/scan/credits_tests.rs",
+]
+reason = """
+They would not compile. Nobody who runs musefs is affected.
+"""
+cost = """
+One more test, and two that write files. The condition on a missing header is replaced by the nearest one there is.
+"""
+alternatives = """
+- Only bytes made by hand: shorter, but it would not show that a title is among the bytes.
+- Only files: a length of the audio, or a title of another length, also changes other input, so the tests could pass for
+  the wrong reason.
+- Remove the one on credits: `fingerprint-written-down` would notice the same, if one of its files has credits.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "fingerprint-written-down"
+proposed = 2026-12-29
+change = """
+A new test scans files of each format and compares their fingerprints with those that are written down. The files have
+tags, a picture, credits in the MP3 and the WAV, and tags after the audio where musefs reads or drops them.
+  - Of each format one file has more than 24 KiB of audio, which differs at the start, in the middle and at the end, so
+    that the three samples are taken. One file has less, of which all the audio is hashed.
+  - Each is scanned with the smallest `ScanOptions::window`, the default, and one larger than the file, and has
+    to have the same fingerprint each time.
+The expected values come from a Python script beside the test, which shares no code with musefs and is given the
+places of the bytes by hand.
+A value that is written down may change only with a sign-off, and once 2.0.0 is out only along with a migration that
+clears the fingerprints. The test says so where it fails.
+"""
+direction = "adds"
+where = ["musefs-core/tests/fingerprints.rs"]
+reason = """
+No test says what the fingerprint of a given file is, so none notices that it changed (#949, #948).
+"""
+cost = """
+A few files in the repository, the larger ones of some 30 KiB. It notices a change only for what is in those files.
+"""
+alternatives = """
+- Nothing: the function is not given the tags any more, which rules out the known way to break it, but not a change to
+  its other input or to the order of it.
+- Values that musefs computed itself: no script, but a mistake in the first version would be written down as right.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "template-year-and-cut"
+proposed = 2026-12-29
+change = """
+A field in braces in a path template can take three more specs, where today only `0<width>` is allowed (#938):
+  - `${date:year}` gives the year: four ASCII digits that are not `0000`, at the start of the value with no fifth digit
+    after them, or else at its end with no fifth digit before them. So `1999`, `1999-04-05`, `1999-12-25T15:30` and
+    `05.04.1999` give `1999`. Whether the rest is a date is not checked: `1999foo` gives `1999` too.
+  - `${field:.4}` gives the first four characters, and all of a value that is shorter.
+  - `${field:-.4}` gives the last four characters, in the same way.
+A character is a Unicode scalar value.
+A value without a year, such as `05.04.99` or `19990405`, counts as missing for `year`. What follows is the order that
+there is today: for each field of a chain its value and then its own `--fallback`, before the next field, and
+`--default-fallback` at the end. So with `${originaldate|date:year}`, an `originaldate` without a year, a `date` of 2001
+and `--fallback originaldate=1990`, it is 1990. A `--fallback` without a year is passed over as well. If nothing in the
+chain has a year, a `[...]` section with no other field that is there is left out, and outside a section
+`--skip-on-missing` hides the track.
+A cut never makes a value missing: the first field of the chain that is there is used, and then cut.
+As with `0<width>`: there is one spec, after the last field of a chain; it applies to a value from `--fallback` too, but
+not to `--default-fallback`; and it is refused on `$!{...}`. The number in a cut is 1 to 255. `year` is in lower case.
+"""
+direction = "adds"
+where = [
+  "musefs-core/src/template.rs",
+  "musefs-cli/src/lib.rs",
+  "docs/src/guide/mounting.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+Who sorts albums by year and has whole dates in the tags cannot do it with a template. With beets there is a way round
+it: a line under `fields:` in its config stores either year as a tag of its own, such as `year: release_year` or
+`original_year: original_year`. For files that beets has not synced there is none. The cut is for other fields:
+alphabetical folders, by the first letter of the artist (`${albumartist:.1}/$albumartist`), and catalog numbers, by the
+label's prefix (`${catalognumber:.3}`) or the number at the end (`${catalognumber:-.4}`). The guide has these examples.
+"""
+cost = """
+- A tag key that ends in `:year`, or in `:.` or `:-.` and a number from 1 to 255, is looked up without that end if it is
+  the only or the last field in `${...}`, unless a `:` is added: `${my:year:}`. On this branch it is refused when
+  mounting, with an error. Earlier in a chain, and in `$!{...}`, it still is. The upgrade steps have to name it with the
+  two such cases that they have.
+- `--skip-on-missing` hides a track if a field with `year` outside a section finds no year in any field of its chain, nor
+  in their `--fallback`, though there is a date. The guide has to say so.
+- A cut can leave out a folder. `${albumartist:.1}/$album/$title` gives `.` for `.38 Special`, and a folder called `.` or
+  `..` is dropped, as it is today. So the album stands beside the letters. The guide has to say so.
+- `year` takes four digits at either end of any text for a year: `Live at 1200` gives `1200`. Of `1999-2001` it gives
+  the first.
+- A cut does not know what it cuts: `${date:.4}` of `05.04.1999` is `05.0`. An accent that is stored as a character of its
+  own can be cut off, and a space can be left at the end of a name. `a` and `A` are two folders, but for a mount that
+  does not tell them apart (`--case-insensitive`, the default on macOS).
+"""
+alternatives = """
+- Nothing: who uses beets can store either year a second time, with a line in its config, and all others have no way.
+- Only `year`: less to explain, but no folders by letter.
+- Only the cut: `${date:.4}` gives nonsense for a date written another way, and does not go on to the next field.
+- `year` looks only at the start: simpler, but a date that ends in the year, such as `05.04.1999`, has none.
+- `year` finds four digits anywhere: it also reads a year in the middle, as in `Apr 1999 (UK)`, but finds more that is
+  no year.
+- A value without a year stays as it is: nothing is hidden, but `05.04.99 - Album` stands among the years.
+- `year` looks at the values of all fields before any `--fallback`: 2001 in the example above. What is in the tags goes
+  first, but `year` would then have another order than the rest of the template.
+- Another character in place of a `.` that a cut leaves: the folder stays, but that is a rule of its own.
+- Month and day as well: nobody has asked for them, and they can follow.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "guarantees-links"
+proposed = 2026-12-29
+change = """
+Two links on the guarantees page go to the pages that the guide has now. Nothing else on the page changes: no promise, no
+limit and no test.
+  1. Under "Limits", at "A copy that is scanned while the original's drive is offline", "Copies" goes to
+     `../guide/moving-files.md#copies`. It is `../guide/scanning.md#content-checksums-and-move-re-identification`.
+  2. Under "Limits", at "`--repair` deletes one row of a path stored twice", "rows the new schema refuses" goes to
+     `../guide/upgrading.md#rows-the-new-schema-refuses`. It is `../guide/maintenance.md#rows-the-new-schema-refuses`.
+"""
+direction = "adds"
+where = ["docs/src/contributing/guarantees.md"]
+reason = """
+The guide was arranged anew for 2.0.0, and what these two links are about has moved to pages of its own. Who follows them
+comes to a short summary that points on to the right page.
+"""
+cost = """
+Nothing is lost. The old places stay, since links from elsewhere can go to them.
+"""
+alternatives = """
+- Nothing: both links work, with one more click.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "max-readahead-help"
+proposed = 2026-12-30
+change = """
+The help of `--max-readahead-kib` says what the flag does, and no longer that a larger value helps. The flag, its default of
+512 and what musefs does with it stay as they are.
+  It is: "Kernel read-ahead window (KiB). Larger hides HDD/NFS latency while streaming; clamped to the kernel maximum at
+  mount."
+  It becomes: "Kernel read-ahead window (KiB). The kernel has a maximum of its own, which differs between systems, and uses
+  that for anything larger. Seldom makes a difference: musefs reads ahead by itself (`--read-ahead-budget-mib`)."
+"""
+direction = "removes"
+where = ["musefs-cli/src/lib.rs"]
+reason = """
+The help promises something that no measurement has shown (#952). Whoever has a slow disk or a NAS reads it, sets 4096, and
+gets the same mount as before: on Linux 7.4 the kernel used 256 KiB for 512 and for 4096. With musefs's own read-ahead on, 16
+to 4096 were alike within 4% on a hard disk and over NFS with a round trip of 8 and 50 ms.
+"""
+cost = """
+None for how musefs works. The help does not say what the maximum is, since that differs. The tuning guide says how to look
+it up.
+"""
+alternatives = """
+- With the 256 KiB that was measured: it shows that the default can be over the maximum already, but it is one computer's
+  number and wrong on others.
+- Lower the default to 256, or remove the flag: more honest still, but a change to the flag itself, for no gain in speed.
+- Nothing: the help goes on contradicting the tuning guide.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "macos-mounts-with-limits"
+proposed = 2026-12-30
+change = """
+musefs can mount on macOS with macFUSE, untested and with fewer guarantees than elsewhere, which the docs name. It comes with
+fuser 0.23, up from 0.19, in `musefs-fuse` and `musefs-latencyfs` alike. Nothing changes in what is promised for Linux and
+FreeBSD.
+  1. Now every mount on macOS fails with "Mount is not enabled; this is test-only configuration", since fuser is built with
+     `macos-no-mount`. fuser 0.23 has no such switch, and mounts with macFUSE.
+  2. What it needs: macFUSE 5.5 or newer on macOS 27 or newer. An older macOS is not supported, also where `--allow-other`
+     makes it mount. FUSE-T is not supported and no longer named.
+  3. The docs say that nobody has tried a mount there, and what does not hold:
+     - Who can read it: without `--allow-other`, root can as well, and other accounts can get at what macFUSE has cached or
+       at a file that another program has open. macFUSE ignores owners and groups, so `--owner`, `--group`, `--file-mode` and
+       `--dir-mode` cannot reliably restrict access to particular users or groups. To keep others out, mount inside a folder that only you can enter (mode 0700).
+     - Edits: macFUSE cannot be told to drop what it has cached, so a file can stay as it was after an edit in the store.
+  4. The guarantees page has these as limits, under "After a refresh, a read gets the file as the store now describes it, or
+     fails" and "With `--allow-other`, other accounts can use the mount, as far as its modes let them". The part of the guide
+     on letting in only one user or group says that it does not work on macOS.
+  5. The help of two flags says the same as the guide:
+     - `--allow-other`: "Mount with `allow_other` + `default_permissions` so accounts other than the mounting user can reach
+       the mount and the presented owner/mode bits are kernel-enforced. Implied by `--owner`/`--group`. Non-root mounts also
+       require `user_allow_other` in `/etc/fuse.conf`." becomes "Mount with `allow_other` + `default_permissions` so accounts
+       other than the mounting user can reach the mount and the presented owner/mode bits are kernel-enforced. Not on macOS:
+       there the bits cannot reliably restrict access to particular users or groups, and a mount without this flag is not
+       reliably private either. Implied by `--owner`/`--group`. On Linux, non-root mounts also require `user_allow_other` in
+       `/etc/fuse.conf`."
+     - `--keep-cache`: after "drops the affected files' cached pages at the mount's next refresh." comes "Not on macOS, where
+       musefs cannot tell the kernel to drop them, so a file can go on being served as it was before a re-tag."
+  6. macFUSE is told to ignore upper and lower case when musefs does, which is the default on macOS (`--case-insensitive`).
+     fuser asked for that by itself until now.
+"""
+direction = "loosens"
+where = [
+  "musefs-fuse/Cargo.toml",
+  "musefs-fuse/src/lib.rs",
+  "musefs-cli/src/lib.rs",
+  "musefs-latencyfs/Cargo.toml",
+  "README.md",
+  "docs/src/introduction.md",
+  "docs/src/guide/installation.md",
+  "docs/src/guide/configuration.md",
+  "docs/src/guide/tuning.md",
+  "docs/src/contributing/setup.md",
+  "docs/src/contributing/guarantees.md",
+]
+reason = """
+The docs and the help let Mac users think that a mount may work, and it never does. With the new fuser it may, but not with all that
+musefs promises elsewhere, and who mounts there has to know that. No other work goes into macOS for now.
+"""
+cost = """
+A Mac that several people use can show the library to all of them, unless its owner has read the docs or the help: nothing in musefs
+checks or warns. Nobody here has a Mac, and CI does not mount on macOS, so the limits are by fuser's account of macFUSE and
+the first to try it finds what else is wrong.
+"""
+alternatives = """
+- Add safeguards: demand a private folder, refuse modes that do nothing, and do not cache. Better protection, but new checks
+  for one system that cannot be tested here.
+- Refuse to mount on macOS, and say so: keeps every guarantee, and leaves Mac users with nothing.
+- Stay on fuser 0.19 and correct only the docs: the same for Mac users, without the fixes in fuser for the others.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "direct-read-test-needs-a-mount"
+proposed = 2026-12-30
+change = """
+A new test, `one_large_direct_read_gets_every_byte_in_its_place`, is left out of a plain run, like the other tests that mount. It reads a
+4 MiB song with one direct read (`O_DIRECT`), twenty times, and compares the audio with the original's. It needs `/dev/fuse`,
+so a plain `cargo test` leaves it out, and the `e2e` job of CI runs it. It runs on Linux only.
+The test was first written before this entry, by oversight, and then taken out until the entry is signed.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/concurrent_reads.rs"]
+reason = """
+fuser 0.23 lets Linux send the parts of one large direct read all at once (`FUSE_ASYNC_DIO`), so they are answered in any
+order. No other test reads that way.
+"""
+cost = """
+Who runs only `cargo test` does not run it.
+"""
+alternatives = """
+- No test: nothing would notice if the parts of such a read got mixed up.
+- Turn `FUSE_ASYNC_DIO` off: nothing new to test, but one large direct read at a time is then about a third slower (2.9
+  against 4.4 GB/s with 4 MiB at once).
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "deny-drops-bsd-3-clause"
+proposed = 2026-12-30
+change = """
+`BSD-3-Clause` leaves the licences that `deny.toml` allows. Nothing that musefs depends on needs it any more: it was there for
+packages that fuser 0.23 no longer uses.
+"""
+direction = "tightens"
+where = ["deny.toml"]
+reason = """
+The `deny` job fails on a licence in the list that no package has, so that the list approves nothing in advance.
+"""
+cost = """
+A later dependency that has only this licence fails the check until the line is back.
+"""
+alternatives = """
+- Keep the line and let the check pass over licences that no package has: nothing to put back later, but old approvals pile up
+  unseen.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "macos-job-is-optional"
+proposed = 2026-12-30
+change = """
+`ci-ok`, the check that a merge into `main` and a release wait for, no longer waits for the `macos` job of `ci.yml`. The job
+runs as before, on the same pull requests and tags, and shows red if it fails. It just holds nothing up.
+"""
+direction = "loosens"
+where = [".github/workflows/ci.yml", "docs/src/contributing/setup.md", "docs/src/contributing/releasing.md"]
+reason = """
+GitHub has too few macOS runners: the job of #960 waited in the queue until everything else was done, and never started. A
+release would wait for it twice, before the merge into `main` and after the tag. macOS is best-effort, and no release has a
+binary for it.
+"""
+cost = """
+A change that breaks the build or the unit tests on macOS can be merged and released. Only whoever looks at the pull request
+before the merge can stop that, and if the job has not run by then, there is nothing to see.
+"""
+alternatives = """
+- Nothing: each merge into `main` and each release waits for a runner, for hours if need be.
+- Fail only if the job ran and failed, and pass if it never got a runner: a job cannot say that it is still waiting, so it
+  takes a script that asks GitHub.
+- No macOS job: nothing would notice that the build is broken.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "tsan-job-is-required"
+proposed = 2026-12-30
+change = """
+The `tsan` job of `ci.yml` has to pass, as `asan` does: `ci-ok` waits for it, and its `continue-on-error` goes. Both of its
+steps count, the core test and the mounted one.
+ThreadSanitizer leaves out one thing, by a new file `scripts/tsan-suppressions.txt`: data races with SQLite's
+`walIndexWriteHdr` or `walIndexTryHdr` on the stack. No test is left out, and any other race fails the job.
+"""
+direction = "tightens"
+where = [
+  ".github/workflows/ci.yml",
+  "scripts/tsan-suppressions.txt",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+The job was optional since it failed at random. In the last 200 runs of CI it finished 163 times and failed 33 times. All 45
+reports in those 33 are between these two functions, and every test passed. SQLite reads and writes that header without a lock on
+purpose, and checks it afterwards. Its source says of both functions that ThreadSanitizer can report them wrongly. Tried
+here: 9 of 40 runs failed without the file and none of 40 with it, and a race put in on purpose still failed all of 8.
+"""
+cost = """
+A real race on that header of SQLite's would not be seen. The job uses nightly Rust and rebuilds the standard library, so a bad
+nightly can hold up a merge or a release, as it already can with `asan`. If SQLite renames the functions, the reports come back.
+"""
+alternatives = """
+- Leave out the three tests that open the store: the job would then hardly look at how songs are served.
+- Leave out all of SQLite, by its file: simpler, but it also hides a race of ours that is seen inside SQLite.
+- Leave the job optional: a real race is then taken for the usual noise.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "closing-tests-need-a-mount"
+proposed = 2026-12-30
+change = """
+Three new tests in a new file, `musefs-fuse/tests/closing.rs`, are left out of a plain run, like the other tests that mount. They
+need `/dev/fuse`, so a plain `cargo test` leaves them out, and the `e2e` job of CI runs them:
+- a file and a folder that were closed are let go: the metrics count no open handle of either any more, also while the
+  metrics are exposed;
+- closing a file gives no error, by `cp`, which reports one;
+- setting an extended attribute is refused as not supported, and not as a read error.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/closing.rs"]
+reason = """
+The audit of the mutants took the body out of `releasedir`, `flush` and `setxattr`, and mixed up two kinds of file in `release`.
+Every test still passed, the mounted ones too. Without `releasedir`, each folder that is listed would stay open until the
+unmount, or until the limit is reached.
+"""
+cost = """
+Who runs only `cargo test` does not run them. The `e2e` job takes a few seconds longer.
+`forget` is not covered: what it lets go of shows nowhere outside, so it stays a known gap.
+"""
+alternatives = """
+- No tests: a leak of that kind would show only in a mount that runs for a long time.
+- Tests without a mount: these functions take a request that only fuser can make, so they would have to be split up first.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "stop-tests-check-how-it-stopped"
+proposed = 2026-12-30
+change = """
+Two tests in `musefs/tests/sigterm_unmount.rs` ask for more than before:
+- `sigterm_unmounts_cleanly`: musefs has to be gone within 5 seconds of the signal, and not within 15. After 5 seconds it stops
+  waiting for the unmount and forces its exit, so only a clean unmount is faster.
+- `sigterm_exits_bounded_when_mount_is_busy`: once musefs is gone, the mountpoint may not be mounted any more, even though a file
+  on it is still open. So far the test only asks that musefs exits.
+"""
+direction = "tightens"
+where = ["musefs/tests/sigterm_unmount.rs"]
+reason = """
+The audit of the mutants took out the clean unmount, and then the lazy one that follows if the mount is busy. Both tests still
+passed. Without the first, each `systemctl stop` would take 5 seconds. Without the second, a mount that was busy would leave a
+dead mountpoint behind, which gives an error to whoever looks into it, and has to be unmounted by hand.
+"""
+cost = """
+On a machine so slow that a clean unmount takes 5 seconds, the first test fails without a fault in musefs. Here the whole test
+takes well under one second.
+"""
+alternatives = """
+- Leave the tests as they are: musefs still stops in both cases, only late or untidily, and nothing would notice.
+- Check only the second: a slow stop is a nuisance, and a dead mountpoint is work.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "mutants-of-the-command-line"
+proposed = 2026-12-30
+change = """
+`musefs-cli/**` leaves the list of what the mutation tests skip (`exclude_globs` in `.cargo/mutants.toml`). A pull request that
+changes `musefs-cli` or its tests starts the workflow, and has the changed lines of that crate tested in a job of its own. The weekly run
+tests the whole crate. Both run the tests of `musefs-cli` and those of the `musefs` binary, with the ones that stop a real mount, so they install
+fuse3.
+"""
+direction = "tightens"
+where = [".cargo/mutants.toml", "scripts/mutants.sh", ".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The list calls the crate thin glue with nothing to test. An audit of its 328 mutants found 55 that no test of the crate noticed. Among
+them were the questions that `migrate` asks, and whether it says that a failed upgrade was rolled back. They have tests now, and
+without this change nothing would notice if those stopped working.
+"""
+cost = """
+A pull request that changes `musefs-cli` waits for its mutants, and can fail on one. The weekly run gets about seven more shards.
+Tried here, 177 of the mutants took 21 minutes with four at a time, on a busy machine.
+"""
+alternatives = """
+- Leave out `src/signal.rs`: no fuse3, but nothing checks the code that stops a mount.
+- Only the weekly run: no pull request waits, but a gap is found up to a week later.
+- Nothing: the new tests stay, unchecked.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "ten-core-mutants-are-tested"
+proposed = 2026-12-30
+change = """
+Ten mutants of `musefs-core` leave the list of what the mutation tests skip (`exclude_re` in `.cargo/mutants.toml`): those of `join_path` (2),
+`suffix_candidate` (2), `ReadAhead::len` and `ReadAhead::clear` with 1 (2), `PrefetchWorkers::request` (1) and `capture_after` (3).
+The mutants of `musefs-core` are tested with its `metrics` feature on, on pull requests and in the weekly run.
+"""
+direction = "tightens"
+where = [".cargo/mutants.toml", "scripts/mutants.sh", ".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+Their comments say that they hang, or that nothing shows them. That is not so any more: with `metrics` on, tests catch all ten. The
+three of `capture_after` are caught only by tests that need the feature.
+"""
+cost = """
+The feature adds the tests that count reads, so each mutant takes a little longer. A mutant that shows only without `metrics` would be missed; the
+ordinary tests still run without it. `src/metrics.rs` itself stays on the list.
+"""
+alternatives = """
+- Without `metrics`: the workflow stays as it is, and the three of `capture_after` stay on the list.
+- Nothing: ten mutants are skipped for reasons that do not hold.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "cargo-mutants-is-downloaded"
+proposed = 2026-12-30
+change = """
+`mutants.yml` installs cargo-mutants with `taiki-e/install-action`, which downloads the finished program, in place of `cargo install`, which
+compiles it. The action is pinned to a commit, as in `coverage.yml`. That fixes the version of cargo-mutants too, which has been
+whatever was newest: 27.1.0 today.
+"""
+direction = "loosens"
+where = [".github/workflows/mutants.yml"]
+reason = """
+Each shard compiles it if the cache does not have it, which takes about 65 seconds. That was so in 19 of the last 34 runs, on up to all of their shards.
+In the weekly run it came to 19 minutes over all shards.
+"""
+cost = """
+The workflow then trusts a program that somebody else built. The action checks it against a checksum that it has. A new
+version of cargo-mutants comes only with an update of the action.
+"""
+alternatives = """
+- Pin the version, and go on compiling it: nobody new to trust, and as slow as now.
+- Nothing: a run in two is about a minute slower, and a new version of cargo-mutants can change the result of a pull request.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "more-core-and-format-mutants-are-tested"
+proposed = 2026-12-30
+change = """
+26 more mutants leave the list of what the mutation tests skip (`exclude_re` in `.cargo/mutants.toml`).
+- 18 that tests catch: in `next_page_start`, `probe_body`, `run_pipeline` (3), `revalidate_pass` (2), `apply_changes`, `RefreshGuard`,
+  `force_apply_failure_for_test`, `unparseable` (3), `ingest_unit` (2), `evict_one_coldest` and `BackingReader::serve` (2).
+- 8 that a small rewrite does away with, with no change in what the code does: `truncate_bytes` uses the standard library's
+  `floor_char_boundary` (2), a capacity is written as a number (2) and another as a larger one (1), `parse_picture_block` takes its slices with
+  `get` (2), and `ingest_unit` asks `is_empty` (1).
+"""
+direction = "tightens"
+where = [
+  ".cargo/mutants.toml",
+  "musefs-core/src/tree.rs",
+  "musefs-core/src/reader.rs",
+  "musefs-core/src/scan.rs",
+  "musefs-format/src/flac.rs",
+  "musefs-format/src/ogg/page.rs",
+]
+reason = """
+Their comments say that they hang, or that nothing shows them. Tried one by one on a quiet machine, eight were caught by tests that were there
+already, and the others needed an assertion. One was no small matter: if the switch that makes a refresh fail in tests did nothing,
+every test of the full rebuild would have tested the ordinary way instead, and passed.
+"""
+cost = """
+A pull request that changes these lines has their mutants tested. The one in `probe_body` is caught only with the `metrics` feature, which the mutants
+of `musefs-core` are tested with now.
+"""
+alternatives = """
+- Only the 18: no code changes, and 8 mutants stay on the list that need not be there.
+- Nothing: 26 mutants are skipped for reasons that do not hold.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "mutants-of-the-mount-code"
+proposed = 2026-12-30
+change = """
+`musefs-fuse/src/lib.rs` and `musefs-fuse/src/platform/**` leave the list of what the mutation tests skip (`exclude_globs`). A pull request that
+changes `musefs-fuse` starts the workflow, and has its changed lines tested in a job of its own, with all tests that mount, so it installs fuse3. The weekly
+run tests the whole crate in the same way.
+
+Two tests on a mount are added, run with `--ignored` like the others there:
+- `musefs-fuse/tests/closing.rs`: a program that asks whether it may read a file is told yes.
+- `musefs-fuse/tests/passthrough.rs`: a closed file is let go by the kernel too, where it reads the file itself. This one needs root, so
+  the step in `ci.yml` that runs the other test of that kind as root runs it as well.
+
+These go on the list one by one, each with its reason:
+- 21 in code for macOS or for systems other than Linux, which is not compiled where the mutation tests run.
+- 4 in the passthrough of reads, which take root to notice. `ci.yml` tests that as root.
+- `setxattr` and `removexattr`: Linux refuses both on a read-only mount and never asks musefs.
+- `forget`: musefs then keeps a record of a few bytes for each file that the kernel has dropped. Only its memory shows it.
+- 21 that hang: a reply that never comes, or a loop with no end.
+"""
+direction = "tightens"
+where = [
+  ".cargo/mutants.toml",
+  "scripts/mutants.sh",
+  ".github/workflows/mutants.yml",
+  ".github/workflows/ci.yml",
+  "musefs-fuse/tests/passthrough.rs",
+  "docs/src/contributing/testing.md",
+]
+reason = """
+The list says that the mutants of this code all survive. Without a mount that is so. With the tests that mount, 540 of the 595 that compile are
+caught, and four tests written since catch five more. This is the code that every read, listing and unmount goes through.
+"""
+cost = """
+A pull request that changes `musefs-fuse` waits for its mutants, and can fail on one. The weekly run gets about twelve more shards. All mutants
+together took 71 minutes here with three at a time. A mutant that leaves a mount hanging costs its whole time limit.
+"""
+alternatives = """
+- Only the weekly run: no pull request waits, but a gap is found up to a week later.
+- Run the passthrough tests as root here too: 4 fewer on the list, for a job that runs test programs as root.
+- Count a mutant that hangs as caught: 21 fewer on the list, but then a slow machine looks like a caught mutant, as it did in this audit.
+- Nothing: the tests stay, and nothing notices if they stop testing anything.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "the-weekly-mutants-are-of-all-files"
+proposed = 2026-12-30
+change = """
+The weekly run of the mutation tests takes all files of `musefs-db`, `musefs-core` and `musefs-format`, less what `.cargo/mutants.toml` skips. The lists of
+files in `scripts/mutants.sh` go. (`musefs-fuse` is in the entry `mutants-of-the-mount-code`.)
+
+Three mutants go on the list of what is skipped, those of the size `WINDOW_FLOOR`. Several tests fail with them, but one then waits for ever.
+"""
+direction = "tightens"
+where = ["scripts/mutants.sh", ".cargo/mutants.toml", ".github/workflows/mutants.yml", "docs/src/contributing/testing.md"]
+reason = """
+The lists were written by hand, and a new file is not on them until somebody thinks of it. They leave out 48 files with 2,486 mutants, among them
+`migrate.rs`, `readahead.rs`, `template.rs` and most of the MP3 and MP4 code. A pull request tests the lines that it changes in them, but a
+test that is weakened later is noticed by nothing.
+"""
+cost = """
+About 50 more shards of the weekly run, which has 50 today. The time on GitHub's runners about doubles, from 7 hours to 14 in all; it is free for a public
+repository, but with 20 jobs at a time the run takes longer to finish. No pull request waits longer. All of these mutants were tried here first:
+2,253 were caught, 226 do not compile, and the 4 that were not noticed have tests now.
+"""
+alternatives = """
+- Every second week: the same time on the runners as today, and a gap is found a week later.
+- Add the 48 files to the lists: the same cost, and the next new file is left out again.
+- Nothing: half of the mutants are tested only when a pull request changes their lines.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "the-mutant-entries-corrected"
+proposed = 2026-12-30
+change = """
+Three corrections of the entries of today on the mutation tests.
+- `mutants-of-the-mount-code` describes a test in `musefs-fuse/tests/closing.rs`, that a program that asks whether it may read a file is told yes. It
+  does not name that file in `where`. The test needs a mount, so it is run with `--ignored`, like the others there.
+- `the-weekly-mutants-are-of-all-files` skips three mutants that hang and says that they are of the size `WINDOW_FLOOR`. They are of `WINDOW_ABS_CAP`,
+  the constant after it.
+- `more-core-and-format-mutants-are-tested` does away with 8 mutants by rewriting. Four of them stay on the list: two capacities and the count of candidates in
+  `ingest_unit` are clearer as they are. So 22 leave the list, not 26.
+"""
+direction = "adds"
+where = ["musefs-fuse/tests/closing.rs", ".cargo/mutants.toml"]
+reason = """
+The first two are mistakes in the entries. The third is the maintainer's word: no contrived changes only to have a mutant tested.
+"""
+cost = "One more test that does not run without `--ignored`. CI runs it."
+alternatives = """
+- Without the test: the mutant of `access` goes on the list, though a program that asks would get an I/O error if it were real.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "the-mutation-tests-have-a-memory-limit"
+proposed = 2026-12-30
+change = """
+`scripts/mutants.sh` limits each process that it starts to 4 GB of memory of its own (`ulimit -d`), here and in CI. A test program that wants more fails, and
+its mutant counts as caught.
+"""
+direction = "tightens"
+where = ["scripts/mutants.sh", "docs/src/contributing/testing.md"]
+reason = """
+Some mutants make a loop take memory without end. At least 19 of `musefs-core` do, 18 of them in `readahead.rs`, which the weekly run takes since the entry
+`the-weekly-mutants-are-of-all-files`. Tests catch them, so they do not belong on the list of what is skipped. But one like them has stopped a runner of
+GitHub before, and the results of its shard were lost. On 2026-12-30 a run of them without a limit took all memory of the maintainer's machine. With the
+limit, the one that was tried fails after 2 seconds.
+"""
+cost = """
+A test that needs more than 4 GB would fail, and then every run of its crate stops before the first mutant. None does today: the tests of all crates, with
+those that mount, pass under the limit. The limit is for each process, so several at once can still take more together.
+"""
+alternatives = """
+- Put the 19 on the list of what is skipped: no limit, but tests catch them, and the next one like them stops a runner again.
+- Nothing: some shards of the weekly run may end without a result.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "mutants-left-for-after-2-0-0"
+proposed = 2026-12-30
+change = """
+Three mutants that are neither equivalent nor out of reach go on the list of what the mutation tests skip, until #968 is done:
+- in `run_scan`, `stats.failed + stats.raced` with `-` for `+`;
+- in `serve_ogg_window`, `search_from = Some(pos + 1)` after a page that is refused for its header, with `-` and with `*` for `+`.
+A fourth goes on it as equivalent, which needs no sign-off: the same `pos + 1` after a page with a wrong CRC, with `*` for `+`.
+"""
+direction = "loosens"
+where = [".cargo/mutants.toml"]
+reason = """
+The mutation run over the whole branch for 2.0.0 (#754) fails on them. The code is right as it is, and no code is to change this close to the release.
+"""
+cost = """
+Until #968 is done, no mutation test shows that the exit code of a scan counts files that changed while they were read, which no test of the command
+line covers. For the two in `serve_ogg_window` little is lost: the tests hang if one is real, so a run of the tests still shows it.
+"""
+alternatives = """
+- `ScanStats::undone()` with a unit test, and `checked_add` in `serve_ogg_window`: nothing is skipped, but the code changes just before the release.
+- Nothing: the mutation run of #754 stays red. It is not a required check.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "transactions-say-which-kind"
+proposed = 2026-12-30
+change = """
+Clippy refuses `rusqlite::Connection::transaction` and `unchecked_transaction`, in all crates of the workspace, tests too (`disallowed-methods` in a new
+`clippy.toml`). Whoever starts a transaction has to use `Db::write_tx`, or to write `Immediate` or `Deferred`. The error says so:
+  it starts without the write lock (#855): to write, use `Db::write_tx`, or `Immediate` where there is no `Db`; only to read, say `Deferred`
+"""
+direction = "adds"
+where = ["clippy.toml", "docs/src/contributing/conventions.md"]
+reason = """
+#922. A write that reads the store first has to take the write lock before it reads, or it fails when another program writes in between (#855). All such
+writes do so today, but these two calls start without the lock and do not show it, so the next one is easily written wrong. Whoever scans while another
+program writes to the store would have the problem, and only now and then, so tests can miss it.
+"""
+cost = """
+Seven calls have to change, and none needs an exception: two that only read (`changelog_since`, `check_before_open`) say `Deferred`, and five in tests take
+the lock. It is a guard against the easy mistake, not a proof. It does not see a write that says `Deferred`, a transaction started as SQL text
+(`execute_batch("BEGIN")`), a read and a write with no transaction around them, or the Python plugins.
+"""
+alternatives = """
+- More: refuse every way to start a transaction but `write_tx`. Then any other start shows as an exception with a reason, but nine calls are hit, and
+  `write_tx` itself, the migration and the reads need exceptions or a new helper for reads.
+- The same without the message: whoever meets the error may write `Deferred` to be rid of it, for a write too.
+- Nothing: the rule stands in the comment on `write_tx`, and depends on being remembered.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "real-lidarr-on-a-bad-day"
+proposed = 2026-12-30
+change = """
+The end-to-end test with a real Lidarr (`scripts/lidarr-e2e/run-e2e.sh`) gets three more parts at its end, in both link modes. What it checks today stays.
+- Syncs that overlap: `--all`, run by hand, with an import that comes while it runs, and an album deleted with its files while its import is synced. The
+  first sync is held inside its scan until the second says that it waits. Then the store and the mount have to be as Lidarr has it.
+- A scan that fails on one of two files: an upgrade of an album in which one file is a fragmented M4A, which Lidarr takes if told which track it is, and
+  musefs refuses. Each of these is checked by itself: the sync exits with 0; it names the refused file; the row of that file's old track is as it was, tags
+  included; and the mount serves the other new file, with its audio and Lidarr's tags. With symlinks the old track still plays too. With hard links Lidarr
+  has deleted its file, so only the row is left. A good download afterwards replaces both, and the mount serves those two and nothing else. The mock
+  metadata has a second track for this part only.
+- A switch of link mode, from symlinks to hard links and back: with a new download, and with the same one again. After each switch the
+  library's entry has to be of the new kind: a symlink that leads to the download, or no symlink and the same inode as the download. The store has to have
+  one row, with the path that goes with that kind (the download's, or the library's), and the mount one file, with the audio of that download.
+  In these switches Lidarr knows the old entry and deletes it before it runs the import script. So they do not meet the script's refusal to put a hard link
+  where a symlink to the same download is, which is for an entry that Lidarr does not delete first. That stays with
+  `test_import_link.py::test_hardlink_mode_refuses_a_symlink_to_the_source`.
+The guarantees page names the test under "Once Lidarr's syncs are done, its tracks are as Lidarr has them" and "The Lidarr plugin removes only what it
+wrote, and keeps what others wrote". What the two promise stays as it is.
+"""
+direction = "adds"
+where = ["scripts/lidarr-e2e/run-e2e.sh", "scripts/lidarr-e2e/mock_metadata.py", "docs/src/contributing/guarantees.md"]
+reason = """
+#924, and the open point "Real Lidarr on a bad day" of #861. These cases are tested with a simulated Lidarr only, or not at all (the switch), and that one does what we
+think the real one does. It differs in one point already: the damaged file of the simulated tests is an RF64 WAV, which the real one does not import.
+Whoever runs `--all` while Lidarr imports, or changes the link mode, meets them. A trial by hand on 2026-12-30 found no fault in the plugin.
+"""
+cost = """
+The test gates the `py-v*` releases, so a failure in the new parts stops one. Each run takes somewhat longer. The new parts come last, so a failure before
+them hides them. Only the overlaps that are named are tested: Lidarr runs its own imports and renames one after the other, so those cannot overlap.
+"""
+alternatives = """
+- Overlaps at random times: may find what nobody thought of, but a failure is hard to repeat, and `test_overlap.py` does so with a simulated Lidarr.
+- A stand-in for `musefs` that fails on one file: no second track needed, but the refusal is not a real one.
+- A script of its own: a failure in one does not hide the other, but Lidarr has to be started twice, and the set-up shared.
+- Nothing: the overlaps and the failing scan stay tested with a simulated Lidarr only, and the switch of link mode not at all.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "a-refused-upgrade-is-noted-on-the-old-row"
+proposed = 2026-12-30
+change = """
+A correction of `real-lidarr-on-a-bad-day`. It says that the row of the refused file's old track is as it was, tags included. One thing in it does change, and
+is meant to: the plugin's own marker, `musefs_lidarr_managed`, notes for each album whether it has left the file, and that goes from `false` to `true`. The
+test expects just this one change, and everything else in the row as it was.
+"""
+direction = "loosens"
+where = ["scripts/lidarr-e2e/run-e2e.sh"]
+reason = """
+Lidarr has another file for the album by then, so the note is right, and the guide describes it under "The ownership marker". The entry was written without
+looking at the marker. The test as signed fails on a plugin that does what it should.
+"""
+cost = """
+None known. A row that lacks the note, or has any other change in the tags or in how many pictures it has, still fails the test.
+"""
+alternatives = """
+- Leave the whole marker out of the comparison: simpler, but a wrong marker would go unnoticed.
+- Do not note it until a good file comes: the test could stay as signed, but the plugin would change, and what goes along with an upgrade depends on the note.
+"""
+signed_off = "Conor Futro"
