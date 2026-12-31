@@ -406,6 +406,18 @@ mod tests {
         );
     }
 
+    /// If their clock stood still, no warning would come back after the first window.
+    #[test]
+    fn the_limits_go_by_the_clock() {
+        let now = || {
+            let since = std::time::UNIX_EPOCH.elapsed().unwrap();
+            since.as_secs()
+        };
+        let before = now();
+        let read = unix_seconds();
+        assert!((before..=now()).contains(&read), "{read}, not {before}");
+    }
+
     /// A decision for each of the two kinds, as its macro writes it.
     #[test]
     fn a_warning_says_which_kind_was_left_out_and_how_many() {
