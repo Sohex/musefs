@@ -2248,3 +2248,36 @@ alternatives = """
 - Nothing: the rule stands in the comment on `write_tx`, and depends on being remembered.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "real-lidarr-on-a-bad-day"
+proposed = 2026-12-30
+change = """
+The end-to-end test with a real Lidarr (`scripts/lidarr-e2e/run-e2e.sh`) gets three more parts at its end, in both link modes. What it checks today stays.
+- Syncs that overlap: `--all`, run by hand, with an import that comes while it runs, and an album deleted with its files while its import is synced. The
+  first sync is held inside its scan until the second says that it waits. Then the store and the mount have to be as Lidarr has it.
+- A scan that fails on one of two files: an upgrade of an album in which one file is a fragmented M4A, which Lidarr takes if told which track it is, and
+  musefs refuses. The other file is synced, and the refused one's old track keeps its row. A good download afterwards replaces both. The mock metadata has a
+  second track for this part only.
+- A switch of link mode, from symlinks to hard links and back: with a new download, and with the same one again. Each time one track is left, and it plays.
+The guarantees page names the test under "Once Lidarr's syncs are done, its tracks are as Lidarr has them" and "The Lidarr plugin removes only what it
+wrote, and keeps what others wrote". What the two promise stays as it is.
+"""
+direction = "adds"
+where = ["scripts/lidarr-e2e/run-e2e.sh", "scripts/lidarr-e2e/mock_metadata.py", "docs/src/contributing/guarantees.md"]
+reason = """
+#924, and the open point "Real Lidarr on a bad day" of #861. These cases are tested with a simulated Lidarr only, or not at all (the switch), and that one does what we
+think the real one does. It differs in one point already: the damaged file of the simulated tests is an RF64 WAV, which the real one does not import.
+Whoever runs `--all` while Lidarr imports, or changes the link mode, meets them. A trial by hand on 2026-12-30 found no fault in the plugin.
+"""
+cost = """
+The test gates the `py-v*` releases, so a failure in the new parts stops one. Each run takes somewhat longer. The new parts come last, so a failure before
+them hides them. Only the overlaps that are named are tested: Lidarr runs its own imports and renames one after the other, so those cannot overlap.
+"""
+alternatives = """
+- Overlaps at random times: may find what nobody thought of, but a failure is hard to repeat, and `test_overlap.py` does so with a simulated Lidarr.
+- A stand-in for `musefs` that fails on one file: no second track needed, but the refusal is not a real one.
+- A script of its own: a failure in one does not hide the other, but Lidarr has to be started twice, and the set-up shared.
+- Nothing: these cases stay tested with a simulated Lidarr only.
+"""
+signed_off = ""
