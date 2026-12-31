@@ -646,4 +646,4 @@ alternatives = """
   makes an error of a library that is only empty.
 - Nothing.
 """
-signed_off = ""
+signed_off = "Conor Futro"
