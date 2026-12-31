@@ -85,7 +85,7 @@ exclude_re = [
     # run_pipeline sync_channel capacity `jobs * 2`: pure throughput/blocking knob;
     # the persisted track set is identical for any positive capacity.
     # guard: op="*" fn="run_pipeline" rows=2
-'musefs-core/src/scan\.rs:3452:46:',
+'musefs-core/src/scan\.rs:3480:46:',
     # run_pipeline flush cadence (batch_bytes accounting + the
     # `len >= BATCH_FILES || batch_bytes >= cap` flush triggers, both the try_recv
     # and the recv branch): the mid-loop threshold flush is belt-and-suspenders on
@@ -97,30 +97,30 @@ exclude_re = [
     # safely description-anchored. Re-verify these coordinates (via
     # `cargo mutants --list`) after any change that reformats scan.rs.
     # guard: op="+=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3785:29: replace \+= with \*=',
+'musefs-core/src/scan\.rs:3813:29: replace \+= with \*=',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3787:33:',
+'musefs-core/src/scan\.rs:3815:33:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3787:48:',
+'musefs-core/src/scan\.rs:3815:48:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3787:63:',
+'musefs-core/src/scan\.rs:3815:63:',
     # guard: op="+=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3801:37: replace \+= with \*=',
+'musefs-core/src/scan\.rs:3829:37: replace \+= with \*=',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3803:41:',
+'musefs-core/src/scan\.rs:3831:41:',
     # guard: op="||" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3803:56:',
+'musefs-core/src/scan\.rs:3831:56:',
     # guard: op=">=" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3803:71:',
+'musefs-core/src/scan\.rs:3831:71:',
     # Same cadence class, one level up: each threshold flush is a let-chain
     # (`(len >= BATCH_FILES || batch_bytes >= cap) && let Err(e) = flush(..)`), so
     # `&&`->`||` short-circuits past the mid-loop flush exactly when the threshold
     # IS met — deferring the commit to the flush-on-empty / final flush, which
     # persist the identical track set and still surface a flush error (#618).
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3788:21:',
+'musefs-core/src/scan\.rs:3816:21:',
     # guard: op="&&" fn="run_pipeline" rows=1
-'musefs-core/src/scan\.rs:3804:29:',
+'musefs-core/src/scan\.rs:3832:29:',
     # `ByteBudget::acquire`'s wait guard (`!st.closed && in_flight != 0 && ...`),
     # the FIRST `&&`->`||`. `&&` binds tighter than `||`, so the guard becomes
     # `!closed || (in_flight != 0 && over_cap)` and every reservation against an
@@ -205,25 +205,6 @@ exclude_re = [
     # guard: op="<" fn="serve_ogg_window" rows=1
     'musefs-core/src/ogg_index\.rs:417:15: replace < with <= in serve_ogg_window',
 
-    # Left for after 2.0.0 (#968), signed off as `mutants-left-for-after-2-0-0`: neither
-    # equivalent nor out of reach. The first two are of the same hang class: past a page that
-    # is refused for its header, `search_from = Some(pos + 1)` with `-` or `*` finds that page
-    # again for ever, if it is another stream's and ends at a page. The tests hang on it.
-    # guard: op="+" fn="serve_ogg_window" rows=2
-    'musefs-core/src/ogg_index\.rs:451:36: replace \+ with (-|\*) in serve_ogg_window',
-    # `stats.failed + stats.raced`: no test of the command line has a file that changes
-    # while it is read, so `raced` is 0 in all of them.
-    # guard: op="+" fn="run_scan" rows=1
-    'musefs-cli/src/lib\.rs:477:32: replace \+ with - in run_scan',
-
-    # The other `search_from = Some(pos + 1)`, past a page that does not end at another and
-    # whose CRC is wrong, `+` -> `*`: equivalent. The search then starts at that page and not
-    # after it, and refuses it for those same two reasons (`crc_ok`, and `ends_well`, which asks
-    # what `page_ends_at` and `page_end == audio_length` did) before it goes on to the next
-    # byte. `-` is caught.
-    # guard: op="+" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:523:36: replace \+ with \* in serve_ogg_window',
-
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
     # poly_step `(p << 8) ^ TABLE[p >> 24]`, `^`->`|`: poly_step is only ever applied
@@ -243,9 +224,9 @@ exclude_re = [
     # were reported TIMEOUT under the parallel gate's load, not as a real hang. Pinned
     # by line:col — several `<` in this fn (the loop/length guards) ARE caught.
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:489:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:492:15: replace < with <= in serve_ogg_window',
     # guard: op="<" fn="serve_ogg_window" rows=1
-    'musefs-core/src/ogg_index\.rs:498:15: replace < with <= in serve_ogg_window',
+    'musefs-core/src/ogg_index\.rs:501:15: replace < with <= in serve_ogg_window',
 
     # Phase 4 poll debounce (#89) — equivalent `<`->`<=` on the two wall-clock
     # gates (`last_poll.elapsed() < poll_interval`, `last_failed.elapsed() <

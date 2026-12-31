@@ -474,7 +474,7 @@ pub fn run_scan(
         let start = Instant::now();
         let stats = musefs_core::scan_directory_with(&db, target, &opts)
             .with_context(|| format!("scanning {}", target.display()))?;
-        undone += stats.failed + stats.raced + stats.unread;
+        undone += stats.undone();
         if !quiet {
             // Suspended like a log record: the bar is still ticking between
             // targets, and an un-lifted frame would swallow the summary line.
