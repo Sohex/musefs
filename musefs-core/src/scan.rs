@@ -3052,6 +3052,11 @@ fn arrival_hash(unit: &Unit) -> Option<String> {
 /// Hash the file of `unit` if [`ingest_unit`] is going to ask for that, to see whether it
 /// is one that has moved. It takes as long as reading the file, so it is done before the
 /// batch keeps every other writer from the store (#876).
+///
+/// The look at the candidates is not wasted on a file that needs no hash. [`ingest_unit`]
+/// looks again under the lock, and what the kernel still remembers of this one it does not
+/// ask a slow disk or a network share for again. So this cannot be left to
+/// [`Ingested::Unhashed`] alone, though that would find the same files (#898).
 fn hash_arrival(
     db: &Db,
     unit: &mut Unit,
