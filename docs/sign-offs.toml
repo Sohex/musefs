@@ -502,7 +502,8 @@ signed_off = ""
 id = "a-prune-keeps-a-track-whose-file-may-be-there-without-one"
 proposed = 2026-12-31
 change = """
-`revalidate --prune` keeps the track of a missing file if a file under the same target that has no track may be that file (#987). It goes by the comparison of
+`revalidate --prune` keeps the track of a missing file if a file without a track may be that file (#987). Only the audio files that its walk of the target finds already are
+looked at, so none with an extension that musefs does not support, and none that is excluded. It goes by the comparison of
 `revalidate-keeps-the-track-an-unreadable-file-may-have-had`: the same size, and the same modification time or stored inode. Whether the file can be read is not asked.
   - Only the tracks that such a file matches are kept. All others are pruned as now.
   - It does not change the exit code: a run in which nothing else is wrong exits `0`. The track counts as `missing`, and a warning names both files and says to run `scan`.
