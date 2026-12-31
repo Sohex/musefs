@@ -2662,7 +2662,7 @@ alternatives = """
 - Fail if the pull request was closed: harder to overlook than a warning, but whoever closes it on purpose gets a failed run with each change of this file.
 - A new branch name for each run: no failure is in the way of the next run, but there can be several pull requests for one move.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [change.found_during_work]
 discovered = "The workflow deletes a remote branch when `gh pr create` fails. Nobody had allowed that, and the signed entry left no other way to try again."
@@ -2690,7 +2690,7 @@ alternatives = """
 - Leave out only lines that were in this file before: narrower, but more code for text that has no effect in either place.
 - Nothing, and reword such entries before they are signed: that depends on being remembered, and a signed one cannot be changed.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [change.found_during_work]
 discovered = "An entry whose text mentions a marker of no certain language makes the check fail once it is archived."
