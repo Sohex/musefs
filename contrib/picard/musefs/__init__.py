@@ -255,7 +255,10 @@ if _PICARD:
             stored[OPT_DB] = self._db.text().strip()
             stored[OPT_BIN] = self._bin.text().strip() or "musefs"
             stored[OPT_AUTOSCAN] = self._autoscan.isChecked()
-            stored[OPT_FIELDS] = self._fields.toPlainText().strip()
+            # Not toPlainText(), which makes a non-breaking space an ordinary one. The raw
+            # text has U+2029 between lines.
+            fields = self._fields.document().toRawText().replace("\u2029", "\n")
+            stored[OPT_FIELDS] = fields.strip()
 
 
 if _PICARD == 2:

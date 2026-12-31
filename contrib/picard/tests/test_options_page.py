@@ -78,9 +78,11 @@ def test_two_field_mappings_are_saved_and_loaded_again(qtbot, plugin, enter):
         "comment=a, b",  # a comma is part of the value (#103)
         "comment=comment, mymood=mood",  # perhaps meant as two, but nothing says so
         "comment=a, b\nmymood=mood",
+        "comment=liner\u00a0notes\nmymood=mood",  # Qt's toPlainText() makes it a space
+        "comment=liner\u2028mymood=mood",  # and this one a newline
     ],
 )
-def test_a_stored_field_map_with_a_comma_is_left_alone(qtbot, plugin, stored):
+def test_a_stored_field_map_is_left_alone(qtbot, plugin, stored):
     plugin.settings["musefs_fields"] = stored
     _page(qtbot, plugin).save()
     assert plugin.settings["musefs_fields"] == stored
