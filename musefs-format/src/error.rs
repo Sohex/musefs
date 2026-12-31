@@ -109,8 +109,9 @@ mod tests {
         assert!(e.to_string().contains("no leading Inline"));
     }
 
-    /// What `revalidate --prune` may act on: a verdict on what the file is, and never
-    /// one that a truncated or half-written file could get.
+    /// What `revalidate --prune` may act on: a verdict on what the file is. One that is cut
+    /// short does not get it, but an M4A with zeros in its `moov` can, as when it is written
+    /// again in place and that is not finished. The guide says so (#910).
     #[test]
     fn only_a_refusal_of_the_files_kind_is_unsupported() {
         use FormatError as E;

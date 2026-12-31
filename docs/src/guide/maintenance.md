@@ -182,6 +182,13 @@ nothing else can write to the store. It keeps the track if:
 It deletes nothing at all in a run in which another file changed while it was read, or could not be read at
 first: that one may be the missing file. Run it again.
 
+So a prune does not have to wait for other programs, with one rare exception: an M4A that already has a track,
+and that a program is writing again in place. If the prune comes while that write is paused, or after it broke off,
+and part of the file's index is still zeros, the file can look like
+[a kind that musefs does not serve](scanning.md#files-musefs-does-not-serve). Its track is then deleted, with the
+tags you edited. New files have no track to lose, and one that is only cut short keeps its track. If you are
+replacing M4As that you have scanned, let that finish before you prune.
+
 <a id="files-that-took-each-others-names"></a>
 
 ## Copying the store first
