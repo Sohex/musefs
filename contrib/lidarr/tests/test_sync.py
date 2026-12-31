@@ -96,6 +96,17 @@ class FakeClient:
         return self._artists[artist_id]
 
 
+def test_config_from_env_takes_a_tilde_for_the_home_folder(monkeypatch):
+    """What sets the environment need not be a shell. A plain program name stays one, to be
+    looked up on `$PATH` (#992)."""
+    monkeypatch.setenv("HOME", "/home/someone")
+
+    config = config_from_env({"MUSEFS_DB": "~/musefs.db", "MUSEFS_BIN": "~/.cargo/bin/musefs"})
+    assert config.db_path == "/home/someone/musefs.db"
+    assert config.musefs_bin == "/home/someone/.cargo/bin/musefs"
+    assert config_from_env({"MUSEFS_DB": "/a.db", "MUSEFS_BIN": "musefs"}).musefs_bin == "musefs"
+
+
 def test_config_from_env_reads_required_values(tmp_path):
     config = config_from_env(
         {

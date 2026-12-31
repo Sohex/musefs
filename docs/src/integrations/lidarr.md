@@ -105,6 +105,8 @@ MUSEFS_LIDARR_API_KEY=your-api-key
 | `MUSEFS_LIDARR_TAGS` | `keep` | `replace` overwrites [what other tools have changed](#together-with-beets-or-another-tool) |
 | `MUSEFS_LIDARR_LINK_MODE` | `symlink` | `hardlink`, if symlinks do not suit you |
 
+`MUSEFS_DB` and `MUSEFS_BIN` can begin with `~`: the home folder of the user that Lidarr runs as.
+
 In `hardlink` mode the import fails if a symlink to the download is still at the
 destination, as when Lidarr has no record of it: the library's file would be gone once the
 download is deleted. Delete the symlink, which leaves the download as it is, and import

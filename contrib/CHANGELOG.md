@@ -31,6 +31,9 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **`~` works in the Picard plugin's "musefs DB path" and "musefs binary"**, and in `MUSEFS_DB` and `MUSEFS_BIN` where it
   reads them (musefs [#992](https://github.com/Sohex/musefs/issues/992)). It was taken as part of the name.
 
+- **`~` works in `MUSEFS_DB` and `MUSEFS_BIN` for `lidarr-musefs`**
+  (musefs [#992](https://github.com/Sohex/musefs/issues/992)), also where no shell expands it, as in a systemd unit.
+
 ### Documentation
 
 - **The beets guide says how to have `smartplaylist` name the files in a mount**, and which tracks that leaves out
