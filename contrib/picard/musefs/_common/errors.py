@@ -46,7 +46,7 @@ class LibraryMissing(Exception):  # noqa: N818
         )
 
 
-class ForeignSideFile(sqlite3.OperationalError):  # noqa: N818
+class ForeignSideFile(sqlite3.OperationalError):
     """SQLite would write over the file at ``path``, or delete it, for its name alone: it
     is where SQLite keeps a file of its own beside the store, but is something else, such
     as a hard link to a song. The store was not opened."""
@@ -63,7 +63,7 @@ class ForeignSideFile(sqlite3.OperationalError):  # noqa: N818
         )
 
 
-class ScanError(Exception):  # noqa: N818
+class ScanError(Exception):
     """A `musefs scan` invocation failed. ``kind`` is one of ``"not_found"``,
     ``"timeout"``, ``"failed"``; the remaining attributes carry enough context
     for a host adapter to format its own user-facing message."""
@@ -89,7 +89,7 @@ class ScanError(Exception):  # noqa: N818
         )
 
 
-class ArtDigestMismatch(sqlite3.IntegrityError):  # noqa: N818
+class ArtDigestMismatch(sqlite3.IntegrityError):
     """An ``art`` row is filed under a ``sha256`` its own bytes do not hash to.
 
     Nothing in the schema ties the digest column to the data column, so a
@@ -111,7 +111,7 @@ class ArtDigestMismatch(sqlite3.IntegrityError):  # noqa: N818
         )
 
 
-class TrackTooLarge(sqlite3.IntegrityError):  # noqa: N818
+class TrackTooLarge(sqlite3.IntegrityError):
     """A track would hold more than the mount serves of one file, so every open of it
     would fail: too many tags or pictures, or more than its format has room for.
 

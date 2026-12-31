@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import check_sign_offs as c  # noqa: E402
+import check_sign_offs as c
 
 CLI = """
 use clap::Parser;

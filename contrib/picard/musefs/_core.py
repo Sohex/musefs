@@ -45,7 +45,7 @@ _DROP_IF_ZERO = {
 _LIDARR_MARKER = "musefs_lidarr_managed"
 
 
-class MusefsError(Exception):  # noqa: N818
+class MusefsError(Exception):
     """A user-facing failure (binary missing, scan failed, DB absent)."""
 
 

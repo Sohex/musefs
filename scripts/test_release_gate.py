@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_gate import Decision, decide, latest_completed_by_name, main  # noqa: E402
+from release_gate import Decision, decide, latest_completed_by_name, main
 
 
 def _run(name, status, conclusion, completed_at, started_at=None):

@@ -60,7 +60,7 @@ def build_fixture(*, album_id, artist_id, artist_name, album_title, tracks):
 
 def make_handler(fixture):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             path = urlparse(self.path).path
             if path in fixture:
                 value = fixture[path]

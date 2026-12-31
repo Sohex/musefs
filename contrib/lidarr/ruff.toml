@@ -1,2 +1,6 @@
 line-length = 99
 target-version = "py39"
+
+[lint]
+# On top of the rules that ruff turns on by itself.
+extend-select = ["RUF100"]

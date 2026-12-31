@@ -66,7 +66,7 @@ def make_handler():
             self.end_headers()
             self.wfile.write(data)
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             q = parse_qs(urlparse(self.path).query)
             t = (q.get("t") or [""])[0]
             if t == "caps":

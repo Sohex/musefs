@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import check_mutant_anchors as g  # noqa: E402
+import check_mutant_anchors as g
 
 
 def test_parse_guard_tag_linecol():

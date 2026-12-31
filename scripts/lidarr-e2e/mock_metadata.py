@@ -74,14 +74,14 @@ def make_handler(port, two_tracks_while):
             if not self._head:
                 self.wfile.write(data)
 
-        def do_HEAD(self):  # noqa: N802
+        def do_HEAD(self):
             self._head = True
             try:
                 self.do_GET()
             finally:
                 self._head = False
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             path = urlparse(self.path).path
             # strip the /api/v0.4 prefix Lidarr's base URL carries
             route = path.split("/api/v0.4/", 1)[-1] if "/api/v0.4/" in path else path.lstrip("/")
