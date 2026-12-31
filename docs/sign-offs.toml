@@ -444,3 +444,51 @@ alternatives = """
 - Nothing: no secret, and the CI runs of each move are approved by hand.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "revalidate-keeps-the-track-an-unreadable-file-may-have-had"
+proposed = 2026-12-31
+change = """
+This adds to the promise "A track is not given the file of another" (#935). When `revalidate` cannot read a changed file, it compares the file's size, modification time
+and inode with what the store has for the other tracks of the pass. If the file may be what another track had, that other track is neither updated nor pruned in this run.
+  - It matches a track if the size is the same, and also the modification time or the inode. The inode counts only where the store has one for that track, which is only on
+    filesystems that keep their numbers. The inode alone is not enough: numbers are used again, and another drive has the same ones.
+  - A file that matches its own track in the same way matches no other. So a `chmod` of a file, or of a whole library, holds nothing back.
+  - Only a file whose opening or reading failed counts (`io`, `checksum-failed`). One that was read and is unsupported, does not parse, is over a limit or made the parser
+    panic does not, and what `--prune` does with unsupported files does not change because of them.
+  - The other track is not updated only if its own file no longer has the stored fingerprint. If it still has it, the update removes no evidence and goes ahead. A track
+    without a stored fingerprint is not held back either, since there is nothing to compare with later.
+  - A track that is not updated counts as failed under a reason of its own, `possibly-moved`. One that a prune keeps is logged. Both lines name the two files and say that
+    it is not certain. The run exits `2`, as it does now for the file that cannot be read.
+  - The match only holds back. It never accepts a file, moves a track to another path or changes one. Once the file can be read, the fingerprints decide, as now.
+Limits, to be named in the guarantees: a file whose size changed, or whose modification time changed where no inode is stored or it is on another filesystem; a file whose size
+and times cannot be seen either; and, as now, nothing is worked out across targets.
+Tests, each without and with `--prune` where that differs: both cases of #935; an ordinary `chmod`, of one file and of all; an unrelated file with the same size and time, which
+delays the other track and loses nothing; a file touched after the rename; an unsupported file, which holds nothing back; and that the run after the file can be read
+refuses it, and that putting the files back settles it. What the tracks play is judged as in `another_tracks_file.rs`, by the number in the audio.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/scan.rs",
+  "docs/src/contributing/guarantees.md",
+  "docs/src/guide/moving-files.md",
+  "docs/src/guide/maintenance.md",
+  "docs/src/architecture/tree-scanning.md",
+]
+reason = """
+If a file is renamed over another song and cannot be read, one `revalidate` prunes or updates the track that it belonged to. That deletes the only evidence, and with a prune the
+edited tags too. The next run then accepts the file, so a title plays another song, and it exits `0`. Both cases were reproduced on 563f8cc7. Few will meet it, but what is lost
+cannot be had back, and the first run has what it takes to see it.
+"""
+cost = """
+- A second, weaker kind of evidence in the check, and one more reason in the summary.
+- An unrelated file with the same size and time holds a track back for as long as it cannot be read. If that track's file really is a new version, it does not play until then, as a rule.
+- No extra reads, no new flag and no change to the store: the sizes and times are read already.
+"""
+alternatives = """
+- Prune nothing while a changed file cannot be read: it misses the case without `--prune`, and one such file stops all pruning.
+- Update nothing either: it covers both, but one such file stops all maintenance.
+- Size and modification time alone: a little simpler, but a file that was touched after the rename is missed.
+- Only name it as a limit: no code, but edited tags can still be lost.
+"""
+signed_off = ""
