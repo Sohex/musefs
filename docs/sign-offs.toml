@@ -443,4 +443,4 @@ alternatives = """
 - Keep the secret in an environment that only the main branch can use: no other branch can read it, but it has to be moved there in the settings.
 - Nothing: no secret, and the CI runs of each move are approved by hand.
 """
-signed_off = ""
+signed_off = "Conor Futro"
