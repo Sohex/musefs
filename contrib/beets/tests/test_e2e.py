@@ -830,6 +830,36 @@ def test_e2e_an_m4a_keeps_the_synced_jpeg_when_the_cover_becomes_a_webp(tmp_path
         assert _served_covers(mnt / "Has none.m4a") == []
 
 
+def test_e2e_a_cover_that_is_too_large_or_unreadable_is_named(tmp_path):
+    """Without ``-v``, and the files keep the covers they had."""
+    png = _make_cover(tmp_path / "embed.png", "red")
+    cfg, env, db, mnt, library = _library_of(
+        tmp_path,
+        [(a, f"{a} {n}", "flac", png) for a in ("large", "gone", "fine") for n in range(2)],
+    )
+    jpeg = _make_cover(tmp_path / "ext.jpg", "green")
+    for album, data in (("large", jpeg.ljust(30_000_000, b"\0")), ("gone", jpeg), ("fine", jpeg)):
+        _set_cover(cfg, env, library, album, "cover.jpg", data)
+    (library / "AA" / "gone" / "cover.jpg").unlink()
+
+    for args in ((), ("--dry-run",)):
+        out = _beet(cfg, env, "musefs", *args)
+        lines = [line for line in out.splitlines() if "was left out" in line]
+        assert lines == [
+            f"musefs: {library}/AA/gone/cover.jpg can't be read (No such file or directory) "
+            "and was left out",
+            f"musefs: {library}/AA/large/cover.jpg is too large (28.7 MiB, the limit is "
+            "15.9 MiB) and was left out. `maxwidth` under `fetchart` has beets make covers it "
+            "fetches smaller",
+        ], out
+        assert "skipped_art=2" in out
+    with _mounted(mnt, db, "$title"):
+        for album, cover in (("large", png), ("gone", png), ("fine", jpeg)):
+            for n in range(2):
+                ((data, *_),) = _served_covers(mnt / f"{album} {n}.flac")
+                assert data == cover
+
+
 def test_e2e_a_skipped_cover_is_named_once_in_each_sync(tmp_path):
     """Without ``-v``: a message that beets hides helps nobody."""
     webp = {a: _make_cover(tmp_path / f"{a}.webp", a) for a in ("red", "blue")}

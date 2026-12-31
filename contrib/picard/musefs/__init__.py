@@ -35,6 +35,7 @@ from ._core import (
     MusefsError,
     images,
     map_fields,
+    oversized,
     resolve_config,
 )
 
@@ -175,6 +176,8 @@ if _PICARD:
                 pairs = map_fields(f.metadata, opts.fields)
                 art = images(f.metadata)
                 records.append(Record(key=key, pairs=pairs, art=art))
+            for message in oversized(records):
+                log.warning("musefs: %s", message)
             stats = sync_files(conn, records)
             conn.commit()
             return stats

@@ -314,7 +314,7 @@ class MusefsPlugin(BeetsPlugin):
         try:
             check_schema_version(conn)
             stats = SyncStats()
-            skipped_covers = set()
+            skipped_covers = {}
             records, managed_writes = _core.build_records(
                 items,
                 fields=self._fields(),
@@ -324,14 +324,10 @@ class MusefsPlugin(BeetsPlugin):
                 log=self._log,
                 skipped_covers=skipped_covers,
             )
-            for cover in sorted(skipped_covers):
+            for cover, reason in sorted(skipped_covers.items()):
                 # ui.print_ (not self._log), so that it shows whatever the log level is.
                 name = displayable_path(os.fsencode(cover))
-                ui.print_(
-                    f"musefs: {name} is neither JPEG nor PNG, so M4A tracks "
-                    f"keep the pictures they had. `cover_format: JPEG` under `fetchart` has "
-                    f"beets convert the covers it fetches"
-                )
+                ui.print_(f"musefs: {name} {reason}")
             # Only a record that was written makes its keys ours to delete later. One
             # the store rejected, or has no track for, leaves the file's own tags there.
             written = []

@@ -93,7 +93,9 @@ A few plugins ignore that gate or are redundant in this mode:
 - **beets wins for its own fields. All other tags in the store stay**, whether they came from the file or from another
   tool.
 - **Cover art** is the album's `artpath`, the picture file that beets keeps. If the album has none, the pictures in the
-  store stay as they are.
+  store stay as they are. They also stay if the cover can't be read or is too large, which is over 15.9 MiB, and
+  `beet musefs` names each such cover with the reason. To have beets make the covers it fetches smaller, set `maxwidth`
+  under `fetchart`, which takes ImageMagick or Pillow, and run `beet fetchart -f` for the album. Then run `beet musefs`.
 - **An M4A or M4B only takes a cover that is a JPEG or a PNG**, since it has no way to say that a picture is a WebP. With
   any other cover it keeps the pictures that the store has for it, and `beet musefs` names the cover. FLACs, MP3s and the
   rest do get a WebP. To have beets convert the covers it fetches, set `cover_format: JPEG` under `fetchart`, which takes

@@ -40,6 +40,10 @@ see the [Release notes](release-notes.md).
 - **`~` works in `MUSEFS_DB` and `MUSEFS_BIN` for `lidarr-musefs`** ([#992](https://github.com/Sohex/musefs/issues/992)),
   also where no shell expands it, as in a systemd unit.
 
+- **The beets and Picard plugins say which covers they leave out, and why**
+  ([#991](https://github.com/Sohex/musefs/issues/991)). A cover that is too large, or that beets can't read, was
+  only counted. `musefs-lidarr-sync` now gives the album's title when it can't fetch a cover.
+
 - **A file that `revalidate` cannot read no longer costs another track its tags**
   ([#935](https://github.com/Sohex/musefs/issues/935)). After a rename over another song, the file could be unreadable
   for one run, which updated or pruned the track that it had. The next run then accepted it for the other track, whose

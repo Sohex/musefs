@@ -904,7 +904,8 @@ def test_collect_album_art_logs_and_skips_fetch_failure(sample_album, sample_art
     result = _collect_album_art(FailingClient(), {20: album})
 
     assert result == {}
-    assert "album 20" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "album 20 (Music Has the Right to Children): boom" in err
 
 
 # The second is where versions before 2.0.0 put the release group.
