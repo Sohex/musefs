@@ -12,6 +12,15 @@ see the [Release notes](release-notes.md).
 
 ## [Unreleased]
 
+### Changed
+
+- **`beet musefs` no longer adds files that beets does not know**
+  ([#989](https://github.com/Sohex/musefs/issues/989)). Without a query, it scanned all of beets' `directory`, and so added
+  albums that were not imported. It now takes the files of beets' items, also those outside `directory` and symlinked ones,
+  which it left out. [What was added before stays](release-notes.md#upgrading-from-v200).
+
+- **`beet musefs` makes no store if there is no file to put in it**, and says so.
+
 ### Fixed
 
 - **Closing a file after a crash inside a read of it can no longer end the mount.** musefs catches such a crash, and only

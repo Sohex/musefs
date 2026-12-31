@@ -102,20 +102,29 @@ class MusefsPlugin(BeetsPlugin):
         # that removes rows.
         restore_backing = bool(opts.restore_backing) or self._restore_backing()
         if (self._autoscan() or revalidate) and not opts.dry_run:
-            # Full sync: one scan of the music dir. Query: scan only the matched
-            # files.
-            files = self._files(items) if query or restore_backing else []
+            folder = os.fsdecode(lib.directory)
+            whole = not query
+            if whole and not revalidate:
+                self._check_folder(folder)  # before anything is written, wherever the files are
+            prune_only = whole and revalidate and not restore_backing
+            files = [] if prune_only else self._files(items)
+            if not revalidate and not files and not self._has_store(db_path):
+                self._check_folder(folder)
+                ui.print_(f"musefs: nothing to sync, and there is no store at {db_path} yet")
+                return
             if query and revalidate and len(files) < len(items):
                 # `musefs` prunes under a folder or a file, and these are neither now.
                 ui.print_(
                     "musefs: the tracks of missing files are kept; to drop them, run "
                     "`beet musefs --revalidate` without a query"
                 )
-            targets = files if query else [os.fsdecode(lib.directory)]
             if revalidate:
+                targets = [folder] if whole else files
                 self._run_scan(db_path, targets, revalidate=True, prune=True)
+            elif whole:
+                self._refresh_library(db_path, files, folder)
             else:
-                self._refresh(db_path, targets)
+                self._refresh(db_path, files)
             restored = self._reseed(db_path, files) if restore_backing else ()
         else:
             restored = self._files(items) if restore_backing else ()
@@ -221,6 +230,46 @@ class MusefsPlugin(BeetsPlugin):
         ``prune``, takes in how the others have changed."""
         self._run_scan(db_path, targets)
         self._run_scan(db_path, targets, revalidate=True)
+
+    def _refresh_library(self, db_path, files, folder):
+        """As `_refresh` for ``files``, which are those of the whole library, without giving
+        each of them to musefs, which takes long. A scan gets only those that have no track,
+        and not the folder, where files can be that beets does not know (#989). A revalidate
+        adds none, so it gets the folder, and what has changed outside."""
+        new, changed = files, []
+        if self._has_store(db_path):
+            conn = connect(db_path)
+            try:
+                check_schema_version(conn)
+                new, changed = _core.new_and_changed(conn, files, folder)
+            except SchemaMismatch as exc:
+                raise ui.UserError(f"musefs: {exc}")
+            finally:
+                conn.close()
+        self._run_scan(db_path, new)
+        self._run_scan(db_path, [folder], revalidate=True)
+        self._run_scan(db_path, changed, revalidate=True)
+
+    @staticmethod
+    def _check_folder(folder):
+        """Stop if beets' folder is not there, as with a drive that is offline."""
+        try:
+            with os.scandir(folder):
+                pass
+        except OSError as exc:
+            raise ui.UserError(
+                f"musefs: cannot read beets' directory {folder}: {exc.strerror}; nothing was synced"
+            )
+
+    @staticmethod
+    def _has_store(db_path):
+        """Whether there is a store. An empty file is none yet: a scan makes it one."""
+        try:
+            return os.stat(db_path).st_size > 0
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ui.UserError(f"musefs: cannot access {db_path}: {exc.strerror}")
 
     def _reseed(self, db_path, files):
         """Replace the tags and pictures of ``files`` with what is embedded in them, for a

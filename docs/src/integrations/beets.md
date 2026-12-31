@@ -3,7 +3,8 @@
 A [beets](https://beets.io) plugin that puts your beets tags and cover art into a [musefs](../introduction.md)
 store. A mount then shows your library as beets has it, and no audio file is rewritten.
 
-It scans for you, so there is no separate `musefs scan`, and a mount that is running shows the changes by itself.
+It scans the files that beets knows, so you need no `musefs scan` for those, and a mount that is running shows the
+changes by itself.
 
 ## Install
 
@@ -34,7 +35,7 @@ musefs:
 ## Use
 
 ```bash
-beet musefs                                  # sync everything
+beet musefs                                  # sync everything that beets has
 beet musefs albumartist:"Boards of Canada"   # or only some of it
 beet musefs -n                               # say what would change, and write nothing
 ```
@@ -50,6 +51,9 @@ musefs mount ~/mnt --db ~/musefs.db --template '$!{beets_path}'
 
 **From then on, imports sync by themselves.** So does `beet modify -w`, at the end of the command. A plain
 `beet modify`, which only changes the beets database, does not: run `beet musefs` after it.
+
+**Files that beets does not know are not added**, also if they are in its `directory`. To have those in the mount too,
+run `musefs scan` over them. [More on which files a sync takes](#which-files-a-sync-takes).
 
 **After moving or deleting files**, the old tracks stay in the store until you run `beet musefs --revalidate`
 ([Files that are gone](#files-that-are-gone)).
@@ -84,6 +88,19 @@ A few plugins ignore that gate or are redundant in this mode:
   (nothing to do, but nothing to worry about either).
 
 ## Notes
+
+### Which files a sync takes
+
+- **The files of beets' items**, wherever they are: also outside beets' `directory`, and behind symlinks, as
+  `import: link: yes` makes them.
+- **No others are added**, such as albums in `directory` that are not imported yet, or that you skipped. One that is in
+  the store already stays there, whether an earlier version of the plugin or a `musefs scan` added it.
+- **If `directory` can't be read**, as when its drive is offline, `beet musefs` without a query stops and changes nothing.
+- **If there is no store yet and no file to put in it**, `beet musefs` says so and makes none.
+- **The first sync of a large library takes longest**, since each file is read then. Later ones only read what is new or has
+  changed.
+- **A file outside `directory` is only read again if it has changed.** If the store lacks something else about it, such as a
+  [checksum](../guide/maintenance.md#what-it-reads-again), run `musefs revalidate` over it.
 
 ### What is synced
 

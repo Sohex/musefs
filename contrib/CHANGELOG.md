@@ -10,7 +10,23 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **`beet musefs` no longer adds files that beets does not know**
+  (musefs [#989](https://github.com/Sohex/musefs/issues/989)). Without a query, it scanned all of beets' `directory`, so
+  albums that were not imported yet, or were skipped, showed up in the mount. Now it takes the files of beets' items, as it
+  does with a query and after an import. What was added before stays, and `musefs scan` adds such files if you want them
+  ([more](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200)). The first sync into a new store takes
+  longer than before.
+
+- **`beet musefs` makes no store if there is no file to put in it**, and says so. Without a query, it made an empty one. With
+  a query, it failed, and said to turn on `autoscan`, which was on.
+
 ### Fixed
+
+- **`beet musefs` syncs files outside beets' `directory`, and symlinked ones**
+  (musefs [#989](https://github.com/Sohex/musefs/issues/989)), as `import: link: yes` makes them. Without a query, it left
+  out those that were not in the store yet, and did not take in how the others had changed.
 
 - **The Picard plugin's "Extra field map" takes several mappings**
   (musefs [#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but
