@@ -2524,3 +2524,48 @@ alternatives = """
 - Write down how to rebuild a branch: loosens nothing, but the costs stay.
 """
 signed_off = ""
+
+[[change]]
+id = "old-sign-offs-are-archived"
+proposed = 2026-12-31
+change = """
+Old entries can move out of this file, whole and unchanged, to numbered files in `docs/sign-offs/`, the first of which is `0001.toml`.
+  - A new script, `scripts/archive_sign_offs.py`, does it. It moves all entries but the newest 10, in their order, to one new file. It takes only entries that are
+    signed and on the main branch already, and never adds to an archive file that is there.
+  - The check reads the archive together with this file. Every entry that was ever signed has to be in exactly one of them, word for word as it was signed. The
+    rules on the form of an entry hold in both, and an id is used once in all of them.
+  - An entry in the archive that was not signed in this file first fails. So a signature still counts only if it was made here, in a commit of its own.
+  - An entry that was archived is not a new one: it covers no change in a later pull request.
+  - With more than 50 entries in this file, the check prints a reminder to run the script. It does not fail for it.
+A move needs no sign-off, since the check shows that nothing was changed. The notes at the top of this file and the conventions say how it goes, and that an entry
+is best looked for by its id, in both places.
+The first move is not part of this change. It comes in a pull request of its own, after this one is merged.
+"""
+direction = "adds"
+where = [
+  "scripts/check_sign_offs.py",
+  "scripts/test_check_sign_offs.py",
+  "scripts/archive_sign_offs.py",
+  "scripts/test_archive_sign_offs.py",
+  "docs/src/contributing/conventions.md",
+]
+reason = """
+This file only grows: it had 62 entries and more than 130 KB three days after it began. Whoever reads it, a person or an assistant, has to get past all of the old
+entries, and it will get worse. The maintainer asked for a way to archive them. The check itself is not slow: it takes about 2 seconds.
+"""
+cost = """
+- A decision can be in one of several files. A text that names this file for an old entry points to the wrong one after a move.
+- The reminder can be overlooked, and then the file goes on growing.
+- One more script to keep, and the check has more places to look in.
+- The archive grows without end, but nobody has to read it.
+"""
+alternatives = """
+- Leave a stub of each old entry here, with a pointer to the full text: all decisions stay in one list, but it still grows, and a stub is not what was signed,
+  so the check would need another rule for it and one for the pointers.
+- Fail above 50 entries: it cannot be overlooked, but it stops whichever pull request comes next, which has nothing to do with it.
+- Move 10 at a time: smaller moves, but one is due again after 10 more entries.
+- Move them at each release: easy to remember, but the size then depends on how much is decided between two releases.
+- Delete old entries, since git has them: the check could no longer tell a lost entry from one that was removed, and they would be hard to find.
+- Nothing, until the size is a problem.
+"""
+signed_off = ""
