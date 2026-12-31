@@ -49,6 +49,8 @@ Mutation exclusions need no sign-off if the comment shows the mutant is equivale
 ## Scope Discipline
 Say when a fix outgrows its problem before building it. Before designing a fix, ask who hits the problem in actual use of `musefs` and what the smallest fix is; that a case can be constructed is not enough. If a fix requires new mechanisms, promises, or flags—or keeps generating new edge cases of its own—stop and put the scope to the maintainer: what it costs, and what doing less (or nothing) would mean. You should also raise to the maintainer if there appears to be a better solution available that would take more work, clearly stating the advantages and disadvantages as well as the costs and benefits of doing so.
 
+The same bug in sibling code is not a wider scope. An issue names where a bug was noticed: look for it in the other plugins, formats and crates before writing the fix, and fix every place in the same pull request, with tests and docs. Ask only if a place needs a different kind of fix, a choice between options, or a material change.
+
 ## Records & Benchmarks
 Changelogs and old plans are records: append to them, or correct them with a note—do not rewrite them. Benchmark numbers may be replaced.
 
