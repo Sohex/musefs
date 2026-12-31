@@ -496,7 +496,7 @@ alternatives = """
 - Size and modification time alone: a little simpler, but a file that was touched after the rename is missed.
 - Only name it as a limit: no code, but edited tags can still be lost.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "a-prune-keeps-a-track-whose-file-may-be-there-without-one"
@@ -546,4 +546,4 @@ alternatives = """
 - Prune nothing while such a file is there: simpler to explain, but it stops automatic prunes.
 - Only name it as a limit: no code, but the edited tags are still lost.
 """
-signed_off = ""
+signed_off = "Conor Futro"
