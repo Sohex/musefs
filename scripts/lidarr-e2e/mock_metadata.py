@@ -31,7 +31,23 @@ def _load(name, port):
         return json.loads(fh.read().replace(":9701/", f":{port}/"))
 
 
-def make_handler(port):
+# Not in the fixture, since Lidarr refuses a download that lacks a track of the album.
+SECOND_TRACK = {
+    "Id": "11111111-2222-4333-8444-555555555555",
+    "RecordingId": "11111111-2222-4333-8444-666666666666",
+    "TrackName": "The answer",
+    "TrackNumber": "2",
+    "TrackPosition": 2,
+}
+
+
+def _with_second_track(album):
+    release = album["Releases"][0]
+    tracks = [*release["Tracks"], {**release["Tracks"][0], **SECOND_TRACK}]
+    return {**album, "Releases": [{**release, "TrackCount": len(tracks), "Tracks": tracks}]}
+
+
+def make_handler(port, two_tracks_while):
     artist = _load("artist.json", port)
     album = _load("album.json", port)
 
@@ -74,7 +90,8 @@ def make_handler(port):
             elif route.startswith("artist/"):
                 self._send(artist)
             elif route.startswith("album/"):
-                self._send(album)
+                two = two_tracks_while and os.path.exists(two_tracks_while)
+                self._send(_with_second_track(album) if two else album)
             elif route.startswith("recent/"):
                 self._send({"Items": [], "Limited": False})
             elif route.startswith("search"):
@@ -91,8 +108,11 @@ def make_handler(port):
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, required=True)
+    p.add_argument("--two-tracks-while", help="add a track while this file exists")
     a = p.parse_args(argv)
-    ThreadingHTTPServer(("0.0.0.0", a.port), make_handler(a.port)).serve_forever()
+    ThreadingHTTPServer(
+        ("0.0.0.0", a.port), make_handler(a.port, a.two_tracks_while)
+    ).serve_forever()
 
 
 if __name__ == "__main__":  # pragma: no cover
