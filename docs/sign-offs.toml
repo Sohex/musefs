@@ -2412,7 +2412,7 @@ alternatives = """
 - Remove the 47 without the rule: they come back.
 - Nothing.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "sign-off-check-looks-for-markers-in-their-own-language"
@@ -2434,7 +2434,7 @@ alternatives = """
 - Leave out only `docs/sign-offs.toml`: less is loosened, but comments and strings in scripts still fail.
 - Nothing: such text is reworded, or gets an entry.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "sign-off-check-goes-by-test"
@@ -2461,7 +2461,7 @@ alternatives = """
   that is renamed would fail again.
 - A real parser for Rust: exact, but a dependency for one check.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "a-new-ignore-reason-is-listed"
@@ -2483,7 +2483,7 @@ A text that becomes wrong, or no longer says what the test needs, is only listed
 alternatives = """
 - Nothing: each new text needs an entry. That is rare so far.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "new-skipped-tests-are-listed"
@@ -2515,7 +2515,7 @@ alternatives = """
 - Fail if no CI job runs the new test: the best evidence, but it takes much more code, and is not needed for the false alarms.
 - Nothing: each such test needs an entry.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "entries-found-during-the-work"
@@ -2562,7 +2562,7 @@ alternatives = """
 - Go by lines and not by files: complex, and it would not have helped in #960, where the entry was for the work itself.
 - Write down how to rebuild a branch: loosens nothing, but the costs stay.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [[change]]
 id = "old-sign-offs-are-archived"
@@ -2616,4 +2616,4 @@ alternatives = """
 - Delete old entries, since git has them: the check could no longer tell a lost entry from one that was removed, and they would be hard to find.
 - Nothing, until the size is a problem.
 """
-signed_off = ""
+signed_off = "Conor Futro"
