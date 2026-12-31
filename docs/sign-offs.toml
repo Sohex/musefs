@@ -2363,3 +2363,164 @@ alternatives = """
 - Nothing.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "ruff-reports-unneeded-noqa"
+proposed = 2026-12-31
+change = """
+Ruff's rule `RUF100` is turned on in each `ruff.toml` of the repository. It fails for a `noqa` that silences nothing. The 47 that there are now go: 36 name
+`E402`, and the others `N802` or `N818`. Three lines keep a `noqa` for `F401` alone, which they need.
+"""
+direction = "adds"
+where = [
+  "ruff.toml",
+  "contrib/beets/ruff.toml",
+  "contrib/picard/ruff.toml",
+  "contrib/python-musefs/ruff.toml",
+  "contrib/beets/tests/test_at_size.py",
+  "contrib/beets/tests/test_foreign_tags.py",
+  "contrib/beets/tests/test_read_back.py",
+]
+reason = """
+Whoever follows the habit of the repository adds a `noqa` that does nothing, and the check of this file fails for it, as in #976. With the rule, ruff itself
+says that the comment can go. What is left silences something, so this check goes on failing for a new one. Issue #977.
+"""
+cost = """
+CI installs the newest ruff. If a new version no longer reports something, a `noqa` for it fails until it is removed, also in a pull request that has nothing to
+do with it.
+"""
+alternatives = """
+- Exempt `noqa: E402` in the check of this file: smaller, but it loosens the check, and the comments stay.
+- Remove the 47 without the rule: they come back.
+- Nothing.
+"""
+signed_off = ""
+
+[[change]]
+id = "sign-off-check-looks-for-markers-in-their-own-language"
+proposed = 2026-12-31
+change = """
+Point 4 of `sign-off-check` looks for each marker only where it has an effect: Rust attributes such as `#[ignore]` and `#[allow]` in `.rs` files, and those of
+pytest, `noqa` and `type: ignore` in `.py` files. It does not look into `docs/sign-offs.toml`. The other markers are looked for as they are today.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
+reason = """
+It failed for text that only mentions a marker: for an entry in this file, in #960, and it wanted an entry for two comments in `scripts/mutants.sh`, in #964.
+Issue #977.
+"""
+cost = """
+A script that writes Rust or Python code with such a marker into a file is not noticed. There is none today.
+"""
+alternatives = """
+- Leave out only `docs/sign-offs.toml`: less is loosened, but comments and strings in scripts still fail.
+- Nothing: such text is reworded, or gets an entry.
+"""
+signed_off = ""
+
+[[change]]
+id = "sign-off-check-goes-by-test"
+proposed = 2026-12-31
+change = """
+For skipped tests, point 4 of `sign-off-check` goes by the test and no longer by how often a line is in a file. It fails if a test is skipped that was not
+before, or if what skips it is no longer the same. It reads which test a marker belongs to: in Rust from the attributes above a `#[test]` function, in Python with
+the `ast` module of the standard library, where a marker can also be for a class or the whole file.
+Where it cannot tell that, as for a test that a macro names or a skip in a helper function, it counts lines as today.
+If only the reason in an `#[ignore = "..."]` is new, on a test that was ignored before, it is listed and does not fail.
+Lints that are allowed (`#[allow]`, `noqa` and so on) are still counted by line.
+"""
+direction = "tightens"
+where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
+reason = """
+The lines are counted for each file. If one test loses its `#[ignore]` and another in the file gets the same, the count stays the same, and the check notices
+nothing. Many tests that mount have the same line, so this can happen. It was found while looking into #977, and is not known to have happened.
+"""
+cost = """
+More code in the check, which can be wrong itself. It is no full parser of Rust: it goes by lines, as `scripts/check_guarantees.py` does. The new reason of an
+ignored test, which fails today, would only be listed.
+"""
+alternatives = """
+- Go on counting lines: no new code, but the gap stays, and the check cannot name the tests that it reports.
+- Do the same for lints: tried on the merges since 2026-12-18, it reported slightly more lines than today (24 and not 21 for all of 2.0.0), and an item
+  that is renamed would fail again.
+- A real parser for Rust: exact, but a dependency for one check.
+"""
+signed_off = ""
+
+[[change]]
+id = "new-skipped-tests-are-listed"
+proposed = 2026-12-31
+change = """
+Point 4 of `sign-off-check` no longer fails for a skipped test that is certainly new. It lists it in the output of the CI job, with its file, its name and the
+reason, if one is given. A test is certainly new only if both hold:
+  - no test in the same language had its name in the base branch, in any file;
+  - the pull request removes no test in that language, since the new one could be a removed one under another name.
+A skip for a whole Python file, such as `pytest.importorskip("beets")`, counts as new only if the file is new and the second point holds.
+In all other cases it fails as today, also if the test of a marker cannot be read. A test that was there and is now skipped always fails.
+This needs `sign-off-check-goes-by-test`.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
+reason = """
+Most tests that need a mount or other tools have an `#[ignore]`, and CI runs them with `--ignored`. Since the check began, 8 of the 10 lines that it wanted an
+entry for in merged pull requests were such tests, in 6 pull requests. None made an existing test weaker. Those 6 removed no Rust test, so the condition
+on removed tests would not have made them fail; one test is named by a macro, and would still fail. Issue #977.
+"""
+cost = """
+- A new test that no CI job runs is only listed, so someone has to read the list. If a guarantee names it, `scripts/check_guarantees.py` still fails.
+- A large pull request that also removes or renames a test needs an entry for its new skipped tests, as today.
+"""
+alternatives = """
+- List each skipped test whose name is new, also if others are removed: fewer false alarms, but a test that is renamed and ignored at once would pass.
+- Only for new files: simpler, but new tests in existing files still fail, as in #960 and #964.
+- Fail if no CI job runs the new test: the best evidence, but it takes much more code, and is not needed for the false alarms.
+- Nothing: each such test needs an entry.
+"""
+signed_off = ""
+
+[[change]]
+id = "entries-found-during-the-work"
+proposed = 2026-12-31
+change = """
+An entry in this file can say that it was found during the work, with one more field, which is optional:
+
+    [change.found_during_work]
+    discovered = "what was discovered"
+    not_apparent = "why it was not apparent before the work began"
+    commit = "the full id of the last commit on the branch when it was discovered"
+
+All three are required in it, and nothing else is allowed. The commit has to be one of the pull request, and to come before the signature.
+For such an entry, point 5 of `sign-off-check` allows changes to the files in `where` in that commit and in those that it builds on. It lists each of them in
+the output, with the two texts, and does not fail. Changes after that commit and before the signature still fail. So does all work before the signature if
+the entry lacks the field. Everything else stays: the signature is a commit of its own, and covers this field too.
+In `CLAUDE.md`, after "Never begin work on it until the maintainer has signed off and committed their signoff.", this is added:
+  "If it only comes up during the work, stop work on it at once and propose it with `found_during_work`: what was discovered, why it was not apparent before,
+  and at which commit. Go on with it only once it is signed off."
+The notes at the top of this file and "Changes that need the maintainer's sign-off" in the conventions say the same.
+"""
+direction = "loosens"
+where = [
+  "scripts/check_sign_offs.py",
+  "scripts/test_check_sign_offs.py",
+  "CLAUDE.md",
+  "docs/src/contributing/conventions.md",
+]
+reason = """
+If an entry names a file that the branch has already changed, no further commit can make the check pass. The branch has to be rebuilt, with the work put back on
+top of the signature. That happened for #886, #921 and #960. It can lose work, needs a force-push if the branch was pushed, and leaves a history that says
+the decision came first. Issue #977.
+"""
+cost = """
+- The maintainer can be asked when part of the work is there, which makes it harder to say no.
+- The check cannot tell whether the texts are true, or whether the change was discovered earlier than the commit says. The maintainer has to judge that before
+  signing.
+- If the branch is rebased after the signature, the commit has another id, and the entry needs a new one in its place.
+"""
+alternatives = """
+- Require the signature only before the merge: simplest, but nothing marks a late entry, and asking late becomes normal.
+- Allow all commits before the signature, without naming one: a rebase does no harm, but work could go on after the discovery.
+- Let signed entries be amended: fewer entries that correct others, but there are only 2 of those, and it does not solve the order.
+- Go by lines and not by files: complex, and it would not have helped in #960, where the entry was for the work itself.
+- Write down how to rebuild a branch: loosens nothing, but the costs stay.
+"""
+signed_off = ""
