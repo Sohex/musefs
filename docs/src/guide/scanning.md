@@ -68,6 +68,7 @@ The log names each file, and a last line counts the reasons:
 | `checksum-failed` | The full-file hash `--checksum=full` asks for could not be computed. |
 | `another-track` | Only of `revalidate`: the file seems to be the song of [another track](moving-files.md#files-that-took-each-others-names). |
 | `not-checked` | Only of `revalidate`: the file could not be read when it was compared with the other tracks, and then could. That run prunes nothing. The next one does it again. |
+| `possibly-moved` | Only of `revalidate`: another file cannot be read, and [may be what this track had](moving-files.md#if-one-of-them-cannot-be-read). |
 | `panicked` | A bug in a parser, caught. The rest of the scan goes on. |
 
 Nothing partial is stored for a failed file, so the mount never shows a track quietly missing its tags.

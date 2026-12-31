@@ -347,6 +347,9 @@ enum SkipReason {
     /// `revalidate` could not read the file to see whether it is the song of its track, and
     /// then could: see [`distrust`].
     Unchecked,
+    /// `revalidate` could not read another file, which may be what the track of this one had
+    /// (#935): see [`distrust`].
+    PossiblyMoved,
     /// The file changed under the probe, so nothing was committed (#276).
     Raced,
     /// A directory or directory entry the walk could not read or classify.
@@ -363,7 +366,7 @@ enum SkipReason {
 impl SkipReason {
     /// Every reason, in [`FailureTally`]'s array order (each reason indexes that
     /// array by its discriminant).
-    const ALL: [SkipReason; 14] = [
+    const ALL: [SkipReason; 15] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -373,6 +376,7 @@ impl SkipReason {
         SkipReason::Checksum,
         SkipReason::Distrusted,
         SkipReason::Unchecked,
+        SkipReason::PossiblyMoved,
         SkipReason::Raced,
         SkipReason::WalkUnreadable,
         SkipReason::WalkSymlink,
@@ -382,7 +386,7 @@ impl SkipReason {
 
     /// The reasons that increment `ScanStats::failed`. They partition it
     /// exactly, which is what makes the `failed N: ...` breakdown trustworthy.
-    const FAILED: [SkipReason; 9] = [
+    const FAILED: [SkipReason; 10] = [
         SkipReason::Unparseable,
         SkipReason::Unsupported,
         SkipReason::Oversize,
@@ -392,6 +396,7 @@ impl SkipReason {
         SkipReason::Checksum,
         SkipReason::Distrusted,
         SkipReason::Unchecked,
+        SkipReason::PossiblyMoved,
     ];
 
     /// Walk-time entries, counted in no `ScanStats` field: no file was ever
@@ -417,6 +422,7 @@ impl SkipReason {
             SkipReason::Checksum => "checksum-failed",
             SkipReason::Distrusted => "another-track",
             SkipReason::Unchecked => "not-checked",
+            SkipReason::PossiblyMoved => "possibly-moved",
             SkipReason::Raced => "changed-during-probe",
             SkipReason::WalkUnreadable => "unreadable",
             SkipReason::WalkSymlink => "symlink",
@@ -854,14 +860,25 @@ fn collect_audio_with(
 /// more than one of them has a track, each is a row of its own to keep up to date. And
 /// where one has, the file is in the store: another name for it is not to get a second
 /// track, whichever of them the folder happens to list first.
-fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>) -> Result<()> {
+///
+/// Returns the names without a track that are left out.
+fn prefer_tracked<M>(
+    db: &Db<M>,
+    files: &mut Vec<PathBuf>,
+    doubles: Vec<Double>,
+) -> Result<HashSet<PathBuf>> {
     if doubles.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     let mut have: HashSet<PathBuf> = files.iter().cloned().collect();
     let mut stored_otherwise = HashSet::new();
+    let mut untracked = Vec::new();
     for Double { path, of } in doubles {
-        if !is_supported_audio(&path) || db.get_track_by_path(&path)?.is_none() {
+        if !is_supported_audio(&path) {
+            continue;
+        }
+        if db.get_track_by_path(&path)?.is_none() {
+            untracked.push(path);
             continue;
         }
         if let Some(of) = of
@@ -874,7 +891,8 @@ fn prefer_tracked<M>(db: &Db<M>, files: &mut Vec<PathBuf>, doubles: Vec<Double>)
         }
     }
     files.retain(|path| !stored_otherwise.contains(path));
-    Ok(())
+    stored_otherwise.extend(untracked);
+    Ok(stored_otherwise)
 }
 
 fn collect_audio_inner(
@@ -4230,18 +4248,50 @@ struct Changed {
     id: i64,
     /// What the file was when the pass looked at it.
     live: BackingStamp,
+    /// What it was when its track was last updated.
+    stored: BackingStamp,
+}
+
+/// Files that may be what a track had, going by their stamps alone. It takes the same size,
+/// and the same mtime or inode. That is no proof: it only ever keeps a track as it is, and
+/// never gives it a file.
+#[derive(Default)]
+struct Lookalikes {
+    by_mtime: HashMap<(u64, i64), PathBuf>,
+    by_inode: HashMap<(u64, u64), PathBuf>,
+}
+
+impl Lookalikes {
+    fn add(&mut self, path: &Path, live: BackingStamp) {
+        self.by_mtime
+            .insert((live.size, live.mtime_ns), path.to_path_buf());
+        if let Some(ino) = live.ino {
+            self.by_inode.insert((live.size, ino), path.to_path_buf());
+        }
+    }
+
+    /// One that may be the file `stored` was recorded for. The inode counts only where the
+    /// store has one, and with the size: numbers are used again, and every drive has its own.
+    fn of(&self, stored: BackingStamp) -> Option<&Path> {
+        (self.by_mtime.get(&(stored.size, stored.mtime_ns)))
+            .or_else(|| self.by_inode.get(&(stored.size, stored.ino?)))
+            .map(PathBuf::as_path)
+    }
 }
 
 /// What [`distrust`] found.
 #[derive(Default)]
 struct Distrusted {
-    /// The files that are not to be accepted for their tracks, and a line on each.
-    refused: HashMap<PathBuf, String>,
+    /// The files that are not to be accepted for their tracks, with why, and a line on each.
+    refused: HashMap<PathBuf, (SkipReason, String)>,
     /// The fingerprint that each of them has now, and which file that is. A prune keeps the
     /// tracks these belong to: they are the evidence.
     held: HashMap<String, PathBuf>,
     /// The files that could not be read, so that nothing is known of them.
     unchecked: HashSet<PathBuf>,
+    /// Those of them that may be what another track had (#935). That track is left as it is:
+    /// its fingerprint is what tells, once the file can be read.
+    unread: Lookalikes,
 }
 
 /// Which of the `changed` files there is evidence against: that they are not a new version
@@ -4255,6 +4305,9 @@ struct Distrusted {
 /// Every changed file is probed for this. Its size does not tell which of them need not be:
 /// an ID3v1 tag after the audio changes the size and not the fingerprint.
 ///
+/// A file that cannot be read has only its stamp to go by. If it may be what another track
+/// had, an update of that one is held back where it would replace the fingerprint (#935).
+///
 /// `known` says whether a track is still as the store has it: a preview leaves out what the
 /// passes before it would have changed.
 fn distrust<M>(
@@ -4265,8 +4318,10 @@ fn distrust<M>(
     known: &dyn Fn(&Path) -> bool,
     looked: &dyn Fn(),
 ) -> Result<Distrusted> {
-    // Only the fingerprint is kept of each probe.
+    // Only the fingerprint is kept of each probe, and whether the file could not be read. One
+    // that was read and is no song that musefs serves is not among those.
     let mut found_now: HashMap<i64, String> = HashMap::new();
+    let mut unreadable: HashSet<i64> = HashSet::new();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4275,20 +4330,23 @@ fn distrust<M>(
             scope.spawn(move || {
                 while let Some(file) = changed.get(cursor.fetch_add(1, Ordering::Relaxed)) {
                     let tier = ChecksumTier::Fingerprint;
-                    let fingerprint = match probe_file_caught(&file.path, opts.window, tier, inodes)
-                    {
-                        Ok(ProbeOutcome::Probed(_, _, checksums)) => checksums.fingerprint,
-                        _ => None,
+                    let outcome = probe_file_caught(&file.path, opts.window, tier, inodes);
+                    let (fingerprint, unreadable) = match outcome {
+                        Ok(ProbeOutcome::Probed(_, _, checksums)) => (checksums.fingerprint, false),
+                        Ok(ProbeOutcome::Failed(f)) => (None, f.reason == SkipReason::Checksum),
+                        Ok(ProbeOutcome::Raced) => (None, false),
+                        Err(_) => (None, true),
                     };
-                    if tx.send((file.id, fingerprint)).is_err() {
+                    if tx.send((file.id, fingerprint, unreadable)).is_err() {
                         break;
                     }
                 }
             });
         }
         drop(tx);
-        for (id, fingerprint) in rx {
+        for (id, fingerprint, failed) in rx {
             looked();
+            unreadable.extend(failed.then_some(id));
             found_now.extend(fingerprint.map(|fingerprint| (id, fingerprint)));
         }
     });
@@ -4307,16 +4365,40 @@ fn distrust<M>(
     // the same for all tracks that had it, and there can be many.
     let mut elsewhere: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut found = Distrusted::default();
+    for file in changed.iter().filter(|file| unreadable.contains(&file.id)) {
+        // One that may as well be its own track's file, after a `chmod`, is taken for that.
+        let mut own = Lookalikes::default();
+        own.add(&file.path, file.live);
+        if own.of(file.stored).is_none() {
+            found.unread.add(&file.path, file.live);
+        }
+    }
     for file in changed {
         let Some(now) = found_now.get(&file.id) else {
             found.unchecked.insert(file.path.clone());
             continue;
         };
         let stored = db.get_track(file.id)?.and_then(|track| track.fingerprint);
-        let Some(stored) = stored.filter(|stored| stored != now) else {
+        let Some(stored) = stored else {
             continue;
         };
         let path = file.path.display();
+        // Decided below, if the fingerprints do not decide it.
+        let possibly = (found.unread.of(file.stored)).map(|other| {
+            let line = format!(
+                "skipping {path}: what its track had may be {} now, which cannot be read; it goes \
+                 by the size and times, so this is not certain",
+                other.display()
+            );
+            (SkipReason::PossiblyMoved, line)
+        });
+        if stored == *now {
+            // Without checksums the update can clear the fingerprint.
+            if let Some(possibly) = possibly.filter(|_| opts.checksum == ChecksumTier::None) {
+                found.refused.insert(file.path.clone(), possibly);
+            }
+            continue;
+        }
         let line = if let Some(other) = other_track(now, &|id| id != file.id)? {
             format!(
                 "skipping {path}: it is now what the track of {} had",
@@ -4336,6 +4418,9 @@ fn distrust<M>(
                 }
             };
             let Some(holder) = holder else {
+                found
+                    .refused
+                    .extend(possibly.map(|possibly| (file.path.clone(), possibly)));
                 continue;
             };
             format!(
@@ -4343,7 +4428,7 @@ fn distrust<M>(
                 holder.display()
             )
         };
-        found.refused.insert(file.path.clone(), line);
+        (found.refused).insert(file.path.clone(), (SkipReason::Distrusted, line));
         found.held.insert(now.clone(), file.path.clone());
     }
     Ok(found)
@@ -4394,6 +4479,7 @@ fn revalidate_pass<M>(
         db.list_tracks()?
     };
     let mut files = Vec::new();
+    let mut other_names = HashSet::new();
     let failures = Arc::new(FailureTally::default());
     if single {
         if is_supported_audio(root) {
@@ -4409,7 +4495,7 @@ fn revalidate_pass<M>(
             opts.progress.as_ref(),
             &failures,
         )?;
-        prefer_tracked(db, &mut files, doubles)?;
+        other_names = prefer_tracked(db, &mut files, doubles)?;
     }
     if let Some(writer) = writer {
         writer.apply_bulk_pragmas_self()?;
@@ -4469,6 +4555,15 @@ fn revalidate_pass<M>(
     let mut unchanged = 0u64;
     let mut skip_failed = 0u64;
     let mut changed: Vec<Changed> = Vec::new();
+    // The files without a track. One can be a missing file under a new name, which no scan has
+    // read there (#987). With links followed the walk leads out of `root`, and a prune does not
+    // (#840).
+    let mut untracked = Lookalikes::default();
+    let mut without_track = |path: &Path, meta: &std::fs::Metadata| {
+        if opts.prune && path.starts_with(root) {
+            untracked.add(path, BackingStamp::from_metadata(meta));
+        }
+    };
     let looked = || {
         if let Some(p) = &opts.progress {
             p.emit(ScanProgress::Looked);
@@ -4536,7 +4631,15 @@ fn revalidate_pass<M>(
                 path,
                 id: row.id,
                 live,
+                stored: stamp,
             });
+        } else {
+            without_track(&path, &meta);
+        }
+    }
+    for path in &other_names {
+        if let Ok(meta) = std::fs::metadata(path) {
+            without_track(path, &meta);
         }
     }
 
@@ -4547,10 +4650,12 @@ fn revalidate_pass<M>(
         distrust(db, &changed, opts, inodes, &known, &looked)?
     };
     let mut queue = Vec::with_capacity(changed.len());
+    let mut left_out = Vec::new();
     for Changed { path, live, .. } in changed {
-        if let Some(line) = distrusted.refused.get(&path) {
-            failures.record(SkipReason::Distrusted, format_args!("{line}"));
+        if let Some((reason, line)) = distrusted.refused.get(&path) {
+            failures.record(*reason, format_args!("{line}"));
             skip_failed += 1;
+            left_out.push((path, live));
         } else {
             queue.push(Queued {
                 unchecked: distrusted.unchecked.contains(&path),
@@ -4559,12 +4664,12 @@ fn revalidate_pass<M>(
             });
         }
     }
-    if !distrusted.refused.is_empty() {
+    let others = failures.count(SkipReason::Distrusted);
+    if others > 0 {
         log::warn!(
-            "{} track(s) were not updated, because their files seem to be other songs; put the \
+            "{others} track(s) were not updated, because their files seem to be other songs; put the \
              files back, or run `musefs scan --force` to take the tags from the files, which \
-             replaces the edited ones",
-            distrusted.refused.len()
+             replaces the edited ones"
         );
     }
     #[cfg(test)]
@@ -4718,8 +4823,13 @@ fn revalidate_pass<M>(
         // refusing probe saw: one rewritten since deserves the next pass.
         #[cfg(test)]
         fire_hook(&BEFORE_PRUNE_REFUSED_HOOK);
-        // What is at the path of such a file now may be what another track had.
-        let unknown = failures.count(SkipReason::Unchecked) + failures.count(SkipReason::Raced);
+        // What is at the path of such a file now may be what another track had. The pipeline
+        // has not looked at those that were refused.
+        let changed_since = (left_out.iter()).filter(|(path, live)| !still_as_probed(path, *live));
+        let unknown = failures.count(SkipReason::Unchecked)
+            + failures.count(SkipReason::Raced)
+            + changed_since.count() as u64;
+        let mut unscanned = 0u64;
         // `still` is why the track goes. It is asked again once nothing else can write.
         let mut prune = |track: musefs_db::Track,
                          reason: PruneReason,
@@ -4733,6 +4843,25 @@ fn revalidate_pass<M>(
                     path.display(),
                     holder.display()
                 );
+                return Ok(());
+            }
+            let stamp = BackingStamp::from_track(&track);
+            if let Some(file) = distrusted.unread.of(stamp) {
+                log::warn!(
+                    "kept {}: what its track had may be {} now, which cannot be read; it goes by \
+                     the size and times, so this is not certain",
+                    path.display(),
+                    file.display()
+                );
+                return Ok(());
+            }
+            if let Some(file) = untracked.of(stamp).filter(|_| reason == PruneReason::Gone) {
+                log::warn!(
+                    "kept {}: it may be {} now, which has no track; run `musefs scan`",
+                    path.display(),
+                    file.display()
+                );
+                unscanned += 1;
                 return Ok(());
             }
             if unknown > 0 {
@@ -4781,6 +4910,19 @@ fn revalidate_pass<M>(
                 is_gone(path)
                     && (opts.prune_confirmed || linked_folder(path, &mut HashMap::new()).is_none())
             })?;
+        }
+        if unscanned > 0 {
+            // Such a scan takes the names of a hard-linked file for one, and moves no track.
+            let how = if opts.follow_symlinks {
+                " without --follow-symlinks"
+            } else {
+                ""
+            };
+            log::warn!(
+                "{unscanned} track(s) were kept because their files may have moved; run `musefs \
+                 scan`{how}, and see that their tracks moved along before you prune again, or the tags \
+                 you edited go with them"
+            );
         }
         // That goes through all pictures and links. A plugin gives each file of a query as a
         // target of its own, so for one it is done only if there can be something new.

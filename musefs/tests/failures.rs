@@ -94,7 +94,9 @@ fn success_on_a_disk_that_fills_up_means_that_all_was_done() {
     let conn = Connection::open(&edited).unwrap();
     conn.execute_batch(
         "UPDATE tags SET value = 'edited' WHERE key = 'title';
-         UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB) WHERE id > 30;
+         -- Another time and no inode, or the files that are there may be the missing ones.
+         UPDATE tracks SET backing_path = CAST(backing_path || '.gone' AS BLOB),
+             backing_mtime_ns = 1, backing_ino = 0 WHERE id > 30;
          CREATE TABLE t (x); INSERT INTO t VALUES (zeroblob(400000)); DROP TABLE t;
          PRAGMA wal_checkpoint(TRUNCATE);",
     )
