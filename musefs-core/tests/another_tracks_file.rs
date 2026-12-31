@@ -814,13 +814,23 @@ fn a_prune_keeps_the_track_of_a_moved_file_until_a_scan() {
 /// has is left out of the pass. It counts all the same, whichever name comes first.
 #[test]
 fn a_prune_that_follows_links_keeps_the_track_of_a_renamed_hard_link() {
-    for renamed in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+    // Some filesystems list names by a hash, and some by age. So there are several names, and
+    // either of the two is the newer one.
+    let names = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    for (renamed, newer) in names
+        .iter()
+        .flat_map(|name| [(*name, true), (*name, false)])
+    {
         let lib = Library::with(0);
         lib.write("a", 1);
         std::fs::hard_link(lib.path("a"), lib.path("b")).unwrap();
         lib.scan();
         assert_eq!(lib.names(), ["a", "b"]);
         lib.rename("a", renamed);
+        if !newer {
+            lib.remove("b");
+            std::fs::hard_link(lib.path(renamed), lib.path("b")).unwrap();
+        }
         let mut opts = pruning();
         opts.follow_symlinks = true;
         let stats = lib.revalidate(&opts);
