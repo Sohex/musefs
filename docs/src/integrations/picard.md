@@ -62,9 +62,16 @@ Options → musefs sync:
 - **Run `musefs scan` and `musefs revalidate` before syncing** — autoscan toggle
   (default on). With it off, run `musefs scan` yourself first or the sync errors
   on a missing DB, and `musefs revalidate` after a file changes on disk.
-- **Extra field map** — optional `key=value` list mapping additional or custom
-  Picard tag names to musefs store keys (applied verbatim, last-wins, on top of
-  the automatic full-tag-set sync), e.g. `mymood=mood`.
+- **Extra field map** — optional `key=value` mappings from additional or custom
+  Picard tag names to musefs store keys, **one per line** (applied verbatim, last-wins,
+  on top of the automatic full-tag-set sync):
+
+  ```text
+  mymood=mood
+  comment=description
+  ```
+
+  A comma does not separate mappings: it is part of the value.
 
 `MUSEFS_DB` and `MUSEFS_BIN` environment variables override the DB/binary
 settings (handy for testing).

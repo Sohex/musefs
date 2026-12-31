@@ -23,6 +23,10 @@ see the [Release notes](release-notes.md).
   `mount` also does this for its mountpoint. If an earlier mount there had crashed, it used to say that the folder does
   not exist. All commands now word this the same way: `cannot access …`.
 
+- **The Picard plugin's "Extra field map" takes several mappings**
+  ([#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but its field had only one line. Mappings
+  that were saved on one line with commas between them [have to be split by hand](release-notes.md#upgrading-from-v200).
+
 ### Documentation
 
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are

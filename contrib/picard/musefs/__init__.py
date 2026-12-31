@@ -231,7 +231,12 @@ if _PICARD:
             self._autoscan = QtWidgets.QCheckBox(
                 "Run `musefs scan` and `musefs revalidate` before syncing", self
             )
-            self._fields = QtWidgets.QLineEdit(self)
+            self._fields = QtWidgets.QPlainTextEdit(self)
+            self._fields.setTabChangesFocus(True)
+            # Four lines of its font. The half is for Qt, which rounds each line up.
+            lines = 4.5 * self._fields.fontMetrics().lineSpacing()
+            margins = 2 * (self._fields.frameWidth() + self._fields.document().documentMargin())
+            self._fields.setFixedHeight(int(lines + margins))
             self._fields.setPlaceholderText("extra map, one per line, e.g. comment=comment")
             layout.addRow("musefs DB path", self._db)
             layout.addRow("musefs binary", self._bin)
@@ -243,14 +248,14 @@ if _PICARD:
             self._db.setText(stored[OPT_DB])
             self._bin.setText(stored[OPT_BIN])
             self._autoscan.setChecked(stored[OPT_AUTOSCAN])
-            self._fields.setText(stored[OPT_FIELDS])
+            self._fields.setPlainText(stored[OPT_FIELDS])
 
         def save(self):
             stored = _settings(self)
             stored[OPT_DB] = self._db.text().strip()
             stored[OPT_BIN] = self._bin.text().strip() or "musefs"
             stored[OPT_AUTOSCAN] = self._autoscan.isChecked()
-            stored[OPT_FIELDS] = self._fields.text().strip()
+            stored[OPT_FIELDS] = self._fields.toPlainText().strip()
 
 
 if _PICARD == 2:

@@ -5,6 +5,16 @@ per-change list see the [Changelog](changelog.md); for the external-writer
 `contrib/` packages (which version independently) see the
 [contrib changelog](integrations/overview.md#contrib-changelog).
 
+## Unreleased
+
+### Upgrading from v2.0.0
+
+**Picard.** Replace the plugin's folder with the new one. If you use its **Extra field map**, look at it in
+Options → musefs sync. It takes one mapping per line, but its field had only one line until now. If you typed several with
+commas between them, such as `comment=comment, mymood=mood`, they were read as one mapping, to a tag named
+`comment, mymood=mood`. Put each on its own line, then sync the files again. The plugin does not change this for you,
+since a comma can be part of the value ([#973](https://github.com/Sohex/musefs/issues/973)).
+
 ## v2.0.0
 
 The first major release. Your songs are served with more of their tags, a mount shows nothing old after an edit, and

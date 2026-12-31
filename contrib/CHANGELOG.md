@@ -10,6 +10,15 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Picard plugin's "Extra field map" takes several mappings**
+  (musefs [#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but
+  its field had only one line, so Enter could not start another. It is now a box of four
+  lines. Saved settings are left as they are: if you put several mappings on one line with
+  commas between them, they still count as one, so
+  [put each on its own line](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200).
+
 ## [2.0.0] - 2026-12-30
 
 ### Added
