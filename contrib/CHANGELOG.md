@@ -31,6 +31,13 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 - **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, as when it is another file or is
   damaged. So does `beet musefs` with `autoscan: no`.
 
+- **The beets plugin looks again whether a file has become a folder, each time before it runs `musefs`.** `musefs` takes in
+  all that is in a folder, and with `--restore-backing` replaces the tags of other tools there. The plugin only looked once,
+  at the start.
+
+- **The Picard plugin no longer has a folder scanned that has taken the place of a selected file.** It logs a warning. All
+  songs in the folder were added to the store.
+
 - **The Picard plugin's "Extra field map" takes several mappings**
   (musefs [#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but
   its field had only one line, so Enter could not start another. It is now a box of four

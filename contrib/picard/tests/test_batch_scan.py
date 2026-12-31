@@ -34,6 +34,46 @@ def test_autoscan_batches_into_one_scan_and_one_revalidate(monkeypatch, db_path)
         assert timeout == plugin_mod.SCAN_TIMEOUT_SECONDS == 600
 
 
+@pytest.mark.parametrize("when", ["before", "between"])
+def test_a_folder_in_the_place_of_a_file_is_not_given_to_musefs(
+    monkeypatch, db_path, tmp_path, when
+):
+    """It would take in all that is in there."""
+    calls, warnings = [], []
+    song, other = tmp_path / "a.flac", tmp_path / "b.flac"
+    song.touch()
+    other.touch()
+
+    def swap():
+        if other.is_file():
+            other.unlink()
+            other.symlink_to(tmp_path)
+
+    def fake_run_scan(binary, db, targets, *, revalidate, timeout=None):
+        calls.append(sorted(targets))
+        swap()
+
+    monkeypatch.setattr(plugin_mod, "run_scan", fake_run_scan)
+    monkeypatch.setattr(plugin_mod, "log", SimpleNamespace(warning=lambda *a: warnings.append(a)))
+    monkeypatch.setattr(plugin_mod, "sync_files", lambda conn, records: SimpleNamespace())
+    monkeypatch.setattr(plugin_mod, "map_fields", lambda md, fields: [])
+    monkeypatch.setattr(plugin_mod, "images", lambda md: [])
+    if when == "before":
+        swap()
+    opts = SimpleNamespace(db=db_path, bin="musefs", autoscan=True, fields={})
+    files = {str(p): SimpleNamespace(filename=str(p), metadata=object()) for p in (song, other)}
+    plugin_mod._do_sync(opts, files)
+    both = [str(song), str(other)]
+    assert calls == [[str(song)] if when == "before" else both, [str(song)]]
+    assert str(other) in warnings[0]
+
+    calls.clear()
+    del files[str(song)]
+    with pytest.raises(plugin_mod.MusefsError, match="folders are in the place"):
+        plugin_mod._do_sync(opts, files)
+    assert calls == []
+
+
 def test_a_failed_revalidate_names_the_command(monkeypatch, db_path):
     from musefs._common import ScanError
 

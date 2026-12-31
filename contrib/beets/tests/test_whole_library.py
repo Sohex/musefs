@@ -331,6 +331,61 @@ def test_a_store_of_another_version_is_left_alone(world):
     assert world.runs == []
 
 
+@pytest.mark.parametrize("link", [False, True], ids=["folder", "link-to-folder"])
+@pytest.mark.parametrize("when", ["after-the-look", "after-the-first-run", "between-halves"])
+@pytest.mark.parametrize("how", ["library", "query", "hook"])
+def test_a_folder_that_comes_in_the_place_of_a_file_meanwhile_is_not_taken(
+    world, monkeypatch, how, when, link
+):
+    """With `--restore-backing`, that would replace the tags of what is in it."""
+    paths = [world.file(f"music/{name}.flac", mark=n) for n, name in enumerate("abc", 1)]
+    known = world.file("others/known.flac", mark=8)
+    for path in paths:
+        world.item(path, path.stem)
+    if when == "between-halves":
+        paths[0].write_bytes(b"cannot be read")
+    run_scan(str(MUSEFS_BIN), str(world.db), [str(p) for p in [*paths[1:], known]])
+    world.tag(known, "title", "by hand")
+    world.file("others/unknown.flac", mark=9)
+    last = paths[-1]
+
+    def swap():
+        if last.is_file():
+            last.unlink()
+            if link:
+                last.symlink_to(world.root / "others")
+            else:
+                (world.root / "others").rename(last)
+
+    look, run = world.plugin._files, world.plugin._run_scan
+
+    def looked(items):
+        files = look(items)
+        if when == "after-the-look":
+            swap()
+        return files
+
+    def ran(*args, quiet=False, **kwargs):
+        result = run(*args, quiet=quiet, **kwargs)
+        if when == "after-the-first-run" or (when == "between-halves" and quiet):
+            swap()
+        return result
+
+    monkeypatch.setattr(world.plugin, "_files", looked)
+    monkeypatch.setattr(world.plugin, "_run_scan", ran)
+    if how == "hook":
+        world.plugin.config._data["restore_backing"] = True
+        world.plugin._pending = list(world.lib.items())
+        world.plugin._reconcile_pending()
+    else:
+        world.sync(*(["album:Album"] if how == "query" else []), restore_backing=True)
+    assert not last.is_file()
+    titles = world.titles()
+    # Where it is now, or where it was when the store took it in.
+    assert "by hand" in titles.values()
+    assert not [path for path in titles if path.endswith("unknown.flac")]
+
+
 @pytest.mark.parametrize("what", ["no-database", "foreign-journal"])
 @pytest.mark.parametrize("how", ["library", "query", "dry-run", "no-autoscan"])
 def test_a_store_that_cannot_be_used_is_an_error_message(world, what, how):

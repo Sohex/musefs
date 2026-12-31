@@ -23,6 +23,10 @@ see the [Release notes](release-notes.md).
 
 ### Fixed
 
+- **The beets and Picard plugins leave out a file that has become a folder**, also when that is while they sync. `musefs`
+  takes in all that is in a folder, and with `--restore-backing` in beets replaces its tags. Picard did not look at all, and
+  beets only once, at the start.
+
 - **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, and so does `beet musefs` with
   `autoscan: no`.
 

@@ -124,7 +124,7 @@ class MusefsPlugin(BeetsPlugin):
                     "`beet musefs --revalidate` without a query"
                 )
             if revalidate:
-                targets = [folder] if whole else files
+                targets = [folder] if whole else self._still_files(files)
                 self._run_scan(db_path, targets, revalidate=True, prune=True)
             elif whole:
                 self._refresh_library(db_path, files, folder)
@@ -229,12 +229,12 @@ class MusefsPlugin(BeetsPlugin):
         # Not as_filename(), which makes a plain name a path, and it is to be found on $PATH.
         return os.path.expanduser(self.config["bin"].get(str) or "musefs")
 
-    def _refresh(self, db_path, targets):
+    def _refresh(self, db_path, files):
         """Bring the store up to date with the files, and leave every tag in it: a scan
         adds the files it does not have, and a revalidate, which deletes nothing without
         ``prune``, takes in how the others have changed."""
-        self._run_scan(db_path, targets)
-        self._run_scan(db_path, targets, revalidate=True)
+        self._run_scan(db_path, self._still_files(files))
+        self._run_scan(db_path, self._still_files(files), revalidate=True)
 
     def _refresh_library(self, db_path, files, folder):
         """As `_refresh` for ``files``, which are those of the whole library, without giving
@@ -251,9 +251,9 @@ class MusefsPlugin(BeetsPlugin):
                 raise ui.UserError(f"musefs: {exc}")
             finally:
                 conn.close()
-        self._run_scan(db_path, new)
+        self._run_scan(db_path, self._still_files(new))
         self._run_scan(db_path, [folder], revalidate=True)
-        self._run_scan(db_path, changed, revalidate=True)
+        self._run_scan(db_path, self._still_files(changed), revalidate=True)
 
     @staticmethod
     def _check_folder(folder):
@@ -282,6 +282,7 @@ class MusefsPlugin(BeetsPlugin):
 
         Returns those it was done for. A scan says how many files it could not read, and not
         in a form to go by which, so one with such a file is done again in halves."""
+        files = self._still_files(files)
         result = self._run_scan(db_path, files, force=True)
         if result is None or not result.partial:
             return files
@@ -291,8 +292,9 @@ class MusefsPlugin(BeetsPlugin):
             if len(half) == 1:
                 continue
             middle = len(half) // 2
-            for part in (half[:middle], half[middle:]):
-                if self._run_scan(db_path, part, force=True, quiet=True).partial:
+            for part in map(self._still_files, (half[:middle], half[middle:])):
+                result = self._run_scan(db_path, part, force=True, quiet=True)
+                if result is not None and result.partial:
                     again.append(part)
                 else:
                     done.extend(part)
@@ -308,6 +310,13 @@ class MusefsPlugin(BeetsPlugin):
         if len(there) < len(paths):
             ui.print_(f"musefs: {len(paths) - len(there)} file(s) are missing and were not read")
         return there
+
+    @staticmethod
+    def _still_files(files):
+        """Those of ``files`` that no folder has taken the place of since `_files`. The runs
+        before can take long, and of a folder musefs takes all that is in it. One that turns
+        into a folder after this, while musefs runs, is not noticed."""
+        return [path for path in files if os.path.isfile(path)]
 
     def _run_scan(
         self, db_path, targets, *, revalidate=False, force=False, prune=False, quiet=False

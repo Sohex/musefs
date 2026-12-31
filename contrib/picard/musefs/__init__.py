@@ -148,11 +148,21 @@ if _PICARD:
             # alone, so one Picard has saved since would fail to open in the
             # mount; `revalidate` re-probes those.
             for revalidate in (False, True):
+                # Of a folder, musefs takes all that is in it. Looked at before each run, since
+                # one can come in the place of a file meanwhile.
+                targets = []
+                for f in files.values():
+                    if os.path.isdir(f.filename):
+                        log.warning("musefs: %s is a folder and was not read", f.filename)
+                    else:
+                        targets.append(f.filename)
+                if not targets:
+                    raise MusefsError("folders are in the place of all the selected files")
                 try:
                     result = run_scan(
                         opts.bin,
                         opts.db,
-                        [f.filename for f in files.values()],
+                        targets,
                         revalidate=revalidate,
                         timeout=SCAN_TIMEOUT_SECONDS,
                     )
