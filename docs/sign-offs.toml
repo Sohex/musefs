@@ -716,7 +716,7 @@ alternatives = """
 - A files-only option for `musefs scan` and `revalidate`: it would close the gap, but it is too much for a case this rare. The maintainer decided against it.
 - Leave it undocumented: the guarantees would then promise slightly more than is true.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [change.found_during_work]
 discovered = "A file can become a folder between the plugin's check and the run of `musefs`."
