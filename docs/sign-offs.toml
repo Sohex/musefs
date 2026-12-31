@@ -2257,9 +2257,16 @@ The end-to-end test with a real Lidarr (`scripts/lidarr-e2e/run-e2e.sh`) gets th
 - Syncs that overlap: `--all`, run by hand, with an import that comes while it runs, and an album deleted with its files while its import is synced. The
   first sync is held inside its scan until the second says that it waits. Then the store and the mount have to be as Lidarr has it.
 - A scan that fails on one of two files: an upgrade of an album in which one file is a fragmented M4A, which Lidarr takes if told which track it is, and
-  musefs refuses. The other file is synced, and the refused one's old track keeps its row. A good download afterwards replaces both. The mock metadata has a
-  second track for this part only.
-- A switch of link mode, from symlinks to hard links and back: with a new download, and with the same one again. Each time one track is left, and it plays.
+  musefs refuses. Each of these is checked by itself: the sync exits with 0; it names the refused file; the row of that file's old track is as it was, tags
+  included; and the mount serves the other new file, with its audio and Lidarr's tags. With symlinks the old track still plays too. With hard links Lidarr
+  has deleted its file, so only the row is left. A good download afterwards replaces both, and the mount serves those two and nothing else. The mock
+  metadata has a second track for this part only.
+- A switch of link mode, from symlinks to hard links and back: with a new download, and with the same one again. After each switch the
+  library's entry has to be of the new kind: a symlink that leads to the download, or no symlink and the same inode as the download. The store has to have
+  one row, with the path that goes with that kind (the download's, or the library's), and the mount one file, with the audio of that download.
+  In these switches Lidarr knows the old entry and deletes it before it runs the import script. So they do not meet the script's refusal to put a hard link
+  where a symlink to the same download is, which is for an entry that Lidarr does not delete first. That stays with
+  `test_import_link.py::test_hardlink_mode_refuses_a_symlink_to_the_source`.
 The guarantees page names the test under "Once Lidarr's syncs are done, its tracks are as Lidarr has them" and "The Lidarr plugin removes only what it
 wrote, and keeps what others wrote". What the two promise stays as it is.
 """
@@ -2278,6 +2285,6 @@ alternatives = """
 - Overlaps at random times: may find what nobody thought of, but a failure is hard to repeat, and `test_overlap.py` does so with a simulated Lidarr.
 - A stand-in for `musefs` that fails on one file: no second track needed, but the refusal is not a real one.
 - A script of its own: a failure in one does not hide the other, but Lidarr has to be started twice, and the set-up shared.
-- Nothing: these cases stay tested with a simulated Lidarr only.
+- Nothing: the overlaps and the failing scan stay tested with a simulated Lidarr only, and the switch of link mode not at all.
 """
 signed_off = ""
