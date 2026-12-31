@@ -381,10 +381,11 @@ def _album_art_path(item):
 
 
 def _read_album_art(item, cache, stats):
-    """Return ``(data, mime)`` for the item's album cover, or None. Reads each
-    distinct cover once (cached by realpath). An unreadable or over-cap cover is
-    counted into ``stats.skipped_art`` once and cached as None (matches the
-    legacy ``_prepare_art`` counting before the python-musefs split).
+    """Return ``(path, data, mime)`` for the item's album cover, the path being the
+    canonical one that was read, or None. Reads each distinct cover once (cached by
+    realpath). An unreadable or over-cap cover is counted into
+    ``stats.skipped_art`` once and cached as None (matches the legacy ``_prepare_art``
+    counting before the python-musefs split).
 
     Also size-capped here (not only in sync_one) so a shared over-cap cover is
     counted once per distinct file — the double enforcement is intentional, not
@@ -409,7 +410,7 @@ def _read_album_art(item, cache, stats):
         stats.skipped_art += 1
         cache[key] = None
         return None
-    art = (data, sniff_mime(data, key))
+    art = (key, data, sniff_mime(data, key))
     cache[key] = art
     return art
 
@@ -492,15 +493,19 @@ def build_records(
             delete_keys = sorted(key for key in prev if _fold(key) not in written)
             managed = sorted(prev | keys_now)
         key = realpath_key(item.path)
-        if cover and not _fits(cover[1], key):
-            # No art in the record leaves the pictures that the store has.
-            cover = None
-            skipped.add(realpath_key(_album_art_path(item)))
+        art = None
+        if cover:
+            cover_path, data, mime = cover
+            if _fits(mime, key):
+                art = [ArtImage(data, mime)]
+            else:
+                # No art in the record leaves the pictures that the store has.
+                skipped.add(cover_path)
         records.append(
             Record(
                 key=key,
                 pairs=pairs,
-                art=[ArtImage(*cover)] if cover else None,
+                art=art,
                 delete_keys=delete_keys,
             )
         )
