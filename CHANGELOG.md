@@ -26,8 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
   stored in different ways ([more](https://sohex.github.io/musefs/guide/mounting.html#upper-and-lower-case)).
 
-- **The guide says what `--follow-symlinks` does with hard links**: they are one track with it, and one each without
-  ([more](docs/src/guide/scanning.md#symlinks)). Nothing about that has changed.
+- **The guide says what `--follow-symlinks` does with hard links**: within one target they are one track with it, and one each
+  without ([more](docs/src/guide/scanning.md#symlinks)). Nothing about that has changed.
 
 ## [2.0.0] - 2026-12-30
 

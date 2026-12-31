@@ -390,12 +390,15 @@ A hard link is another name for the same file, and neither name is the real one.
 
 - **Without it, each name is a file of its own**, and gets its own track. The walk comes to each path once, so it has
   no need to ask which file is behind it, and does not `stat` it for that.
-- **With it, the names of one file are one track.** The walk can then come to a file by several ways, and tells by
+- **With it, the names of one file within one scan target are one track.** The walk can then come to a file by several ways, and tells by
   device and inode number that it has been there. Hard links have the same numbers. The track gets the name that the
   walk comes to first.
 
-With the flag, what the store has already goes first (`prefer_tracked`). Another name of a file that has a track gets
-none. If several names have a track each, from a scan without the flag, all of them stay, and `revalidate` and
+Each target is a walk of its own, and knows nothing of the names that are only in another. Two names in two targets,
+neither inside the other, get a track each, whether the targets are scanned in one command or one after the other.
+
+With the flag, what the store has already goes first (`prefer_tracked`). If the walk comes to a name that has a track,
+the other names in that target get none. If several names have a track each, from a scan without the flag, all of them stay, and `revalidate` and
 `scan --force` update each.
 
 Following links and knowing hard links are two different things, and one flag decides both. That is on purpose
@@ -407,7 +410,9 @@ Following links and knowing hard links are two different things, and one flag de
   names in the mount would get one, by the order in which a folder is listed.
 
 When one of two names is deleted, the file is still there under the other. If only the deleted one had a track, the next
-scan moves the track to the other name, as it does for a file that was renamed.
+scan can recognise the other name as a moved file, under the usual conditions
+([Moved and renamed files](../guide/moving-files.md#how-a-moved-file-is-recognised)). A track without a fingerprint, as
+`--checksum none` leaves it, is not recognised: the other name gets a new track, and the edited tags stay on the old one.
 
 ## Scanning
 

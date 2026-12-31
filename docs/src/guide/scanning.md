@@ -120,8 +120,9 @@ track is stored under the path that the link resolves to.
 
 The flag also decides about **hard links**, which are several names for one file. By default each name is a
 track, so a song that is hard-linked from a download folder into your library shows up twice if you scan both.
-With `--follow-symlinks` it gets one track, under the name that the scan finds first. If both have one already,
-both stay. To leave out the downloads instead, [exclude their folder](#leaving-folders-out).
+With `--follow-symlinks` it gets one track, under the name that the scan finds first, but only if both names are
+in the same target: `musefs scan music/` gives one, and `musefs scan music/downloads music/artist` still gives
+two. If both have a track already, both stay. To leave out the downloads instead, [exclude their folder](#leaving-folders-out).
 
 ## Leaving folders out
 

@@ -28,8 +28,8 @@ see the [Release notes](release-notes.md).
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
   stored in different ways ([more](guide/mounting.md#upper-and-lower-case)).
 
-- **The guide says what `--follow-symlinks` does with hard links**: they are one track with it, and one each without
-  ([more](guide/scanning.md#symlinks)). Nothing about that has changed.
+- **The guide says what `--follow-symlinks` does with hard links**: within one target they are one track with it, and one each
+  without ([more](guide/scanning.md#symlinks)). Nothing about that has changed.
 
 - **The rules for stored paths, missing files and links are in one place**
   ([Paths, missing files and links](architecture/tree-scanning.md#paths-missing-files-and-links)), with the reason
