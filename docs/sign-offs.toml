@@ -2219,4 +2219,4 @@ alternatives = """
 - `ScanStats::undone()` with a unit test, and `checked_add` in `serve_ogg_window`: nothing is skipped, but the code changes just before the release.
 - Nothing: the mutation run of #754 stays red. It is not a required check.
 """
-signed_off = ""
+signed_off = "Conor Futro"
