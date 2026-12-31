@@ -2368,18 +2368,36 @@ signed_off = "Conor Futro"
 id = "ruff-reports-unneeded-noqa"
 proposed = 2026-12-31
 change = """
-Ruff's rule `RUF100` is turned on in each `ruff.toml` of the repository. It fails for a `noqa` that silences nothing. The 47 that there are now go: 36 name
-`E402`, and the others `N802` or `N818`. Three lines keep a `noqa` for `F401` alone, which they need.
+Ruff's rule `RUF100` is turned on in each of the five `ruff.toml` files. It fails for a `noqa` that silences nothing. The one for Lidarr selects no rules, so it has
+those that ruff turns on by itself. In ruff 0.16.3 `RUF100` is one of them; now it is named there too, on top of the others.
+The 47 comments that silence nothing go, from 17 Python files: 36 name `E402`, and the others `N802` or `N818`. Three lines keep a `noqa` for `F401` alone, which
+they need. Picard's copy of `musefs_common/errors.py` is made anew with `vendor_to_picard.py`.
 """
 direction = "adds"
 where = [
   "ruff.toml",
   "contrib/beets/ruff.toml",
+  "contrib/lidarr/ruff.toml",
   "contrib/picard/ruff.toml",
   "contrib/python-musefs/ruff.toml",
   "contrib/beets/tests/test_at_size.py",
+  "contrib/beets/tests/test_e2e.py",
   "contrib/beets/tests/test_foreign_tags.py",
+  "contrib/beets/tests/test_plugin.py",
   "contrib/beets/tests/test_read_back.py",
+  "contrib/beets/tests/test_reconcile.py",
+  "contrib/picard/musefs/_core.py",
+  "contrib/picard/musefs/_common/errors.py",
+  "contrib/python-musefs/src/musefs_common/errors.py",
+  "scripts/lidarr-e2e/mock_indexer.py",
+  "scripts/lidarr-e2e/mock_metadata.py",
+  "scripts/lidarr-e2e/mock_qbit.py",
+  "scripts/mock_lidarr.py",
+  "scripts/test_bump_python_version.py",
+  "scripts/test_check_guarantees.py",
+  "scripts/test_check_mutant_anchors.py",
+  "scripts/test_check_sign_offs.py",
+  "scripts/test_release_gate.py",
 ]
 reason = """
 Whoever follows the habit of the repository adds a `noqa` that does nothing, and the check of this file fails for it, as in #976. With the rule, ruff itself
@@ -2426,8 +2444,7 @@ For skipped tests, point 4 of `sign-off-check` goes by the test and no longer by
 before, or if what skips it is no longer the same. It reads which test a marker belongs to: in Rust from the attributes above a `#[test]` function, in Python with
 the `ast` module of the standard library, where a marker can also be for a class or the whole file.
 Where it cannot tell that, as for a test that a macro names or a skip in a helper function, it counts lines as today.
-If only the reason in an `#[ignore = "..."]` is new, on a test that was ignored before, it is listed and does not fail.
-Lints that are allowed (`#[allow]`, `noqa` and so on) are still counted by line.
+A new reason in an `#[ignore = "..."]` still fails, as today. Lints that are allowed (`#[allow]`, `noqa` and so on) are still counted by line.
 """
 direction = "tightens"
 where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
@@ -2436,14 +2453,35 @@ The lines are counted for each file. If one test loses its `#[ignore]` and anoth
 nothing. Many tests that mount have the same line, so this can happen. It was found while looking into #977, and is not known to have happened.
 """
 cost = """
-More code in the check, which can be wrong itself. It is no full parser of Rust: it goes by lines, as `scripts/check_guarantees.py` does. The new reason of an
-ignored test, which fails today, would only be listed.
+More code in the check, which can be wrong itself. It is no full parser of Rust: it goes by lines, as `scripts/check_guarantees.py` does.
 """
 alternatives = """
 - Go on counting lines: no new code, but the gap stays, and the check cannot name the tests that it reports.
 - Do the same for lints: tried on the merges since 2026-12-18, it reported slightly more lines than today (24 and not 21 for all of 2.0.0), and an item
   that is renamed would fail again.
 - A real parser for Rust: exact, but a dependency for one check.
+"""
+signed_off = ""
+
+[[change]]
+id = "a-new-ignore-reason-is-listed"
+proposed = 2026-12-31
+change = """
+If a Rust test was ignored before and still is, and only the text in its `#[ignore = "..."]` is new, point 4 of `sign-off-check` lists it with its file, its name
+and both texts, and does not fail. A condition that changes, as in `#[cfg_attr(..., ignore)]` or `skipif`, still fails. So does any new text in pytest's markers.
+This needs `sign-off-check-goes-by-test`.
+"""
+direction = "loosens"
+where = ["scripts/check_sign_offs.py", "scripts/test_check_sign_offs.py"]
+reason = """
+The text only tells people why the test is ignored and how to run it. The test runs no more and no less than before. A corrected command in it needs an entry
+today. This is not known to have stopped a pull request: it was found while looking into #977.
+"""
+cost = """
+A text that becomes wrong, or no longer says what the test needs, is only listed.
+"""
+alternatives = """
+- Nothing: each new text needs an entry. That is rare so far.
 """
 signed_off = ""
 
@@ -2467,7 +2505,8 @@ entry for in merged pull requests were such tests, in 6 pull requests. None made
 on removed tests would not have made them fail; one test is named by a macro, and would still fail. Issue #977.
 """
 cost = """
-- A new test that no CI job runs is only listed, so someone has to read the list. If a guarantee names it, `scripts/check_guarantees.py` still fails.
+- A new test that no CI job runs is only listed, so someone has to read the list. `scripts/check_guarantees.py` helps only for tests that a guarantee
+  names, and less for Python: there it sees whether a CI command covers the file of the test, and not whether pytest skips the test when it runs.
 - A large pull request that also removes or renames a test needs an entry for its new skipped tests, as today.
 """
 alternatives = """
@@ -2536,10 +2575,13 @@ Old entries can move out of this file, whole and unchanged, to numbered files in
     rules on the form of an entry hold in both, and an id is used once in all of them.
   - An entry in the archive that was not signed in this file first fails. So a signature still counts only if it was made here, in a commit of its own.
   - An entry that was archived is not a new one: it covers no change in a later pull request.
-  - With more than 50 entries in this file, the check prints a reminder to run the script. It does not fail for it.
+  - A new workflow runs when a change of this file lands on the main branch. With more than 50 entries here, it runs the script, pushes the result to a branch that
+    is named for the archive file, such as `archive-sign-offs-0001`, and opens a pull request. If that branch is there already, it does nothing, so there is
+    never a second pull request for the same move. It can be started by hand too. It never merges.
+  - Only the job that does this may write to the repository and to pull requests. It uses the token that GitHub gives each run, and no other secret.
 A move needs no sign-off, since the check shows that nothing was changed. The notes at the top of this file and the conventions say how it goes, and that an entry
 is best looked for by its id, in both places.
-The first move is not part of this change. It comes in a pull request of its own, after this one is merged.
+The first move is not part of this change. The workflow proposes it once this change is merged, since there are more than 50 entries.
 """
 direction = "adds"
 where = [
@@ -2547,6 +2589,7 @@ where = [
   "scripts/test_check_sign_offs.py",
   "scripts/archive_sign_offs.py",
   "scripts/test_archive_sign_offs.py",
+  ".github/workflows/archive-sign-offs.yml",
   "docs/src/contributing/conventions.md",
 ]
 reason = """
@@ -2555,13 +2598,18 @@ entries, and it will get worse. The maintainer asked for a way to archive them. 
 """
 cost = """
 - A decision can be in one of several files. A text that names this file for an old entry points to the wrong one after a move.
-- The reminder can be overlooked, and then the file goes on growing.
-- One more script to keep, and the check has more places to look in.
+- The maintainer has to turn on "Allow GitHub Actions to create and approve pull requests" in the settings of the repository. It holds for all workflows, though
+  each still needs the permission to write to pull requests. Without it the workflow fails, visibly, and nothing is moved.
+- GitHub holds back the CI runs of a pull request that was opened with this token, until someone with write access approves them on its page.
+- A workflow that can push a branch. It runs only for what is on the main branch already.
+- One more script and one more workflow to keep, and the check has more places to look in.
 - The archive grows without end, but nobody has to read it.
 """
 alternatives = """
 - Leave a stub of each old entry here, with a pointer to the full text: all decisions stay in one list, but it still grows, and a stub is not what was signed,
   so the check would need another rule for it and one for the pointers.
+- A reminder in the output of the check, and the script run by hand: no new permission, but it can be overlooked.
+- The same workflow with the token of a GitHub App or of a person: CI runs without approval, but that is one more secret to keep and renew.
 - Fail above 50 entries: it cannot be overlooked, but it stops whichever pull request comes next, which has nothing to do with it.
 - Move 10 at a time: smaller moves, but one is due again after 10 more entries.
 - Move them at each release: easy to remember, but the size then depends on how much is decided between two releases.
