@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use musefs_db::Db;
 
@@ -60,6 +61,65 @@ pub(crate) fn retry_backoff_for(poll_interval: std::time::Duration) -> std::time
             .min(std::time::Duration::from_secs(1))
             .max(std::time::Duration::from_millis(100))
     }
+}
+
+/// How and when a look for edits ended, the refresh that it led to included.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LastLook {
+    pub(super) ended: Instant,
+    pub(super) failed: bool,
+}
+
+impl LastLook {
+    pub(crate) fn now(failed: bool) -> LastLook {
+        LastLook {
+            ended: Instant::now(),
+            failed,
+        }
+    }
+}
+
+/// Records a look that failed when it is dropped, unless it is disarmed. So one that a panic
+/// ended counts as well, and is not tried again at once, over and over.
+struct FailedLook<'a> {
+    last: &'a Mutex<LastLook>,
+    armed: bool,
+}
+
+impl Drop for FailedLook<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *crate::lock::lock_recover(self.last, "last_look") = LastLook::now(true);
+        }
+    }
+}
+
+/// How often an idle mount looks if the poll interval is zero, and the longest it waits
+/// after a look that failed.
+const ONE_SECOND: Duration = Duration::from_secs(1);
+
+/// How often a mount looks for edits while nobody uses it. An interval of zero means that
+/// every request may look; a timer that did the same would never rest.
+fn idle_look_interval(poll_interval: Duration) -> Duration {
+    if poll_interval.is_zero() {
+        ONE_SECOND
+    } else {
+        poll_interval
+    }
+}
+
+/// How long from `now` until an idle mount looks for edits again (#990).
+///
+/// After a failure this is a schedule of its own: when a request may try again is up to
+/// `poll_debounced`, and it need not wait if the poll interval is zero or a lock was poisoned.
+pub(super) fn until_next_look(poll_interval: Duration, last: LastLook, now: Instant) -> Duration {
+    let interval = idle_look_interval(poll_interval);
+    let pause = if last.failed {
+        interval.clamp(Duration::from_millis(100), ONE_SECOND)
+    } else {
+        interval
+    };
+    pause.saturating_sub(now.saturating_duration_since(last.ended))
 }
 
 /// What a mount shows, as [`Musefs::render_entries`] reads it from the store.
@@ -522,7 +582,7 @@ impl Musefs {
                 (tree, moved)
             }
             Err(reason) => {
-                log::warn!(
+                crate::refresh_warn!(
                     "incremental tree mutation failed ({reason:?}); falling back to full rebuild"
                 );
                 let mut entries: Vec<(i64, Arc<str>)> = snap
@@ -579,13 +639,8 @@ impl Musefs {
         {
             return true;
         }
-        if let Some(last_failed) =
-            *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh")
-            && last_failed.elapsed() < self.refresh_retry_backoff
-        {
-            return true;
-        }
-        false
+        let last = *crate::lock::lock_recover(&self.last_look, "last_look");
+        last.failed && last.ended.elapsed() < self.refresh_retry_backoff
     }
 
     /// Cheap, synchronous "is a `data_version` poll worth dispatching?" predicate
@@ -602,6 +657,20 @@ impl Musefs {
         !self.poll_debounced()
     }
 
+    /// How long until a mount that nobody uses should look for edits: zero if it is due.
+    /// It counts from the end of the last look, whoever started that one.
+    pub fn until_next_look(&self) -> Duration {
+        let last = *crate::lock::lock_recover(&self.last_look, "last_look");
+        until_next_look(self.poll_interval, last, Instant::now())
+    }
+
+    /// How long to leave a look that was just started before asking
+    /// [`until_next_look`](Self::until_next_look) again, which does not know of it until it
+    /// has ended. Never zero.
+    pub fn look_again_after(&self) -> Duration {
+        idle_look_interval(self.poll_interval).min(ONE_SECOND)
+    }
+
     /// See `poll_refresh_notify`; this is the no-callback form.
     pub fn poll_refresh(&self) -> Result<bool> {
         self.poll_refresh_notify(|_: Invalidation| {})
@@ -615,7 +684,19 @@ impl Musefs {
     ///
     /// Single-flighted: if a rebuild is already in progress, concurrent callers
     /// return `Ok(false)` immediately.
-    pub fn poll_refresh_notify(&self, mut on_changed: impl FnMut(Invalidation)) -> Result<bool> {
+    pub fn poll_refresh_notify(&self, on_changed: impl FnMut(Invalidation)) -> Result<bool> {
+        // Here, so that no way to fail can leave it out: without it, every metadata op would
+        // start another refresh for as long as they fail (#369, #996).
+        let mut failed = FailedLook {
+            last: &self.last_look,
+            armed: true,
+        };
+        let refreshed = self.refresh_if_edited(on_changed);
+        failed.armed = refreshed.is_err();
+        refreshed
+    }
+
+    fn refresh_if_edited(&self, mut on_changed: impl FnMut(Invalidation)) -> Result<bool> {
         // The debounce / backoff gate is shared with the cheap `poll_due`
         // pre-check the FUSE layer runs on the dispatch thread (#89).
         // A poisoned VFS-state lock scheduled a full rebuild: do it now,
@@ -637,25 +718,13 @@ impl Musefs {
         if self.poll_debounced() {
             return Ok(false);
         }
-        // Stamp the failure on a broken data_version read too: it propagates before
-        // the `refreshing` CAS, so without this stamp a persistently broken poll
-        // connection re-dispatches a fast-failing poll on every metadata op, never
-        // arming the backoff the rebuild-error paths below rely on (#369).
-        let version_read = if self.force_poll_read_error.load(Ordering::Acquire) {
+        let version = if self.force_poll_read_error.load(Ordering::Acquire) {
             Err(CoreError::DerivedStateStale(
                 "forced poll-read failure".to_string(),
             ))
         } else {
             self.pool.with_poll(|db| Ok(db.data_version()?))
-        };
-        let version = match version_read {
-            Ok(v) => v,
-            Err(err) => {
-                *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
-                    Some(std::time::Instant::now());
-                return Err(err);
-            }
-        };
+        }?;
         if version == self.last_data_version.load(Ordering::Acquire) {
             self.stamp_successful_poll();
             return Ok(false);
@@ -684,56 +753,50 @@ impl Musefs {
             return self.force_full_rebuild(&mut on_changed);
         }
 
-        match self.rebuild_incremental() {
-            Ok(Some(out)) => {
-                // O(changed) cache maintenance: drop exactly the removed tracks. No other
-                // puts one back: see `uncache_if_gone`.
-                for &id in &out.removed {
-                    self.cache.remove(id);
-                    self.size_cache.remove(&id);
-                }
-                // Any logged id, not just a ChangeSet entry: an open handle
-                // caches its resolved layout — path and backing stamp included —
-                // until the generation moves, and a retarget rewrites exactly
-                // those while leaving the render key and content_version alone
-                // (#679). Re-resolving is a cheap cache hit when nothing moved.
-                if out.any_logged {
-                    self.retire_and_notify(&mut on_changed);
-                }
-                self.last_seq.store(out.new_seq, Ordering::Release);
-                self.last_data_version.store(version, Ordering::Release);
-                if out.any_logged {
-                    self.refresh_gen.fetch_add(1, Ordering::AcqRel);
-                }
-                self.stamp_successful_poll();
-                Ok(true)
+        if let Some(out) = self.rebuild_incremental()? {
+            // O(changed) cache maintenance: drop exactly the removed tracks. No other
+            // puts one back: see `uncache_if_gone`.
+            for &id in &out.removed {
+                self.cache.remove(id);
+                self.size_cache.remove(&id);
             }
-            Ok(None) => {
-                // Ring gap: the mount slept past CHANGELOG_CAP changes (or the ring
-                // was truncated). Take the retained full path — correct by
-                // construction, and a bulk change wants a full rebuild anyway.
-                log::info!("changelog gap; falling back to full refresh");
-                self.gap_fallbacks.fetch_add(1, Ordering::AcqRel);
-                let new_seq = self
-                    .pool
-                    .with(|db| Ok(db.changelog_since(i64::MAX)?.max_seq))?;
-                if let Err(err) = self.rebuild_full(false) {
-                    *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
-                        Some(std::time::Instant::now());
-                    return Err(err);
-                }
-                self.tell_of_full_rebuild(&mut on_changed);
-                self.last_seq.store(new_seq, Ordering::Release);
-                self.last_data_version.store(version, Ordering::Release);
+            // Any logged id, not just a ChangeSet entry: an open handle
+            // caches its resolved layout — path and backing stamp included —
+            // until the generation moves, and a retarget rewrites exactly
+            // those while leaving the render key and content_version alone
+            // (#679). Re-resolving is a cheap cache hit when nothing moved.
+            if out.any_logged {
+                self.retire_and_notify(&mut on_changed);
+            }
+            self.last_seq.store(out.new_seq, Ordering::Release);
+            self.last_data_version.store(version, Ordering::Release);
+            if out.any_logged {
                 self.refresh_gen.fetch_add(1, Ordering::AcqRel);
-                self.stamp_successful_poll();
-                Ok(true)
             }
-            Err(err) => {
-                *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
-                    Some(std::time::Instant::now());
-                Err(err)
+            self.stamp_successful_poll();
+            Ok(true)
+        } else {
+            // Ring gap: the mount slept past CHANGELOG_CAP changes (or the ring
+            // was truncated). Take the retained full path — correct by
+            // construction, and a bulk change wants a full rebuild anyway.
+            log::info!("changelog gap; falling back to full refresh");
+            self.gap_fallbacks.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            if self.force_gap_read_error.load(Ordering::Acquire) {
+                return Err(CoreError::DerivedStateStale(
+                    "forced changelog-read failure".to_string(),
+                ));
             }
+            let new_seq = self
+                .pool
+                .with(|db| Ok(db.changelog_since(i64::MAX)?.max_seq))?;
+            self.rebuild_full(false)?;
+            self.tell_of_full_rebuild(&mut on_changed);
+            self.last_seq.store(new_seq, Ordering::Release);
+            self.last_data_version.store(version, Ordering::Release);
+            self.refresh_gen.fetch_add(1, Ordering::AcqRel);
+            self.stamp_successful_poll();
+            Ok(true)
         }
     }
 
@@ -777,7 +840,7 @@ impl Musefs {
         if !self.poll_interval.is_zero() {
             *crate::lock::lock_recover(&self.last_poll, "last_poll") = std::time::Instant::now();
         }
-        *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") = None;
+        *crate::lock::lock_recover(&self.last_look, "last_look") = LastLook::now(false);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -788,6 +851,11 @@ impl Musefs {
     #[cfg(test)]
     pub(crate) fn force_poll_read_errors_for_test(&self, fail: bool) {
         self.force_poll_read_error.store(fail, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_gap_read_errors_for_test(&self, fail: bool) {
+        self.force_gap_read_error.store(fail, Ordering::Release);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -811,8 +879,8 @@ impl Musefs {
         self.gap_fallbacks.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    pub(crate) fn mark_needs_rebuild_for_test(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_needs_rebuild_for_test(&self) {
         self.needs_rebuild
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -836,6 +904,20 @@ impl Musefs {
         self.tree.load().inode_of_track(track_id)
     }
 
+    /// When the last look for edits ended, if it failed. A test that sees this move has seen
+    /// another try.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_failed_look_for_test(&self) -> Option<Instant> {
+        let last = *crate::lock::lock_recover(&self.last_look, "last_look");
+        last.failed.then_some(last.ended)
+    }
+
+    /// When the last look for edits ended, whether it failed or not.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_look_for_test(&self) -> Instant {
+        crate::lock::lock_recover(&self.last_look, "last_look").ended
+    }
+
     /// Backdates `last_poll` so the next `poll_refresh` is past the debounce
     /// window, letting tests cross the window deterministically without sleeping.
     #[cfg(any(test, feature = "test-support"))]
@@ -850,8 +932,7 @@ impl Musefs {
     /// tests exercising `poll_due`'s backoff branch without a real failure.
     #[cfg(test)]
     pub(crate) fn fail_refresh_now_for_test(&self) {
-        *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") =
-            Some(std::time::Instant::now());
+        *crate::lock::lock_recover(&self.last_look, "last_look") = LastLook::now(true);
     }
 
     /// Backdates the failed-refresh stamp past the retry-backoff window so the
@@ -861,6 +942,9 @@ impl Musefs {
         let past = std::time::Instant::now()
             .checked_sub(self.refresh_retry_backoff)
             .expect("refresh_retry_backoff exceeds monotonic clock base");
-        *crate::lock::lock_recover(&self.last_failed_refresh, "last_failed_refresh") = Some(past);
+        *crate::lock::lock_recover(&self.last_look, "last_look") = LastLook {
+            ended: past,
+            failed: true,
+        };
     }
 }

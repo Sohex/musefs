@@ -1070,6 +1070,7 @@ dependencies = [
  "musefs-fuse",
  "musefs-latencyfs",
  "ogg",
+ "rusqlite",
  "rustix",
  "sha2",
  "tempfile",

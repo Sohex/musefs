@@ -229,7 +229,7 @@ exclude_re = [
     'musefs-core/src/ogg_index\.rs:501:15: replace < with <= in serve_ogg_window',
 
     # Phase 4 poll debounce (#89) — equivalent `<`->`<=` on the two wall-clock
-    # gates (`last_poll.elapsed() < poll_interval`, `last_failed.elapsed() <
+    # gates (`last_poll.elapsed() < poll_interval`, `last.ended.elapsed() <
     # refresh_retry_backoff`), now shared by `poll_due` (advisory pre-check) and
     # `poll_refresh_notify` (authoritative) via the `poll_debounced` helper. The
     # operators differ only when `Instant::elapsed()` equals the bound at the exact
@@ -529,7 +529,7 @@ exclude_re = [
     # guard: count=2
     'replace \+ with - in queue_next_entry',
     # guard: op="+" fn="queue_next_entry" rows=1
-    'musefs-fuse/src/lib\.rs:1477:50: replace \+ with \* in queue_next_entry',
+    'musefs-fuse/src/lib\.rs:1479:50: replace \+ with \* in queue_next_entry',
     # guard: count=2
     'replace \+ with \* in finish_plus_round',
     # guard: count=2
@@ -538,7 +538,7 @@ exclude_re = [
     'replace StatelessListings::with_cap -> StatelessListings with Default::default',
     'replace > with < in StatelessListings::insert',
     # and tests that wait for a refresh wait for ever, if there is none.
-    'replace MusefsFs::fire_poll_refresh with \(\)',
+    'replace Refresher::fire_if with \(\)',
     # guard: count=1
-    'musefs-fuse/src/lib\.rs:\d+:12: delete ! in MusefsFs::fire_poll_refresh',
+    'musefs-fuse/src/lib\.rs:(1775):12: delete ! in Refresher::fire_if',
 ]

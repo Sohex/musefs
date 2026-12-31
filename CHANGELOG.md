@@ -14,6 +14,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A mount takes up edits while nobody uses it** ([#990](https://github.com/Sohex/musefs/issues/990)). It only looked for them when
+  something used it, and that first listing still had the old names. It now looks every `--poll-interval-ms`, or once a second
+  if that is `0`. [More in the guide](https://sohex.github.io/musefs/guide/tuning.html#how-soon-edits-show-up).
+
+- **Warnings about failed refreshes are limited to 10 in 30 seconds** ([#990](https://github.com/Sohex/musefs/issues/990)), apart from
+  the limit for failed reads. The rest show with `-vv`.
+
+- **A failed refresh is no longer tried again at once on a case-insensitive mount**
+  ([#996](https://github.com/Sohex/musefs/issues/996)), the default on macOS. While the store could not be read, each listing
+  or lookup could start another rebuild of the whole tree. Requests now wait up to a second first, as on other mounts. The
+  same goes for two rarer failures on any mount. With `--poll-interval-ms 0` there is still no wait.
+
 - **Closing a file after a crash inside a read of it can no longer end the mount.** No bug that
   would set this off is known.
 

@@ -243,12 +243,22 @@ in a store written with its constraints off,
 [#760](https://github.com/Sohex/musefs/issues/760)), it
 falls back to a full tree rebuild — correct by construction, and a bulk
 change wants one anyway. The new version stamp is committed **only after** a
-successful rebuild; failures arm a retry backoff.
+successful rebuild. After any look or refresh that failed, a panic included, metadata ops start no
+other for the poll interval, but at least 100 ms and at most a second
+([#996](https://github.com/Sohex/musefs/issues/996)). There is no such pause with an interval of `0`,
+or while a rebuild after a poisoned lock is still to be done.
 
 ### What the kernel is told
 
 The FUSE layer fires `poll_refresh` on metadata ops (`lookup`, `readdir`,
-…) off the dispatch thread, so external edits appear **without remounting**.
+…) off the dispatch thread, so external edits appear **without remounting**. The op that
+fires it is answered from the old tree. It cannot wait: dropping a name takes a lock that the
+kernel holds until the op is answered. So a timer (`IdleLooks`) fires it as well, on the same
+lane, and a mount that nobody uses takes up edits too
+([#990](https://github.com/Sohex/musefs/issues/990)). A listing that comes before that refresh is
+over may still have the old names. When it is due is up to
+`Musefs::until_next_look`: an interval after the last look, or a pause of at most a second after
+one that failed, of which the lane tells it.
 Polling is debounced (`--poll-interval-ms`) and rebuilds are single-flighted:
 a metadata-op storm costs at most one rebuild per interval. What a refresh reports
 is passed on to the kernel, which drops the cached attributes and pages of a file

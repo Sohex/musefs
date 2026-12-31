@@ -6,7 +6,9 @@
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use threadpool::ThreadPool;
@@ -27,7 +29,7 @@ use musefs_core::Invalidation;
 use musefs_core::Musefs;
 use musefs_core::TreeSnapshot;
 use musefs_core::convert::usize_from;
-use musefs_core::serve_warn;
+use musefs_core::{refresh_warn, serve_warn};
 use std::num::NonZeroU64;
 
 mod convert;
@@ -1726,6 +1728,157 @@ impl Drop for PollPendingGuard {
     }
 }
 
+/// Has the store looked at for edits, and the kernel told of them. The requests that reach
+/// musefs start it, and so does [`IdleLooks`].
+struct Refresher {
+    core: Arc<Musefs>,
+    /// Store-refresh tasks, on a lane of their own (#694). A metadata backlog on the
+    /// worker pool cannot delay them, and they never run in place on the dispatch
+    /// thread, where `poll_refresh_notify`'s `inval_inode` notifications would be
+    /// written to the very channel fuser is reading.
+    lane: ThreadPool,
+    /// Single-flight gate for `fire`: at most one poll task is queued/running at a
+    /// time, so a metadata-op storm can't flood the lane (#89).
+    pending: Arc<AtomicBool>,
+    // Set once, right after the session is created (the fs is moved into the
+    // session, so the notifier can only be obtained afterward via this shared cell).
+    notifier: Arc<OnceLock<Notifier>>,
+    sent_attrs: Arc<SentAttrs>,
+    /// Wakes [`IdleLooks`] when a refresh has failed.
+    idle: Sender<Idle>,
+}
+
+impl Refresher {
+    /// Fire `poll_refresh` on the refresh lane (off the dispatch thread), but only
+    /// when due: a cheap synchronous `poll_due()` check gates submission so a
+    /// metadata-op storm doesn't flood the lane, and a `pending` single-flight
+    /// gate bounds in-flight poll tasks to one (#89). The refresh has the kernel drop
+    /// what it cached of everything that changed.
+    ///
+    /// Dropping a name waits for the kernel's lock on its folder, which a `lookup` or
+    /// `readdir` holds until musefs answers it. Those are answered by the dispatch
+    /// thread and the pool, so the refresh lane may wait for them, and neither of those
+    /// two may ever wait for the refresh.
+    fn fire(&self) {
+        self.fire_if(|| true);
+    }
+
+    /// [`fire`](Self::fire) for the timer, which keeps its pause where a request need not:
+    /// after some failures `poll_due` lets one try again at once.
+    fn fire_when_idle(&self) {
+        self.fire_if(|| self.core.until_next_look().is_zero());
+    }
+
+    /// `still_due` is asked once the gate is taken. No refresh can end from then on, so one that
+    /// a request started, and that failed since the caller looked, is not missed.
+    fn fire_if(&self, still_due: impl FnOnce() -> bool) {
+        if !self.core.poll_due() {
+            return;
+        }
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return; // a poll task is already queued/running
+        }
+        // Build the gate guard before enqueuing and move it into the closure: if
+        // `execute` ever fails to run the job (a dead worker pool), dropping the
+        // un-run closure drops the guard and clears `pending`, so the gate
+        // can't stick `true` forever and silently disable refresh (#369).
+        let guard = PollPendingGuard(Arc::clone(&self.pending));
+        if !still_due() {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let notifier = Arc::clone(&self.notifier);
+        let sent = Arc::clone(&self.sent_attrs);
+        let idle = self.idle.clone();
+        execute_guarded(&self.lane, "poll_refresh_notify", move || {
+            let _guard = guard;
+            let mut failed = TellFailed { idle, armed: true };
+            if let Err(e) = core.poll_refresh_notify(|what| drop_cached(&notifier, &sent, &what)) {
+                refresh_warn!("poll_refresh_notify failed: {e}");
+            } else {
+                failed.armed = false;
+            }
+        });
+    }
+}
+
+/// What [`IdleLooks`] is told.
+enum Idle {
+    Begin,
+    /// A refresh failed, so the next try may be due long before the interval is over.
+    Failed,
+    End,
+}
+
+/// Tells [`IdleLooks`] of a refresh that failed when it is dropped, unless it is disarmed. So
+/// it is told of one that a panic ended as well.
+struct TellFailed {
+    idle: Sender<Idle>,
+    armed: bool,
+}
+
+impl Drop for TellFailed {
+    fn drop(&mut self) {
+        if self.armed {
+            // Nobody is left to tell after the unmount.
+            let _ = self.idle.send(Idle::Failed);
+        }
+    }
+}
+
+/// The timer of a mount that nobody uses (#990). Without it only a request has the mount look
+/// for edits, and is answered from the tree of before them, however long ago they were.
+///
+/// It only starts what a request would start, on the same lane, so it never waits for a
+/// refresh or for the kernel.
+struct IdleLooks {
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IdleLooks {
+    /// It waits to be told to begin: a refresh before the session has its notifier would tell
+    /// the kernel nothing.
+    fn new(refresher: Arc<Refresher>, told: Receiver<Idle>) -> IdleLooks {
+        let thread = std::thread::Builder::new()
+            .name("musefs-idle".to_string())
+            .spawn(move || {
+                if let Ok(Idle::Begin) = told.recv() {
+                    look_when_due(&refresher, &told);
+                }
+            })
+            .expect("the thread that looks for edits could not be started");
+        IdleLooks {
+            thread: Some(thread),
+        }
+    }
+
+    /// Returns once the thread is gone, and with it its hold on the store.
+    fn stop(&mut self, tell: &Sender<Idle>) {
+        // It fails only if the thread is gone already.
+        let _ = tell.send(Idle::End);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Look for edits whenever it is time, until told to end.
+fn look_when_due(refresher: &Refresher, told: &Receiver<Idle>) {
+    let mut wait = refresher.core.until_next_look();
+    while let Err(RecvTimeoutError::Timeout) | Ok(Idle::Failed) = told.recv_timeout(wait) {
+        // A request may have looked in the meantime, and then it is not time yet.
+        wait = refresher.core.until_next_look();
+        if wait.is_zero() {
+            refresher.fire_when_idle();
+            wait = refresher.core.look_again_after();
+        }
+    }
+}
+
 /// Cap on concurrently outstanding foreground reads (#308). Every FUSE `read`
 /// reserves a slot on the dispatch thread *before* enqueuing onto the unbounded
 /// pool queue; over the cap the read is rejected with `EAGAIN` rather than
@@ -1772,23 +1925,15 @@ struct MusefsFs {
     core: Arc<Musefs>,
     /// Offloaded ops, behind the metadata admission gate (#694).
     pool: Workers,
-    /// Store-refresh tasks, on a lane of their own (#694). A metadata backlog on
-    /// `pool` cannot delay them, and they never run in place on the dispatch
-    /// thread, where `poll_refresh_notify`'s `inval_inode` notifications would be
-    /// written to the very channel fuser is reading.
-    refresh: ThreadPool,
+    refresher: Arc<Refresher>,
+    /// Has the mount look for edits while nobody uses it (#990).
+    idle_looks: IdleLooks,
     /// Files of the library being closed (#863).
     closes: CloseLane,
     uid: u32,
     gid: u32,
     mount_time: SystemTime,
     config: FuseConfig,
-    // Set once, right after the session is created (the fs is moved into the
-    // session, so the notifier can only be obtained afterward via this shared cell).
-    notifier: Arc<OnceLock<Notifier>>,
-    /// Single-flight gate for `fire_poll_refresh`: at most one poll task is
-    /// queued/running at a time, so a metadata-op storm can't flood the pool (#89).
-    poll_pending: Arc<AtomicBool>,
     /// Per-OS kernel-passthrough state (live backing registrations + sticky
     /// disable on Linux; a no-op marker elsewhere).
     passthrough: platform::passthrough::PassthroughState,
@@ -1861,9 +2006,11 @@ const REFRESH_AT_UNMOUNT: (Duration, u32) = (Duration::from_millis(5), 1000);
 /// want the store for something else, so a refresh that is still running is waited for (#867).
 impl Drop for MusefsFs {
     fn drop(&mut self) {
+        // First, or it could start another refresh.
+        self.idle_looks.stop(&self.refresher.idle);
         let (pause, times) = REFRESH_AT_UNMOUNT;
         for _ in 0..times {
-            if !self.poll_pending.load(Ordering::Acquire) {
+            if !self.refresher.pending.load(Ordering::Acquire) {
                 return;
             }
             std::thread::sleep(pause);
@@ -1895,6 +2042,19 @@ impl MusefsFs {
         let dir_handle_cap = configured_dir_handle_cap(&config);
         let stateless_listings =
             StatelessListings::with_cap(configured_stateless_listing_cap(&config));
+        let sent_attrs = Arc::new(SentAttrs::default());
+        let (idle, told) = channel();
+        let refresher = Arc::new(Refresher {
+            core: Arc::clone(&core),
+            lane: threadpool::Builder::new()
+                .num_threads(1)
+                .thread_name("musefs-refresh".to_string())
+                .build(),
+            pending: Arc::new(AtomicBool::new(false)),
+            notifier: Arc::new(OnceLock::new()),
+            sent_attrs: Arc::clone(&sent_attrs),
+            idle,
+        });
         MusefsFs {
             core,
             // `ThreadPool`'s queue is unbounded, so nothing reaches it ungated:
@@ -1905,17 +2065,13 @@ impl MusefsFs {
             // #616). `max_background` (set in `init`) separately caps the
             // kernel's background/readahead requests.
             pool,
-            refresh: threadpool::Builder::new()
-                .num_threads(1)
-                .thread_name("musefs-refresh".to_string())
-                .build(),
+            idle_looks: IdleLooks::new(Arc::clone(&refresher), told),
+            refresher,
             closes: CloseLane::new(),
             uid: config.uid,
             gid: config.gid,
             mount_time,
             config,
-            notifier: Arc::new(OnceLock::new()),
-            poll_pending: Arc::new(AtomicBool::new(false)),
             passthrough: platform::passthrough::PassthroughState::new(structure_only),
             dir_handles: Arc::new(Mutex::new(DirHandles::default())),
             stateless_listings: Arc::new(Mutex::new(stateless_listings)),
@@ -1923,7 +2079,7 @@ impl MusefsFs {
             dir_handle_rejections: Arc::new(AtomicU64::new(0)),
             dir_handle_cap,
             readdirplus_calls: Arc::new(AtomicU64::new(0)),
-            sent_attrs: Arc::new(SentAttrs::default()),
+            sent_attrs,
             inflight_reads: Arc::new(AtomicUsize::new(0)),
             read_errors: Arc::new(AtomicU64::new(0)),
             metrics_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1932,44 +2088,11 @@ impl MusefsFs {
     }
 
     fn notifier_cell(&self) -> Arc<OnceLock<Notifier>> {
-        Arc::clone(&self.notifier)
+        Arc::clone(&self.refresher.notifier)
     }
 
-    /// Fire `poll_refresh` on the refresh lane (off the dispatch thread), but only
-    /// when due: a cheap synchronous `poll_due()` check gates submission so a
-    /// metadata-op storm doesn't flood the pool, and a `poll_pending` single-flight
-    /// gate bounds in-flight poll tasks to one (#89). The refresh has the kernel drop
-    /// what it cached of everything that changed.
-    ///
-    /// Dropping a name waits for the kernel's lock on its folder, which a `lookup` or
-    /// `readdir` holds until musefs answers it. Those are answered by the dispatch
-    /// thread and the pool, so the refresh lane may wait for them, and neither of those
-    /// two may ever wait for the refresh.
     fn fire_poll_refresh(&self) {
-        if !self.core.poll_due() {
-            return;
-        }
-        if self
-            .poll_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return; // a poll task is already queued/running
-        }
-        // Build the gate guard before enqueuing and move it into the closure: if
-        // `execute` ever fails to run the job (a dead worker pool), dropping the
-        // un-run closure drops the guard and clears `poll_pending`, so the gate
-        // can't stick `true` forever and silently disable refresh (#369).
-        let guard = PollPendingGuard(Arc::clone(&self.poll_pending));
-        let core = Arc::clone(&self.core);
-        let notifier = Arc::clone(&self.notifier);
-        let sent = Arc::clone(&self.sent_attrs);
-        execute_guarded(&self.refresh, "poll_refresh_notify", move || {
-            let _guard = guard;
-            if let Err(e) = core.poll_refresh_notify(|what| drop_cached(&notifier, &sent, &what)) {
-                log::warn!("poll_refresh_notify failed: {e}");
-            }
-        });
+        self.refresher.fire();
     }
 
     /// Assemble and render the `.musefs-metrics/metrics` body (#394). Best-effort:
@@ -2773,8 +2896,10 @@ pub fn mount_with(
     let mode = core.mode();
     let fs = MusefsFs::new(core, config);
     let cell = fs.notifier_cell();
+    let begin = fs.refresher.idle.clone();
     let session = new_session(fs, mountpoint, fs_name, allow_other)?;
     let _ = cell.set(session.notifier());
+    let _ = begin.send(Idle::Begin);
     let bg = session.spawn()?;
     // Mount succeeded and the session is serving: surface what was mounted so an
     // empty or wrong DB is distinguishable from a correctly serving one (#522).
@@ -2819,11 +2944,13 @@ pub fn spawn_shared(
     let allow_other = config.allow_other;
     let fs = MusefsFs::over(core, config);
     let cell = fs.notifier_cell();
+    let begin = fs.refresher.idle.clone();
     let session = new_session(fs, mountpoint, fs_name, allow_other)?;
     // Set the notifier BEFORE `spawn()` starts the dispatch thread, so the first
     // request can't observe an empty cell. `session.notifier()` and the spawned
     // session's notifier clone the same channel sender, so they're equivalent.
     let _ = cell.set(session.notifier());
+    let _ = begin.send(Idle::Begin);
     session.spawn()
 }
 
@@ -3325,19 +3452,19 @@ mod tests {
     fn fire_poll_refresh_single_flights_when_pending() {
         let (_d, fs) = test_fs();
         // Simulate a poll already in flight; the gate must reject new submissions.
-        fs.poll_pending.store(true, Ordering::SeqCst);
-        let queued = fs.refresh.queued_count();
-        let active = fs.refresh.active_count();
+        fs.refresher.pending.store(true, Ordering::SeqCst);
+        let queued = fs.refresher.lane.queued_count();
+        let active = fs.refresher.lane.active_count();
         for _ in 0..50 {
             fs.fire_poll_refresh();
         }
         assert_eq!(
-            fs.refresh.queued_count(),
+            fs.refresher.lane.queued_count(),
             queued,
             "no task should be queued"
         );
         assert_eq!(
-            fs.refresh.active_count(),
+            fs.refresher.lane.active_count(),
             active,
             "no task should be started"
         );
@@ -3381,7 +3508,7 @@ mod tests {
     #[test]
     fn an_unmount_waits_for_a_refresh() {
         let (_d, fs) = test_fs();
-        let pending = Arc::clone(&fs.poll_pending);
+        let pending = Arc::clone(&fs.refresher.pending);
         pending.store(true, Ordering::SeqCst);
         let refresh = {
             let pending = Arc::clone(&pending);
@@ -3395,14 +3522,56 @@ mod tests {
         refresh.join().unwrap();
     }
 
+    /// A request's refresh can fail after the timer saw that it was time, and before it takes the
+    /// gate. The interval is zero, so a request may try again at once.
+    #[test]
+    fn the_timer_keeps_its_pause_if_a_refresh_failed_since_it_looked() {
+        let (_d, fs) = test_fs();
+        let refresher = &fs.refresher;
+        fs.core.force_rebuild_errors_for_test(true);
+        fs.core.mark_needs_rebuild_for_test();
+        let last_failure = || {
+            refresher.lane.join();
+            fs.core.last_failed_look_for_test()
+        };
+        assert!(last_failure().is_none());
+
+        // The timer has seen that it is time. Then the request comes.
+        fs.fire_poll_refresh();
+        let failed = last_failure();
+        assert!(failed.is_some());
+        assert!(fs.core.poll_due(), "a request may try again at once");
+        refresher.fire_when_idle();
+        assert_eq!(last_failure(), failed, "the timer tried again at once");
+
+        // It gave the gate back, and tries again once the pause is over.
+        std::thread::sleep(fs.core.until_next_look());
+        refresher.fire_when_idle();
+        assert!(last_failure() > failed);
+    }
+
+    /// Asked any earlier, the answer could be out of date by the time the gate is taken.
+    #[test]
+    fn whether_it_is_still_time_is_asked_with_the_gate_taken() {
+        let (_d, fs) = test_fs();
+        let pending = || fs.refresher.pending.load(Ordering::SeqCst);
+        let mut asked = false;
+        fs.refresher.fire_if(|| {
+            asked = pending();
+            false
+        });
+        assert!(asked);
+        assert!(!pending(), "the gate stays taken");
+    }
+
     #[test]
     fn fire_poll_refresh_clears_gate_after_task() {
         let (_d, fs) = test_fs();
-        assert!(!fs.poll_pending.load(Ordering::SeqCst));
+        assert!(!fs.refresher.pending.load(Ordering::SeqCst));
         fs.fire_poll_refresh(); // poll_due() true (zero interval): gate taken, task runs
-        fs.refresh.join(); // block until the poll task completes
+        fs.refresher.lane.join(); // block until the poll task completes
         assert!(
-            !fs.poll_pending.load(Ordering::SeqCst),
+            !fs.refresher.pending.load(Ordering::SeqCst),
             "guard must clear the gate after the task finishes"
         );
     }
@@ -3815,7 +3984,7 @@ mod tests {
     #[test]
     fn unmounting_waits_for_a_refresh() {
         let (_dir, fs, _) = test_snapshot();
-        let running = Arc::clone(&fs.poll_pending);
+        let running = Arc::clone(&fs.refresher.pending);
         running.store(true, Ordering::Release);
         let refresh = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));

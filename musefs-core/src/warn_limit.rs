@@ -112,14 +112,28 @@ impl WarnLimiter {
 /// The one process-wide limiter for serve-path failure warns.
 static SERVE_WARN_LIMITER: WarnLimiter = WarnLimiter::new();
 
+/// The one for refreshes that fail (#990). A mount looks for edits by itself, so a store that
+/// cannot be read would have it warn once a second for as long as that lasts. Its own, or
+/// that alone would use up what reads that fail have.
+static REFRESH_WARN_LIMITER: WarnLimiter = WarnLimiter::new();
+
 /// Ask `SERVE_WARN_LIMITER` what to do with one serve-path warn, now.
 /// Public as the decision half of [`serve_warn!`](crate::serve_warn), which
 /// owns the emit half; nothing else should need it.
 pub fn decide() -> WarnDecision {
-    let now = std::time::SystemTime::now()
+    SERVE_WARN_LIMITER.decide(unix_seconds())
+}
+
+/// [`decide`] for a warning about a refresh: the decision half of
+/// [`refresh_warn!`](crate::refresh_warn).
+pub fn decide_refresh() -> WarnDecision {
+    REFRESH_WARN_LIMITER.decide(unix_seconds())
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    SERVE_WARN_LIMITER.decide(now)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Emit a serve-path failure warn through the process-wide limiter, at the
@@ -136,13 +150,33 @@ pub fn decide() -> WarnDecision {
 #[macro_export]
 macro_rules! serve_warn {
     ($($arg:tt)+) => {
-        match $crate::warn_limit::decide() {
+        $crate::__limited_warn!($crate::warn_limit::decide(), "serve-path", $($arg)+)
+    };
+}
+
+/// [`serve_warn!`] for a refresh that failed or took the slow way, with a budget of its own.
+#[macro_export]
+macro_rules! refresh_warn {
+    ($($arg:tt)+) => {
+        $crate::__limited_warn!($crate::warn_limit::decide_refresh(), "refresh", $($arg)+)
+    };
+}
+
+/// What [`serve_warn!`] and [`refresh_warn!`] share: how a warning is written once its limiter
+/// has decided. `$kind` is a literal that says which warnings were left out.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __limited_warn {
+    ($decision:expr, $kind:literal, $($arg:tt)+) => {
+        match $decision {
             $crate::warn_limit::WarnDecision::Log { suppressed: 0 } => {
                 $crate::warn_limit::__log::warn!($($arg)+);
             }
             $crate::warn_limit::WarnDecision::Log { suppressed } => {
                 $crate::warn_limit::__log::warn!(
-                    "{} ({} similar serve-path warnings suppressed in the last {}s)",
+                    ::core::concat!(
+                        "{} ({} similar ", $kind, " warnings suppressed in the last {}s)"
+                    ),
                     ::core::format_args!($($arg)+),
                     suppressed,
                     $crate::warn_limit::WARN_WINDOW_SECS,
@@ -369,6 +403,34 @@ mod tests {
             msgs.iter()
                 .any(|m| m == "over-budget suffix probe payload (over warn budget)"),
             "expected a downgraded record with the exact suffix, got {msgs:?}"
+        );
+    }
+
+    /// If their clock stood still, no warning would come back after the first window.
+    #[test]
+    fn the_limits_go_by_the_clock() {
+        let now = || {
+            let since = std::time::UNIX_EPOCH.elapsed().unwrap();
+            since.as_secs()
+        };
+        let before = now();
+        let read = unix_seconds();
+        assert!((before..=now()).contains(&read), "{read}, not {before}");
+    }
+
+    /// A decision for each of the two kinds, as its macro writes it.
+    #[test]
+    fn a_warning_says_which_kind_was_left_out_and_how_many() {
+        install_capture_logger();
+        let after = || WarnDecision::Log { suppressed: 7 };
+        crate::__limited_warn!(after(), "refresh", "{} kind probe", "refresh");
+        crate::__limited_warn!(after(), "serve-path", "{} kind probe", "serve");
+        assert_eq!(
+            messages_containing("kind probe"),
+            [
+                "refresh kind probe (7 similar refresh warnings suppressed in the last 30s)",
+                "serve kind probe (7 similar serve-path warnings suppressed in the last 30s)",
+            ]
         );
     }
 

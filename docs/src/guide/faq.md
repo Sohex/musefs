@@ -14,8 +14,9 @@ SQL — the schema is a documented, stable contract
 (see [the SQLite store](../architecture/store.md#the-sqlite-store)).
 
 **Do edits show up without remounting?**
-Yes. The mount polls the database and picks up external commits
-automatically, and files that are open keep playing.
+Yes, and files that are open keep playing. The mount looks for edits about once a second, also while nobody uses it
+([`--poll-interval-ms`](tuning.md#how-soon-edits-show-up)). A script that looks at the mount right after a sync can still
+be too early: have it wait for that long, and for the refresh itself, which takes longer the more was edited.
 
 **I moved or renamed my files. Are my edits lost?**
 Not if musefs recognises the files. Run `musefs scan` after you move them, and

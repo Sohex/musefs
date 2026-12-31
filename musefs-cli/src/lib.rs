@@ -147,7 +147,8 @@ pub struct MountArgs {
     /// How file contents are served.
     #[arg(long, value_enum, env = "MUSEFS_MODE", default_value_t = CliMode::Synthesis)]
     pub mode: CliMode,
-    /// Debounce window (ms) for picking up external DB edits.
+    /// How often (ms) to look for edits in the store, also while the mount is idle. With 0,
+    /// metadata requests can look without waiting, and an idle mount looks once a second.
     #[arg(long, env = "MUSEFS_POLL_INTERVAL_MS", default_value_t = 1000)]
     pub poll_interval_ms: u64,
     /// Entry/attr cache TTL (ms) the kernel may trust before re-validating.
