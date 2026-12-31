@@ -89,12 +89,9 @@ def _autoscan_plugin(db_path, monkeypatch):
     monkeypatch.setattr(
         plugin,
         "_run_scan",
-        lambda db, targets, *, revalidate=False, force=False, prune=False: calls.append((
-            list(targets),
-            revalidate,
-            force,
-            prune,
-        )),
+        lambda db, targets, *, revalidate=False, force=False, prune=False: (
+            calls.append((list(targets), revalidate, force, prune)) if targets else None
+        ),
     )
     return plugin, calls
 
@@ -168,14 +165,20 @@ def test_command_autoscan_scans_matched_files(
         conn.close()
 
 
-def test_command_full_sync_scans_directory(db_path, fake_item, monkeypatch):
-    """Verify full sync scans the music directory."""
+def test_command_full_sync_scans_only_the_files_without_a_track(
+    db_path, make_track, fake_item, tmp_path, monkeypatch
+):
+    """Not the folder, which can have files in it that beets does not know (#989)."""
+    _, _, known = _real_track(tmp_path, make_track, fake_item, "known.flac")
+    new = tmp_path / "new.flac"
+    new.write_bytes(b"x")
+    items = [known, fake_item(os.fsencode(new)), fake_item(b"/gone/b.flac")]
     plugin, calls = _autoscan_plugin(db_path, monkeypatch)
     cmd, opts, args = _musefs_cmd(plugin, [])  # no query == full sync
-    lib = FakeLib([fake_item(os.fsencode("/music/a.flac"))], directory=b"/music")
-    cmd.func(lib, opts, args)
+    cmd.func(FakeLib(items, directory=os.fsencode(tmp_path)), opts, args)
 
-    assert calls == [(["/music"], False, False, False), (["/music"], True, False, False)]
+    folder = [str(tmp_path)]
+    assert calls == [([str(new)], False, False, False), (folder, True, False, False)]
 
 
 def test_only_restore_backing_forces_and_only_the_files_it_syncs(
@@ -184,15 +187,16 @@ def test_only_restore_backing_forces_and_only_the_files_it_syncs(
     real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
     gone = fake_item(b"/gone/b.flac")
     plugin, calls = _autoscan_plugin(db_path, monkeypatch)
-    for argv, first in (([], ["/music"]), (["title:Song"], [real])):
+    lib = FakeLib([item, gone], directory=os.fsencode(tmp_path))
+    revalidated, forced = ([str(tmp_path)], True, False, False), ([real], False, True, False)
+    for argv, expected in (
+        ([], [revalidated, forced]),
+        (["title:Song"], [([real], False, False, False), ([real], True, False, False), forced]),
+    ):
         calls.clear()
         cmd, opts, args = _musefs_cmd(plugin, ["--restore-backing", *argv])
-        cmd.func(FakeLib([item, gone]), opts, args)
-        assert calls == [
-            (first, False, False, False),
-            (first, True, False, False),
-            ([real], False, True, False),
-        ]
+        cmd.func(lib, opts, args)
+        assert calls == expected
 
 
 def test_a_folder_in_the_place_of_a_file_is_not_a_file(
@@ -245,7 +249,7 @@ def test_only_what_was_restored_forgets_what_is_to_be_deleted(
     items = [item for *_, item in tracks]
     if how == "command":
         cmd, opts, args = _musefs_cmd(plugin, [])
-        cmd.func(FakeLib(items), opts, args)
+        cmd.func(FakeLib(items, directory=os.fsencode(tmp_path)), opts, args)
     else:
         plugin._pending = items
         plugin._reconcile_pending()
@@ -286,7 +290,7 @@ def test_command_plain_sync_never_prunes(
     real, _tid, item = _real_track(tmp_path, make_track, fake_item, title="Song")
     plugin, _ = _autoscan_plugin(db_path, monkeypatch)
     cmd, opts, args = _musefs_cmd(plugin, [])  # full sync, no --revalidate
-    cmd.func(FakeLib([item]), opts, args)
+    cmd.func(FakeLib([item], directory=os.fsencode(tmp_path)), opts, args)
 
     conn = connect(db_path)
     try:

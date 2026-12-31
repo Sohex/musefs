@@ -21,6 +21,13 @@ the album a JPEG or PNG cover ([how](integrations/beets.md#what-is-synced)) and 
 embedded in the files instead, run `beet musefs --restore-backing` for the album. That also puts back the files' own tags
 in place of those that other tools wrote to the store.
 
+**beets, files that are not imported.** `beet musefs` without a query now adds only files that beets knows. It used to add
+all that is in beets' `directory`. If you want the others in the mount as well, run `musefs scan` over the folder, now and
+whenever there are new ones. If you do not want them, know that those already in the store stay there, since the plugin deletes
+no tracks and a prune only those of files that are gone. To be rid of them, move the store away and run `beet musefs`, which
+makes a new one. **That loses every tag and picture that you edited in the store with something other than beets.** Files outside
+`directory`, and symlinked ones, are now added too ([#989](https://github.com/Sohex/musefs/issues/989)).
+
 **Pruning.** There is nothing to do. If you prune without a scan after moving files, more tracks may stay than before: those
 whose file seems to be there under a new name. Run `musefs scan`, and
 [see that each track moved along](guide/moving-files.md#if-a-track-was-left-behind) before you prune again. A scan does

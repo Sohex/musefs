@@ -10,7 +10,33 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **`beet musefs` no longer adds files that beets does not know**
+  (musefs [#989](https://github.com/Sohex/musefs/issues/989)). Without a query, it scanned all of beets' `directory`, so
+  albums that were not imported yet, or were skipped, showed up in the mount. Now it takes the files of beets' items, as it
+  does with a query and after an import. What was added before stays, and `musefs scan` adds such files if you want them
+  ([more](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200)). The first sync into a new store takes
+  longer than before.
+
+- **`beet musefs` makes no store if there is no file to put in it**, and says so. Without a query, it made an empty one. With
+  a query, it failed, and said to turn on `autoscan`, which was on.
+
 ### Fixed
+
+- **`beet musefs` syncs files outside beets' `directory`, and symlinked ones**
+  (musefs [#989](https://github.com/Sohex/musefs/issues/989)), as `import: link: yes` makes them. Without a query, it left
+  out those that were not in the store yet, and did not take in how the others had changed.
+
+- **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, as when it is another file or is
+  damaged. So does `beet musefs` with `autoscan: no`.
+
+- **The beets plugin checks again for files that have become folders before each step of a sync**: the scan, the
+  revalidate, and the forced scan of `--restore-backing`. It only checked once, at the start. A file that becomes a folder
+  during a step can still be missed ([the limit](https://sohex.github.io/musefs/integrations/beets.html#tags-you-remove)).
+
+- **The Picard plugin no longer has a folder scanned that has taken the place of a selected file.** It logs a warning. All
+  songs in the folder were added to the store.
 
 - **The Picard plugin's "Extra field map" takes several mappings**
   (musefs [#973](https://github.com/Sohex/musefs/issues/973)). It takes one per line, but

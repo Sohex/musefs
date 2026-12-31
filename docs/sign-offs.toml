@@ -569,3 +569,156 @@ alternatives = """
 - Nothing: the scope rule can be misread the same way again.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "beets-plain-sync-scans-only-its-items"
+proposed = 2026-12-31
+change = """
+With `autoscan` on, `beet musefs` without a query no longer adds files that beets does not know. It does this, in this order:
+  1. It looks whether beets' `directory` is there and can be listed. If not, it stops with an error, as today, before anything is written to the store. That
+     covers files outside the folder too.
+  2. `musefs scan` gets those files of beets' items that are there and that the store has no track for, wherever they are, and not the folder. They are looked up by
+     their real path, links resolved, which is how `musefs` stores them. How many files are missing is said, as with a query.
+  3. `musefs revalidate`, without `--prune`, gets the folder, as today. It adds nothing.
+  4. `musefs revalidate`, without `--prune`, gets those files of items whose real path is outside the folder and that differ from what the store has of them: size, times
+     or inode, by the rule that the mount and the Lidarr plugin go by. One that the plugin cannot compare counts as changed.
+If there is no store yet and none of the files is there, or beets has no items, there is nothing to do: after step 1 the sync says so, with the path of the
+store and how many files are missing, and ends with exit code 0. It makes no store and runs no `musefs`. Today a plain sync makes an empty store then. A sync with
+a query does the same as a plain one here. Today it fails, and says to enable `autoscan`, which is on.
+So files outside `directory`, and those that are symlinks in it, are now added and refreshed by a plain sync. Today it leaves them out.
+What stays as it is: `--revalidate` and what it prunes, a sync with a query but for the case above, the sync after an import or `beet modify -w`, `-n`, `autoscan: no`, and the files that
+`--restore-backing` forces. No track is deleted, so files that beets does not know and that are in the store already stay there.
+The guide says what a plain sync adds, and to run `musefs scan` for the rest. The release notes say what changes, and that what was added before stays.
+Tests, with the real beets and `musefs`:
+  - A file in the folder that beets does not know is not added. One that an earlier scan added stays, with its tags.
+  - Items outside the folder, behind a linked file, behind a linked folder, and with a linked `directory` are added with the tags of beets. On the next sync
+    `scan` is not run, and `revalidate` gets only the folder. After one of those files outside is changed, it gets that file as well.
+  - With the folder gone and a new item outside it, the sync fails and the store is as it was.
+  - The comparison itself: a file outside the folder counts as changed if only its size, only its modification time, only its change time or only its inode is
+    another, and as unchanged if none is. An inode that the store has as 0, for not recorded, is not compared, and one over 63 bits is compared as it is stored.
+  - The comparison against `musefs`: after each such change to a real file outside the folder, among them a replacement with the same size and modification
+    time, a plain sync leaves a track that the mount's own rule takes for fresh, and that has the place of the audio in the new file.
+  - Without a store: with no items, with only missing files, and with a query that finds nothing or only missing files, the sync exits with 0, says why, and
+    there is no store afterwards. With the folder gone it fails. Once a file is there, the next sync makes the store and adds it.
+  - With a store and none of the files there, the sync says how many are missing and deletes no track.
+  - A file that was moved in beets keeps the tags that another tool wrote.
+  - `--revalidate` runs with the same arguments as before.
+The test of today that a full sync scans the folder, `test_command_full_sync_scans_directory`, is changed to the above, and so is what
+`test_only_restore_backing_forces_and_only_the_files_it_syncs` expects without a query.
+"""
+direction = "tightens"
+where = [
+  "contrib/beets/beetsplug/musefs.py",
+  "contrib/beets/tests/test_plugin.py",
+  "docs/src/integrations/beets.md",
+  "docs/src/release-notes.md",
+]
+reason = """
+#989: whoever keeps new music in beets' `directory`, with `copy` and `move` off, gets albums in the mount that are not imported yet or were skipped. A sync
+with a query, and the one after an import, take only the files of beets' items, so nobody expects it of a plain one. Reproduced on bb466d52 with real beets
+and `musefs`. The same trial showed that a plain sync leaves out items outside the folder and symlinked ones, as `import: link: yes` makes them.
+"""
+cost = """
+- Whoever relies on a plain sync to add files that beets does not know has to run `musefs scan`.
+- The first sync into a new store takes longer, since `musefs` takes each file as a target of its own: about 1 ms for each. Later ones hardly change. Only the
+  scans, for 4000 very small files on a local disk, without the writing of tags, which stays the same:
+                              today     this     each file as a target, every time
+    first sync                0.29 s    3.97 s   not measured
+    again, nothing changed    0.04 s    0.09 s   5.25 s
+    20 files added            0.07 s    0.15 s   not measured
+  With every file a symlink to outside the folder, this takes 3.94 s, 0.14 s and 0.21 s. Today is no comparison there, since it adds none of them. A network
+  drive was not measured. There it takes longer to resolve each path, on every sync.
+- Files that never get a track, such as WMAs and damaged ones, go to `scan` on every sync, at about 1 ms each. Damaged ones are reported each time, as today.
+- An unchanged file outside the folder is not read again if the store lacks something else about it, such as a checksum. `musefs revalidate` over it does that.
+- An empty mountpoint looks like a folder that is there, as today. The sync then goes on and says how many files are missing. It deletes nothing.
+- The plugin gets a look-up and a comparison of its own, which have to agree with `musefs`. If they do not agree about a path, the file goes to `scan` on every
+  sync, which is slow, or is not refreshed. If the plugin takes a changed file outside the folder for unchanged, it is not revalidated, and its track stays stale: the
+  mount can then refuse to open it, until `musefs revalidate` is run over the file. The tests of the comparison are there for that. Files in the folder do
+  not have this risk, since `musefs` compares those itself.
+- Whoever runs a plain sync on an empty library to have the store made gets none. `musefs mount` then has no store to open until there is a file.
+"""
+alternatives = """
+- Give `musefs` every file of beets' items each time: about one line, but a sync of 20000 files took 39 to 43 s in place of 13 to 14 s.
+- A setting, such as `autoscan: items`: nothing changes for anyone, but whoever does not find it is still surprised, and it needs one of these two as well.
+- Only document it, with the query `id:1..` as a workaround: no code, but the workaround is the slow way, and linked files are still left out.
+- Have `--revalidate` prune files outside the folder too: left out on purpose. It would be a decision of its own.
+- Without a store and without files: make an empty one, as a plain sync does today, which takes a scan of the folder or some other way to make it, or fail, which
+  makes an error of a library that is only empty.
+- Nothing.
+"""
+signed_off = "Conor Futro"
+
+[[change]]
+id = "beets-plain-sync-guarantee"
+proposed = 2026-12-31
+change = """
+The guarantees get this entry under "The plugins", after "The beets plugin changes only the tags that it wrote", word for word:
+
+### A beets sync adds only the files that beets knows
+
+`beet musefs`, and the sync after an import or a `beet modify -w`, add tracks only for the files of beets' items. No other file in beets' `directory` is added.
+
+**Limits**
+
+- A file that beets does not know and that is in the store already stays there.
+- With `autoscan: no`, what is in the store is up to whoever runs `musefs scan`.
+
+**Tests**
+
+- `contrib/beets/tests/test_whole_library.py::test_a_file_that_beets_does_not_know_is_not_added_and_one_that_is_there_stays`
+- `contrib/beets/tests/test_whole_library.py::test_files_outside_the_folder_and_behind_links_are_added_and_kept_up_to_date`
+- `contrib/beets/tests/test_plugin.py::test_command_autoscan_scans_matched_files`
+
+The code and the guide do not change for it.
+"""
+direction = "adds"
+where = ["docs/src/contributing/guarantees.md"]
+reason = """
+The guide now says that files which beets does not know are not added, as signed in `beets-plain-sync-scans-only-its-items`. CLAUDE.md asks for an entry in the
+guarantees for each new promise in the docs, and that entry did not name the page.
+"""
+cost = """
+It is a promise to be kept from then on: to have a plain sync add other files again would loosen it.
+"""
+alternatives = """
+- Leave it out of the guarantees: the guide says it and the tests hold it, but a review that goes by that page does not look for it.
+"""
+signed_off = "Conor Futro"
+
+[change.found_during_work]
+discovered = "That the new sentence in the guide is a promise, which needs an entry in the guarantees."
+not_apparent = "It could have been seen before. It was missed when the first entry was written, and came up when the docs were."
+commit = "025b4a64891f3fbd67def68312254cf17b017f71"
+
+[[change]]
+id = "beets-a-folder-in-place-of-a-file-during-a-run"
+proposed = 2026-12-31
+change = """
+The beets guide gets this sentence under "Tags you remove", at the end of the paragraph on `--restore-backing`, word for word:
+
+If a file is replaced by a folder with the same name while `--restore-backing` is running, the songs in that folder can be restored too.
+
+The guarantee "The beets plugin changes only the tags that it wrote" gets the same sentence as a limit. "A beets sync adds only the files that beets knows" gets
+this one:
+
+If a file is replaced by a folder with the same name during a sync, the songs in that folder can be added too.
+"""
+direction = "loosens"
+where = ["docs/src/integrations/beets.md", "docs/src/contributing/guarantees.md"]
+reason = """
+A review of #989 found this rare case. The plugin now checks for it before each run of `musefs`, but cannot rule it out while `musefs` is running. Nobody is known
+to have met it, and it is not new. The maintainer asked for the limit to be documented.
+"""
+cost = """
+Each of the two guarantees has one more exception.
+"""
+alternatives = """
+- A files-only option for `musefs scan` and `revalidate`: it would close the gap, but it is too much for a case this rare. The maintainer decided against it.
+- Leave it undocumented: the guarantees would then promise slightly more than is true.
+"""
+signed_off = "Conor Futro"
+
+[change.found_during_work]
+discovered = "A file can become a folder between the plugin's check and the run of `musefs`."
+not_apparent = "The existing test only covers a folder that is there from the start."
+commit = "b550eff766dd271a1719887505b574cbfd6c569d"

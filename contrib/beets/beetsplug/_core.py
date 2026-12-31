@@ -8,7 +8,14 @@ album cover art into ``Record``s. ``musefs.py`` holds the BeetsPlugin adapter.
 import json
 import os
 
-from musefs_common import MAX_ART_BYTES, ArtImage, Record, realpath_key, sniff_mime
+from musefs_common import (
+    MAX_ART_BYTES,
+    ArtImage,
+    Record,
+    path_value,
+    realpath_key,
+    sniff_mime,
+)
 
 MANAGED_FLEXATTR = "musefs_managed_keys"
 # Where the releases before 2.0.0 kept theirs, in a form that does not tell from this one.
@@ -16,6 +23,45 @@ OLD_MANAGED_FLEXATTR = "musefs_managed"
 # An M4A states the type of a cover as a number, and has none for WebP and most others. musefs
 # serves those as JPEG, which a player then cannot decode. beets embeds only these two.
 M4A_COVER_TYPES = ("image/jpeg", "image/png")
+
+
+def new_and_changed(conn, files, folder):
+    """Those of ``files`` that the store has no track for, and those outside ``folder`` that are
+    not as the store has them. One in the folder is not looked at: musefs compares it itself.
+
+    By real paths, which is how musefs stores them, so a link in the folder that leads out of
+    it is outside. Of several names of one file, the first is taken."""
+    named = {}
+    for path in files:
+        named.setdefault(realpath_key(path), path)
+    stored = {
+        path_value(path): stamp
+        for path, *stamp in conn.execute(
+            "SELECT backing_path, backing_ino, backing_size, backing_mtime_ns, backing_ctime_ns "
+            "FROM tracks"
+        )
+    }
+    inside = os.path.join(realpath_key(folder), "")
+    new = [path for key, path in named.items() if key not in stored]
+    changed = [
+        path
+        for key, path in named.items()
+        if key in stored and not key.startswith(inside) and not is_as_stored(key, *stored[key])
+    ]
+    return new, changed
+
+
+def is_as_stored(path, inode, *known):
+    """Whether the file at ``path`` is the one that a track was made from, by the rule that the
+    mount goes by: ``BackingStamp::matches_live`` in musefs-core. If this says so of one that
+    has changed, its track stays stale. One that cannot be looked at is not."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return False
+    # The store has the 64 bits of an inode as a signed number, and 0 for one not recorded.
+    signed = now.st_ino - (1 << 64) if now.st_ino >> 63 else now.st_ino
+    return known == (now.st_size, now.st_mtime_ns, now.st_ctime_ns) and inode in (0, signed)
 
 
 def _fold(key):

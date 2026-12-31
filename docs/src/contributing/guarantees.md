@@ -503,6 +503,7 @@ all others, whatever is set in the environment.
   beets writes both.
 - beets art replaces a track's pictures, when the album has any. An M4A or M4B keeps its pictures if the album's
   cover is neither JPEG nor PNG.
+- If a file is replaced by a folder with the same name while `--restore-backing` is running, the songs in that folder can be restored too.
 
 **Tests**
 
@@ -518,6 +519,22 @@ all others, whatever is set in the environment.
 - `contrib/beets/tests/test_managed_state.py::test_read_managed_reads_an_old_list_whole_or_not_at_all`
 - `contrib/beets/tests/test_plugin.py::test_a_folder_in_the_place_of_a_file_is_not_a_file`
 - `contrib/beets/tests/test_plugin.py::test_only_what_was_restored_forgets_what_is_to_be_deleted`
+
+### A beets sync adds only the files that beets knows
+
+`beet musefs`, and the sync after an import or a `beet modify -w`, add tracks only for the files of beets' items. No other file in beets' `directory` is added.
+
+**Limits**
+
+- A file that beets does not know and that is in the store already stays there.
+- If a file is replaced by a folder with the same name during a sync, the songs in that folder can be added too.
+- With `autoscan: no`, what is in the store is up to whoever runs `musefs scan`.
+
+**Tests**
+
+- `contrib/beets/tests/test_whole_library.py::test_a_file_that_beets_does_not_know_is_not_added_and_one_that_is_there_stays`
+- `contrib/beets/tests/test_whole_library.py::test_files_outside_the_folder_and_behind_links_are_added_and_kept_up_to_date`
+- `contrib/beets/tests/test_plugin.py::test_command_autoscan_scans_matched_files`
 
 ### A player reads what beets would have written
 

@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("beets")
 
 from beets.library import Item, Library
-from musefs_common import connect, merge_tags, path_param, tags_for_track
+from musefs_common import connect, merge_tags, path_param, run_scan, tags_for_track
 from mutagen.flac import FLAC
 from test_path_gate import MUSEFS_BIN, require_binary  # noqa: F401 (used by itself)
 from test_plugin import FakeConfigView
@@ -62,8 +62,10 @@ class World:
         # What every track has to hold that is not the plugin's.
         self.foreign = {name: {} for name in KNOWN}
         self.sync()
+        assert not self.tags(UNKNOWN), "a sync adds only what beets knows (#989)"
+        run_scan(str(MUSEFS_BIN), self.db, str(self.music))
         self.unknown = self.tags(UNKNOWN)
-        assert self.unknown, "the first scan stores it"
+        assert self.unknown, "a scan of the folder stores it"
 
     def write_file(self, name, title):
         path = self.music / name
@@ -143,7 +145,7 @@ class World:
             self.plugin._reconcile_pending()
             return
         query = ["path::a.flac"] if how == "query" else []
-        # Only with a query: the whole library is a scan of the folder.
+        # Only with a query, which is for this one file.
         if query and (self.replaced or self.rng.random() < 0.5):
             query.append("--restore-backing")
             if "a.flac" not in self.replaced:

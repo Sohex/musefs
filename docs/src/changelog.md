@@ -12,7 +12,23 @@ see the [Release notes](release-notes.md).
 
 ## [Unreleased]
 
+### Changed
+
+- **`beet musefs` no longer adds files that beets does not know**
+  ([#989](https://github.com/Sohex/musefs/issues/989)). Without a query, it scanned all of beets' `directory`, and so added
+  albums that were not imported. It now takes the files of beets' items, also those outside `directory` and symlinked ones,
+  which it left out. [What was added before stays](release-notes.md#upgrading-from-v200).
+
+- **`beet musefs` makes no store if there is no file to put in it**, and says so.
+
 ### Fixed
+
+- **The beets and Picard plugins check for files that have become folders before each step of a sync**, and leave them out.
+  Picard did not check at all, and beets only once, at the start. A file that becomes a folder during a step can still be
+  missed ([the limit](integrations/beets.md#tags-you-remove)).
+
+- **`beet musefs -n` shows a message and no Python traceback if the store can't be used**, and so does `beet musefs` with
+  `autoscan: no`.
 
 - **Closing a file after a crash inside a read of it can no longer end the mount.** musefs catches such a crash, and only
   that read fails. But closing the file then crashed again, where nothing caught it. No bug that would set this off is
