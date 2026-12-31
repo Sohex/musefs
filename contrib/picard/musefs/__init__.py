@@ -231,7 +231,13 @@ if _PICARD:
             self._autoscan = QtWidgets.QCheckBox(
                 "Run `musefs scan` and `musefs revalidate` before syncing", self
             )
-            self._fields = QtWidgets.QLineEdit(self)
+            self._fields = QtWidgets.QPlainTextEdit(self)
+            self._fields.setTabChangesFocus(True)
+            # Room for four lines. The fifth is slack: Qt lays lines out a little taller than
+            # this spacing, by an amount that depends on the font.
+            lines = 5 * self._fields.fontMetrics().lineSpacing()
+            margins = 2 * (self._fields.frameWidth() + self._fields.document().documentMargin())
+            self._fields.setFixedHeight(int(lines + margins))
             self._fields.setPlaceholderText("extra map, one per line, e.g. comment=comment")
             layout.addRow("musefs DB path", self._db)
             layout.addRow("musefs binary", self._bin)
@@ -243,14 +249,17 @@ if _PICARD:
             self._db.setText(stored[OPT_DB])
             self._bin.setText(stored[OPT_BIN])
             self._autoscan.setChecked(stored[OPT_AUTOSCAN])
-            self._fields.setText(stored[OPT_FIELDS])
+            self._fields.setPlainText(stored[OPT_FIELDS])
 
         def save(self):
             stored = _settings(self)
             stored[OPT_DB] = self._db.text().strip()
             stored[OPT_BIN] = self._bin.text().strip() or "musefs"
             stored[OPT_AUTOSCAN] = self._autoscan.isChecked()
-            stored[OPT_FIELDS] = self._fields.text().strip()
+            # Not toPlainText(), which makes a non-breaking space an ordinary one. The raw
+            # text has U+2029 between lines.
+            fields = self._fields.document().toRawText().replace("\u2029", "\n")
+            stored[OPT_FIELDS] = fields.strip()
 
 
 if _PICARD == 2:
