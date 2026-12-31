@@ -806,3 +806,57 @@ alternatives = """
 - Nothing.
 """
 signed_off = "Conor Futro"
+
+[[change]]
+id = "every-failed-refresh-has-requests-pause"
+proposed = 2026-12-31
+change = """
+After any look or refresh that failed, a lookup, a listing or a `stat` waits before it starts another one: for `--poll-interval-ms`, but at least 100 ms and at most a second,
+counted from the end of the failed one. That is the pause that most failures start today. These start none today, and will:
+  - A failed rebuild on a case-insensitive mount.
+  - A failed read of the changelog's last number, before the full rebuild after a changelog gap.
+  - A refresh that a panic ended. #996 does not list this one.
+Two things stay as they are: with `--poll-interval-ms 0` a request waits after no failure, and a rebuild after a poisoned lock is tried without a pause.
+This replaces "When a request may try again stays as it is today" in `idle-mount-looks-for-edits`. The timer's own schedule does not change.
+In the code, requests go by the record of the last look that the timer goes by already. `last_failed_refresh`, and the places that set it, go.
+Tests, in `musefs-core`, each with an interval above zero. After the failure `poll_due` is false, and once the pause is over it is true:
+  - A rebuild that fails on a case-insensitive mount, and on a case-sensitive one.
+  - A read of the changelog's last number that fails after a gap. This needs a new switch for tests.
+  - A refresh that panics.
+  - With an interval of zero, and after a poisoned lock, `poll_due` stays true after a failure.
+No condition of an existing test changes. Two helpers for tests set the new record in place of the old one.
+"""
+direction = "tightens"
+where = [
+  "musefs-core/src/facade.rs",
+  "musefs-core/src/facade/refresh.rs",
+  "musefs-core/src/facade/tests.rs",
+  "musefs-core/src/lock.rs",
+  "docs/src/architecture/tree-scanning.md",
+  "CHANGELOG.md",
+  "docs/src/changelog.md",
+]
+reason = """
+#996: on a case-insensitive mount, the default on macOS, each request can start another rebuild of the whole tree while they fail, one at a time, once the interval since the
+last good look has passed. Whoever has such a mount in use while its store cannot be rebuilt from has this. That should be rare, and nobody has reported it.
+Tried in `musefs-core` at 504919fd with an interval of an hour: after a failed rebuild, `poll_due` was true at once on a case-insensitive mount and false on a
+case-sensitive one. After a panic it was true on both. The read after a changelog gap was not tried, only read in the code. None of it was tried on a mount.
+"""
+cost = """
+- On those paths, a request can no longer have the mount look again at once. If the store recovers right after a failure, edits show up later, by up to a second.
+- It changes how the pause is kept for every failure, and not only for those that lack it.
+"""
+alternatives = """
+- Set `last_failed_refresh` on the two paths that #996 names: the smallest change, but a panic still starts no pause, and the next path that is added can forget it again.
+- Nothing: the store has to be failing already, and the warnings are limited since #990. The rebuilds go on using the CPU and reading the store.
+"""
+signed_off = ""
+
+[change.found_during_work]
+discovered = """
+That some failed refreshes start no pause for requests. The two that #996 lists were found by reading the code while working on #990. That a panic starts none either was
+found by a trial at the commit below, before this entry was written."""
+not_apparent = """
+#990 is about a mount that nobody uses, and its entry left it as it was when a request may try again. The gap showed once the ways for a refresh to fail were gone through
+for the timer. By then the work on #990 had changed files that this entry names."""
+commit = "504919fd0855d5e6c4ec9431499b1c4f87a37365"
