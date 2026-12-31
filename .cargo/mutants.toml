@@ -205,6 +205,25 @@ exclude_re = [
     # guard: op="<" fn="serve_ogg_window" rows=1
     'musefs-core/src/ogg_index\.rs:417:15: replace < with <= in serve_ogg_window',
 
+    # Left for after 2.0.0 (#968), signed off as `mutants-left-for-after-2-0-0`: neither
+    # equivalent nor out of reach. The first two are of the same hang class: past a page that
+    # is refused for its header, `search_from = Some(pos + 1)` with `-` or `*` finds that page
+    # again for ever, if it is another stream's and ends at a page. The tests hang on it.
+    # guard: op="+" fn="serve_ogg_window" rows=2
+    'musefs-core/src/ogg_index\.rs:451:36: replace \+ with (-|\*) in serve_ogg_window',
+    # `stats.failed + stats.raced`: no test of the command line has a file that changes
+    # while it is read, so `raced` is 0 in all of them.
+    # guard: op="+" fn="run_scan" rows=1
+    'musefs-cli/src/lib\.rs:477:32: replace \+ with - in run_scan',
+
+    # The other `search_from = Some(pos + 1)`, past a page that does not end at another and
+    # whose CRC is wrong, `+` -> `*`: equivalent. The search then starts at that page and not
+    # after it, and refuses it for those same two reasons (`crc_ok`, and `ends_well`, which asks
+    # what `page_ends_at` and `page_end == audio_length` did) before it goes on to the next
+    # byte. `-` is caught.
+    # guard: op="+" fn="serve_ogg_window" rows=1
+    'musefs-core/src/ogg_index\.rs:523:36: replace \+ with \* in serve_ogg_window',
+
     # crc_shift_zeros's precomputed matrix ladder (#666): one equivalent mutant.
     #
     # poly_step `(p << 8) ^ TABLE[p >> 24]`, `^`->`|`: poly_step is only ever applied
