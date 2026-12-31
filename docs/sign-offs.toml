@@ -552,9 +552,9 @@ signed_off = "Conor Futro"
 id = "same-bug-in-sibling-code-is-in-scope"
 proposed = 2026-12-31
 change = """
-Scope Discipline in CLAUDE.md gets a paragraph: the same bug in sibling code is not a wider scope. It is looked for in the other plugins, formats and
-crates before the fix is written, and fixed everywhere in the same pull request, with tests and docs. The maintainer is asked only if a place needs a different kind
-of fix, a choice between options, or a material change.
+This paragraph is added at the end of Scope Discipline in CLAUDE.md, word for word:
+
+The same bug in sibling code is not a wider scope. An issue names where a bug was noticed: look for it in the other plugins, formats and crates before writing the fix, and fix every place in the same pull request, with tests and docs. Ask only if a place needs a different kind of fix, a choice between options, or a material change.
 """
 direction = "adds"
 where = ["CLAUDE.md"]
