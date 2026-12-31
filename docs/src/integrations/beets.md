@@ -129,6 +129,42 @@ Each sync writes a tag `beets_path`: the path that beets would give the file, fr
 extension. `--template '$!{beets_path}'` uses it as it is, so the mount has the layout of beets, also where a musefs
 template could not express it. musefs adds the extension, so do not put one in the template.
 
+### Playlists
+
+By default, the playlists of beets' [`smartplaylist`](https://docs.beets.io/en/stable/plugins/smartplaylist.html) name
+your own files, so a player shows the tags in those and not the ones in the mount. For a mount with
+`--template '$!{beets_path}'`, these settings make them name the files in the mount:
+
+```yaml
+smartplaylist:
+  dest_regen: yes
+  relative_to: /path/to/music    # the same folder as `directory:`
+  prefix: /path/to/mount/        # the full path, with a / at the end
+  # and your playlist_dir and playlists, as usual
+```
+
+Then update the playlists after each sync, in this order:
+
+```bash
+beet musefs
+beet splupdate
+```
+
+The other way round, a playlist can name a path that the mount does not have yet. Do not count on `smartplaylist` to
+update them by itself: with beets 2.14 and 2.15 it did not when we tried it.
+
+`smartplaylist` works the paths out by itself and does not look at the mount, so some tracks do not match:
+
+- **Of two tracks with the same path in beets, only one is in the playlist**, and nothing says so. The mount has both,
+  the second with a ` (2)`. Give each its own path, with a track number or
+  [`%aunique{}` or `%sunique{}`](https://docs.beets.io/en/stable/reference/pathformat.html) in your `paths:`.
+- **A file whose extension musefs changes is not found**, such as an Opus file that is called `.ogg`, which the mount has
+  as `.opus` ([the extensions](../guide/templates.md#names-musefs-makes)).
+- **With any other template**, the entries are right only where it gives the same paths as your `paths:`.
+
+If you need more than this, please [open an issue](https://github.com/Sohex/musefs/issues/new) and say how you use your
+playlists.
+
 ### Tags you remove
 
 If you remove a tag in beets, the next sync removes it from the store, and it stays away. The plugin keeps a list of

@@ -25,6 +25,12 @@ and these packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.
   get it. M4As that have such a cover already
   [need one more step](https://sohex.github.io/musefs/release-notes.html#upgrading-from-v200).
 
+### Documentation
+
+- **The beets guide says how to have `smartplaylist` name the files in a mount**, and which tracks that leaves out
+  (musefs [#980](https://github.com/Sohex/musefs/issues/980),
+  [more](https://sohex.github.io/musefs/integrations/beets.html#playlists)). The plugin has not changed.
+
 ## [2.0.0] - 2026-12-30
 
 ### Added
