@@ -633,6 +633,38 @@ def test_e2e_all_formats_pcm_sha_playback(tmp_path):
             assert _audio_sha256(mounted) == _audio_sha256(backing)
 
 
+def test_e2e_smartplaylist_names_the_files_in_the_mount(tmp_path):
+    """The `smartplaylist` settings in docs/src/integrations/beets.md give entries that
+    open in the mount, with the tags that beets has (#980)."""
+    cfg, env, db, mnt, imported = _imported_playback_library(tmp_path)
+    with cfg.open("a") as config:
+        config.write(
+            f"smartplaylist:\n"
+            f"  dest_regen: yes\n"
+            f"  relative_to: {tmp_path / 'library'}\n"
+            f"  prefix: {mnt}/\n"
+            f"  playlist_dir: {tmp_path}\n"
+            f"  playlists:\n"
+            f"    - name: all.m3u\n"
+            f"      query: 'title:PCM'\n"
+        )
+    cfg.write_text(cfg.read_text().replace("plugins: musefs\n", "plugins: musefs smartplaylist\n"))
+
+    # In the beets DB only, so that the files are neither where the playlist says nor
+    # tagged as it expects.
+    _beet(cfg, env, "modify", "-W", "-M", "-y", "album=New Album")
+    _beet(cfg, env, "musefs")
+    _beet(cfg, env, "splupdate")
+
+    entries = [Path(line) for line in (tmp_path / "all.m3u").read_text().splitlines()]
+    with _mounted(mnt, db, "$!{beets_path}"):
+        for entry in entries:
+            assert entry.is_relative_to(mnt) and entry.is_file(), entry
+        tags = [mutagen.File(str(entry), easy=True) for entry in entries]
+        assert {tag["album"][0] for tag in tags} == {"New Album"}
+        assert sorted(tag["title"][0] for tag in tags) == sorted(s["title"] for s in imported)
+
+
 def test_e2e_art_embedded_via_scan(tmp_path):
     """Verify embedded art survives scan and mount."""
     cover = _make_cover(tmp_path / "embed.png", "red")

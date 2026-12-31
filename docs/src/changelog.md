@@ -40,6 +40,10 @@ see the [Release notes](release-notes.md).
   once with it and twice without it, if you scan a folder that contains both ([more](guide/scanning.md#symlinks)). The behavior has not
   changed.
 
+- **The beets guide says how to have `smartplaylist` name the files in a mount**, and which tracks that leaves out
+  ([#980](https://github.com/Sohex/musefs/issues/980), [more](integrations/beets.md#playlists)). A test imports, syncs and
+  mounts with those settings, and opens each entry of the playlist.
+
 - **The architecture docs explain in one place how musefs handles paths, missing files, symlinks and hard links**
   ([more](architecture/tree-scanning.md#paths-missing-files-and-links)).
 
