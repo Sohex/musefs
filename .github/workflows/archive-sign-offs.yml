@@ -42,23 +42,27 @@ jobs:
           FILE: ${{ steps.move.outputs.file }}
         run: |
           branch=archive-sign-offs-$(basename "$FILE" .toml)
+          title="docs: archive old sign-offs in $FILE"
           gh auth setup-git
           there=$(git ls-remote --heads origin "refs/heads/$branch")
           if [ -n "$there" ]; then
-            echo "Nothing done: the branch $branch is there already."
-            exit 0
+            states=$(gh pr list --head "$branch" --state all --json state --jq '.[].state')
+            if grep -qx OPEN <<<"$states"; then
+              echo "Nothing done: $branch has an open pull request."
+              exit 0
+            elif [ -n "$states" ]; then
+              echo "::warning::Nothing done: the pull request of $branch is closed. It can be opened again."
+              exit 0
+            fi
+            echo "An earlier run pushed $branch and opened no pull request, so this one does."
+          else
+            git switch -c "$branch"
+            git add docs/sign-offs.toml "$FILE"
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "$title"
+            git push origin "$branch"
           fi
-          title="docs: archive old sign-offs in $FILE"
-          git switch -c "$branch"
-          git add docs/sign-offs.toml "$FILE"
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "$title"
-          git push origin "$branch"
-          # Without its pull request the branch would keep the next run from trying again.
-          if ! gh pr create --base main --head "$branch" --title "$title" --body \
+          # If this fails, the branch stays, and the next run goes on from here.
+          gh pr create --base main --head "$branch" --title "$title" --body \
             "Moves all but the newest 10 entries of \`docs/sign-offs.toml\` to \`$FILE\`, unchanged. The \`sign-offs\` job checks that. The CI runs have to be approved on this page before they start."
-          then
-            git push origin --delete "$branch"
-            exit 1
-          fi

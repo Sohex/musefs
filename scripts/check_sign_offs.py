@@ -273,19 +273,32 @@ def without(found: Tests, read: dict[str, set[int]], twice: set[str]) -> Tests:
 
 
 def python_marks(node: ast.AST) -> dict[str, set[int]]:
-    """What of pytest skips something in there, and on which lines."""
+    """What of pytest skips something in there, with the conditions around it, and on which lines.
+
+    The conditions are those of each `if`, `while` and `except` that it stands in. What else
+    decides whether it is reached, such as an earlier `return`, is not looked at.
+    """
     marks: dict[str, set[int]] = {}
 
-    def visit(part: ast.AST) -> None:
+    def visit(part: ast.AST, when: tuple[str, ...]) -> None:
         chain = part.func if isinstance(part, ast.Call) else part
         if isinstance(chain, ast.Attribute) and _SKIPS[".py"].fullmatch(ast.unparse(chain)):
             lines = range(chain.lineno - 1, chain.end_lineno)
-            marks.setdefault(ast.unparse(part), set()).update(lines)
-        else:
-            for child in ast.iter_child_nodes(part):
-                visit(child)
+            marks.setdefault(" ".join((ast.unparse(part), *when)), set()).update(lines)
+            return
+        for name, value in ast.iter_fields(part):
+            inside = when
+            if isinstance(part, (ast.If, ast.IfExp, ast.While)) and name in ("body", "orelse"):
+                word = "if" if name == "body" else "if not"
+                inside = (*when, f"{word} ({ast.unparse(part.test)})")
+            elif isinstance(part, ast.ExceptHandler) and name == "body":
+                caught = ast.unparse(part.type) if part.type else "anything"
+                inside = (*when, f"on ({caught})")
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    visit(child, inside)
 
-    visit(node)
+    visit(node, ())
     return marks
 
 
@@ -343,7 +356,10 @@ def tests_in(path: str, text: str) -> Tests:
 
 def spared(path: str, text: str, tests: Tests) -> Counter[str]:
     """The lines with a marker, but for those that are known to skip a certain test."""
-    if path == PAGE or not (path.endswith(_CODE) or path.startswith(".githooks/")):
+    # Entries only tell of markers, there as here, and are compared with what was signed.
+    if path == PAGE or _ARCHIVED.fullmatch(path):
+        return Counter()
+    if not (path.endswith(_CODE) or path.startswith(".githooks/")):
         return Counter()
     kind = path[path.rfind(".") :]
     lints, skips = _SPARED_IN.get(kind), _SKIPS.get(kind)

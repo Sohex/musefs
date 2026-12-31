@@ -601,6 +601,49 @@ def test_a_new_condition_or_text_in_python_fails(repo, check):
     assert "is newly skipped" in check()
 
 
+ROOT_ONLY = """
+def test_it(how):
+    if how not in ("gone", "damaged") and os.geteuid() == 0:
+        pytest.skip("root may read everything")
+    work()
+"""
+NO_SUCH_NAME = """
+def test_it():
+    try:
+        make()
+    except OSError as e:
+        pytest.skip(f"no such name: {e}")
+"""
+
+
+@pytest.mark.parametrize(
+    ("test", "old", "new", "passes"),
+    [
+        (ROOT_ONLY, 'how not in ("gone", "damaged") and ', "", False),
+        (ROOT_ONLY, "    if how", "    if True:\n        pass\n    elif how", False),
+        (ROOT_ONLY, "work()", "work(how)", True),
+        (ROOT_ONLY, "    if how", "    # As in CI.\n    if how", True),
+        (NO_SUCH_NAME, "OSError", "Exception", False),
+        (NO_SUCH_NAME, "OSError as e", "", False),
+        (NO_SUCH_NAME, "make()", "make(1)", True),
+    ],
+)
+def test_a_new_condition_around_a_skip_fails(repo, check, test, old, new, passes):
+    assert test.count(old) == 1
+    repo.commit({"a.py": test})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.py": test.replace(old, new)})
+    assert ("is newly skipped" in check()) != passes
+
+
+def test_the_two_branches_of_an_if_are_told_apart(repo, check):
+    test = "def test_it():\n    if a:\n        {}\n    else:\n        {}\n"
+    repo.commit({"a.py": test.format('pytest.skip("x")', "work()")})
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({"a.py": test.format("work()", 'pytest.skip("x")')})
+    assert "pytest.skip('x') if not (a)" in check()
+
+
 def test_a_test_that_is_no_longer_skipped_passes(repo, check):
     repo.commit({"a.rs": rust("slow", IGNORE), "a.py": python("test_slow", SKIPIF)})
     repo.git("branch", "-f", "main", "work")
@@ -713,6 +756,15 @@ def test_a_page_that_cannot_be_split_is_left(full):
 def archived(repo):
     a.main(["archive", "main"])
     repo.commit({}, "archive")
+
+
+def test_an_entry_that_tells_of_a_marker_can_be_archived(repo, check):
+    told = entry("e0", signed="yes", cost="A `shellcheck disable`, `yamllint disable`, ignore = 1.")
+    repo.commit({c.PAGE: told + "\n" + many(1, 10)}, "sign")
+    repo.git("branch", "-f", "main", "work")
+    archived(repo)
+    assert ids(ONE) == ["e0"]
+    assert check() == ""
 
 
 def test_an_archived_entry_that_changed_fails(full, check):
