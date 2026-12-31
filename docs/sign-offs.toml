@@ -729,23 +729,28 @@ proposed = 2026-12-31
 change = """
 A mount also looks for edits in the store when nothing uses it. Today only a lookup, a listing or a `stat` that reaches musefs makes it look, and that request is
 still answered from the old tree.
-  - A timer has the mount look once `--poll-interval-ms` has passed since it last looked, whatever made it look then. With the default that is once a second.
-  - With `--poll-interval-ms 0`, which means that every request looks, the timer looks once a second. That is the floor for `0` only: any other value is taken as it is.
-  - Requests go on making the mount look, as today, and none of them waits for it. The timer uses the refresh, the thread and the limit of one at a time that are
-    there already. It stops at the unmount.
-  - The warning for a refresh that failed goes through the limit for repeated warnings that failed reads have, since a timer would otherwise repeat it for as
-    long as the store cannot be read.
+  - A timer has the mount look once `--poll-interval-ms` has passed since its last look ended, whatever started that one. With the default that is about once a second.
+  - With `--poll-interval-ms 0`, a lookup, a listing or a `stat` can make the mount look without waiting for an interval, as today, and the timer looks once a second. That
+    is the floor for `0` only: any other value is taken as it is.
+  - After a refresh that failed, the timer waits as long as requests do today: the interval, but at least 100 ms and at most a second. With `0` it waits its second.
+  - Requests go on making the mount look, as today, and none of them waits for it. Reads and opens still do not. The timer uses the refresh, the thread and the limit of
+    one at a time that are there already. It stops at the unmount.
 There is no new flag, and the default stays 1000. The help of `--poll-interval-ms`, now "Debounce window (ms) for picking up external DB edits", becomes: "How often (ms) to look
-for edits in the store, also while nothing uses the mount. With 0, every request looks, and an idle mount looks once a second".
+for edits in the store, also while the mount is idle. With 0, metadata requests can look without waiting, and an idle mount looks once a second".
 In the guarantee "After a refresh, a read gets the file as the store now describes it, or fails", the sentence "The refresh follows the first lookup or listing that
-reaches musefs once `--poll-interval-ms` has passed" becomes: "The refresh begins at most `--poll-interval-ms` after the commit, or a second if that is `0`, whether or not
-the mount is in use. It begins later if another refresh is still running or the last one failed."
+reaches musefs once `--poll-interval-ms` has passed" becomes: "The mount checks for edits every `--poll-interval-ms`, even when idle, counted from the end of the last check.
+With `0`, an idle mount checks once a second. A running refresh, the pause after a failed one or a scheduling delay can postpone the next check."
 The FAQ and the tuning page say the same, and that a script which looks at the mount right after a sync has to allow for that time and for the refresh itself.
-Tests, on a real mount, with the names read by the standard library and the edit made over a connection to SQLite of its own:
+Tests. Those on a real mount read the names with the standard library, make the edit over a connection to SQLite of their own, and fail after a stated time limit:
   - With the default interval, an edit changes a name, and nothing touches the mount until the core reports the refresh as done. The first listing has the new
     name and not the old one. The same with an interval of 0.
-  - With an interval of an hour, an idle mount does not take up the edit within a few seconds. So the timer goes by the flag.
-  - After an unmount the timer's thread is gone and the store is closed, also with an interval of an hour.
+  - With an interval of 200 ms, ten edits, each made once the one before is shown, are all taken up by an idle mount in a time that a timer of a second or more cannot keep to.
+  - With an interval of an hour, an idle mount does not take up the edit within a few seconds.
+  - When the timer looks next, worked out from given times and without sleeping: an interval after the last look, a look that a request made included, a second after it with
+    `0`, and after a failure at the end of the pause, for intervals below 100 ms, between, and above a second.
+  - A refresh that is made to fail is tried again by an idle mount, and shows the edit once it can succeed.
+  - After an unmount with the timer idle and no refresh under way, the timer's thread is gone and the store is closed, also with an interval of an hour. A refresh that is
+    under way is waited for up to five seconds, as today, and can outlive that.
 No condition of an existing test changes. If one has to, that gets an entry of its own.
 """
 direction = "tightens"
@@ -758,6 +763,7 @@ where = [
   "docs/src/architecture/tree-scanning.md",
   "docs/src/guide/faq.md",
   "docs/src/guide/tuning.md",
+  "CHANGELOG.md",
   "docs/src/changelog.md",
   "docs/src/release-notes.md",
 ]
@@ -772,8 +778,9 @@ cost = """
 - While a long scan or sync writes to the store, a mount that nobody uses refreshes up to once per interval, and not once at its next use. That is usually a small update, but with
   `--case-insensitive`, the default on macOS, each one builds the whole tree again. A mount that is in use does this today. How much it slows a scan was not measured.
 - A higher `--poll-interval-ms` lowers both, but edits then show up later in a mount that is in use as well.
-- A look right after an edit can still be too early, by up to the interval and the refresh.
-- With the limit on warnings, some of those for failed refreshes only show with `-vv`, and they count towards the limit that failed reads share.
+- A look right after an edit can still be too early: by the interval and the refresh, and by more if a refresh was already running.
+- As long as the store cannot be read, an idle mount logs a warning for each failed refresh, about one a second. Today that takes requests. Whether to limit those
+  warnings is a decision of its own, and not part of this entry.
 """
 alternatives = """
 - A slower timer, or a flag of its own for it: less work while idle, but `--poll-interval-ms` would still not say when an edit shows up.
