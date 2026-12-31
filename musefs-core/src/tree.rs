@@ -27,7 +27,7 @@ fn fold_key(name: &Name) -> Name {
 /// Split a rendered path into the components the tree actually materializes:
 /// non-empty, and never `.`/`..`. A plain (non-`$!{}`) template field whose tag
 /// value is exactly `.` or `..` survives `sanitize_into` as a literal component,
-/// so `insert_file`, the dirty-set gate, and `deepest_existing_ancestor` must all
+/// so `insert_file` and `deepest_existing_ancestor` must both
 /// reason over this same sequence or an incremental refresh diverges from a fresh
 /// build (#518).
 fn path_components(path: &str) -> impl Iterator<Item = &str> {
@@ -1001,26 +1001,7 @@ impl VirtualTree {
                 .get(&id)
                 .map(|s| &*s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
-            let comps: Vec<&str> = path_components(rendered).collect();
-            let (d, consumed) = self.deepest_existing_ancestor(rendered);
-            // The first new component is the only insertion into existing
-            // structure; it can shift siblings only if its base key is occupied
-            // (fresh-build invariant: a non-empty group owns its base key).
-            if comps.get(consumed).is_some_and(|c| {
-                // The stored child key is the NAME_MAX-truncated rendered name
-                // (leaf preserves its extension), so an over-long first-new
-                // component must be truncated the same way or the occupancy check
-                // misses (#535).
-                let key = truncate_component(c, consumed + 1 == comps.len());
-                // `taken`, not a bare `children` probe: the base key of a reserved
-                // root name is held by the FUSE-injected entry, so a group that
-                // renders to one is rename-relevant from its very first member
-                // (#681). Folding on a case-insensitive mount is the same
-                // widening — both only ever add rebuilds, never skip one.
-                self.taken(d, key.as_ref())
-            }) {
-                dirty.insert(d);
-            }
+            let d = self.deepest_existing_ancestor(rendered);
             self.dirty_min_flip_ancestors(d, id, &mut dirty, &mut mins);
         }
 
@@ -1044,11 +1025,14 @@ impl VirtualTree {
                 .get(&id)
                 .map(|s| &s.path)
                 .ok_or(RebuildError::MissingRenderedPath(id))?;
-            let (d, _) = self.deepest_existing_ancestor(rendered);
+            let d = self.deepest_existing_ancestor(rendered);
             self.insert_file(id, rendered, alloc);
-            // The name was free in the old tree, so step 1 let it be, and another track of
-            // this change took it first. The rank that this one got for that can be what a
-            // track with a higher id is called, which has to make way for it.
+            // The name was taken: by what was there before, by another track of this change, or
+            // by a name that the FUSE layer adds to the root (#681). A new tree can rank them
+            // the other way round, and the rank that this one got can be what a track with a
+            // higher id is called, which has to make way for it. A name that was free changes
+            // nothing for the others, also if its holder left in this change: if others share
+            // it, `collision_gate` has seen that.
             if self.is_ranked_in(d, id) {
                 dirty.insert(d);
             }
@@ -1133,13 +1117,11 @@ impl VirtualTree {
     }
 
     /// The deepest directory that exists in the current tree along the RENDERED path
-    /// `rendered` (navigating by `rendered_name`), plus the number of leading path
-    /// components it consumed — `components[consumed]` is the first component that
-    /// would be newly created. Returns (ROOT, 0) if nothing below root exists.
-    fn deepest_existing_ancestor(&self, rendered: &str) -> (u64, usize) {
+    /// `rendered` (navigating by `rendered_name`). Returns ROOT if nothing below root
+    /// exists.
+    fn deepest_existing_ancestor(&self, rendered: &str) -> u64 {
         let comps: Vec<&str> = path_components(rendered).collect();
         let mut dir = Self::ROOT;
-        let mut consumed = 0;
         // walk dir components only (exclude the final filename component)
         for comp in &comps[..comps.len().saturating_sub(1)] {
             // Navigate by the SAME key the tree stores: a dir component is keyed by
@@ -1149,14 +1131,11 @@ impl VirtualTree {
             // rebuild (#535).
             let key = truncate_component(comp, false);
             match self.dir_child_named(dir, key.as_ref()) {
-                Some(c) => {
-                    dir = c;
-                    consumed += 1;
-                }
+                Some(c) => dir = c,
                 None => break,
             }
         }
-        (dir, consumed)
+        dir
     }
 
     /// True if any inode in `set` is an ancestor of `node` (or equals it).
@@ -2213,7 +2192,7 @@ mod tests {
         );
         assert_eq!(
             t.deepest_existing_ancestor("X/new.flac"),
-            (dir, 1),
+            dir,
             "same-rendered file must not hide the matching directory"
         );
     }
@@ -2265,7 +2244,7 @@ mod tests {
 
         assert_eq!(
             t.deepest_existing_ancestor("Unknown/Unknown/new.flac"),
-            (VirtualTree::ROOT, 0)
+            VirtualTree::ROOT
         );
         assert_eq!(
             t.children_by_rendered_examined_for_test(VirtualTree::ROOT, "Unknown"),
@@ -2558,8 +2537,8 @@ mod tests {
     #[test]
     fn apply_changes_add_reserved_root_file_matches_build() {
         // A new root file landing on the reserved name. The base key is held by the
-        // synthetic entry, so the occupancy gate sees an occupied key and rebuilds
-        // the root — one rebuild rather than none, which is the conservative side.
+        // synthetic entry, so the file gets a rank, and that rebuilds the root — one
+        // rebuild rather than none, which is the conservative side.
         let before = vec![(1, "Z/a.flac".into())];
         let after = vec![(1, "Z/a.flac".into()), (2, ".musefs-metrics".into())];
         assert_apply_matches_build(&before, &after, &[], &[2], &[], 1);
@@ -2567,9 +2546,9 @@ mod tests {
 
     #[test]
     fn apply_changes_lower_id_reranks_a_reserved_group() {
-        // Why the gate must treat the reserved base key as occupied. The group does
+        // Why a rank on the reserved name must rebuild the folder. The group does
         // not own its base name — the synthetic entry does — so the fresh-build
-        // invariant the gate normally probes ("a non-empty group occupies its base
+        // invariant that holds elsewhere ("a non-empty group occupies its base
         // key") does not hold here. A later-arriving LOWER id outranks the sitting
         // member, and without the rebuild the incremental tree would leave id 5 at
         // ` (2)` and put id 2 at ` (3)`, the reverse of a fresh build.
@@ -2580,8 +2559,8 @@ mod tests {
 
     #[test]
     fn apply_changes_second_reserved_root_file_collides_and_rebuilds() {
-        // Two tracks pushed onto the same key are an ordinary collision group: the
-        // gate must see the occupied pushed key and rebuild the root.
+        // Two tracks pushed onto the same key are an ordinary collision group:
+        // the second gets a rank, and the root is rebuilt.
         let before = vec![(1, ".musefs-metrics".into())];
         let after = vec![(1, ".musefs-metrics".into()), (2, ".musefs-metrics".into())];
         assert_apply_matches_build(&before, &after, &[], &[2], &[], 1);
@@ -2591,8 +2570,8 @@ mod tests {
     fn apply_changes_dot_component_collision_matches_build() {
         // id 2's rendered path carries a literal "." component (a plain field whose
         // tag value sanitized to exactly "."). `insert_file` strips it to "A/t.flac",
-        // colliding with id 1 — so the dirty-set gate must strip it too and mark "A"
-        // for rebuild. Before the unify, the gate reasoned over ["A", ".", "t.flac"]
+        // colliding with id 1 — so it gets a rank, which has to mark "A"
+        // for rebuild. Before the unify, the refresh reasoned over ["A", ".", "t.flac"]
         // and skipped the rebuild, diverging from a fresh build (#518).
         let before = vec![(1, "A/t.flac".into())];
         let after = vec![(1, "A/t.flac".into()), (2, "A/./t.flac".into())];
@@ -2657,10 +2636,10 @@ mod tests {
 
     #[test]
     fn apply_changes_add_smaller_id_with_over_long_leaf_matches_build() {
-        // The colliding component is the FILENAME and exceeds NAME_MAX. The gate's
-        // occupancy check must truncate it as a LEAF (preserving the extension) to
-        // match the stored key — truncating it as a dir yields a different key, the
-        // collision goes undetected, and the re-rank (2 -> base, 5 -> "(2)") never
+        // The colliding component is the FILENAME and exceeds NAME_MAX. It has
+        // to be truncated as a LEAF (preserving the extension) to match the stored key
+        // — truncating it as a dir yields a different key, the collision goes
+        // undetected, and the re-rank (2 -> base, 5 -> "(2)") never
         // happens, diverging from a full rebuild (#535).
         let long = format!("{}.flac", "x".repeat(NAME_MAX + 45));
         let before = vec![(5, format!("A/{long}").into())];
@@ -2730,6 +2709,35 @@ mod tests {
             (7, "B/t.flac".into()),
         ];
         assert_apply_matches_build(&before, &after, &[3], &[7], &[], 1);
+    }
+
+    /// A name whose holder leaves in the same change is free, as in a new tree, and nothing
+    /// is rebuilt for it (#966). If others share the name, one of them may get it instead.
+    #[test]
+    fn a_name_that_is_left_in_the_same_change_is_free() {
+        let keep = (9, RenderedPath::from("A/keep.flac"));
+        let before = vec![(5, "A/t.flac".into()), keep.clone()];
+        for new in [2, 7] {
+            // Its holder is removed.
+            let after = vec![(new, "A/t.flac".into()), keep.clone()];
+            assert_apply_matches_build(&before, &after, &[], &[new], &[5], 0);
+            // It is renamed.
+            let after = vec![
+                (new, "A/t.flac".into()),
+                (5, "A/other.flac".into()),
+                keep.clone(),
+            ];
+            assert_apply_matches_build(&before, &after, &[5], &[new], &[], 0);
+        }
+        let before = vec![(5, "A/t.flac".into()), (6, "A/t.flac".into()), keep.clone()];
+        for new in [2, 7] {
+            let after = vec![
+                (new, "A/t.flac".into()),
+                (6, "A/t.flac".into()),
+                keep.clone(),
+            ];
+            assert_apply_matches_build(&before, &after, &[], &[new], &[5], 1);
+        }
     }
 
     /// The rank that a new collision gives to track 3 is what track 9 is called, which makes
@@ -2998,16 +3006,12 @@ mod tests {
         let t = VirtualTree::build(&[(10, "A/B/x.flac".into())]);
         let a = t.lookup(VirtualTree::ROOT, "A").unwrap();
         let b = t.lookup(a, "B").unwrap();
-        // Both A and B exist: the deepest existing dir for a file under A/B is B,
-        // having consumed both dir components.
-        assert_eq!(t.deepest_existing_ancestor("A/B/new.flac"), (b, 2));
-        // A exists but Q does not: the walk stops at A after one component.
-        assert_eq!(t.deepest_existing_ancestor("A/Q/new.flac"), (a, 1));
+        // Both A and B exist: the deepest existing dir for a file under A/B is B.
+        assert_eq!(t.deepest_existing_ancestor("A/B/new.flac"), b);
+        // A exists but Q does not: the walk stops at A.
+        assert_eq!(t.deepest_existing_ancestor("A/Q/new.flac"), a);
         // Nothing below root exists along this path.
-        assert_eq!(
-            t.deepest_existing_ancestor("Z/new.flac"),
-            (VirtualTree::ROOT, 0)
-        );
+        assert_eq!(t.deepest_existing_ancestor("Z/new.flac"), VirtualTree::ROOT);
     }
 
     #[test]
