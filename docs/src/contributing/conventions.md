@@ -145,5 +145,4 @@ new name. It also only lists a new reason in an `#[ignore = "..."]`.
 Old entries are kept in `docs/sign-offs/`. When there are more than 50 in
 `docs/sign-offs.toml`, `archive-sign-offs.yml` opens a pull request that moves all but the
 newest 10 there, unchanged. That needs no sign-off, since the check compares every entry with
-what was signed, in both places. GitHub starts the CI runs of that pull request only once
-someone with write access approves them on its page. To find an entry, search for its id in both.
+what was signed, in both places. To find an entry, search for its id in both.
