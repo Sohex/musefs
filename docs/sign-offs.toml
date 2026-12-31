@@ -694,18 +694,17 @@ commit = "025b4a64891f3fbd67def68312254cf17b017f71"
 id = "beets-a-folder-in-place-of-a-file-during-a-run"
 proposed = 2026-12-31
 change = """
-Two guarantees for the beets plugin each get one more limit, word for word.
+The beets guide gets this sentence under "Tags you remove", at the end of the paragraph on `--restore-backing`, word for word:
 
-"The beets plugin changes only the tags that it wrote":
+If a file is replaced by a folder with the same name while `--restore-backing` is running, the songs in that folder can be restored too.
 
-- In the unlikely case that a file is replaced by a folder of the same name during a sync with `--restore-backing`, the songs in that folder can be restored too.
+The guarantee "The beets plugin changes only the tags that it wrote" gets the same sentence as a limit. "A beets sync adds only the files that beets knows" gets
+this one:
 
-"A beets sync adds only the files that beets knows":
-
-- In the unlikely case that a file is replaced by a folder of the same name during a sync, the songs in that folder can be added too.
+If a file is replaced by a folder with the same name during a sync, the songs in that folder can be added too.
 """
 direction = "loosens"
-where = ["docs/src/contributing/guarantees.md"]
+where = ["docs/src/integrations/beets.md", "docs/src/contributing/guarantees.md"]
 reason = """
 A review of #989 found this rare case. The plugin now checks for it before each run of `musefs`, but cannot rule it out while `musefs` is running. Nobody is known
 to have met it, and it is not new. The maintainer asked for the limit to be documented.
