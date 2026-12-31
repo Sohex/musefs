@@ -233,8 +233,9 @@ if _PICARD:
             )
             self._fields = QtWidgets.QPlainTextEdit(self)
             self._fields.setTabChangesFocus(True)
-            # Four lines of its font. The half is for Qt, which rounds each line up.
-            lines = 4.5 * self._fields.fontMetrics().lineSpacing()
+            # Room for four lines. The fifth is slack: Qt lays lines out a little taller than
+            # this spacing, by an amount that depends on the font.
+            lines = 5 * self._fields.fontMetrics().lineSpacing()
             margins = 2 * (self._fields.frameWidth() + self._fields.document().documentMargin())
             self._fields.setFixedHeight(int(lines + margins))
             self._fields.setPlaceholderText("extra map, one per line, e.g. comment=comment")
