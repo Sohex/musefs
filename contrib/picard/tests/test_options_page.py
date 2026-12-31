@@ -1,10 +1,11 @@
 import pytest
 
-from musefs._core import resolve_config
-
 pytest.importorskip("picard")
 pytest.importorskip("pytestqt")  # qtbot fixture
-qt_api = pytest.importorskip("pytestqt.qt_compat").qt_api
+
+from pytestqt.qt_compat import qt_api
+
+from musefs._core import resolve_config
 
 
 def test_options_page_load_reflects_config(qtbot, plugin):
