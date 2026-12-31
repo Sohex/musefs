@@ -230,6 +230,34 @@ pub struct ScanStats {
     pub unread: u64,
 }
 
+impl ScanStats {
+    /// How much the scan left undone: files that failed or changed while they were read, and
+    /// what the walk could not read.
+    pub fn undone(&self) -> u64 {
+        self.failed + self.raced + self.unread
+    }
+}
+
+#[cfg(test)]
+mod scan_stats_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_undone_is_what_failed_raced_or_was_not_read() {
+        let stats = ScanStats {
+            scanned: 100,
+            moved: 200,
+            replaced: 400,
+            skipped: 800,
+            already_present: 1600,
+            failed: 1,
+            raced: 2,
+            unread: 4,
+        };
+        assert_eq!(stats.undone(), 7);
+    }
+}
+
 /// Per-extension tally of files skipped during the directory walk because their
 /// extension is not a supported audio format. Backs the end-of-scan summary log
 /// line (#341) that breaks the single `skipped` count down by extension, so an

@@ -448,7 +448,10 @@ pub fn serve_ogg_window(
             if opens_page(&hdr_buf) && pages.crc_ok(pos)? {
                 return Err(musefs_format::FormatError::Malformed.into());
             }
-            search_from = Some(pos + 1);
+            search_from = Some(
+                pos.checked_add(1)
+                    .ok_or(musefs_format::FormatError::Malformed)?,
+            );
             continue;
         };
 
@@ -520,7 +523,10 @@ pub fn serve_ogg_window(
             && !pages.crc_ok(pos)?
         {
             out.truncate(out_before);
-            search_from = Some(pos + 1);
+            search_from = Some(
+                pos.checked_add(1)
+                    .ok_or(musefs_format::FormatError::Malformed)?,
+            );
             continue;
         }
 

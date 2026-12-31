@@ -19,6 +19,14 @@ see the [Release notes](release-notes.md).
   `unchecked_transaction()` start without the write lock, which was the bug of
   [#855](https://github.com/Sohex/musefs/issues/855). The error says what to use instead.
 
+- **A refresh does not look twice whether a name is taken**
+  ([#966](https://github.com/Sohex/musefs/issues/966)). The first of the two checks found nothing that the second does
+  not. Without it, a folder is not rebuilt where a new track takes a name that another left in the same change.
+
+- **The mutation tests skip none of the four mutants that were left for after 2.0.0**
+  ([#968](https://github.com/Sohex/musefs/issues/968)). What a scan left undone is added up in `ScanStats::undone()`,
+  which has a test, and the search for the next Ogg page goes on with `checked_add`.
+
 ## [2.0.0] - 2026-12-30
 
 ### Added
