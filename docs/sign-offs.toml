@@ -683,7 +683,7 @@ It is a promise to be kept from then on: to have a plain sync add other files ag
 alternatives = """
 - Leave it out of the guarantees: the guide says it and the tests hold it, but a review that goes by that page does not look for it.
 """
-signed_off = ""
+signed_off = "Conor Futro"
 
 [change.found_during_work]
 discovered = "That the new sentence in the guide is a promise, which needs an entry in the guarantees."
