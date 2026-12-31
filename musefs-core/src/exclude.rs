@@ -168,7 +168,7 @@ impl Exclusion {
             .ok_or_else(invalid)?;
         let what = if trimmed.contains(&b'/') {
             let path = resolve(given).map_err(|e| {
-                let said = format!("cannot tell where --exclude {} is: {e}", given.display());
+                let said = format!("cannot access --exclude path {}: {e}", given.display());
                 std::io::Error::new(e.kind(), said)
             })?;
             What::Path(path.ok_or_else(invalid)?)

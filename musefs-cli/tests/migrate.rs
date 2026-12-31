@@ -172,12 +172,12 @@ fn a_missing_store_is_refused() {
 #[test]
 fn a_store_that_cannot_be_looked_at_is_not_reported_as_missing() {
     let dir = tempfile::tempdir().unwrap();
-    // Not even root can look at what a link to itself leads to.
+    // A symlink to itself: checking it fails even for root.
     let db = dir.path().join("loop.db");
     std::os::unix::fs::symlink(&db, &db).unwrap();
 
     let err = format!("{:#}", run_migrate(&args(&db)).unwrap_err());
-    assert!(err.contains("resolving the store's path"), "{err}");
+    assert!(err.contains("cannot access"), "{err}");
 }
 
 /// A mount or a scan holding the store means it is not ours to rewrite, and

@@ -18,22 +18,22 @@ see the [Release notes](release-notes.md).
   that read fails. But closing the file then crashed again, where nothing caught it. No bug that would set this off is
   known.
 
-- **`mount`, `vacuum` and `migrate` no longer say that a database is missing when they cannot look at it**
-  ([#894](https://github.com/Sohex/musefs/issues/894)). In a folder that you may not enter, they now say
-  `Permission denied`, as `scan` and `revalidate` do. `mount` does the same for its mountpoint, which it told you to
-  create, also where an earlier mount had died.
+- **`mount`, `vacuum` and `migrate` no longer report a database as missing when they cannot access it**
+  ([#894](https://github.com/Sohex/musefs/issues/894)). They now show the real error, such as `Permission denied`.
+  `mount` also does this for its mountpoint. If an earlier mount there had crashed, it used to say that the folder does
+  not exist. All commands now word this the same way: `cannot access …`.
 
 ### Documentation
 
 - **The guide says which names `--case-insensitive` does not take for the same**: `ß` and `ss`, and accents that are
   stored in different ways ([more](guide/mounting.md#upper-and-lower-case)).
 
-- **The guide says what `--follow-symlinks` does with hard links**: within one target they are one track with it, and one each
-  without ([more](guide/scanning.md#symlinks)). Nothing about that has changed.
+- **The guide explains how `--follow-symlinks` affects hard links**: songs that are hard-linked in two folders show up
+  once with it and twice without it, if you scan a folder that contains both ([more](guide/scanning.md#symlinks)). The behavior has not
+  changed.
 
-- **The rules for stored paths, missing files and links are in one place**
-  ([Paths, missing files and links](architecture/tree-scanning.md#paths-missing-files-and-links)), with the reason
-  why that flag decides about hard links.
+- **The architecture docs explain in one place how musefs handles paths, missing files, symlinks and hard links**
+  ([more](architecture/tree-scanning.md#paths-missing-files-and-links)).
 
 ### Internal
 

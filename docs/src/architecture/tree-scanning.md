@@ -347,72 +347,70 @@ inode.
 
 ## Paths, missing files and links
 
-The rules that scans, prunes and the plugins go by.
+How musefs stores paths, decides that a file is missing, and treats symlinks and hard links.
 
-### The path that is stored
+### Stored paths
 
-`backing_path` is absolute and has no links in it. A scan resolves its target once, and each link that it follows
-once. Everything below a resolved folder is then free of links as well. `python-musefs` makes its keys the same way
-(`realpath_key`). Two paths to one file through symlinks are therefore one track.
+`backing_path` is an absolute path with all symlinks resolved. If a file can be reached through several symlinks, it
+still has one path, and so one track. `python-musefs` resolves paths the same way (`realpath_key`).
 
-A target is always resolved, also without `--follow-symlinks`: the flag is only about links that the walk comes to.
-Once a path is stored, no link in it is expected. If there is one later, something else has taken the place of a file
-or a folder.
+The folder or file you pass to `scan` is always resolved, even without `--follow-symlinks`. The flag only controls
+symlinks found inside it.
 
-### Gone, there, or neither
+Because stored paths contain no symlinks, finding one there later means that the original file or folder was replaced.
 
-A stored file is one of three things. The path itself is looked at (`lstat`), and not what a link there leads to.
+### When a file counts as missing
 
-| State | When | What it means |
-| ----- | ---- | ------------- |
-| **there** (`is_there`) | A regular file is at the path, and no folder above it is a link. | It shows that the storage is there. |
-| **gone** (`is_gone`) | The system says that nothing is at the path (`NotFound`). | A prune may delete the track, and a scan may point it at a file that has moved. |
-| **neither** | Anything else. | It is no sign of a deletion, and none that the storage is there. The track stays. |
+musefs checks the stored path itself and does not follow a symlink there. There are three possible results:
 
-These are neither:
+| Result | When | Effect |
+| ------ | ---- | ------ |
+| **Present** (`is_there`) | A regular file is at the path, and no parent folder is a symlink. | Shows that the drive is mounted. |
+| **Missing** (`is_gone`) | The system reports "not found". | `--prune` may delete the track, and a scan may match it to a moved file. |
+| **Unknown** | Anything else. | The track is kept. |
 
-- a link at the path, also a dead one: it can lead to a drive that is not mounted;
-- a folder, or anything else that is no file, at the path;
-- a path that may not be looked at, or fails with any other error;
-- a file that is found only through a folder above that has become a link (`linked_folder`): that is another place,
-  and says nothing of the storage that the file was on.
+The result is unknown when:
 
-Gone is not enough for a prune to delete a track. An unmounted drive looks the same, so the folder is asked as well
-([`--prune`](#--prune)). A file that is missing below a folder that is a link now is gone, but takes `--confirm`.
+- there is a symlink at the path, even a broken one, since it may point to a drive that is not mounted;
+- there is a folder or another kind of non-file at the path;
+- the path cannot be checked, for example because permission is denied;
+- the file is only reachable because a parent folder is now a symlink (`linked_folder`). It may be a different file on a
+  different drive.
 
-`python-musefs` has the same rules in `store.py`. Both are tested on one table of cases,
+A missing file alone is not enough for `--prune` to delete a track, because files on an unmounted drive look missing
+too. [`--prune`](#--prune) therefore also checks the folder. If a parent folder is now a symlink, it needs `--confirm`.
+
+`python-musefs` follows the same rules in `store.py`. Both are tested against the same cases, in
 `musefs-core/tests/data/prune_cases.json`.
 
 ### Hard links
 
-A hard link is another name for the same file, and neither name is the real one. What it means for a track depends on
-`--follow-symlinks`:
+Hard links are several names for the same file. How many tracks they get depends on `--follow-symlinks`:
 
-- **Without it, each name is a file of its own**, and gets its own track. The walk comes to each path once, so it has
-  no need to ask which file is behind it, and does not `stat` it for that.
-- **With it, the names of one file within one scan target are one track.** The walk can then come to a file by several ways, and tells by
-  device and inode number that it has been there. Hard links have the same numbers. The track gets the name that the
-  walk comes to first.
+- **Without the flag, each name gets its own track.** The scan does not check whether two names are the same file.
+- **With the flag, the names get one track between them**, if they are in the same scan target. When following symlinks,
+  a scan can reach the same file more than once, so it recognises files by device and inode number. Hard links share
+  those numbers, so they are recognised too. The track gets whichever name the scan finds first.
 
-Each target is a walk of its own, and knows nothing of the names that are only in another. Two names in two targets,
-neither inside the other, get a track each, whether the targets are scanned in one command or one after the other.
+Each target is scanned separately. Hard links in two separate targets, such as `music/downloads` and `music/artist`,
+get one track each, even with the flag.
 
-With the flag, what the store has already goes first (`prefer_tracked`). If the walk comes to a name that has a track,
-the other names in that target get none. If several names have a track each, from a scan without the flag, all of them stay, and `revalidate` and
-`scan --force` update each.
+With the flag, names that already have a track take priority (`prefer_tracked`):
 
-Following links and knowing hard links are two different things, and one flag decides both. That is on purpose
-([#894](https://github.com/Sohex/musefs/issues/894)):
+- If one of the names in the target already has a track, the others do not get one.
+- If several already have tracks, all are kept, and `revalidate` and `scan --force` update each of them.
 
-- If the flag left hard links apart, the next scan of a store made with it would add a second track for each of them,
-  without the tags that were edited on the first.
-- If a scan took them for one file without the flag too, it would `stat` every file for it, and whoever wants both
-  names in the mount would get one, by the order in which a folder is listed.
+It is deliberate that a flag about symlinks also affects hard links
+([#894](https://github.com/Sohex/musefs/issues/894)). The alternatives are worse:
 
-When one of two names is deleted, the file is still there under the other. If only the deleted one had a track, the next
-scan can recognise the other name as a moved file, under the usual conditions
-([Moved and renamed files](../guide/moving-files.md#how-a-moved-file-is-recognised)). A track without a fingerprint, as
-`--checksum none` leaves it, is not recognised: the other name gets a new track, and the edited tags stay on the old one.
+- **Never combining hard links** would add duplicate tracks to existing stores on the next scan with the flag. The
+  duplicates would not have the user's edited tags.
+- **Always combining them** would make every scan slower, since each file needs an extra `stat`. Users who want both
+  names in the mount would get only one, chosen by the order of the folder listing.
+
+If you delete the name that has the track, the next scan can move the track to a remaining name, as for any
+[moved file](../guide/moving-files.md#how-a-moved-file-is-recognised). This needs a fingerprint. Without one, as with
+`--checksum none`, the remaining name gets a new track, and the edited tags stay on the old one.
 
 ## Scanning
 
@@ -567,8 +565,8 @@ only a gone file whose folder still has something in it is taken for deleted. If
 folder is gone too the track is kept unless `--recursive` is given; if the highest
 folder that vanished with it is still there but empty, or has only hidden files in it, as
 an unmounted drive's does, unless `--confirm` is. When every track under the root is gone
-the pass fails and deletes nothing, unless `--confirm` is given. What counts as gone and
-as there is [above](#gone-there-or-neither). A folder that was named as
+the pass fails and deletes nothing, unless `--confirm` is given. When a file counts
+as missing is [explained above](#when-a-file-counts-as-missing). A folder that was named as
 a target inside the root is held to that too, and its tracks are kept. The files are all looked at before the
 folders, and each once more after its folder, so a drive that comes or goes during the
 pass keeps its tracks. The delete (`Db::delete_track_if`) takes the write lock, looks at

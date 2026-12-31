@@ -610,8 +610,8 @@ fn outermost(targets: &[PathBuf], prune: bool, looked: impl Fn()) -> Result<Vec<
         .collect())
 }
 
-/// Whether there is no database at `db`. If that cannot be told, as in a folder that may not
-/// be entered, it does not count as missing: the open says why.
+/// Whether there is no database at `db`. If the check itself fails, for example because
+/// permission is denied, this is false, and opening the database then reports the real error.
 fn is_missing(db: &Path) -> bool {
     !db.try_exists().unwrap_or(true)
 }
@@ -946,11 +946,10 @@ pub fn run_mount(args: &MountArgs) -> Result<()> {
                 "mountpoint does not exist (create it first): {}",
                 mountpoint.display()
             ),
-            // Such as a mount there whose process is gone.
+            // For example `ENOTCONN`, if an earlier mount there crashed.
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("cannot tell what is at mountpoint {}", mountpoint.display())
-                });
+                return Err(e)
+                    .with_context(|| format!("cannot access mountpoint {}", mountpoint.display()));
             }
         }
         // The mountpoint help says "Empty directory", but FUSE happily mounts over a
@@ -1406,8 +1405,8 @@ fn run_migrate_on(args: &MigrateArgs, disks: &Disks<'_>) -> Result<u64> {
     }
     // SQLite puts its files beside the store itself, so its size and the free space are
     // looked up there if `db` is a link to it.
-    let real_db = std::fs::canonicalize(db)
-        .with_context(|| format!("resolving the store's path {}", db.display()))?;
+    let real_db =
+        std::fs::canonicalize(db).with_context(|| format!("cannot access {}", db.display()))?;
     let real_db = real_db.as_path();
     let pending =
         PendingMigration::open(db).with_context(|| format!("opening store {}", db.display()))?;

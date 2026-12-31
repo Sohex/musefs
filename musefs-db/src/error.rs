@@ -83,7 +83,7 @@ pub enum DbError {
     )]
     ForeignSideFile { path: std::path::PathBuf },
     /// Where the store is cannot be told from its path, or not what is beside it.
-    #[error("cannot tell what is at {}", path.display())]
+    #[error("cannot access {}", path.display())]
     StorePath {
         path: std::path::PathBuf,
         source: std::io::Error,

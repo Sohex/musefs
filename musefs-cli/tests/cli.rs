@@ -500,7 +500,7 @@ fn mount_args_for(mountpoint: &std::path::Path, db: &std::path::Path) -> MountAr
     }
 }
 
-/// A link to itself, which cannot be looked at, whoever asks: root may enter any folder.
+/// A symlink to itself. Checking it always fails, even for root, unlike a permission error.
 fn unreachable_path(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("loop");
     std::os::unix::fs::symlink(&path, &path).unwrap();
@@ -520,7 +520,7 @@ fn a_database_that_cannot_be_looked_at_is_not_reported_as_missing() {
         musefs_cli::run_vacuum(&db),
     ] {
         let said = format!("{:#}", result.unwrap_err());
-        assert!(said.contains("cannot tell what is at"), "{said}");
+        assert!(said.contains("cannot access"), "{said}");
     }
 }
 
@@ -533,10 +533,7 @@ fn mount_says_what_is_wrong_with_the_mountpoint() {
     for (mountpoint, expected) in [
         (dir.path().join("missing"), "mountpoint does not exist"),
         (db.clone(), "mountpoint is not a directory"),
-        (
-            unreachable_path(dir.path()),
-            "cannot tell what is at mountpoint",
-        ),
+        (unreachable_path(dir.path()), "cannot access mountpoint"),
     ] {
         let err = musefs_cli::run_mount(&mount_args_for(&mountpoint, &db)).unwrap_err();
         let said = format!("{err:#}");
