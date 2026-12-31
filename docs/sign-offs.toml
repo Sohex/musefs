@@ -11,6 +11,10 @@
 # Only the maintainer writes in `signed_off`. Nobody adds an entry to make a check pass.
 # An entry that was signed stays as it is. If the decision changes, that is a new entry.
 #
+# Old entries move to docs/sign-offs/, whole and unchanged. .github/workflows/archive-sign-offs.yml
+# opens a pull request for that when there are more than 50 here. The check reads both places, and
+# a move needs no sign-off. To find an entry, search both for its id.
+#
 # Fields of each [[change]], all required:
 #   id            a short name, used once
 #   proposed      the date

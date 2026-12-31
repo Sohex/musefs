@@ -141,3 +141,9 @@ The check also fails for a test that is skipped and was not before, and for a li
 newly allowed. It only lists a skipped test that is certainly new: its name was nowhere
 before, and the pull request removes no other test in that language, which it could be under a
 new name. It also only lists a new reason in an `#[ignore = "..."]`.
+
+Old entries are kept in `docs/sign-offs/`. When there are more than 50 in
+`docs/sign-offs.toml`, `archive-sign-offs.yml` opens a pull request that moves all but the
+newest 10 there, unchanged. That needs no sign-off, since the check compares every entry with
+what was signed, in both places. GitHub starts the CI runs of that pull request only once
+someone with write access approves them on its page. To find an entry, search for its id in both.

@@ -45,6 +45,13 @@ see the [Release notes](release-notes.md).
 
 ### Internal
 
+- **The check of the sign-offs has fewer false alarms and gaps**
+  ([#977](https://github.com/Sohex/musefs/issues/977)). It goes by the test that is skipped and not by lines, and only
+  lists one that is certainly new. An entry can say that it was found during the work. Old entries move to
+  `docs/sign-offs/`, which a workflow proposes in a pull request.
+
+- **Ruff reports a `noqa` that silences nothing** ([#977](https://github.com/Sohex/musefs/issues/977)). There were 47.
+
 - **The list of locks and how each recovers from a crash is complete.** It left out some of `musefs-core`, and all of
   `musefs-fuse`.
 

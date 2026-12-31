@@ -765,7 +765,7 @@ const APPLEDOUBLE: [u8; 8] = [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00];
 ///
 /// A file that is common, a nuisance or probably junk is still a failure if it does not
 /// parse. The contents still do not choose the parser. Another exception needs the
-/// maintainer's sign-off, as this one did (`scan-skips-appledouble` in `docs/sign-offs.toml`),
+/// maintainer's sign-off, as this one did (`scan-skips-appledouble` in the sign-offs in `docs/`),
 /// and meeting these four points does not grant it.
 ///
 /// One that cannot be read is not known to be one, and is left to the probe to report.

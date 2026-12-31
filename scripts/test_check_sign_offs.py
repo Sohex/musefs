@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import archive_sign_offs as a
 import check_sign_offs as c
 
 CLI = """
@@ -72,7 +73,7 @@ class Repo:
             else:
                 file.write_text(text)
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
+        self.git("commit", "-q", "--allow-empty", "-m", message)
 
     def sign(self, **fields):
         self.commit({c.PAGE: entry(**fields)}, "propose")
@@ -623,3 +624,148 @@ def test_part_of_the_history_is_not_enough(repo, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "shallow")
     with pytest.raises(SystemExit, match="unshallow"):
         c.main(["check", "HEAD"])
+
+
+ONE = "docs/sign-offs/0001.toml"
+TWO = "docs/sign-offs/0002.toml"
+HEADER = "# How it goes.\n\n"
+
+
+def many(first, last):
+    """Entries whose texts look like entries themselves."""
+    return "\n".join(
+        entry(f"e{n}", signed="yes", cost=None) + 'cost = """\n[change]\n # [[change]]\n"""\n'
+        for n in range(first, last + 1)
+    )
+
+
+@pytest.fixture
+def full(repo):
+    """The main branch has 14 signed entries, and `work` is on it."""
+    repo.commit({c.PAGE: HEADER + many(1, 14)}, "sign")
+    repo.git("branch", "-f", "main", "work")
+    return repo
+
+
+def ids(path):
+    return list(c.entries(Path(path).read_text()))
+
+
+def test_old_entries_are_archived_whole(full, check, capsys):
+    before = Path(c.PAGE).read_text()
+    assert a.main(["archive", "main"]) == 0
+    assert capsys.readouterr().out == f"{ONE}\n"
+    assert ids(ONE) == ["e1", "e2", "e3", "e4"]
+    assert ids(c.PAGE) == [f"e{n}" for n in range(5, 15)]
+    assert Path(c.PAGE).read_text() == HEADER + before[before.index(many(5, 14)) :]
+    assert many(1, 4).rstrip() in Path(ONE).read_text()
+    full.commit({}, "archive")
+    assert check() == ""
+
+
+def test_a_second_move_makes_a_second_file(full, check):
+    a.main(["archive", "main"])
+    first = Path(ONE).read_text()
+    full.commit({}, "archive")
+    full.commit({c.PAGE: Path(c.PAGE).read_text() + "\n" + many(15, 16)}, "sign")
+    full.git("branch", "-f", "main", "work")
+    assert a.main(["archive", "main"]) == 0
+    assert Path(ONE).read_text() == first
+    assert ids(TWO) == ["e5", "e6"]
+    full.commit({}, "archive")
+    assert check() == ""
+
+
+@pytest.mark.parametrize("arguments", [["--if-over", "14"], ["--if-over", "50"]])
+def test_few_entries_are_left_where_they_are(full, capsys, arguments):
+    before = Path(c.PAGE).read_text()
+    assert a.main(["archive", "main", *arguments]) == 0
+    assert capsys.readouterr().out == ""
+    assert Path(c.PAGE).read_text() == before
+    assert not Path(c.ARCHIVE).exists()
+
+
+def test_more_than_that_many_are_moved(full, capsys):
+    assert a.main(["archive", "main", "--if-over", "13"]) == 0
+    assert capsys.readouterr().out == f"{ONE}\n"
+
+
+def test_what_is_not_signed_on_the_main_branch_stays(repo):
+    # The first is not signed there, and the second not there at all.
+    old = entry("e1") + "\n" + many(3, 14)
+    repo.commit({c.PAGE: old}, "sign")
+    repo.git("branch", "-f", "main", "work")
+    repo.commit({c.PAGE: many(1, 14)}, "sign")
+    assert a.main(["archive", "main"]) == 0
+    assert ids(ONE) == ["e3", "e4"]
+    assert ids(c.PAGE)[:3] == ["e1", "e2", "e5"]
+
+
+def test_a_page_that_cannot_be_split_is_left(full):
+    text = Path(c.PAGE).read_text().replace(" # [[change]]\n", "[[change]]\n", 1)
+    full.commit({c.PAGE: text})
+    with pytest.raises(SystemExit, match="cannot tell where each entry begins"):
+        a.main(["archive", "main"])
+    assert Path(c.PAGE).read_text() == text
+    assert not Path(c.ARCHIVE).exists()
+
+
+def archived(repo):
+    a.main(["archive", "main"])
+    repo.commit({}, "archive")
+
+
+def test_an_archived_entry_that_changed_fails(full, check):
+    archived(full)
+    full.commit({ONE: Path(ONE).read_text().replace("It was slow.", "It was fast.", 1)})
+    assert "entry `e1`, signed in" in check()
+
+
+def test_an_archived_entry_that_is_gone_fails_in_later_pull_requests_too(full, check):
+    archived(full)
+    full.git("branch", "-f", "main", "work")
+    full.commit({ONE: None})
+    assert "it is gone" in check()
+
+
+def test_an_entry_in_two_places_fails(full, check):
+    archived(full)
+    full.commit({TWO: Path(ONE).read_text()})
+    assert "entry `e1` is there twice" in check()
+    full.commit({TWO: None, c.PAGE: Path(c.PAGE).read_text() + "\n" + many(1, 1)})
+    assert "entry `e1` is there twice" in check()
+
+
+def test_an_entry_that_was_signed_in_the_archive_fails(full, check):
+    archived(full)
+    full.commit({TWO: many(20, 20)}, "sign")
+    assert f"entry `e20` is in {TWO}, and was never signed in" in check()
+
+
+def test_an_archived_entry_covers_no_later_change(full, check):
+    # Archived in the pull request itself, and on the main branch.
+    full.commit({"CLAUDE.md": "new rules\n"})
+    a.main(["archive", "main"])
+    full.commit({}, "archive")
+    assert "CLAUDE.md changed, and no new entry names it" in check()
+    full.git("branch", "-f", "main", "work")
+    full.commit({"CLAUDE.md": "newer rules\n"})
+    assert "CLAUDE.md changed, and no new entry names it" in check()
+
+
+def test_a_new_entry_that_is_in_the_archive_already_covers_nothing(repo, check):
+    repo.sign()
+    repo.commit({ONE: Path(c.PAGE).read_text(), c.PAGE: "# None.\n", "CLAUDE.md": "new rules\n"})
+    assert "CLAUDE.md changed, and no new entry names it" in check()
+
+
+@pytest.mark.parametrize("name", ["notes.toml", "1.toml", "old/0001.toml"])
+def test_any_other_file_in_the_archive_fails(repo, check, name):
+    repo.commit({f"docs/sign-offs/{name}": "# None.\n"})
+    assert f"docs/sign-offs/{name} is not named as a file of the archive is" in check()
+
+
+def test_the_form_holds_in_the_archive_too(full, check):
+    archived(full)
+    full.commit({ONE: Path(ONE).read_text() + "\n[other]\n"})
+    assert f"{ONE}: `other` is not known" in check()

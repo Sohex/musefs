@@ -20,6 +20,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 PAGE = "docs/sign-offs.toml"
+# Old entries, moved there whole by archive_sign_offs.py.
+ARCHIVE = "docs/sign-offs/"
+_ARCHIVED = re.compile(re.escape(ARCHIVE) + r"\d{4}\.toml")
 CLI = "musefs-cli/src/lib.rs"
 WATCHED = re.compile(
     r"CLAUDE\.md|docs/src/contributing/guarantees\.md|\.github/workflows/.*|\.githooks/.*"
@@ -107,18 +110,25 @@ def entries(text: str) -> dict[str, dict]:
     return {e["id"]: e for e in listed if isinstance(e, dict) and isinstance(e.get("id"), str)}
 
 
+def archive_at(commit: str) -> dict[str, str]:
+    """The files of the archive in that commit, by path."""
+    paths = git("ls-tree", "-r", "--name-only", "-z", commit, "--", ARCHIVE).split("\0")
+    return {path: git("show", f"{commit}:{path}") for path in paths if path}
+
+
 def is_signed(entry: dict) -> bool:
     signed = entry.get("signed_off")
     return isinstance(signed, str) and bool(signed.strip())
 
 
-def problems_of_form(text: str) -> list[str]:
+def problems_of_form(text: str, path: str = PAGE, seen: set | None = None) -> list[str]:
+    """`seen` is the ids in the files before this one; those in this one are added."""
+    seen = set() if seen is None else seen
     try:
         page = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        return [f"{PAGE}: {e}"]
-    found = [f"{PAGE}: `{key}` is not known" for key in sorted(page.keys() - {"change"})]
-    seen = set()
+        return [f"{path}: {e}"]
+    found = [f"{path}: `{key}` is not known" for key in sorted(page.keys() - {"change"})]
     for n, entry in enumerate(page.get("change", []), 1):
         name = f"entry `{entry.get('id') or n}`"
         found += [f"{name} has no `{f}`" for f in sorted(FIELDS - entry.keys())]
@@ -166,6 +176,16 @@ def signatures(head: str) -> dict[str, tuple[str, dict]]:
             if is_signed(entry):
                 signed.setdefault(name, (commit, entry))
     return signed
+
+
+def problems_of_archive(archive: dict[str, str], signed: dict[str, tuple[str, dict]]) -> list[str]:
+    found = []
+    for path, text in archive.items():
+        if not _ARCHIVED.fullmatch(path):
+            found.append(f"{path} is not named as a file of the archive is, such as 0001.toml")
+        for name in entries(text).keys() - signed.keys():
+            found.append(f"entry `{name}` is in {path}, and was never signed in {PAGE}")
+    return found
 
 
 def problems_of_signatures(now: dict[str, dict], signed: dict[str, tuple[str, dict]]) -> list[str]:
@@ -474,7 +494,7 @@ def problems_of_order(
     commits = git("rev-list", "--reverse", f"{base}..{head}").split()
     files = {commit: set(touched(commit)) for commit in commits}
     found, told = [], []
-    for name in new.keys() & signed.keys():
+    for name in sorted(new.keys() & signed.keys()):
         signature = signed[name][0]
         during = new[name].get(FOUND)
         discovery = during["commit"] if during else ""
@@ -533,12 +553,19 @@ def main(argv: list[str]) -> int:
         return 0
 
     page = text_at(head, PAGE)
-    found = problems_of_form(page) if page else [f"{PAGE} is not there"]
-    now, signed = entries(page), signatures(head)
-    found += problems_of_signatures(now, signed)
+    seen: set = set()
+    found = problems_of_form(page, seen=seen) if page else [f"{PAGE} is not there"]
+    archive = archive_at(head)
+    for path, text in archive.items():
+        found += problems_of_form(text, path, seen)
+    here, signed = entries(page), signatures(head)
+    archived = {name: e for text in archive.values() for name, e in entries(text).items()}
+    found += problems_of_archive(archive, signed)
+    found += problems_of_signatures(archived | here, signed)
     if not found:
-        before = entries(text_at(base, PAGE))
-        new = {name: entry for name, entry in now.items() if name not in before}
+        before = set(entries(text_at(base, PAGE))).union(*map(entries, archive_at(base).values()))
+        # One that is in the archive is not new.
+        new = {name: entry for name, entry in here.items() if name not in before}
         of_changes, listed = problems_of_changes(base, head, new)
         found += of_changes
         if listed:

@@ -1,0 +1,64 @@
+name: Archive sign-offs
+
+# Moves old entries of docs/sign-offs.toml to docs/sign-offs/ once there are more than 50, in a
+# pull request. The `sign-offs` job of ci.yml checks there that no entry was lost or changed.
+#
+# It needs "Allow GitHub Actions to create and approve pull requests", in the settings of the
+# repository under Actions, General. GitHub holds back the CI runs of its pull request until
+# someone with write access approves them there.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/sign-offs.toml'
+  workflow_dispatch:
+
+concurrency: archive-sign-offs
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Move old entries
+        id: move
+        run: |
+          file=$(python3 scripts/archive_sign_offs.py HEAD --if-over 50)
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - name: Open a pull request
+        if: steps.move.outputs.file != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: ${{ steps.move.outputs.file }}
+        run: |
+          branch=archive-sign-offs-$(basename "$FILE" .toml)
+          gh auth setup-git
+          there=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [ -n "$there" ]; then
+            echo "Nothing done: the branch $branch is there already."
+            exit 0
+          fi
+          title="docs: archive old sign-offs in $FILE"
+          git switch -c "$branch"
+          git add docs/sign-offs.toml "$FILE"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "$title"
+          git push origin "$branch"
+          # Without its pull request the branch would keep the next run from trying again.
+          if ! gh pr create --base main --head "$branch" --title "$title" --body \
+            "Moves all but the newest 10 entries of \`docs/sign-offs.toml\` to \`$FILE\`, unchanged. The \`sign-offs\` job checks that. The CI runs have to be approved on this page before they start."
+          then
+            git push origin --delete "$branch"
+            exit 1
+          fi
