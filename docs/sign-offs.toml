@@ -2637,7 +2637,8 @@ id = "the-archive-workflow-keeps-its-branch"
 proposed = 2026-12-31
 change = """
 This changes one part of `old-sign-offs-are-archived`: what the workflow does if the branch for the archive file is there already. It said that it does nothing.
-  - If a pull request was ever opened from that branch, open, closed or merged, it does nothing, as before.
+  - If a pull request was ever opened from that branch, open, closed or merged, it does nothing, as before. If none
+    is open, the run shows a warning that names the branch and says that the closed one can be opened again.
   - If there was none, it opens one from the branch as it is. It does not push to the branch.
   - It never deletes a branch. If the pull request cannot be opened, the job fails and the branch stays, so the next run can go on from there. The next run comes
     with the next change of this file on the main branch, or is started by hand.
@@ -2658,6 +2659,7 @@ alternatives = """
 - Never delete, and do nothing if the branch is there, as signed: simplest, but after a failure someone has to open the pull request by hand.
 - Allow the workflow to delete the branch that it has just pushed: nothing stays behind, but it is an exception to the rule, and a lost answer can close a good
   pull request.
+- Fail if the pull request was closed: harder to overlook than a warning, but whoever closes it on purpose gets a failed run with each change of this file.
 - A new branch name for each run: no failure is in the way of the next run, but there can be several pull requests for one move.
 """
 signed_off = ""
