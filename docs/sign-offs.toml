@@ -406,3 +406,41 @@ not_apparent = """
 The exemption of this file was decided before the archive was, and it was not looked at again when the archive was added. The rehearsal of the first move passed,
 since no entry in it has such a text. A review of #979 found it."""
 commit = "1125fd45b54e665090f294eaa5e04c8593a4b839"
+
+[[change]]
+id = "the-archive-pull-request-is-opened-with-a-persons-token"
+proposed = 2026-12-31
+change = """
+This changes one part of `old-sign-offs-are-archived`, which said that the workflow uses the token that GitHub gives each run, and no other secret.
+  - `gh pr create`, and nothing else, uses the secret `ARCHIVE_PR_PAT`. That is a token of the maintainer for this repository alone, which can read contents and
+    read and write pull requests. The CI runs of the pull request then start by themselves.
+  - The push of the branch, and the look for earlier pull requests, stay with the token of the run. The secret cannot push.
+  - The token of the run may only read pull requests in this job, no longer write to them. It keeps the permission to write contents, for the push.
+  - If the secret is missing or has expired, the job fails and the branch stays, so the next run opens the pull request. It does not fall back to the other token.
+The notes in the workflow, the text of its pull request and the conventions no longer say that the CI runs have to be approved.
+"""
+direction = "loosens"
+where = [
+  ".github/workflows/archive-sign-offs.yml",
+  "docs/src/contributing/conventions.md",
+]
+reason = """
+The CI runs of each pull request of the workflow wait until the maintainer approves them. The maintainer finds that a nuisance, and it guards little: the workflow
+runs only for what is on the main branch already, and the merge is still done by hand.
+"""
+cost = """
+- One more secret to keep, and to renew if it expires. That is noticed only when the next move is due, as a failed run.
+- The secret belongs to the repository, so a workflow on any branch of it could read it. With it, one can open, edit and close pull requests as the maintainer,
+  but not push or merge.
+- The pull request is shown as opened by the maintainer, though its commit is still by github-actions[bot]. Its author cannot approve it, which matters only if
+  approvals are ever required.
+- It is tried for real only at the next move, which is due with more than 50 entries here.
+"""
+alternatives = """
+- The secret for the push as well: one token for all, but it would have to write contents, and then it could push and merge as the maintainer.
+- The token of a GitHub App: it belongs to no person and each lasts an hour, but there is an app to set up, and its private key is a secret as well.
+- Fall back to the token of the run if the secret is missing: the pull request still comes, but it waits for approval again, and it does not help with an expired one.
+- Keep the secret in an environment that only the main branch can use: no other branch can read it, but it has to be moved there in the settings.
+- Nothing: no secret, and the CI runs of each move are approved by hand.
+"""
+signed_off = "Conor Futro"

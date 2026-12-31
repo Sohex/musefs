@@ -3,9 +3,10 @@ name: Archive sign-offs
 # Moves old entries of docs/sign-offs.toml to docs/sign-offs/ once there are more than 50, in a
 # pull request. The `sign-offs` job of ci.yml checks there that no entry was lost or changed.
 #
-# It needs "Allow GitHub Actions to create and approve pull requests", in the settings of the
-# repository under Actions, General. GitHub holds back the CI runs of its pull request until
-# someone with write access approves them there.
+# The pull request is opened with the secret ARCHIVE_PR_PAT, a token of the maintainer for this
+# repository that can read contents and read and write pull requests. With the token of the run,
+# GitHub would hold back its CI runs until someone approves them. If the secret has expired, the
+# job fails: renew it, and start the workflow by hand.
 
 on:
   push:
@@ -25,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -39,6 +40,7 @@ jobs:
         if: steps.move.outputs.file != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_TOKEN: ${{ secrets.ARCHIVE_PR_PAT }}
           FILE: ${{ steps.move.outputs.file }}
         run: |
           branch=archive-sign-offs-$(basename "$FILE" .toml)
@@ -64,5 +66,6 @@ jobs:
             git push origin "$branch"
           fi
           # If this fails, the branch stays, and the next run goes on from here.
-          gh pr create --base main --head "$branch" --title "$title" --body \
-            "Moves all but the newest 10 entries of \`docs/sign-offs.toml\` to \`$FILE\`, unchanged. The \`sign-offs\` job checks that. The CI runs have to be approved on this page before they start."
+          # Only this uses the secret, which cannot push.
+          GH_TOKEN="$PR_TOKEN" gh pr create --base main --head "$branch" --title "$title" --body \
+            "Moves all but the newest 10 entries of \`docs/sign-offs.toml\` to \`$FILE\`, unchanged. The \`sign-offs\` job checks that."
